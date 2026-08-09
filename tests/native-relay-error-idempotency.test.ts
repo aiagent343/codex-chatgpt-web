@@ -3,7 +3,7 @@ import { ChatGptWebAdapterError } from "../src/adapters/chatgpt-web/adapter-erro
 import { ChatGptBrowserWorker, type BrowserTurn } from "../src/adapters/chatgpt-web/browser-worker";
 import { createChatGptWebAdapter } from "../src/adapters/chatgpt-web/index";
 import { CHATGPT_WEB_MODEL_ID } from "../src/adapters/chatgpt-web/model";
-import type { CodexParsedRequest, CodexProviderConfig } from "../src/types";
+import type { AdapterEvent, CodexParsedRequest, CodexProviderConfig } from "../src/types";
 
 function nativeRelayRequest(): CodexParsedRequest {
   const threadId = "thread_retryable_native_relay";
@@ -35,7 +35,7 @@ function nativeRelayRequest(): CodexParsedRequest {
   };
 }
 
-test("retryable Native Responses browser failure replays one cached failure instead of resubmitting ChatGPT", async () => {
+test("retryable Native Responses browser failure replays one structured cached error without resubmitting ChatGPT", async () => {
   const provider: CodexProviderConfig = {
     adapter: "chatgpt-web",
     baseUrl: `browser://native-relay-retry-idempotency-${Date.now()}`,
@@ -64,19 +64,26 @@ test("retryable Native Responses browser failure replays one cached failure inst
 
   const adapter = createChatGptWebAdapter(provider);
   const request = nativeRelayRequest();
-  const run = () => adapter.runTurn!(request, { headers: new Headers() }, () => {});
+  const run = async () => {
+    const events: AdapterEvent[] = [];
+    await adapter.runTurn!(request, { headers: new Headers() }, event => events.push(event));
+    return events;
+  };
 
   try {
-    await expect(run()).rejects.toMatchObject({
+    const first = await run();
+    const second = await run();
+    const expectedError = {
+      type: "error",
+      message: "ChatGPT ended the turn with 'Something went wrong'. Retry the turn.",
       status: 502,
+      errorType: "server_error",
       code: "upstream_server_error",
       retryable: true,
-    });
-    await expect(run()).rejects.toMatchObject({
-      status: 502,
-      code: "upstream_server_error",
-      retryable: true,
-    });
+    } as const;
+
+    expect(first.at(-1)).toEqual(expectedError);
+    expect(second.at(-1)).toEqual(expectedError);
     expect(browserStarts).toBe(1);
   } finally {
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
