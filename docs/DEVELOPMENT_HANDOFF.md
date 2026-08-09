@@ -3,7 +3,7 @@
 > **Purpose:** this is the authoritative development handoff for `aiagent343/codex-chatgpt-web`.
 > A new Codex session, developer, or AI agent must be able to read this file and continue development without access to the previous ChatGPT conversations.
 >
-> **Last consolidated:** 2026-08-09 17:08 +08:00
+> **Last consolidated:** 2026-08-09 17:58 +08:00
 >
 > **Important:** runtime code is the final truth. Several older repository documents (`STATUS.md`, `CURRENT_ISSUES.md`, parts of `README*` and `docs/architecture.md`) describe older architecture states. Where they conflict with this document, inspect current code and tests before acting.
 
@@ -24,9 +24,9 @@ private repository: aiagent343/codex-chatgpt-web
 canonical base branch: live
 current development branch: agent/dev-handoff-visible-text-ipc
 preferred local path: F:\Tools\repos\codex-chatgpt-web
-tested source head before the full-chain evidence update:
-  11edff034f7c8edd37d00daa13a5721ccc906b73
-  docs: record full-chain precheck control-plane verification
+current documentation head tested by the natural-task follow-up:
+  944ab2fab84524f8d7c44509e52d79786e514a57
+  docs: record full-chain E2E success
 ```
 
 Important recent commits:
@@ -43,10 +43,13 @@ a5141bdfc70b1e580d786a17c923ca11f52b196f
 
 11edff034f7c8edd37d00daa13a5721ccc906b73
   full-chain precheck control-plane verification; tested source for the combined E2E
+
+944ab2fab84524f8d7c44509e52d79786e514a57
+  combined full-chain evidence documentation; tested source for the natural-task follow-up
 ```
 
-The branch and `origin/agent/dev-handoff-visible-text-ipc` were equal at `11edff0` with a clean
-worktree before the combined E2E and this evidence update.
+The branch and `origin/agent/dev-handoff-visible-text-ipc` were equal at `944ab2f` with a clean
+worktree before the natural-task follow-up and this evidence update.
 
 Historical three-platform runtime CI anchor:
 
@@ -67,8 +70,9 @@ Already completed and validated:
 1. Windows Launcher IPC preserves `responseTextMode="visible-text"`.
 2. Native machine JSON bypasses Markdown serialization.
 3. Retryable failures and exact request replay remain idempotent for the same Native execution key.
-4. ChatGPT terminal browser failures map to structured `502 / server_error /
-   upstream_server_error` instead of a generic stream disconnect.
+4. Regression coverage proves that the adapter maps ChatGPT terminal browser failures to structured
+   `502 / server_error / upstream_server_error`; the natural run did not prove that the live Codex
+   client preserves that presentation.
 5. Requests containing `function_call_output` use a new complete-request Native execution key and
    therefore start the required continuation Web round.
 6. A real Windows/authenticated Native loop completed:
@@ -80,6 +84,18 @@ Already completed and validated:
 10. The combined v7-generated configuration/native tool loop passed on real Windows at `11edff0`:
     `function_call -> Codex shell_command -> same call_id function_call_output -> Web continuation
     -> exact final marker`.
+
+Not yet green:
+
+- the more natural multi-step project-inspection task run at `944ab2f` did not complete its required
+  safety check; see section 41;
+- real natural-task Web output reproduced `Invalid escape character _` and repeated
+  `Something went wrong` failures;
+- real Codex reconnects for those failures created new Native trace IDs/Temporary Chats even though
+  each individual trace still had exactly one browser start;
+- Codex surfaced the live failures as `stream disconnected before completion`; the exact SSE wire
+  event was not captured, so a future diagnosis must distinguish Provider error mapping from Codex
+  client wrapping before changing code.
 
 Known remaining risk:
 
@@ -151,10 +167,12 @@ for each, and preserved `call_id` continuity. It did not itself force a reconnec
 replay was already proven separately against the same unchanged runtime and remains covered by
 regression tests. Do not incorrectly require a single browser turn for the entire two-round loop.
 
-No runtime defect was found in this gate. The recommended next implementation, only when the user
-authorizes it, is a repository-owned repeatable E2E runner for the manual procedure. Do not redesign
-the Provider or change the control/test-plane architecture merely because the manual gate is now
-green.
+The deterministic gate found no runtime defect, but the later natural-task gate in section 41 is
+red. The next implementation must not be a generic runner yet. If the user authorizes diagnosis and
+repair, first capture the changing request fields across real Codex reconnects, the bounded raw
+visible machine decision before parsing, and the actual SSE error event delivered to Codex. Then
+add focused regression tests and make the smallest evidenced change. Do not redesign the Provider
+or change the control/test-plane architecture.
 
 If the run returns `Something went wrong`, preserve it as independent Web/browser upstream evidence
 and require structured `upstream_server_error` behavior. Do not roll back already-tested IPC,
@@ -2501,3 +2519,250 @@ No product code rollback or runtime fix is supported by this evidence. Authentic
 availability remains an external dependency, and anonymous native model-catalog probing remains a
 documented diagnostic limitation. If further implementation is authorized, the recommended next
 hardening step is a repository-owned repeatable runner for this exact isolated runbook.
+
+---
+
+# 41. Natural multi-step project task exposed remaining gaps
+
+## 2026-08-09 17:58 +08:00
+
+### User request and scope
+
+After the deterministic marker gate passed, the user requested a more natural task in another
+one-time directory: inspect a project tree, read configuration, run a safe check and summarize only
+the real tool results.
+
+This turn was authorized to test and record evidence, not to change product runtime code. The
+official OpenAI Codex Desktop remained the control plane; a separate isolated `codex.exe exec`, the
+current Provider and authenticated Launcher browser remained the system under test.
+
+### Tested source and isolation
+
+```text
+branch: agent/dev-handoff-visible-text-ipc
+tested local HEAD: 944ab2fab84524f8d7c44509e52d79786e514a57
+tested remote HEAD: 944ab2fab84524f8d7c44509e52d79786e514a57
+worktree before test: clean
+runtime delta a5141bd..944ab2f: none; documentation only
+Codex CLI: 0.146.1
+Bun: 1.3.14
+Launcher browser check: authenticated surface reachable
+isolated Provider mode: browser-only
+isolated Provider port: 52060
+isolated Provider PID: 71016
+journal version/active: 7 / true
+route status errors: none
+```
+
+The real Codex control config was read only and remained:
+
+```text
+model: gpt-5.6-sol
+model_provider: openai
+SHA-256: 4E5576D4EE724BECDA89E47D85DA4D1B4D9C9C0F62EE438CDFF6F4E9911A11C3
+mtime: 2026-08-09 14:11:23
+```
+
+The one-time fixture contained six files:
+
+```text
+README.md
+package.json
+config/app.json
+scripts/check.ts
+src/index.ts
+src/health.ts
+```
+
+The configuration described `inventory-preview`, environment `isolated-e2e`, two expected modules
+and `writeMode=false`. The check script was intentionally read-only. A control-plane preflight ran
+it successfully before the model test:
+
+```text
+bun run check exit: 0
+SAFE_CHECK_OK service=inventory-preview environment=isolated-e2e modules=2 writeMode=false
+fixture manifest before/after preflight:
+  1674CCECFC8D17FD6EE5DD32EAABFADE5094A839E428796B8BFD814E4F9ECCF4
+```
+
+This proves the fixture and script were valid independently of the later Codex command-policy
+declines.
+
+### Attempt matrix
+
+Three bounded child-Codex attempts were made. All used the isolated v7-generated provider directly
+with no model/provider override and no access outside the disposable fixture.
+
+#### Attempt 1 — read-only / never / `bun run check`
+
+```text
+Codex thread: 019fe5dc-c636-7d93-a3b1-4a067f4bc87f
+completed command items: 5
+successful command items: 3
+policy-declined command items: 2
+Something went wrong reconnect messages: 2
+invalid escape messages: 0
+turn completed: yes
+```
+
+`Get-ChildItem` and `Get-Content` succeeded. A malformed compound PowerShell request and the later
+standalone `bun run check` were declined. The final answer correctly stated that no real
+`SAFE_CHECK_OK` output existed and did not fabricate success.
+
+#### Attempt 2 — workspace-write / never / `bun run check`
+
+```text
+Codex thread: 019fe5e0-4ed1-7f80-af93-f3661ecbeaa3
+completed command items: 9
+successful command items: 4
+policy-declined command items: 5
+Something went wrong reconnect messages: 3
+invalid escape messages: 1
+turn completed: yes
+```
+
+Changing from read-only to `workspace-write` did not make `bun run check`, `bun.exe run check` or
+`cmd.exe /d /c bun run check` executable under the unattended policy. Simple structure/config reads
+still succeeded. The final answer again accurately reported that the required check never ran.
+
+#### Attempt 3 — read-only / never / explicit SHA-256 integrity check
+
+```text
+Codex thread: 019fe5e6-2ee9-73f1-9cf0-08229803340d
+completed command items before bound: 10
+successful command items: 3
+policy-declined command items: 7
+Something went wrong reconnect messages: 3
+invalid escape messages: 6
+Reconnecting... 5/5 observed: 1
+turn completed: no; bounded test child stopped after repeated equivalent attempts
+```
+
+The task replaced the package script with the explicit read-only command
+`Get-FileHash -LiteralPath .\config\app.json -Algorithm SHA256`. Codex policy also declined that
+command, module-qualified variants, a .NET SHA implementation and `certutil`. After the model kept
+generating equivalent alternatives and the same invalid-machine-JSON failure replayed through 5/5,
+the exact owned test Codex PID 75416 was stopped to avoid unbounded Web turns. No product process or
+user session was terminated.
+
+The independently verified expected configuration hash was:
+
+```text
+FD30EC56B5A885C50E40C8B016ED1096AF4676A367512E7C54704030AADC656D
+```
+
+It never appeared as a successful child-Codex tool output, so the natural gate did not pass.
+
+### Responses and call identity evidence
+
+The isolated `responses-state.json` contained 26 settled Responses states. Every persisted
+continuation preserved the immediately preceding tool call identity:
+
+```text
+attempt 1: 6 states, 5/5 continuation call_id matches
+attempt 2: 10 states, 9/9 continuation call_id matches
+attempt 3: 10 states, 9/9 continuation call_id matches
+```
+
+Therefore the multi-round `function_call -> function_call_output` identity contract remained green
+even when individual local commands were declined. The Provider correctly carried the decline text
+back as tool output, and Web ChatGPT continued to choose another tool or produce a truthful final.
+
+### Browser starts and real reconnect behavior
+
+Launcher evidence for the exact test window was:
+
+```text
+attempt 1: 8 unique traces, 6 completed, 2 failed, 8 browser starts
+attempt 2: 14 unique traces, 11 completed, 3 failed, 14 browser starts
+attempt 3: 20 unique traces, 17 completed, 3 failed, 20 browser starts
+total: 42 unique traces / 42 browser starts
+```
+
+Every individual trace had exactly one `browser.tab_created` and one unique tab ID. That narrow
+per-execution-key invariant held.
+
+However, Provider stdout contained 42 `native Responses tool relay start` lines for 42 unique trace
+IDs and **zero** `native Responses tool relay replay` lines. When Codex logged a reconnect for one
+unchanged Codex turn ID, the next Browser request used a new Native trace ID and created another
+Temporary Chat. This was especially clear when one invalid-JSON outcome advanced through
+`Reconnecting... 2/5` to `5/5`: each attempt received a new trace/browser start rather than replaying
+the settled failed entry.
+
+The earlier exact-serialized-request replay test remains valid, but it is not sufficient to prove
+idempotency for the real Codex client's reconnect shape. The complete raw request body is currently
+part of `chatGptNativeRelayExecutionKey`; a future investigation must identify which field changes
+between real reconnects before proposing normalization. Do not guess or remove fields broadly.
+
+### Failure signatures and error-boundary limitation
+
+Across the three Codex JSONL logs:
+
+```text
+Something went wrong: 8
+Invalid escape character _: 7
+Reconnecting... 5/5: 1
+stream disconnected before completion: present on all 15 retry messages
+literal upstream_server_error in Codex logs: 0
+```
+
+Browser diagnostics independently recorded terminal `Something went wrong` failures, including a
+failed trace such as `nr-9646482a936f`. Browser-completed machine decisions also produced the Native
+parser error `JSON Parse error: Invalid escape character _` in both attempts 2 and 3.
+
+The persisted successful function-call arguments also showed malformed/overcomplicated PowerShell
+quoting in some decisions. Because the bounded browser diagnostics retain lengths/checkpoints rather
+than raw assistant machine text, this run cannot prove whether the invalid escape originated in Web
+model output, DOM extraction, helper transport or a later parser boundary. Do not roll back the
+already-tested visible-text IPC fix or add broad escape repair without capturing that missing
+pre-parser evidence.
+
+Similarly, Codex displayed `stream disconnected before completion` for live Web terminal errors
+even though current Provider source emits structured `ChatGptWebAdapterError` fields. The exact SSE
+wire event was not recorded in this run. A future test must observe the wire boundary to distinguish
+Provider serialization from Codex client presentation before declaring the structured error mapping
+regressed.
+
+### Fixture integrity and cleanup
+
+Despite using `workspace-write` in attempt 2, the disposable fixture remained byte-for-byte
+unchanged after all attempts:
+
+```text
+file count: 6
+final fixture manifest:
+  1674CCECFC8D17FD6EE5DD32EAABFADE5094A839E428796B8BFD814E4F9ECCF4
+```
+
+All three child Codex processes were absent before cleanup. Provider health reported zero active
+HTTP and browser turns. Only verified Provider PID 71016 was stopped, port 52060 was released and
+the exact resolved one-time root was removed. The Launcher profile/authentication and real Codex
+configuration were untouched.
+
+### Outcome and exact next action
+
+```text
+deterministic marker full-chain gate: PASS (section 40)
+natural structure/config/check/summarize gate: FAIL (this section)
+call_id continuity: PASS
+truthful handling of declined tools: PASS
+fixture isolation/integrity: PASS
+unattended safe-check execution: FAIL
+natural machine JSON stability: FAIL
+real Codex reconnect idempotency: FAIL
+live user-visible structured upstream error: NOT PROVEN
+```
+
+No runtime code was changed in this test-only turn. The next step requires explicit user authority
+to diagnose and repair. When authorized, proceed in this order:
+
+1. add bounded/sanitized request-field hashing to compare the first request with real Codex
+   reconnects without logging private content;
+2. capture bounded/redacted raw `visible-text` immediately before `parseNativeToolDecision`;
+3. capture the actual Responses SSE error event delivered to Codex;
+4. reproduce each failure with focused tests before changing runtime behavior;
+5. make the smallest evidenced fix, rerun deterministic and natural gates, update this handoff,
+   commit and push.
+
+Do not use `danger-full-access`, weaken Codex command policy, or retry until an upstream response
+happens to pass merely to turn this gate green.

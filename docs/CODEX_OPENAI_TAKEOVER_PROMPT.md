@@ -84,11 +84,11 @@ Web model decision
 
 ## Current validated runtime state
 
-Current source head before the full-chain-runbook documentation update:
+Current documentation head tested by the natural-task follow-up:
 
 ```text
-a5141bdfc70b1e580d786a17c923ca11f52b196f
-feat(codex): install named Responses provider v7
+944ab2fab84524f8d7c44509e52d79786e514a57
+docs: record full-chain E2E success
 ```
 
 The Native relay/runtime fixes remain based on the fully green three-platform CI line. The current
@@ -109,9 +109,11 @@ Already fixed and regression-tested:
 
 - Windows Launcher helper IPC preserves `responseTextMode="visible-text"` for Native machine JSON.
 - Machine JSON bypasses Markdown serialization.
-- Retryable Native relay failures remain idempotent for the same execution key.
-- Same logical reconnect must not create another Temporary Chat.
-- Native ChatGPT adapter failures are emitted as structured errors such as `502 / upstream_server_error`, not disguised as stream disconnections.
+- Exact serialized Native request replay remains idempotent for the same execution key. The natural
+  test shows that a real Codex reconnect can change that key and is still an open gap.
+- Native ChatGPT adapter error emission has structured `502 / upstream_server_error` regression
+  coverage. The natural run surfaced a generic disconnect at the Codex client, so the live wire
+  boundary still needs direct observation.
 - Windows RuntimeHost CI isolation does not weaken production sandbox repair fail-closed behavior.
 - A real Windows Native Responses tool loop completed through a separate Codex CLI, including a
   second Web round after `function_call_output` and an exact final marker.
@@ -120,71 +122,37 @@ Already fixed and regression-tested:
 - Provider v7 passed 35 focused integration tests, all 272 root tests with the durable installed
   Bun, Launcher validation/package/smoke, a real named-provider Codex text E2E, and isolated
   disconnect/reconnect.
+- The combined v7-generated configuration/native marker tool loop passed on real Windows and is
+  recorded in section 40 of the master handoff.
 
 ## Immediate engineering mission
 
-Provider v7 is complete. The next test combines the two previously separate proofs: use the
-v7-generated named-provider config and a separate real Codex CLI to complete a Native tool loop
-through the current authenticated ChatGPT Web Launcher path.
+Provider v7 and the deterministic combined marker loop are complete. Do not repeat them as if they
+were still pending. A later natural multi-step project-inspection task is red; read section 41 of
+`docs/DEVELOPMENT_HANDOFF.md` before acting.
 
-Use this Desktop trigger:
-
-```text
-CODEX-WEBGPT-V7-FULL-CHAIN-E2E @ F:\Tools\repos\codex-chatgpt-web :: READ docs/FULL_CHAIN_E2E_TEST_GUIDE.md AND EXECUTE THE ISOLATED WINDOWS RUNBOOK
-```
-
-Read `docs/FULL_CHAIN_E2E_TEST_GUIDE.md` completely before running it. Use a disposable fixture and
-isolated `CODEX_HOME`/`CODEX_CHATGPT_WEB_HOME`; do not modify the real user Codex config.
-
-Collect sanitized evidence for:
+The red natural run proved all of the following simultaneously:
 
 ```text
-trace ID
-native relay browser-start count
-replay count
-unique Temporary Chat surfaceId count
-responseTextMode path
-function_call count
-function_call_output count
-final/error outcome
+simple Get-ChildItem/Get-Content tools can execute
+call_id continuity is preserved across successful continuations
+package/hash check commands can be declined by unattended Windows policy
+Invalid escape character _ can still occur in a natural machine decision
+Something went wrong can surface to Codex as stream disconnected
+real Codex reconnects can produce new Native traces/Temporary Chats
 ```
 
-Explicitly check for:
+Do not change runtime code unless the user authorizes diagnosis/repair. When authorized, first add
+evidence collection that can compare only sanitized request-field hashes across reconnects, retain
+bounded/redacted raw visible machine output before parsing, and capture the actual SSE error event
+seen by Codex. Do not respond by weakening sandbox policy, adding broad JSON repair, or rolling back
+the already-proven visible-text/idempotency work without contrary evidence.
+
+The repeatable deterministic and natural gates remain in:
 
 ```text
-invalid JSON escape
-Reconnecting... 5/5
-stream disconnected before completion
-Something went wrong
-upstream_server_error
+docs/FULL_CHAIN_E2E_TEST_GUIDE.md
 ```
-
-Passing success path:
-
-```text
-v7 named provider loaded without model/provider CLI overrides
- -> ChatGPT asks for tool
- -> Codex receives native function_call
- -> Codex executes it
- -> matching function_call_output returns
- -> ChatGPT continues in a new Native request round
- -> exact final marker
-```
-
-A one-tool loop normally has two unique Native request rounds. Each unique execution key must have
-exactly one browser start. An exact replay/reconnect of either request must not create another
-Temporary Chat.
-
-Passing upstream-error behavior:
-
-```text
-one browser start
- -> ChatGPT returns terminal failure
- -> structured upstream_server_error
- -> reconnect/replay does not start a new browser turn
-```
-
-If `Something went wrong` remains, investigate it as a separate upstream/browser failure. Do not undo the already-tested IPC/idempotency repairs without contrary evidence.
 
 ## Provider v7 status
 

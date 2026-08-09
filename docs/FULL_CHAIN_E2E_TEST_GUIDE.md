@@ -8,6 +8,11 @@ The first combined Provider-v7/native-tool run passed on 2026-08-09 at source `1
 sanitized evidence is recorded in section 40 of `docs/DEVELOPMENT_HANDOFF.md`; this file remains the
 authoritative procedure for repeating the gate.
 
+A follow-up natural project-inspection task was intentionally run after that deterministic marker
+test. It is currently **red** at source `944ab2f`; section 41 of the handoff records the exact
+failure evidence. A deterministic marker pass must not be presented as proof that natural multi-tool
+workloads are already stable.
+
 This guide does not authorize the Web page or Web ChatGPT to execute local commands directly.
 The local Codex CLI remains the only test-side tool executor.
 
@@ -349,6 +354,46 @@ generic stream disconnect only     -> structured error/SSE regression
 Do not roll back IPC or idempotency fixes merely because Web ChatGPT returns a terminal upstream
 error.
 
+### 8A. Follow-up natural-task gate
+
+After the deterministic marker passes, create a fresh disposable project and test a task equivalent
+to:
+
+```text
+inspect the relative project structure
+-> read package/config files
+-> run one safe project or integrity check
+-> summarize only the real tool results
+```
+
+The fixture should contain multiple directories, a package/config file and a preflight-proven check.
+Hash the fixture before and after the child Codex run. The model must not claim a successful check
+when the tool was declined or failed.
+
+Do not assume that `bun run check`, `Get-FileHash`, `certutil`, or a compound PowerShell command is
+accepted by Codex's unattended Windows command policy. The 2026-08-09 run showed that
+`read-only + never` and `workspace-write + never` both declined those commands, while simple
+`Get-ChildItem` and `Get-Content` calls succeeded. For a repeat:
+
+- preflight the exact check inside the disposable project;
+- use a sandbox/approval path that can legitimately execute or approve it;
+- never use `danger-full-access` merely to force the gate green;
+- classify a local policy decline separately from Provider/browser failure;
+- stop a bounded run when the model keeps generating equivalent declined commands.
+
+This natural gate passes only when:
+
+- structure and configuration are obtained from successful local tool outputs;
+- the designated safe check really exits zero;
+- the final summary contains the real check result and invents nothing;
+- every `function_call_output` preserves its originating `call_id`;
+- no `invalid JSON escape`, `Something went wrong`, or generic stream-disconnect signature occurs;
+- a real Codex reconnect does not create another trace/Temporary Chat for the same logical request;
+- the fixture hash, real Codex config and cleanup invariants remain intact.
+
+The first natural follow-up did not satisfy these conditions. Do not mark this subsection green
+until a new run supplies all of the evidence above.
+
 ### 9. Cleanup and report
 
 Stop only the Provider child process created for this test. Verify its PID and selected port before
@@ -407,6 +452,10 @@ G. 核对每个唯一 executionKey 只有一次 browser start。一个单工具�
 H. 检查 invalid JSON escape、重复工具调用、Something went wrong、upstream_server_error 和
    stream disconnected before completion；
 I. 只停止本次测试进程，确认端口释放，再删除已验证的一次性目录。
+J. 确定性 marker 通过后，再使用全新的一次性项目执行“结构检查、配置读取、安全检查、真实结果
+   总结”的自然任务门禁。当前该门禁在 944ab2f 是红的；如果出现命令策略拒绝、invalid JSON、
+   Something went wrong 或真实 reconnect 新建 trace，必须如实报告并停止有界运行，不得使用
+   danger-full-access 或重试到偶然成功。
 
 成功标记必须是：
 FULL_CHAIN_E2E_OK:CODEX_WEBGPT_V7_FIXTURE_20260809
