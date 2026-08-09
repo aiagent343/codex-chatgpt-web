@@ -1,49 +1,19 @@
-# Codex ChatGPT Web — Development Handoff
+# Codex ChatGPT Web — Master Development Handoff
 
-> This file is the persistent project-memory and development handoff record.
-> A new developer or AI should be able to read this file and continue work without reading previous chat history.
-
-Last updated: **2026-08-09 13:32 +08:00**
-
----
-
-# 1. Mandatory conversation synchronization rule
-
-Every project-related user/assistant turn MUST update this document before the assistant sends its final reply.
-
-This applies even when no source code changes.
-
-For every turn, record as applicable:
-
-- user request / decision;
-- analysis and architecture conclusion;
-- code changes;
-- changed files and commits;
-- tests / CI results;
-- newly discovered bugs and risks;
-- deferred or rejected alternatives;
-- current state;
-- exact next action.
-
-Required turn workflow:
-
-```text
-1. Read latest DEVELOPMENT_HANDOFF.md
-2. Read latest repository state
-3. Perform analysis / code / tests
-4. Update DEVELOPMENT_HANDOFF.md
-5. Send final user response
-```
-
-Never rely on chat history as the only source of project state.
-
-When this document and runtime code disagree, code is runtime truth; correct this document immediately.
-
-Never claim a fix is complete when only targeted tests pass and the full required validation has not passed.
+> **Purpose:** this is the authoritative development handoff for `aiagent343/codex-chatgpt-web`.
+> A new Codex session, developer, or AI agent must be able to read this file and continue development without access to the previous ChatGPT conversations.
+>
+> **Last consolidated:** 2026-08-09 13:33 +08:00
+>
+> **Important:** runtime code is the final truth. Several older repository documents (`STATUS.md`, `CURRENT_ISSUES.md`, parts of `README*` and `docs/architecture.md`) describe older architecture states. Where they conflict with this document, inspect current code and tests before acting.
 
 ---
 
-# 2. Repository source of truth
+# 0. Codex takeover — read this first
+
+If you are Codex taking over this project, do **not** start by redesigning the system. The architecture has already gone through several iterations and multiple failure modes have already been isolated.
+
+## Immediate operating context
 
 Private source repository:
 
@@ -51,19 +21,17 @@ Private source repository:
 aiagent343/codex-chatgpt-web
 ```
 
-The active source branch before the current work was:
+Canonical pre-PR source branch:
 
 ```text
 live
 ```
 
-Do NOT assume private `main` is current.
-
-Baseline used by this development branch:
+Baseline from `live` used by the current development branch:
 
 ```text
-live = 956b78d2c79a214a7ff46ce3aacb59864e9a222e
-message: Capture ChatGPT browser failure snapshots
+956b78d2c79a214a7ff46ce3aacb59864e9a222e
+Capture ChatGPT browser failure snapshots
 ```
 
 Current development branch:
@@ -78,93 +46,615 @@ Current draft PR:
 PR #1
 Fix Native Responses browser relay reliability on Windows
 base: live
+head: agent/dev-handoff-visible-text-ipc
 ```
 
-Latest runtime-code commit at this handoff update:
+Latest runtime-code commit before the final handoff-document commits:
 
 ```text
 337894b3c4f4d2cc64681dd39f08af398de490e4
 Emit structured native relay upstream errors
 ```
 
-The handoff-document updates after this runtime commit are documentation-only and do not alter runtime behavior.
+That runtime commit has a fully green CI run:
+
+```text
+GitHub Actions run: 31296668705
+Windows: verify PASS / package PASS / smoke PASS
+Ubuntu:  verify PASS / package PASS / smoke PASS
+macOS:   verify PASS / package PASS / smoke PASS
+actionlint: PASS
+```
+
+The commits after `337894b...` are handoff/documentation updates and do not alter runtime behavior.
+
+## Local Windows source path to prefer
+
+The current GitHub-centered development workflow uses:
+
+```text
+F:\Tools\repos\codex-chatgpt-web
+```
+
+Older `Downloads` directories (`clean`, `dev`, `sliderfix`, `productize-*`) are historical experiment/baseline directories. Do not resume active development in them unless explicitly doing archaeology or rollback verification.
+
+Recommended first commands in a new Codex takeover session:
+
+```powershell
+Set-Location 'F:\Tools\repos\codex-chatgpt-web'
+git fetch origin
+git switch agent/dev-handoff-visible-text-ipc
+git pull --ff-only origin agent/dev-handoff-visible-text-ipc
+git status --short
+git rev-parse HEAD
+Get-Content .\docs\DEVELOPMENT_HANDOFF.md -Raw
+```
+
+Before modifying code, confirm the branch is clean and note the exact SHA in the task log.
+
+## The next engineering objective
+
+Do **not** begin Provider v7 implementation yet unless the real Windows authenticated E2E below has first been run against the current Native Responses relay fixes.
+
+Next authoritative step:
+
+```text
+real Windows + authenticated ChatGPT Web + current development branch
+```
+
+Acceptance target:
+
+1. no historical `invalid JSON escape` failure;
+2. one Native execution key produces exactly one browser/Temporary Chat submission;
+3. reconnect/replay does not create 5 additional ChatGPT Temporary Chats;
+4. a ChatGPT terminal `Something went wrong` is returned as a structured `502 upstream_server_error`, not as `stream disconnected before completion`;
+5. a successful tool task completes:
+   `function_call -> Codex executes -> function_call_output -> ChatGPT continues -> final answer`.
+
+Only after this E2E is understood should the next major milestone be Provider v7 productization.
 
 ---
 
-# 3. Project objective and responsibility split
+# 1. Mandatory development-memory protocol
 
-The project builds a local Responses-compatible bridge that lets Codex use an authenticated ChatGPT Web session as its reasoning engine while Codex remains the execution layer.
+This file is part of the implementation, not optional documentation.
 
-Intended responsibility split:
+Every project-related development turn must update this handoff before declaring the turn complete.
+
+Record, as applicable:
+
+- user request / decision;
+- branch and exact SHA inspected;
+- architecture conclusion;
+- code changed;
+- files changed;
+- commits created;
+- tests executed and exact pass/fail result;
+- runtime/E2E evidence;
+- new bugs / risks;
+- rejected approaches and why;
+- current status;
+- exact next action;
+- rollback point when a risky change is made.
+
+Required development loop:
+
+```text
+1. Read latest DEVELOPMENT_HANDOFF.md
+2. Verify repository branch/SHA and working-tree state
+3. Read the relevant runtime code, tests, and diagnostics
+4. Make the smallest justified change
+5. Run the real repository validation commands
+6. Record evidence in this document
+7. Commit/push
+8. Only then announce completion
+```
+
+Never treat console text saying `PASS` as success when the underlying process exit code is non-zero.
+
+Never rely only on previous chat history.
+
+---
+
+# 2. User's final product goal
+
+The original goal evolved through several prototypes, but the stable product goal is now clear:
+
+> **Use authenticated Web ChatGPT as the reasoning/model layer behind Codex while Codex remains the native local agent/harness.**
+
+This is **not** a project to let a webpage directly remote-control the computer.
+
+Correct responsibility split:
 
 ```text
 ChatGPT Web
-  = reasoning / model
+  - reason over the complete Codex task context
+  - decide whether to answer or request a tool
+  - return final text or machine-readable tool intent
 
 Codex
-  = project context
-  = files
-  = Shell
-  = apply_patch
-  = approvals
-  = tools
+  - source of truth for task history
+  - workspace and project context
+  - file reads/writes
+  - Shell / PowerShell
+  - apply_patch
+  - Git
+  - tests
+  - approvals
+  - sandbox / permission enforcement
+  - tool execution
+  - feeding real tool results into the next Responses round
 
-Provider / Relay
-  = Responses protocol
-  = state
-  = idempotency
-  = transport
-  = logging
-  = recovery
+Local Provider / Bridge / Relay
+  - OpenAI Responses-compatible protocol boundary
+  - preserve request semantics
+  - model selection / routing
+  - browser transport
+  - SSE / JSON encoding
+  - machine-decision parsing
+  - call identity / ordering
+  - idempotency / replay
+  - lifecycle / cancellation
+  - diagnostic logging / redaction
+  - reversible Codex configuration
 ```
 
-The Provider/Relay MUST NOT become a second reasoning brain.
+The Provider must **not** become a second reasoning agent.
 
-It must not silently summarize, delete, reorder, rewrite, or lossy-truncate Codex's raw task/tool context.
+Hard context rule:
+
+```text
+no semantic summarization by the Provider
+no silent deletion
+no silent truncation
+no reordering
+no rewriting of Codex history/tool results
+```
+
+Codex compaction is the authority for semantic context reduction.
 
 ---
 
-# 4. High-level architecture
+# 3. Why this architecture was chosen
+
+The project originally came from two related directions:
+
+1. a custom `JdCloud_Codex_Communication_Monitor` / Provider concept;
+2. the open-source `codex-chatgpt-web` project that already supplied a strong browser/Responses/Launcher base.
+
+The key realization was that Codex already has the correct local execution harness. Reimplementing a second local agent inside JdCloud would duplicate:
+
+- file permissions;
+- command execution;
+- approvals;
+- task history;
+- tool lifecycle;
+- workspace boundaries;
+- patch application;
+- Git operations.
+
+Therefore the correct design became:
+
+```text
+Codex <-> Responses-compatible Provider <-> Web ChatGPT
+```
+
+rather than:
+
+```text
+Web ChatGPT -> custom local agent directly controlling computer
+```
+
+The standard Responses model/tool pattern that this project is trying to reproduce is:
+
+```text
+Codex sends request including tools
+        |
+        v
+model decides it needs a tool
+        |
+        v
+Provider emits function_call
+        |
+        v
+Codex executes the real tool locally
+        |
+        v
+next request includes function_call_output with the same call_id
+        |
+        v
+model continues reasoning
+        |
+        +--> another function_call
+        or
+        +--> final response
+```
+
+This is the core non-negotiable architecture.
+
+---
+
+# 4. Historical development timeline from the previous two long conversations
+
+This section intentionally preserves historical decisions and failures so Codex does not repeat them.
+
+## Phase A — JdCloud Communication Monitor prototypes
+
+Earlier program family:
+
+```text
+JdCloud_Codex_Communication_Monitor
+v0.4.6 -> v0.5.15 era
+```
+
+Desired functions included:
+
+- one-click connect Codex;
+- local Responses API / Provider endpoint;
+- live display of Codex <-> program communication;
+- exact protocol fields and message logging;
+- switch local provider <-> OpenAI;
+- restore Codex to OpenAI button;
+- detailed runtime logs for every operation;
+- a closed-loop test ending only when `JDCLOUD_AGENT_LOOP_OK` appeared;
+- ability to inspect desktop Codex input and Provider exchanges.
+
+Repeated problems in that prototype family included:
+
+- console opened then immediately exited;
+- web UI error pages;
+- buttons did nothing;
+- Codex returned data but UI did not update;
+- closed-loop test never showed `JDCLOUD_AGENT_LOOP_OK`;
+- launcher PowerShell exceptions and garbled messages;
+- port ownership conflicts;
+- old service could not be shut down cleanly;
+- repeated Windows permission prompts;
+- self-check counts such as `7 Response / 3 Call` when a complete flow was expected to be closer to `13 / 13`;
+- `恢复 Codex 到 OpenAI` could fail and leave Codex still routed to the local provider;
+- Codex could remain in a thinking state after ChatGPT had already ended its turn;
+- browser/UI and Provider state could drift after closing and reopening the program.
+
+Important lesson:
+
+> Do not solve these by adding more ad-hoc UI state. The protocol/lifecycle layer must be authoritative and observable.
+
+## Phase B — Provider-first architecture was defined
+
+The design was then reframed as an OpenAI-style Responses service.
+
+Early milestone concept:
+
+```text
+P0 request recorder
+P1 fake-brain tool loop
+P2 generic/local model forwarding
+P3 single Web ChatGPT brain
+P4 state / safety / recovery
+```
+
+The Provider concept was decomposed into responsibilities such as:
+
+```text
+api/          /v1/responses /models /health
+transport/    lossless request storage/transport
+browser/      browser automation
+brain/        WebChatGPT adapter
+ decision/    strict machine JSON parsing/schema
+responses/    Responses objects + SSE
+state/        idempotency/call identity/recovery
+telemetry/    logs/diagnostics/hashes/redaction
+```
+
+The exact source tree later evolved, but these responsibility boundaries remain useful.
+
+Important early requirement that still applies:
+
+```text
+Codex request != only the latest user sentence
+```
+
+The request may contain:
+
+- instructions;
+- complete accumulated input items;
+- tool definitions + JSON schemas;
+- previous function calls;
+- function_call_output items;
+- reasoning options;
+- metadata / turn identity;
+- images / references;
+- streaming mode.
+
+The Provider must preserve this contract.
+
+## Phase C — open-source `codex-chatgpt-web` became the implementation base
+
+The upstream project was identified as already containing much of the required infrastructure:
+
+```text
+Responses API on loopback
+launcher-owned daemon
+Browser Worker
+embedded authenticated ChatGPT
+fresh Temporary Chat per browser turn
+full Codex context serialization
+image support
+streaming
+compaction
+cancellation
+launcher / packaging / diagnostics
+```
+
+Historical text-only E2E evidence showed the main model path could work:
+
+```text
+CLI:     WEB-CODEX-OK
+Desktop: DESKTOP-WEB-OK-2
+```
+
+This proved that a complete rewrite was unnecessary.
+
+## Phase D — the original tool architecture mismatch was identified
+
+The upstream architecture originally distinguished roughly:
+
+```text
+browser-only
+  - Web ChatGPT model path
+  - local Codex tools unavailable
+
+full harness
+  - Web ChatGPT uses ChatGPT Connector / OpenAI tunnel / MCP
+  - Browser response keeps tool lifecycle inside the Web/MCP path
+```
+
+A real task requiring local file access exposed the problem:
+
+```text
+stream disconnected before completion
+connector menu opened but no row named "Codex Native"
+```
+
+This showed that the program was trying to make **Web ChatGPT call a connector/MCP path**, rather than returning a native Responses `function_call` to Codex.
+
+Architectural decision:
+
+> Keep optional MCP/full-harness compatibility, but add/drive the native Responses relay so Codex itself executes local tools.
+
+This was the turning point from "browser chat bridge" to "OpenAI Responses model-layer substitute".
+
+## Phase E — clean/dev/donor environment work
+
+Historical Windows experiment directories:
+
+```text
+clean  = C:\Users\PC\Downloads\codex-chatgpt-web-clean
+donor  = codex-chatgpt-web-sliderfix
+dev    = C:\Users\PC\Downloads\codex-chatgpt-web-dev
+```
+
+Historical runtime versions:
+
+```text
+Bun:      1.3.14
+Electron: 41.7.1
+Vite dev UI: typically 127.0.0.1:4178
+Bridge:      typically 127.0.0.1:17841
+```
+
+The effort-slider fix was migrated from donor to dev around:
+
+```text
+src/chatgpt-session.ts
+src/adapters/chatgpt-web/browser-worker.ts
+launcher/electron/browser-host.cjs
+```
+
+Root and Launcher typecheck passed.
+
+Historical test pitfalls:
+
+- `node --test` was used on tests expecting Bun's runner and produced `Cannot use test outside of the test runner`;
+- `bun test tests/*.test.ts` glob behavior caused false assumptions;
+- PowerShell scripts printed success after commands that had already failed;
+- `if/else` blocks pasted separately into PowerShell caused misleading errors.
+
+Permanent lesson:
+
+> Trust process exit code + actual test runner output, not decorative script messages.
+
+## Phase F — Electron/network issue on the `F:\Tools` line
+
+An earlier `F:\Tools\repos\codex-chatgpt-web` install attempt had Electron postinstall/network failures:
+
+```text
+RequestError: socket connection closed
+ECONNREFUSED
+node_modules\electron\path.txt missing
+```
+
+A later script printing `ELECTRON REPAIR = PASS` was a false positive because `path.txt` / the real executable had not been proven.
+
+This was an environment/download issue, not evidence that application logic was fixed or broken.
+
+Current GitHub CI packaging has since validated Electron/package build paths on Windows, macOS, and Ubuntu, but a local workstation installation should still verify the actual executable before blaming runtime code.
+
+## Phase G — Provider v7 task defined
+
+`PROVIDER_V7_IMPLEMENTATION_TASK.md` defines a major productization migration from the older top-level `openai_base_url` routing to a formal named Responses provider:
+
+```toml
+model = "chatgpt-web/high"
+model_provider = "chatgpt_web_http"
+
+[model_providers.chatgpt_web_http]
+name = "ChatGPT Web HTTP"
+base_url = "<routeUrl(config)>"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false
+supports_standalone_web_search = false
+stream_idle_timeout_ms = 300000
+```
+
+It also requires:
+
+- journal v7;
+- reversible migration from v2-v6;
+- exact restoration of previous configuration;
+- no hard-coded 17841;
+- preserve unrelated provider tables;
+- managed feature values:
+  - `remote_compaction_v2=false`
+  - `multi_agent=true`
+  - `multi_agent_v2=false`;
+- fail closed on ownership conflicts;
+- atomic writes + compensation;
+- temporary `CODEX_HOME` only in tests;
+- CRLF / mixed line endings / missing-final-newline preservation;
+- `PROVIDER_V7_IMPLEMENTATION_REPORT.md` at completion.
+
+**Current truth:** Provider v7 is **NOT implemented yet** on this branch.
+
+Current `src/codex-integration.ts` still declares:
+
+```text
+CodexIntegrationJournal.version = 6
+```
+
+and still models the current integration around `openai_base_url`.
+
+Do not mark Provider v7 complete merely because the Native Responses browser/tool relay now has green CI.
+
+## Phase H — GitHub became the development middle layer
+
+The workflow was changed to avoid repeated huge ChatGPT file uploads.
+
+Private source repository:
+
+```text
+aiagent343/codex-chatgpt-web
+```
+
+A public/generated AI-readable mirror also exists:
+
+```text
+aiagent343/codex-chatgpt-web-ai-mirror
+```
+
+Important branch correction discovered during handoff:
+
+```text
+private main != current source at that time
+private live = active source
+```
+
+The public mirror recorded its source as private `live`, including source commit metadata.
+
+Working rule established with the user:
+
+```text
+local run/change/log
+ -> git push
+ -> user says pushed
+ -> ChatGPT reads GitHub code + commits + diagnostics directly
+ -> diagnose / patch / repeat
+```
+
+Do not ask the user to upload a diagnostic ZIP/TXT if the same diagnostics have already been pushed to GitHub.
+
+Historical HTTPS push experienced connection-reset failures, but GitHub Desktop / mirror flow was subsequently established. Always verify remote SHA rather than assuming push success.
+
+---
+
+# 5. Current source-of-truth hierarchy
+
+Use the following order when documents disagree:
+
+```text
+1. current runtime source code
+2. current tests
+3. current GitHub Actions evidence
+4. docs/DEVELOPMENT_HANDOFF.md
+5. current diagnostics
+6. older STATUS.md / CURRENT_ISSUES.md / README / architecture docs
+7. historical PPTs / chats
+```
+
+Known stale/conflicting documents on the current branch:
+
+## `STATUS.md`
+
+Still says Provider v7 is blocked on Markdown serialization and visible-text is only planned. That is outdated: the visible-text IPC repair is already implemented and CI-green.
+
+## `CURRENT_ISSUES.md`
+
+Still lists Native machine JSON Markdown serialization as ACTIVE and says reconnect idempotency is resolved in an older form. It predates the discovery that retryable upstream failures could still delete Native relay replay state.
+
+## `docs/architecture.md` and `README*`
+
+These primarily document the upstream browser-only/full-MCP product architecture. The current development branch has added a Native Responses tool-relay path in `src/adapters/chatgpt-web/index.ts` when tools are advertised and the selected mode is not using the old local-tools browser bridge.
+
+Treat those docs as product background, not the sole description of the current development branch.
+
+---
+
+# 6. Current high-level runtime architecture
+
+Current target flow:
 
 ```text
 Codex CLI / Desktop
         |
-        | OpenAI Responses-style request
+        | Responses request including context + tools
         v
-Local Bridge / Provider
+Local daemon / Responses bridge
         |
         v
 src/adapters/chatgpt-web/index.ts
         |
-        | BrowserTurn
+        | chooses Native tool relay when applicable
         v
 ChatGptBrowserWorker
         |
-        | Windows Launcher host path
+        | Windows launcher host may delegate
         v
 LauncherBrowserHelperClient
         |
-        | stdin/stdout JSON IPC
+        | JSON IPC over child process stdin/stdout
         v
 browser-helper-main.ts
         |
         v
-helper-side ChatGptBrowserWorker
+helper-side BrowserWorker / Playwright
         |
         v
-Playwright / ChatGPT Web
+fresh ChatGPT Temporary Chat
         |
-        | machine decision JSON or normal answer
+        | strict NativeToolDecision machine output
         v
-Local Native Responses adapter
+parseNativeToolDecision
         |
-        v
-Codex function_call / final answer
+        +--> final -> Responses text/final
+        |
+        +--> tools -> native Responses function_call(s)
+                           |
+                           v
+                        Codex executes
+                           |
+                           v
+                  function_call_output in next request
+                           |
+                           v
+                     Web reasoning continues
 ```
+
+For non-native-relay modes, the older Markdown/browser stream and optional broker/MCP paths still exist.
 
 ---
 
-# 5. Native Responses tool-relay architecture
+# 7. Native Responses tool-relay selection
 
 Important file:
 
@@ -172,45 +662,29 @@ Important file:
 src/adapters/chatgpt-web/index.ts
 ```
 
-When all of the following are true:
+Current condition is conceptually:
 
 ```text
-not a compaction request
-selected Web mode does not use the old local-tools browser bridge
-Codex advertised one or more tools
+not compaction
+AND selected mode is not old local-tools mode
+AND Codex advertised >= 1 tool
+=> nativeToolRelay
 ```
 
-the adapter uses the Native Responses tool relay.
+Native relay properties:
 
-Current intended Native relay flow:
-
-```text
-Codex request
-  |
-  v
-stable native executionKey
-  |
-  v
-one shared browser Promise
-  |
-  v
-BrowserTurn(responseTextMode="visible-text")
-  |
-  v
-ChatGPT Web returns NativeToolDecision JSON
-  |
-  +--> decision=tools -> emit native function calls to Codex
-  |
-  +--> decision=final -> emit final answer
-  |
-  +--> ChatGptWebAdapterError -> emit structured Responses error
-```
-
-A transport/SSE reconnect for the SAME executionKey must attach to the same browser Promise. It must never submit the same prompt to ChatGPT again.
+- stable execution identity derived from the Codex turn;
+- trace ID shaped as `nr-<digest>`;
+- one shared browser Promise per execution key;
+- `responseTextMode="visible-text"`;
+- machine decision parsed by `parseNativeToolDecision`;
+- `decision=final` emits final answer;
+- `decision=tools` validates requested tools against the active Codex tool registry, then emits Codex tool calls;
+- browser/ChatGPT adapter errors should be returned as structured adapter errors, not transport corruption.
 
 ---
 
-# 6. Browser response serialization contract
+# 8. Machine-output contract: Markdown vs visible text
 
 Important file:
 
@@ -218,294 +692,234 @@ Important file:
 src/adapters/chatgpt-web/browser-worker.ts
 ```
 
-There are two response-text modes.
+Two response modes now matter.
 
-## Normal Markdown mode
-
-Used for normal human-readable ChatGPT responses.
+## Human/normal answer
 
 ```text
-DOM
- -> Markdown segments
- -> Markdown buffer / Turndown
- -> Markdown output
+DOM -> Markdown segments -> Turndown/Markdown buffer -> Markdown
 ```
 
-## Visible-text mode
-
-Used for Native Responses machine JSON.
+## Native machine decision
 
 ```text
-DOM snapshot.visibleText
- -> raw visible text
- -> parseNativeToolDecision
+DOM snapshot.visibleText -> raw visible text -> NativeToolDecision parser
 ```
 
-Machine JSON MUST NOT pass through Markdown serialization.
+Machine JSON must not pass through Markdown transformation.
 
-Reason: Markdown transformation can change escaping, including Windows paths and underscore escapes, and produce errors such as:
+Reason:
+
+Markdown serialization can alter escaping around:
+
+- Windows paths;
+- backslashes;
+- underscore escapes;
+- structural quotes.
+
+Historical symptom:
 
 ```text
 invalid JSON escape
 \_
-Windows path backslash corruption
 ```
+
+The parser still contains conservative repair logic for historical malformed output, but parser repair is a fallback. The primary architecture must deliver unmodified visible machine text.
 
 ---
 
-# 7. Windows Launcher helper IPC contract
+# 9. Bug A — Windows Launcher IPC dropped `responseTextMode`
 
-Important files:
+## Symptom
 
-```text
-src/adapters/chatgpt-web/launcher-helper-client.ts
-src/adapters/chatgpt-web/browser-helper-main.ts
-```
+Even after `index.ts` requested `visible-text`, Native machine JSON could still arrive after Markdown conversion on Windows Launcher execution.
 
-Windows launcher execution delegates browser work into a helper process.
+## Root cause
 
-Any BrowserTurn property that changes browser semantics must be explicitly preserved through the helper IPC contract.
+`BrowserTurn.responseTextMode` existed in the parent worker path but was omitted from Launcher helper IPC.
 
-Current critical property:
+Broken flow:
 
 ```text
-responseTextMode
+index.ts sets visible-text
+ -> LauncherBrowserHelperClient drops field
+ -> browser-helper-main reconstructs BrowserTurn without it
+ -> helper BrowserWorker sees undefined
+ -> default Markdown serialization
+ -> machine JSON can be corrupted
 ```
-
-Correct path:
-
-```text
-index.ts
-  responseTextMode="visible-text"
-        |
-        v
-LauncherBrowserHelperClient
-  responseTextMode: turn.responseTextMode
-        |
-        v
-stdin/stdout JSON IPC
-        |
-        v
-browser-helper-main.ts
-  validate responseTextMode
-  restore responseTextMode onto BrowserTurn
-        |
-        v
-BrowserWorker uses snapshot.visibleText
-```
-
----
-
-# 8. Bug A — Native machine JSON passed through Markdown
-
-## Historical symptom
-
-Native Responses machine output could fail parsing with invalid JSON escapes, especially around Windows paths / Markdown escapes.
-
-## Confirmed root cause
-
-The initial visible-text implementation existed in `index.ts` and `browser-worker.ts`, but the Windows Launcher helper IPC dropped `responseTextMode`.
-
-Therefore helper-side BrowserWorker received `undefined` and used the default Markdown path.
 
 ## Repair commits
 
-Client IPC propagation:
-
 ```text
-src/adapters/chatgpt-web/launcher-helper-client.ts
 e10cf35e9dfdce56a56bc165375b4b46ae1576b4
-```
+Propagate response text mode through launcher helper IPC
 
-Helper declaration/validation/restoration:
+ d86130bdb030070949d2b2a5114d7c289bbb9124
+(helper declaration/validation/restoration)
 
-```text
-src/adapters/chatgpt-web/browser-helper-main.ts
-d86130bdb030070949d2b2a5114d7c289bbb9124
-```
-
-Functional Launcher IPC regression test:
-
-```text
-tests/launcher-helper-client.test.ts
 f183656bb8d4100821afe58b9bfad20158aed3e5
-```
+functional Launcher IPC test
 
-Static architecture contract test:
-
-```text
-tests/native-visible-text-contract.test.ts
 8da16875efa8510037f16245c278c73c0f82df80
+visible-text source contract coverage
 ```
 
-The tests jointly prove:
+Current required IPC behavior:
 
 ```text
-Native Relay requests visible-text
- -> Launcher client transports it
- -> Helper validates/restores it
- -> Browser Worker consumes DOM visibleText
- -> normal turns remain Markdown by default
+LauncherBrowserHelperClient
+  responseTextMode: turn.responseTextMode
+
+browser-helper-main
+  accepts only undefined | markdown | visible-text
+  restores message.turn.responseTextMode onto BrowserTurn
 ```
+
+Regression tests prove the field survives real child-process JSON IPC.
 
 ---
 
-# 9. Stale test-contract issue discovered during Bug A validation
+# 10. Stale Pro harness test discovered during Bug A work
 
-Initial CI exposed a stale test, not a production regression.
+CI initially failed with an old expectation describing Pro as a read-only Web turn with no native tool bridge.
 
-Old test expected the retired read-only wording:
+That was test drift, not a request to regress production behavior.
+
+The test was updated to validate the current Native Responses relay contract, including:
+
+- `responseTextMode="visible-text"`;
+- native tool-relay prompt contract;
+- no legacy `turn_token` / `codex_bind_turn` exposure;
+- valid final-decision JSON;
+- exact retry replay / one browser start.
+
+Commit:
 
 ```text
-ChatGPT Web Pro with no Codex Native bridge to the user's local computer
-```
-
-Current production architecture correctly uses the Native Responses tool relay when Codex tools are present.
-
-The obsolete test was rewritten to model the current architecture.
-
-```text
-tests/chatgpt-web-harness.test.ts
 14fdb1958ff1dd3963fe29f1ed48e7250adf110e
 ```
 
-The replacement verifies:
+Rule:
 
-- `turn.responseTextMode === "visible-text"`;
-- the prompt contains the Native Responses function_call relay contract;
-- the prompt does not expose `turn_token` / `codex_bind_turn`;
-- browser returns valid `NativeToolDecision` JSON;
-- final answer is emitted;
-- identical replay produces only one browser start.
-
-Production code was NOT regressed to satisfy the stale wording.
+> Do not change production code back to an obsolete documentation/test architecture simply to satisfy stale wording.
 
 ---
 
-# 10. Windows CI sandbox-test isolation
+# 11. Windows RuntimeHost CI isolation issue
 
-After the stale test was fixed, Windows CI exposed an unrelated test-environment problem.
+Windows CI then failed because `RuntimeHost.setupCore()` intentionally performs Codex sandbox repair before setup, while GitHub-hosted Windows runners do not have the user's real `codex.exe` installation.
 
-`RuntimeHost.setupCore()` intentionally runs Windows Codex sandbox repair fail-closed, but GitHub's Windows runner has no real `codex.exe` installation.
+Decision:
 
-Production sandbox repair was NOT weakened.
+- keep production Windows sandbox repair fail-closed;
+- isolate/stub the external dependency in the RuntimeHost unit test;
+- add explicit test coverage proving that a real sandbox-repair failure blocks setup.
 
-Instead RuntimeHost unit tests isolate this external dependency.
+Commit:
 
 ```text
-launcher/tests/runtime-host.test.cjs
 c700ac629943e0981902c22891321ba5eb7c944a
 ```
 
-A safety regression test explicitly proves:
-
-```text
-if Windows Codex sandbox repair fails
- -> setupCore fails closed
- -> setup is not executed
-```
+Do not weaken this production safety property in future CI fixes.
 
 ---
 
-# 11. Bug A validation result — COMPLETE at code/CI level
+# 12. Bug A validation
 
 CI run:
 
 ```text
 31296219258
-head: c700ac629943e0981902c22891321ba5eb7c944a
+head c700ac629943e0981902c22891321ba5eb7c944a
 ```
 
-Result:
+Full result:
 
 ```text
-actionlint          PASS
-macOS verify        PASS
-macOS package       PASS
-macOS smoke         PASS
-Windows verify      PASS
-Windows package     PASS
-Windows smoke       PASS
-Ubuntu verify       PASS
-Ubuntu package      PASS
-Ubuntu smoke        PASS
+actionlint PASS
+Windows verify/package/smoke PASS
+Ubuntu  verify/package/smoke PASS
+macOS   verify/package/smoke PASS
 ```
 
-Therefore the visible-text Launcher IPC repair has full repository CI coverage.
+Therefore Bug A is complete at source/test/CI level.
 
-What is NOT yet proven by CI is the real authenticated Windows ChatGPT Web E2E behavior on the user's machine.
+A real authenticated Windows E2E is still required to prove the historical symptom is absent in the user's environment.
 
 ---
 
-# 12. Bug B — one upstream ChatGPT failure created six Temporary Chats
+# 13. Bug B — one ChatGPT upstream failure produced six Temporary Chats
 
-Historical diagnostics captured at baseline commit:
+Baseline diagnostics at:
 
 ```text
 956b78d2c79a214a7ff46ce3aacb59864e9a222e
 Capture ChatGPT browser failure snapshots
 ```
 
-The same Native relay trace was observed repeatedly:
+showed one logical Native trace:
 
 ```text
 nr-8f9a55450fde
 ```
 
-Six failure snapshots were captured with different browser `surfaceId` values.
+with six separate failure snapshot directories / different browser `surfaceId` values.
 
-Each snapshot showed approximately:
+Typical failure state:
 
 ```text
 URL: https://chatgpt.com/?temporary-chat=true
 error: ChatGPT ended the turn with 'Something went wrong'. Retry the turn.
-bodyTextChars: 74307
-composer visibleCount: 1
+bodyTextChars: ~74307
+visible composer: 1
 composer textChars: 0
+effort: 高
 selectedConnectors: []
-effort control: 高
 ```
 
-Codex eventually reported:
+Codex log ended with behavior such as:
 
 ```text
 Reconnecting... 5/5
 stream disconnected before completion: ChatGPT ended the turn with 'Something went wrong'. Retry the turn.
 ```
 
-The different `surfaceId` values for the same `nr-...` trace prove the same logical task was submitted to multiple Temporary Chats.
+This proved that reconnect handling was amplifying one upstream failure into multiple real Web submissions.
 
 ---
 
-# 13. Bug B root cause 1 — retryable error deleted Native relay replay state
+# 14. Bug B root cause 1 — retryable failure deleted the replay entry
 
-Important file:
+The Native relay already had:
 
 ```text
-src/adapters/chatgpt-web/index.ts
+executionKey
+nativeRelayRuns Map
+shared Promise
+10-minute settled replay TTL
 ```
 
-The Native relay already had a stable `executionKey` and `nativeRelayRuns` Promise cache.
-
-However its rejection handler previously treated a retryable `ChatGptWebAdapterError` as permission to delete the cached entry.
+but the rejection handler deleted the entry for a retryable `ChatGptWebAdapterError`.
 
 Effect:
 
 ```text
-ChatGPT returns retryable 502
- -> Native relay cache entry deleted
+first Web turn fails 502
+ -> cache deleted
  -> Codex reconnects same logical request
- -> no cache entry
+ -> entry absent
  -> new BrowserTurn
  -> new Temporary Chat
- -> repeated up to reconnect limit
+ -> repeat
 ```
 
-Regression test introduced:
+TDD/regression test added:
 
 ```text
-tests/native-relay-error-idempotency.test.ts
 c8c4f8d0b65364df6b810327cfbedccfdeea4493
+Test retryable native relay failure idempotency
 ```
 
 Production repair:
@@ -515,42 +929,41 @@ Production repair:
 Keep retryable native relay failures idempotent
 ```
 
-Successes and failures are now both retained for the existing 10-minute settled replay TTL.
-
-Invariant:
+Current invariant:
 
 ```text
-same native executionKey
- -> one browser Promise
- -> one ChatGPT submission
- -> reconnects replay the same settled outcome
+same executionKey
+ -> exactly one browser Promise
+ -> exactly one Web submission
+ -> success OR failure stays cached until replay TTL
+ -> transport reconnect attaches/replays
 ```
 
-A genuine new user retry should receive a new native turn identity / executionKey.
+A true user retry must arrive with a new turn identity/execution key rather than abusing transport reconnect semantics.
 
 ---
 
-# 14. Bug B root cause 2 — upstream 502 was misreported as stream disconnection
+# 15. Bug B root cause 2 — upstream 502 escaped as transport disconnect
 
-The normal ChatGPT adapter path already converts `ChatGptWebAdapterError` into a structured adapter `error` event.
+The regular adapter path already emitted `ChatGptWebAdapterError` as a structured error event.
 
-The Native relay path previously let the same error escape as an exception.
+The Native relay path previously let the exception escape.
 
-Codex therefore saw:
+That made Codex classify the turn as:
 
 ```text
 stream disconnected before completion
 ```
 
-instead of a structured upstream ChatGPT failure.
+instead of an upstream model/browser failure.
 
-## TDD RED proof
+The test was deliberately changed first to require structured error behavior.
 
-The regression test was intentionally changed first to require a structured error event:
+RED commit:
 
 ```text
-tests/native-relay-error-idempotency.test.ts
 190fe8da3702a1a81b410a2259a5a1d8a2bc50f1
+Expect structured native relay upstream errors
 ```
 
 RED CI:
@@ -561,9 +974,16 @@ RED CI:
 1 fail
 ```
 
-The one failure was exactly the new structured-error regression test because the old production path threw `ChatGptWebAdapterError`.
+The one failing test was the intentionally new requirement.
 
-Expected event:
+Production GREEN fix:
+
+```text
+337894b3c4f4d2cc64681dd39f08af398de490e4
+Emit structured native relay upstream errors
+```
+
+Expected structured event shape:
 
 ```json
 {
@@ -576,272 +996,746 @@ Expected event:
 }
 ```
 
-## Production repair
-
-```text
-src/adapters/chatgpt-web/index.ts
-337894b3c4f4d2cc64681dd39f08af398de490e4
-Emit structured native relay upstream errors
-```
-
-Native relay now catches `ChatGptWebAdapterError`, emits the structured Responses error contract, and returns.
-
-Non-ChatGPT internal/programming errors still throw.
-
-Expected behavior after both Bug B repairs:
-
-```text
-first logical request
- -> one ChatGPT Temporary Chat
- -> terminal ChatGPT 502
- -> shared Promise settles as failure
- -> adapter emits structured Responses error
-
-same execution reconnect/replay
- -> same cached failure
- -> no new ChatGPT submission
- -> same structured error
-```
+Non-ChatGPT programming/internal errors still throw rather than being misclassified.
 
 ---
 
-# 15. Current CI state for latest Bug B runtime code
+# 16. Bug B full CI result
 
-Runtime-code CI run:
+Latest runtime-code CI:
 
 ```text
 31296668705
-head: 337894b3c4f4d2cc64681dd39f08af398de490e4
+head 337894b3c4f4d2cc64681dd39f08af398de490e4
 ```
 
-Current status at this handoff update:
+Final result:
 
 ```text
 actionlint                 PASS
-Ubuntu verify              PASS
-Ubuntu package             PASS
-Ubuntu smoke               PASS
-macOS verify               PASS
-macOS package              PASS
-macOS smoke                PASS
 Windows installer check    PASS
-Windows verify             PASS
-Windows package            PASS
-Windows smoke              IN PROGRESS
+Windows verify              PASS
+Windows package             PASS
+Windows smoke               PASS
+Ubuntu verify               PASS
+Ubuntu package              PASS
+Ubuntu smoke                PASS
+macOS verify                PASS
+macOS package               PASS
+macOS smoke                 PASS
 ```
 
-So the latest Bug B production code has already passed all root/launcher verification tests on Windows, Ubuntu, and macOS, and has packaged successfully on all three platforms.
+Therefore Bug B is complete at source/test/CI level.
 
-Only the final Windows smoke step remains running at the moment this document was written.
+What remains unknown is whether Web ChatGPT itself will still return `Something went wrong` in the real authenticated workload.
 
-Do not call CI run `31296668705` fully complete until that Windows smoke step finishes successfully.
+The fix guarantees that if it does, one failure should not create six real Web executions and should not be mislabeled as a broken SSE connection.
 
 ---
 
-# 16. Important distinction: fixed retry behavior vs upstream ChatGPT failure
+# 17. Known upstream/browser failure still open
 
-The Bug B changes fix **retry amplification and error classification**.
-
-They do NOT prove that ChatGPT Web itself will stop producing:
+The underlying condition:
 
 ```text
-Something went wrong
+ChatGPT ended the turn with 'Something went wrong'. Retry the turn.
 ```
 
-After these changes, if ChatGPT still returns that error, the program should:
+is still a separate open investigation.
 
-- create only one browser execution for one Native executionKey;
-- preserve the same trace;
-- return a structured 502 error;
-- not manufacture five additional Temporary Chats;
-- not mislabel the upstream failure as an SSE/network disconnect.
+Do not conflate it with:
 
-The actual cause of the ChatGPT upstream `Something went wrong` condition remains a separate investigation after real E2E validation.
+- JSON escaping;
+- Launcher helper IPC;
+- Native execution-key idempotency;
+- structured adapter error reporting.
+
+Possible investigation dimensions **only after current real E2E**:
+
+- request/context size;
+- Temporary Chat page state;
+- Web model/effort state;
+- account/service transient behavior;
+- browser DOM/UI transition;
+- submission acceptance timing;
+- rate/capacity state;
+- whether the failure is correlated with a specific Native tool prompt shape.
+
+Use diagnostics, not speculation.
 
 ---
 
-# 17. Real Windows E2E acceptance checklist
+# 18. Diagnostics currently in the repository
 
-CI cannot reproduce the user's authenticated ChatGPT Web session. The next authoritative validation must run in the real Windows environment after the development branch is deployed locally.
-
-For one Native Responses test task, capture detailed logs and verify all of the following.
-
-## Visible-text / JSON acceptance
+Important paths include:
 
 ```text
-[ ] Native relay logs exactly one start for the executionKey
-[ ] Launcher IPC transports responseTextMode=visible-text
-[ ] helper-side BrowserTurn receives visible-text
-[ ] Native decision parser no longer reports invalid JSON escape
-[ ] raw Windows paths do not depend on Markdown repair as the primary path
+diagnostics/latest/CODEX_WEB_GPT_ERROR_DIAGNOSTIC.txt
+diagnostics/history/CODEX_WEB_GPT_ERROR_DIAGNOSTIC_20260809-*.txt
 ```
 
-## Retry / idempotency acceptance
+Latest historical diagnostic captured six browser failure snapshots under the user's runtime diagnostics directory.
 
-If ChatGPT returns `Something went wrong`:
+Browser Worker diagnostics are designed to record bounded/sanitized state and critical checkpoints without committing secrets.
+
+When adding diagnostics, preserve the existing security model:
+
+Never commit:
+
+- ChatGPT cookies;
+- auth tokens;
+- `auth.json`;
+- raw Authorization headers;
+- browser profile contents;
+- Codex databases containing private state;
+- unsanitized browser diagnostics;
+- SSH/private keys or API secrets.
+
+Preferred useful fields:
 
 ```text
-[ ] one trace has one browser start
-[ ] only one Temporary Chat surface is created
-[ ] no six unique surfaceIds for the same nr-* trace
-[ ] same logical retry logs native relay replay, not another start
-[ ] Codex receives structured upstream error
-[ ] Codex does not report the failure as "stream disconnected before completion"
+request/trace identity
+branch / code version
+model route
+input item count
+tool count
+payload bytes/hash (not secret raw content in public artifacts)
+browser start/replay count
+surfaceId count
+response mode
+DOM stage/checkpoint
+call_id/tool name/argument hash
+result exit code/output size/hash
+duration
+structured error code/status/retryable
 ```
-
-## Success-path acceptance
-
-If ChatGPT succeeds:
-
-```text
-[ ] NativeToolDecision JSON parses
-[ ] function/tool call reaches Codex
-[ ] Codex executes tool
-[ ] tool output returns through the Native Responses chain
-[ ] ChatGPT continues or finalizes correctly
-[ ] final response reaches Codex
-```
-
-Do not merge PR #1 into `live` until the real Windows E2E has been reviewed unless there is an explicit decision to merge based only on CI.
 
 ---
 
-# 18. Important modules for the next developer
+# 19. GitHub source and mirror workflow
+
+Private repository is the authoritative source.
+
+Historical public AI mirror:
 
 ```text
-src/adapters/chatgpt-web/index.ts
-  Native Responses relay, execution identity, replay cache, structured errors
+aiagent343/codex-chatgpt-web-ai-mirror
+```
 
-src/adapters/chatgpt-web/browser-worker.ts
-  ChatGPT browser lifecycle, DOM extraction, diagnostics, responseTextMode
+A mirror metadata file previously confirmed:
 
+```text
+PRIVATE_SOURCE_BRANCH=live
+PRIVATE_SOURCE_COMMIT=956b78d2c79a214a7ff46ce3aacb59864e9a222e
+```
+
+Do not edit the generated public mirror as the source of truth. It can be overwritten by the next mirror generation.
+
+Normal future workflow:
+
+```text
+Codex modifies current private source branch
+ -> run tests / real local E2E
+ -> commit/push private repo
+ -> GitHub/mirror sync
+ -> ChatGPT or next Codex session reads latest source + diagnostics
+```
+
+Always verify exact remote SHA after push.
+
+---
+
+# 20. Current branch changes relative to `live`
+
+Development branch is ahead of baseline `live=956b78d...` with the handoff/IPC/test/idempotency/error-contract work.
+
+Important runtime/test files changed during this work include:
+
+```text
 src/adapters/chatgpt-web/launcher-helper-client.ts
-  launcher -> helper JSON IPC
-
 src/adapters/chatgpt-web/browser-helper-main.ts
-  helper protocol validation and BrowserTurn reconstruction
-
-src/adapters/chatgpt-web/native-tool-decision.ts
-  NativeToolDecision JSON parser / fallback repairs
-
-src/adapters/chatgpt-web/prompt.ts
-  context and Native Responses relay prompt contract
-
-tests/native-visible-text-contract.test.ts
-  visible-text architecture contract
-
+src/adapters/chatgpt-web/index.ts
 tests/launcher-helper-client.test.ts
-  functional Launcher IPC contract
-
-tests/native-relay-error-idempotency.test.ts
-  retryable failure replay + structured error contract
-
+tests/native-visible-text-contract.test.ts
 tests/chatgpt-web-harness.test.ts
-  broader Native Responses integration/idempotency
-
+tests/native-relay-error-idempotency.test.ts
 launcher/tests/runtime-host.test.cjs
-  launcher setup safety and external Codex dependency isolation
+```
+
+Plus:
+
+```text
+docs/DEVELOPMENT_HANDOFF.md
+```
+
+Before merging PR #1, inspect PR patch and verify that no unrelated generated/public-mirror content was accidentally included.
+
+---
+
+# 21. Provider v7 — exact current status
+
+This is the next major productization milestone, **not a completed feature**.
+
+Task specification:
+
+```text
+PROVIDER_V7_IMPLEMENTATION_TASK.md
+```
+
+Expected report when truly complete:
+
+```text
+PROVIDER_V7_IMPLEMENTATION_REPORT.md
+```
+
+At this handoff, that report does not exist and current code still uses journal v6.
+
+Therefore Provider v7 should be treated as:
+
+```text
+SPECIFIED: yes
+IMPLEMENTED: no
+VALIDATED: no
+PRODUCTION READY: no
+```
+
+When beginning v7, inspect at minimum:
+
+```text
+src/codex-integration.ts
+tests/codex-integration.test.ts
+src/setup.ts
+package.json
+PROVIDER_V7_IMPLEMENTATION_TASK.md
+```
+
+Do not modify real user `~/.codex/config.toml` during automated tests.
+
+Use temporary `CODEX_HOME` fixtures.
+
+Do not fake migration by changing only the journal version number.
+
+---
+
+# 22. Real Windows E2E — exact next procedure
+
+This is now the highest-value next engineering action.
+
+## A. Sync current branch locally
+
+```powershell
+Set-Location 'F:\Tools\repos\codex-chatgpt-web'
+git fetch origin
+git switch agent/dev-handoff-visible-text-ipc
+git pull --ff-only origin agent/dev-handoff-visible-text-ipc
+git status --short
+git rev-parse HEAD
+```
+
+Record exact SHA.
+
+## B. Build/verify current source locally before E2E
+
+Use repository-defined commands, currently including:
+
+```powershell
+bun --version
+bun run typecheck
+bun test ./tests/native-visible-text-contract.test.ts
+bun test ./tests/launcher-helper-client.test.ts
+bun test ./tests/native-relay-error-idempotency.test.ts
+bun test ./tests/native-tool-decision.test.ts
+bun run verify
+```
+
+Do not proceed past a real non-zero validation failure without recording it.
+
+## C. Run authenticated browser/Launcher chain
+
+Use the current Launcher's normal local workflow rather than inventing a second browser process.
+
+Verify the ChatGPT authenticated session is valid and the intended Web model is selected.
+
+## D. Use a tool-requiring test task
+
+The task must genuinely require at least one Codex local tool, for example a safe read-only repository inspection followed by a final answer.
+
+Then a second controlled task can exercise a harmless write/test loop if read-only succeeds.
+
+## E. Collect evidence
+
+For one logical Native trace verify:
+
+```text
+native Responses tool relay start = 1
+native Responses tool relay replay >= 0 allowed
+unique browser Temporary Chat surfaceId = 1
+```
+
+Search logs for absence/presence of:
+
+```text
+invalid JSON escape
+Reconnecting... 5/5
+stream disconnected before completion
+Something went wrong
+upstream_server_error
+function_call
+function_call_output
+```
+
+## F. Passing outcomes
+
+### Success path
+
+```text
+Browser start 1
+ -> ChatGPT machine decision requests tool
+ -> Codex receives native function_call
+ -> Codex executes real tool
+ -> next request contains matching function_call_output
+ -> Web model continues
+ -> final answer
+```
+
+### Upstream-error path
+
+It is acceptable for the Web service to still fail during investigation if the adapter behavior is correct:
+
+```text
+Browser start 1
+ -> ChatGPT terminal 502
+ -> structured upstream_server_error returned
+ -> same logical reconnect does NOT start browser again
+```
+
+## G. Required E2E report
+
+Commit a sanitized E2E report/log summary to the development branch containing:
+
+```text
+code SHA
+Windows version
+Bun version
+Launcher/runtime version if available
+model route
+test task description
+trace ID
+browser-start count
+replay count
+unique surface count
+tool-call count
+tool-output count
+final outcome
+error type/code if any
+paths to sanitized diagnostics
+```
+
+Do not include private prompt contents unless necessary and explicitly sanitized.
+
+---
+
+# 23. Development sequence after real E2E
+
+Use this order unless new evidence proves a more urgent blocker.
+
+## Step 1 — Real E2E of current Native relay fixes
+
+Goal:
+
+```text
+prove or disprove the two repaired failure classes on the real Windows/authenticated path
+```
+
+## Step 2 — If `Something went wrong` remains, isolate the upstream/browser cause
+
+Do not reopen already-proven IPC/idempotency fixes without evidence.
+
+Prefer a matrix of controlled tests:
+
+```text
+small context vs large context
+text-only vs tool-advertised
+read-only tool vs write-capable task
+effort/model route
+fresh Temporary Chat each true turn
+```
+
+## Step 3 — Provider v7
+
+Only after runtime path is sufficiently stable.
+
+Implement exactly to `PROVIDER_V7_IMPLEMENTATION_TASK.md` with tests first/alongside implementation.
+
+## Step 4 — documentation convergence
+
+After runtime/Provider architecture is stable, update stale:
+
+```text
+STATUS.md
+CURRENT_ISSUES.md
+README.md
+README.zh-CN.md
+docs/architecture.md
+```
+
+Do this from runtime truth, not from historical descriptions.
+
+## Step 5 — merge PR #1 to `live`
+
+Merge only when:
+
+- real Windows E2E has a recorded result;
+- no critical unresolved regression exists;
+- CI is green on the final head;
+- PR diff has been reviewed;
+- rollback branch exists.
+
+---
+
+# 24. Development and safety rules Codex must follow
+
+1. **Do not use destructive Git commands casually.** No `git reset --hard`, `git clean -fdx`, or forced rewrite of `live` as a normal development step.
+2. **Do not modify real user Codex configuration in tests.** Use temporary `CODEX_HOME`.
+3. **Do not expose secrets in logs or Git.**
+4. **Do not bypass Codex approvals/sandbox by moving command execution into the Provider.**
+5. **Do not add lossy context summarization inside the Provider.**
+6. **Do not make parser repair more aggressive as the first solution to transport corruption.** Fix the transport/source contract first.
+7. **Do not create a new Temporary Chat on a transport reconnect of the same logical request.**
+8. **Do not turn a model/browser error into a fake network disconnect.** Preserve structured error semantics.
+9. **Do not declare success from targeted tests alone when full `bun run verify`/packaging/smoke is required.**
+10. **Prefer small commits with one reason each.** Keep diagnostics/test changes separable from production logic.
+11. **Keep Browser/Provider behavior fail-closed on unknown tools, malformed machine decisions, ownership conflicts, or ambiguous state.**
+12. **Preserve unrelated Codex providers/config entries byte-for-byte where the integration contract requires it.**
+13. **Never edit the public mirror as canonical source.**
+14. **After every project session, update this handoff.**
+
+---
+
+# 25. Historical architectural ideas that should not be blindly reintroduced
+
+## Web page directly runs PowerShell/files
+
+Rejected as the main architecture. Codex already provides the correct execution/security layer.
+
+## MCP/Connector as mandatory tool path for Plus
+
+Rejected as the core solution because it made tool ability depend on ChatGPT workspace/connector capabilities and previously failed when `Codex Native` was unavailable.
+
+MCP/full harness may remain an optional product mode, but the native Responses Provider path must work independently.
+
+## Provider as a second autonomous agent
+
+Rejected. The Provider translates protocol and maintains transport/state; it should not independently decide project actions.
+
+## Silent context summarization to fit Web limits
+
+Rejected. Use Codex compaction / explicit failure boundaries, not hidden semantic loss.
+
+## Retrying the same request by resubmitting to Web ChatGPT
+
+Rejected for same execution identity because it can duplicate side-effectful tool decisions and consume multiple Web turns.
+
+## Weakening Windows setup security just to make CI pass
+
+Rejected. Unit tests must isolate external `codex.exe`; production sandbox repair remains fail-closed.
+
+---
+
+# 26. Historical environment / recovery references
+
+These may be useful for archaeology, but do not automatically treat them as current source:
+
+```text
+C:\Users\PC\Downloads\codex-chatgpt-web-clean
+C:\Users\PC\Downloads\codex-chatgpt-web-dev
+C:\Users\PC\Downloads\codex-chatgpt-web-sliderfix
+C:\Users\PC\Downloads\codex-chatgpt-web-productize-20260808-193208
+F:\Tools\repos\codex-chatgpt-web
+```
+
+Historical backup/freeze work also preserved the user's Codex config and old `.codex-chatgpt-web` state before experiments.
+
+If troubleshooting local startup, first establish one unique runtime environment and check old port/process ownership before touching code.
+
+Historical ports:
+
+```text
+4178  Launcher/Vite dev UI
+17841 local Responses bridge typical port
+```
+
+Provider v7 explicitly requires using `routeUrl(config)` rather than hard-coding 17841.
+
+---
+
+# 27. Repository backup and rollback policy
+
+The user explicitly requires a rollback point before Codex continues development.
+
+Two GitHub backup stages are used for this handoff.
+
+## Backup A — before master handoff rewrite
+
+Created from the exact development head that existed when the user requested this full takeover handoff:
+
+```text
+branch: backup/pre-codex-handoff-20260809-1333
+source SHA: b63cd57e310ce8edb7bca03a8a0b4ee49938cad5
+```
+
+This preserves the program and earlier handoff exactly as they existed before this master rewrite.
+
+## Backup B — Codex-ready final snapshot
+
+After this master handoff commit is created, create:
+
+```text
+backup/codex-ready-20260809-1333
+```
+
+from the exact final development SHA containing this document.
+
+That branch is the preferred rollback point if later Codex development fails.
+
+### Rollback procedure
+
+Do not force-reset `live` first.
+
+Safer recovery sequence:
+
+```powershell
+git fetch origin
+git switch -c recovery/codex-ready origin/backup/codex-ready-20260809-1333
+bun run verify
+```
+
+Once the snapshot is verified, decide whether to open a recovery PR back to `live` or create a new development branch from it.
+
+Do not continue normal development directly on the backup branch.
+
+---
+
+# 28. Key historical evidence / artifacts
+
+Useful previous-conversation artifacts include:
+
+```text
+Codex集成ChatGPT方法_完整对话总结_20260809.pptx
+Codex_Web_GPT_Responses原生工具闭环_问题分析与改造方案_详细版.pptx
+JdCloud_OpenAI式链路_网页ChatGPT推理层替换_完整架构.pptx
+JdCloud_Codex_Provider_方案详解.pptx
+PROVIDER_V7_CODEX_RUN_V23.log
+```
+
+Repository-side evidence includes:
+
+```text
+PROVIDER_V7_IMPLEMENTATION_TASK.md
+PROVIDER_V7_FIRST_RECONNECT_DIAG.txt
+PROVIDER_PRODUCTIZATION_FULL_SOURCE.txt
+LAUNCHER_PRODUCTIZATION_CODE_CONTEXT.txt
+LAUNCHER_PRODUCTIZATION_INVENTORY.txt
+NATIVE_TOOL_DECISION_CURRENT_SOURCE.txt
+diagnostics/latest/CODEX_WEB_GPT_ERROR_DIAGNOSTIC.txt
+```
+
+Historical task diagnostic zip from the older JdCloud monitor phase:
+
+```text
+JdCloud_诊断包_v0.5.14_20260807-104342_20260807-103426-pid62632-a53846(1).zip
+```
+
+A previous task on:
+
+```text
+F:\onedrive\桌面\MT5_AI_自动迭代器_运行包 - 副本
+```
+
+ran two loops successfully, then ChatGPT ended while Codex remained `thinking`. That failure helped motivate strict separation of model completion, Responses stream completion, and Codex tool/turn lifecycle.
+
+---
+
+# 29. Known milestone interpretation
+
+Historical milestone language should be interpreted carefully:
+
+```text
+P0 request recorder              achieved historically
+P1 fake-brain tool loop          achieved historically
+text Web Responses path          achieved historically
+native Responses tool path       implemented and tested in current architecture
+Windows visible-text IPC         fixed + CI green
+retryable failure idempotency    fixed + CI green
+structured Native upstream error fixed + CI green
+real authenticated current E2E   still required
+Provider v7                      NOT implemented
+full final product stability     NOT yet declared
+```
+
+Do not equate one successful historical native tool loop with production readiness. The current exact branch must still pass the real E2E acceptance checklist.
+
+---
+
+# 30. Definition of done for the overall project
+
+The project is not done merely when the Launcher opens or text can be exchanged.
+
+A production-quality completion requires all of the following:
+
+## Protocol integrity
+
+- complete relevant Codex Responses semantics preserved;
+- tools/schema/history/function outputs not silently lost;
+- stable call IDs and event ordering;
+- correct JSON + SSE behavior;
+- compaction compatibility.
+
+## Native tool loop
+
+- Web ChatGPT requests real Codex function calls;
+- Codex executes local tools;
+- results return under the correct call identity;
+- multiple tool rounds work;
+- no duplicate side effects on retry.
+
+## Browser reliability
+
+- authenticated session handling stable;
+- Temporary Chat lifecycle understood;
+- UI changes fail explicitly;
+- one logical execution does not multiply browser submissions;
+- cancellation and closed pages terminate safely.
+
+## Windows Launcher reliability
+
+- helper IPC preserves semantic BrowserTurn fields;
+- setup/upgrade/uninstall rollback works;
+- sandbox safety stays fail-closed;
+- no stale process/port ambiguity.
+
+## Provider productization
+
+- journal v7 implemented;
+- exact reversible Codex routing;
+- other provider tables untouched;
+- models cache correctly invalidated;
+- no real config corruption during tests.
+
+## Observability
+
+- detailed sanitized logs;
+- request/trace/call identity;
+- error classification;
+- diagnostics sufficient to distinguish Provider, browser, ChatGPT Web, Codex, and local tool failures.
+
+## Recovery
+
+- backup/recovery branch available;
+- source and config changes reversible;
+- failures stop in a known state.
+
+---
+
+# 31. Exact first task for the next Codex session
+
+After reading this document, Codex should execute the following engineering mission unless the user gives a newer instruction:
+
+```text
+MISSION: Validate current Native Responses relay on the real Windows/authenticated Web ChatGPT path.
+
+1. Verify branch/SHA and clean working tree.
+2. Run current repository validation; do not modify code if it fails before diagnosing.
+3. Start the real Launcher/Responses runtime using the current branch.
+4. Run one safe task that requires a Codex local tool.
+5. Capture sanitized evidence for:
+   - native relay start/replay count
+   - trace ID
+   - unique Temporary Chat surface IDs
+   - responseTextMode path
+   - function_call + function_call_output continuity
+   - final/error outcome
+6. Check specifically for:
+   invalid JSON escape
+   stream disconnected before completion
+   Reconnecting... 5/5
+   Something went wrong
+   upstream_server_error
+7. If E2E succeeds, record it and then begin Provider v7 planning/implementation from PROVIDER_V7_IMPLEMENTATION_TASK.md.
+8. If Web ChatGPT still returns Something went wrong, do not undo the IPC/idempotency repairs without contrary evidence; isolate the upstream/browser cause with a controlled test matrix.
+9. Update this handoff before completing the session.
 ```
 
 ---
 
-# 19. Current state summary
+# 32. Conversation / decision log
 
-## Completed
+## 2026-08-09 — previous long-conversation consolidation
 
-```text
-[done] permanent handoff document
-[done] mandatory per-conversation handoff updates
-[done] Native relay visible-text mode
-[done] Windows Launcher IPC responseTextMode propagation
-[done] helper responseTextMode validation/restoration
-[done] functional IPC regression coverage
-[done] visible-text source contract coverage
-[done] stale Pro harness test migrated to current Native Responses architecture
-[done] Windows RuntimeHost CI isolation without weakening fail-closed sandbox repair
-[done] Bug A full Windows/macOS/Ubuntu verify/package/smoke CI
-[done] Native relay retryable-failure cache retention
-[done] Native relay structured upstream-error emission
-[done] TDD RED evidence for the structured-error bug
-[done] latest Bug B verify passed on Windows/macOS/Ubuntu
-[done] latest Bug B package passed on Windows/macOS/Ubuntu
-[done] latest Bug B smoke passed on macOS/Ubuntu
-[done] PR #1 title/body synchronized to current scope
-```
+Recovered history established that the project had moved from JdCloud monitor/UI troubleshooting into a Provider-first architecture. The decisive principle was that Web ChatGPT is the reasoning layer, Codex is the execution harness, and the Provider preserves the Responses contract.
 
-## Still open
+The historical clean/dev/donor workflow, Electron/runner false positives, port uniqueness requirement, Provider v7 specification, and raw JSON diagnostics were preserved as lessons rather than blindly retained as current blockers.
 
-```text
-[open] finish Windows smoke in CI run 31296668705
-[open] deploy/test current branch in real Windows authenticated ChatGPT environment
-[open] prove historical invalid JSON escape is gone in real E2E
-[open] prove one nr-* execution no longer creates six Temporary Chats
-[open] determine underlying ChatGPT Web "Something went wrong" cause if it still occurs once
-[open] review PR #1 for merge after E2E decision
-```
+## 2026-08-09 — GitHub continuity workflow
 
----
+GitHub became the persistent source/middle layer. The active source branch was corrected from assumed `main` to `live`, with a generated public mirror available for AI reading. The workflow was standardized around push -> inspect GitHub code/logs -> modify -> test -> push.
 
-# 20. Exact next action
+## 2026-08-09 — current development conversation
 
-1. Confirm the Windows smoke result in CI run `31296668705`.
-2. If green, consider the latest Bug B code/CI validation complete.
-3. Sync/deploy this branch to the user's real Windows program environment.
-4. Run one Native Responses E2E task with detailed logging.
-5. Inspect:
-   - `native Responses tool relay start` count;
-   - `native Responses tool relay replay` count;
-   - browser `surfaceId` count per trace;
-   - `responseTextMode` path;
-   - Native JSON parser errors;
-   - structured 502 vs stream disconnect;
-   - function_call -> tool result -> final path.
-6. If a single ChatGPT attempt still ends in `Something went wrong`, investigate that one failure snapshot separately instead of debugging retry/idempotency again.
+Work on branch `agent/dev-handoff-visible-text-ipc` completed:
+
+- Windows Launcher `responseTextMode` propagation;
+- helper-side validation/restoration;
+- functional IPC coverage;
+- native visible-text contract coverage;
+- stale Native/Pro harness test correction;
+- Windows RuntimeHost test isolation without weakening production sandbox safety;
+- retryable Native failure idempotency;
+- structured Native `ChatGptWebAdapterError` emission;
+- full green CI on Windows/Ubuntu/macOS for runtime commit `337894b...`.
+
+The remaining immediate work was narrowed to real authenticated Windows E2E and, after that, Provider v7 / any still-reproducible `Something went wrong` investigation.
+
+## 2026-08-09 13:33 +08:00 — full Codex takeover preparation
+
+User requested a comprehensive review of the previous two conversations plus the current conversation, an expanded Codex-readable handoff, and a rollback backup before handing development to Codex.
+
+Actions:
+
+- recovered historical conversation summaries and previous architecture artifacts;
+- reconciled them against current GitHub source/tests/CI;
+- explicitly identified stale repository docs;
+- confirmed Provider v7 is still journal v6 in current code and is not yet implemented;
+- confirmed CI run `31296668705` is fully green including Windows smoke;
+- created pre-rewrite backup branch:
+  `backup/pre-codex-handoff-20260809-1333` at `b63cd57e310ce8edb7bca03a8a0b4ee49938cad5`;
+- rewrote this master handoff for direct Codex continuation;
+- required creation of final backup branch `backup/codex-ready-20260809-1333` from this handoff commit before the user is told the handoff is complete.
 
 ---
 
-# 21. Development / decision log
+# 33. Final reminder to the next developer/AI
 
-## 2026-08-09 — handoff protocol established
+Do not restart the architecture debate from zero.
 
-User required every project conversation to update the handoff document. This became a mandatory repository protocol.
-
-## 2026-08-09 — visible-text IPC root cause fixed
-
-Found that `responseTextMode="visible-text"` was lost across Windows Launcher helper IPC. Added client transport, helper declaration/validation/restoration, and regression tests.
-
-## 2026-08-09 — stale Pro test corrected
-
-CI showed an old read-only Pro prompt assertion. Production Native Responses architecture was retained; the obsolete test was rewritten instead.
-
-## 2026-08-09 — Windows test dependency isolated
-
-Windows RuntimeHost unit tests accidentally depended on a real `codex.exe`. Tests were isolated while production first-time setup remained fail-closed on sandbox-repair failure.
-
-First-stage CI run `31296219258` became fully green across Windows/macOS/Ubuntu, including package and smoke.
-
-## 2026-08-09 — repeated Temporary Chat root cause found
-
-Six browser snapshots for the same `nr-8f9a55450fde` trace were traced to Native relay rejection logic deleting the retry cache for retryable upstream errors.
-
-Commit `2d2c917...` changed failures to retain the settled replay entry.
-
-## 2026-08-09 — upstream error / stream-disconnect mismatch found
-
-Native relay let `ChatGptWebAdapterError` escape, causing Codex to report `stream disconnected before completion` and reconnect repeatedly.
-
-The regression test was first changed to require a structured error. RED CI run `31296632384` failed exactly at that test, proving the bug.
-
-Commit `337894b...` then added structured Native relay error emission.
-
-Latest runtime run `31296668705` has passed verify and package on all three supported CI operating systems; macOS/Ubuntu smoke are green and Windows smoke remains in progress at this exact document update.
-
-## 2026-08-09 — PR scope synchronized
-
-PR #1 was retitled from the narrower visible-text wording to:
+The project already has a tested direction:
 
 ```text
-Fix Native Responses browser relay reliability on Windows
+Web ChatGPT = model/reasoning
+Codex = local agent/harness
+Bridge = Responses protocol/state/browser adapter
 ```
 
-Its description now documents visible-text IPC, retry amplification, structured error semantics, TDD evidence, CI status, and the remaining real Windows E2E acceptance test.
+The most important engineering discipline now is **evidence-preserving incremental work**:
+
+```text
+one change
+ -> one explicit reason
+ -> one regression test
+ -> full validation where required
+ -> real E2E when behavior depends on authenticated Web UI
+ -> update handoff
+ -> commit/push
+```
+
+If a future change breaks the chain, use the `backup/codex-ready-20260809-1333` snapshot rather than reconstructing state from chat history.
