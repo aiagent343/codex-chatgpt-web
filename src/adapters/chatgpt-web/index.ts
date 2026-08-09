@@ -1,5 +1,11 @@
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
+import {
+  logNativeResponsesDiagnostic,
+  summarizeNativeDecisionError,
+  summarizeNativeResponsesRequest,
+  summarizeNativeVisibleText,
+} from "../../diagnostics/native-responses";
 import { defaultBrokerEndpoint, expandUserPath, resolveBrokerEndpoint } from "../../config";
 import { namespacedToolName, type AdapterEvent, type CodexContentPart, type CodexParsedRequest, type CodexProviderConfig, type CodexToolResultMessage, type CodexUsage } from "../../types";
 import type { ProviderAdapter } from "../base";
@@ -316,6 +322,14 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
         const traceId =
           `nr-${executionDigest}`;
 
+        logNativeResponsesDiagnostic(
+          "request",
+          {
+            traceId,
+            request: summarizeNativeResponsesRequest(parsed._rawBody),
+          },
+        );
+
         let entry =
           nativeRelayRuns.get(executionKey);
 
@@ -354,11 +368,41 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
               }),
               onTextDelta: () => {},
             })
-              .then(rawAnswer =>
-                parseNativeToolDecision(
-                  rawAnswer,
-                  parsed,
-                ));
+              .then(rawAnswer => {
+                logNativeResponsesDiagnostic(
+                  "visible_text",
+                  {
+                    traceId,
+                    visibleText: summarizeNativeVisibleText(rawAnswer),
+                  },
+                );
+                try {
+                  const decision = parseNativeToolDecision(
+                    rawAnswer,
+                    parsed,
+                  );
+                  logNativeResponsesDiagnostic(
+                    "decision",
+                    {
+                      traceId,
+                      outcome: decision.type,
+                      toolCalls: decision.type === "tool_calls"
+                        ? decision.requests.length
+                        : 0,
+                    },
+                  );
+                  return decision;
+                } catch (error) {
+                  logNativeResponsesDiagnostic(
+                    "decision_error",
+                    {
+                      traceId,
+                      ...summarizeNativeDecisionError(error),
+                    },
+                  );
+                  throw error;
+                }
+              });
 
           entry = {
             promise,

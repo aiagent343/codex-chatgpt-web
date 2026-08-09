@@ -4,6 +4,10 @@ import { encodeCompactionSummary } from "./responses/compaction";
 import { encodeReasoningEnvelope, type ReasoningEnvelope } from "./responses/reasoning-envelope";
 import { resolveStallTimeoutSec } from "./stall-timeout";
 import { usageDisplayTotalTokens } from "./usage/totals";
+import {
+  logNativeResponsesDiagnostic,
+  summarizeNativeResponsesWireTerminal,
+} from "./diagnostics/native-responses";
 
 function uuid(): string {
   return crypto.randomUUID().replace(/-/g, "");
@@ -168,8 +172,24 @@ export function bridgeToResponsesSSE(
         if (closed) return;
         activity = true;
         try {
-          controller.enqueue(encoder.encode(sseEvent(name, { type: name, sequence_number: seq++, ...data })));
+          const eventData = { type: name, sequence_number: seq++, ...data };
+          const frame = sseEvent(name, eventData);
+          controller.enqueue(encoder.encode(frame));
           emittedFrames++;
+          if (
+            name === "response.completed" ||
+            name === "response.incomplete" ||
+            name === "response.failed"
+          ) {
+            logNativeResponsesDiagnostic(
+              "sse_terminal",
+              summarizeNativeResponsesWireTerminal(
+                name,
+                frame,
+                eventData,
+              ),
+            );
+          }
         } catch {
           closed = true;
         }

@@ -57,6 +57,32 @@ test("read-only prompts resume without exposing a bind capability", () => {
   expect(compiled.text).not.toContain("CODEX_INTERNAL_CONTEXT_COMPACT");
 });
 
+test("native relay prompts require strict JSON and atomic Windows inspection commands", () => {
+  const relay = request("high");
+  relay.context.tools = [{
+    name: "shell_command",
+    description: "Run a local PowerShell command",
+    parameters: {
+      type: "object",
+      properties: { command: { type: "string" } },
+      required: ["command"],
+    },
+  }];
+  const compiled = compileChatGptWebPrompt(
+    relay,
+    { localToolsEnabled: false, proAvailable: true },
+    undefined,
+    true,
+  );
+
+  expect(compiled.text).toContain("The relay object must be strict JSON before display");
+  expect(compiled.text).toContain("Never add Markdown punctuation escapes such as \\_");
+  expect(compiled.text).toContain("prefer one simple read-only command per tool call");
+  expect(compiled.text).toContain("Preserve command syntax exactly, including $_ and underscores");
+  expect(compiled.text).toContain("A declined tool result is authoritative: never repeat the identical call");
+  expect(compiled.text).toContain("split the next attempt into one materially simpler direct operation");
+});
+
 test("compaction prompts are isolated summarization turns without local or native tool instructions", () => {
   const compact = request("high");
   compact._compactionRequest = true;
