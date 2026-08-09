@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { ChatGptWebAdapterError } from "../src/adapters/chatgpt-web/adapter-error";
 import { ChatGptBrowserWorker, type BrowserTurn } from "../src/adapters/chatgpt-web/browser-worker";
-import { createChatGptWebAdapter } from "../src/adapters/chatgpt-web/index";
+import { chatGptNativeRelayRuns, createChatGptWebAdapter } from "../src/adapters/chatgpt-web/index";
 import { CHATGPT_WEB_MODEL_ID } from "../src/adapters/chatgpt-web/model";
 import type { AdapterEvent, CodexParsedRequest, CodexProviderConfig } from "../src/types";
 
@@ -159,6 +159,69 @@ test("semantically identical Native retry with reordered JSON members replays th
     expect(replay).toEqual(first);
     expect(browserStarts).toBe(1);
   } finally {
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+test("an HTTP disconnect detaches from Native relay work without cancelling its browser round", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-http-detach-${Date.now()}`,
+    chatgptWeb: {
+      localToolsEnabled: false,
+      proAvailable: true,
+    },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let browserStarts = 0;
+  let browserSignal: AbortSignal | undefined;
+  let completeBrowser!: (answer: string) => void;
+
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    browserStarts += 1;
+    browserSignal = turn.abortSignal;
+    return await new Promise<string>(resolve => {
+      completeBrowser = resolve;
+    });
+  };
+
+  const adapter = createChatGptWebAdapter(provider);
+  const request = nativeRelayRequest();
+  const disconnected = new AbortController();
+  const firstEvents: AdapterEvent[] = [];
+  const first = adapter.runTurn!(
+    request,
+    { headers: new Headers(), abortSignal: disconnected.signal },
+    event => firstEvents.push(event),
+  );
+
+  try {
+    while (browserStarts === 0) await Bun.sleep(0);
+    disconnected.abort();
+    await expect(first).rejects.toMatchObject({ name: "AbortError" });
+    expect(browserSignal?.aborted).toBe(false);
+
+    const replayEvents: AdapterEvent[] = [];
+    const replay = adapter.runTurn!(
+      request,
+      { headers: new Headers() },
+      event => replayEvents.push(event),
+    );
+    completeBrowser(JSON.stringify({
+      decision: "final",
+      content: "DETACHED_REPLAY_OK",
+    }));
+    await replay;
+
+    expect(browserStarts).toBe(1);
+    expect(replayEvents.filter(
+      (event): event is Extract<AdapterEvent, { type: "text_delta" }> => event.type === "text_delta",
+    ).map(event => event.text).join(""))
+      .toBe("DETACHED_REPLAY_OK");
+    expect(replayEvents.at(-1)).toMatchObject({ type: "done", endTurn: true });
+  } finally {
+    chatGptNativeRelayRuns.clear();
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
   }
 });

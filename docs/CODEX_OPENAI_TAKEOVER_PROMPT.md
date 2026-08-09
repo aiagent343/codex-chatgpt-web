@@ -40,6 +40,12 @@ Current full-chain test runbook:
 docs/FULL_CHAIN_E2E_TEST_GUIDE.md
 ```
 
+Current staged stability runbook:
+
+```text
+docs/LONG_RUNNING_STABILITY_RUNBOOK.md
+```
+
 Emergency recovery snapshot requested by the user:
 
 ```text
@@ -95,6 +101,12 @@ Section 43 of the master handoff records this repair, which canonicalizes JSON o
 for Native execution keys. A following documentation-only commit may be the branch tip; use
 `git log -2` and the latest handoff text after takeover.
 
+The next implementation line starts from branch head
+`137ba326da1d6ccffeed2737bb605d394975ed12`. Section 44 records the long-running lifecycle repair:
+Native work participates in health/drain/cancel/shutdown, replay state has a 256-entry hard bound and
+10-minute last-replay TTL, and HTTP disconnect still detaches without cancelling shared browser
+work. Use the exact later commit recorded at the end of section 44 after this change is committed.
+
 The Native relay/runtime fixes remain based on the fully green three-platform CI line. The current
 head additionally contains:
 
@@ -140,6 +152,22 @@ Already fixed and regression-tested:
   `server_error / upstream_server_error`. Section 43 contains the exact bounded evidence.
 
 ## Immediate engineering mission
+
+Read section 44 before doing more Native relay work. The local lifecycle/resource repair and its
+5,000-round stress regression are complete. The immediate real-world blocker is the authenticated
+Launcher precheck: Temporary Chat was reached, but the current ChatGPT page did not expose/open the
+semantic effort menu (`open=false; itemCount=0`). Diagnose that owned UI contract once, with bounded
+sanitized evidence. Do not bypass Launcher ownership or retry until accidental success.
+
+After the effort-control precheck is green, execute Stage A and then the later staged gates in:
+
+```text
+docs/LONG_RUNNING_STABILITY_RUNBOOK.md
+```
+
+Do not call the product indefinitely stable from unit tests alone. Current Native settled-decision
+replay is process-local, so exactly-once behavior across a Provider crash/restart remains an explicit
+gap. Planned restarts must drain first.
 
 Provider v7, the deterministic marker and an allowed-command natural multi-step task are complete.
 Read sections 41-43 together: section 41 is the historical red natural evidence, section 42 is the

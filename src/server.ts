@@ -1,4 +1,4 @@
-import { createChatGptWebAdapter } from "./adapters/chatgpt-web";
+import { chatGptNativeRelayRuns, createChatGptWebAdapter } from "./adapters/chatgpt-web";
 import { closeChatGptBrowserWorkers } from "./adapters/chatgpt-web/browser-worker";
 import { closeTurnBrokers, TurnBroker } from "./adapters/chatgpt-web/turn-broker";
 import { timingSafeEqual } from "node:crypto";
@@ -438,10 +438,16 @@ export function startServer(
   let successfulModelCatalogRequests = 0;
   let lastSuccessfulModelCatalogRequestAt: string | null = null;
   const httpTurns = new HttpTurnCounter();
-  const activity = () => ({
-    active_http_turns: httpTurns.count(),
-    active_browser_turns: chatGptTurnSessions.activeCount(),
-  });
+  const activity = () => {
+    const activeSessionTurns = chatGptTurnSessions.activeCount();
+    const activeNativeRelayTurns = chatGptNativeRelayRuns.activeCount();
+    return {
+      active_http_turns: httpTurns.count(),
+      active_browser_turns: activeSessionTurns + activeNativeRelayTurns,
+      active_native_relay_turns: activeNativeRelayTurns,
+      cached_native_relay_runs: chatGptNativeRelayRuns.cachedCount(),
+    };
+  };
   const controlAuthorized = (req: Request): boolean => {
     const header = req.headers.get("authorization") ?? "";
     const expected = Buffer.from(`Bearer ${config.controlToken}`);
@@ -476,7 +482,7 @@ export function startServer(
       }
       if (req.method === "POST" && url.pathname === "/admin/cancel-browser-turns") {
         if (!controlAuthorized(req)) return new Response("Unauthorized", { status: 401 });
-        const cancelled = chatGptTurnSessions.clear();
+        const cancelled = chatGptTurnSessions.clear() + chatGptNativeRelayRuns.clear();
         return Response.json({ status: "ok", cancelled_browser_turns: cancelled, ...activity() });
       }
       if (req.method === "POST" && url.pathname === "/admin/shutdown") {
@@ -542,6 +548,7 @@ export function startServer(
     if (shutdownPromise) return;
     draining = true;
     chatGptTurnSessions.clear();
+    chatGptNativeRelayRuns.clear();
     flushResponseState();
     shutdownPromise = (async () => {
       const results = await Promise.allSettled([

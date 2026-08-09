@@ -17,7 +17,7 @@ import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity } from "./env
 import { resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
 import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt } from "./prompt";
 import { TurnBroker, type BrokerToolRequest, type BrokerToolResult } from "./turn-broker";
-import { ChatGptTextFeed, ChatGptTraceFeed, chatGptCompactionSourceExecutionKey, chatGptNativeRelayExecutionKey, chatGptTurnExecutionKey, chatGptTurnSessions, type ChatGptBrowserOutcome, type ChatGptTraceEvent, type ChatGptTurnRuntime, type ChatGptTurnSession } from "./turn-execution";
+import { ChatGptNativeRelayRuns, ChatGptTextFeed, ChatGptTraceFeed, chatGptCompactionSourceExecutionKey, chatGptNativeRelayExecutionKey, chatGptTurnExecutionKey, chatGptTurnSessions, type ChatGptBrowserOutcome, type ChatGptTraceEvent, type ChatGptTurnRuntime, type ChatGptTurnSession } from "./turn-execution";
 import { estimateChatGptWebUsage } from "./usage";
 import { ChatGptThreadEnvironmentStore } from "./thread-environment";
 
@@ -160,27 +160,7 @@ function validateBatchTools(parsed: CodexParsedRequest, requests: BrokerToolRequ
   }
 }
 
-interface NativeRelayRunEntry {
-  promise: Promise<NativeToolDecision>;
-  settledAt?: number;
-}
-
-const NATIVE_RELAY_REPLAY_TTL_MS =
-  10 * 60_000;
-
-const nativeRelayRuns =
-  new Map<string, NativeRelayRunEntry>();
-
-function pruneNativeRelayRuns(now = Date.now()): void {
-  for (const [key, entry] of nativeRelayRuns) {
-    if (
-      entry.settledAt !== undefined &&
-      now - entry.settledAt >= NATIVE_RELAY_REPLAY_TTL_MS
-    ) {
-      nativeRelayRuns.delete(key);
-    }
-  }
-}
+export const chatGptNativeRelayRuns = new ChatGptNativeRelayRuns<NativeToolDecision>();
 
 export function createChatGptWebAdapter(provider: CodexProviderConfig): ProviderAdapter {
   const worker = ChatGptBrowserWorker.forProvider(provider);
@@ -308,8 +288,6 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
          * same Codex turn. Its exact native request body distinguishes that
          * continuation from a transport retry of the preceding round.
          */
-        pruneNativeRelayRuns();
-
         const executionKey =
           `${executionNamespace}:native:${chatGptNativeRelayExecutionKey(parsed)}`;
 
@@ -330,121 +308,73 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
           },
         );
 
-        let entry =
-          nativeRelayRuns.get(executionKey);
+        /*
+         * The registry owns the browser lifetime. The incoming HTTP abort is
+         * applied only by withAbort below, so reconnecting Codex clients can
+         * attach to this same Promise without opening another Temporary Chat.
+         */
+        const run = chatGptNativeRelayRuns.getOrCreate(
+          executionKey,
+          browserAbortSignal => worker.run({
+            traceId,
+            modelId: parsed.modelId,
+            reasoning: parsed.options.reasoning,
+            capabilities: turnCapabilities,
+            responseTextMode: "visible-text",
+            prepare: async () => ({
+              ...compileChatGptWebPrompt(
+                parsed,
+                turnCapabilities,
+                undefined,
+                true,
+              ),
+              release: () => {},
+            }),
+            abortSignal: browserAbortSignal,
+            onTextDelta: () => {},
+          }).then(rawAnswer => {
+            logNativeResponsesDiagnostic(
+              "visible_text",
+              {
+                traceId,
+                visibleText: summarizeNativeVisibleText(rawAnswer),
+              },
+            );
+            try {
+              const decision = parseNativeToolDecision(
+                rawAnswer,
+                parsed,
+              );
+              logNativeResponsesDiagnostic(
+                "decision",
+                {
+                  traceId,
+                  outcome: decision.type,
+                  toolCalls: decision.type === "tool_calls"
+                    ? decision.requests.length
+                    : 0,
+                },
+              );
+              return decision;
+            } catch (error) {
+              logNativeResponsesDiagnostic(
+                "decision_error",
+                {
+                  traceId,
+                  ...summarizeNativeDecisionError(error),
+                },
+              );
+              throw error;
+            }
+          }),
+        );
+        const entry = run.entry;
 
-        if (!entry) {
+        if (run.created) {
           console.info(
             `[chatgpt-web] native Responses tool relay start`
             + ` trace=${traceId}`
             + ` tools=${parsed.context.tools?.length ?? 0}`,
-          );
-
-          /*
-           * IMPORTANT:
-           *
-           * Do NOT bind the underlying browser turn to this HTTP/SSE
-           * connection's abort signal.
-           *
-           * If Codex disconnects and reconnects, the logical browser turn
-           * must continue running so the retry can attach to the same
-           * Promise instead of creating another Temporary Chat.
-           */
-          const promise =
-            worker.run({
-              traceId,
-              modelId: parsed.modelId,
-              reasoning: parsed.options.reasoning,
-              capabilities: turnCapabilities,
-              responseTextMode: "visible-text",
-              prepare: async () => ({
-                ...compileChatGptWebPrompt(
-                  parsed,
-                  turnCapabilities,
-                  undefined,
-                  true,
-                ),
-                release: () => {},
-              }),
-              onTextDelta: () => {},
-            })
-              .then(rawAnswer => {
-                logNativeResponsesDiagnostic(
-                  "visible_text",
-                  {
-                    traceId,
-                    visibleText: summarizeNativeVisibleText(rawAnswer),
-                  },
-                );
-                try {
-                  const decision = parseNativeToolDecision(
-                    rawAnswer,
-                    parsed,
-                  );
-                  logNativeResponsesDiagnostic(
-                    "decision",
-                    {
-                      traceId,
-                      outcome: decision.type,
-                      toolCalls: decision.type === "tool_calls"
-                        ? decision.requests.length
-                        : 0,
-                    },
-                  );
-                  return decision;
-                } catch (error) {
-                  logNativeResponsesDiagnostic(
-                    "decision_error",
-                    {
-                      traceId,
-                      ...summarizeNativeDecisionError(error),
-                    },
-                  );
-                  throw error;
-                }
-              });
-
-          entry = {
-            promise,
-          };
-
-          nativeRelayRuns.set(
-            executionKey,
-            entry,
-          );
-
-          const createdEntry =
-            entry;
-
-          void promise.then(
-            () => {
-              if (
-                nativeRelayRuns.get(executionKey) === createdEntry
-              ) {
-                createdEntry.settledAt =
-                  Date.now();
-              }
-            },
-            () => {
-              if (
-                nativeRelayRuns.get(executionKey) !== createdEntry
-              ) {
-                return;
-              }
-
-              /*
-               * Transport/SSE retries are retries of the same logical
-               * Responses request even when ChatGPT's terminal outcome is a
-               * retryable upstream error. Keep that failure attached to the
-               * execution key so Codex reconnects replay it instead of
-               * opening a new Temporary Chat and resubmitting the same prompt
-               * up to five more times. A genuine user retry receives a new
-               * native turn identity/execution key; this TTL only bounds
-               * replay memory for an already-settled logical request.
-               */
-              createdEntry.settledAt =
-                Date.now();
-            },
           );
         }
         else {

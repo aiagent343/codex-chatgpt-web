@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { ChatGptTextFeed, ChatGptTraceFeed, ChatGptTurnSessions } from "../src/adapters/chatgpt-web/turn-execution";
+import { ChatGptNativeRelayRuns, ChatGptTextFeed, ChatGptTraceFeed, ChatGptTurnSessions } from "../src/adapters/chatgpt-web/turn-execution";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -99,6 +99,100 @@ test("settled replay sessions expire from their last use instead of their creati
   expect(sessions.getOrCreate("replay", start)).not.toBe(first);
   expect(starts).toBe(2);
   sessions.clear();
+});
+
+test("native relay lifecycle cancellation aborts active work and removes cached replay state", async () => {
+  const runs = new ChatGptNativeRelayRuns<string>();
+  let aborted = false;
+  const active = runs.getOrCreate("active", signal => new Promise<string>((_resolve, reject) => {
+    signal.addEventListener("abort", () => {
+      aborted = true;
+      reject(new DOMException("cancelled", "AbortError"));
+    }, { once: true });
+  }));
+  const settled = runs.getOrCreate("settled", async () => "done");
+  await settled.entry.promise;
+  await Bun.sleep(0);
+
+  expect(active.created).toBe(true);
+  expect(runs.activeCount()).toBe(1);
+  expect(runs.cachedCount()).toBe(2);
+  expect(runs.clear()).toBe(1);
+  expect(aborted).toBe(true);
+  expect(runs.activeCount()).toBe(0);
+  expect(runs.cachedCount()).toBe(0);
+  await expect(active.entry.promise).rejects.toMatchObject({ name: "AbortError" });
+});
+
+test("native relay replay cache evicts the oldest settled entry but never active work", async () => {
+  let now = 0;
+  const runs = new ChatGptNativeRelayRuns<string>(10_000, 2, () => now);
+  const active = runs.getOrCreate("active", () => new Promise<string>(() => {}));
+  const old = runs.getOrCreate("old", async () => "old");
+  await old.entry.promise;
+  await Bun.sleep(0);
+
+  now = 1;
+  const recent = runs.getOrCreate("recent", async () => "recent");
+  await recent.entry.promise;
+  await Bun.sleep(0);
+
+  expect(runs.cachedCount()).toBe(2);
+  expect(runs.getOrCreate("active", () => {
+    throw new Error("active work must not be evicted");
+  }).created).toBe(false);
+  expect(runs.getOrCreate("old", async () => "replacement").created).toBe(true);
+  expect(runs.cachedCount()).toBe(2);
+  expect(active.entry.signal.aborted).toBe(false);
+  runs.clear();
+});
+
+test("native relay registry fails closed when every capacity slot is active", () => {
+  const runs = new ChatGptNativeRelayRuns<string>(10_000, 2);
+  const first = runs.getOrCreate("first", () => new Promise<string>(() => {}));
+  const second = runs.getOrCreate("second", () => new Promise<string>(() => {}));
+
+  expect(() => runs.getOrCreate("third", async () => "third"))
+    .toThrow("ChatGPT native relay registry is full (2 active entries)");
+  expect(first.entry.signal.aborted).toBe(false);
+  expect(second.entry.signal.aborted).toBe(false);
+  expect(runs.activeCount()).toBe(2);
+  expect(runs.cachedCount()).toBe(2);
+  runs.clear();
+});
+
+test("native relay settled replay expiry advances from the most recent replay", async () => {
+  let now = 0;
+  const runs = new ChatGptNativeRelayRuns<string>(100, 4, () => now);
+  const first = runs.getOrCreate("replay", async () => "done");
+  await first.entry.promise;
+  await Bun.sleep(0);
+
+  now = 90;
+  expect(runs.getOrCreate("replay", async () => "wrong").created).toBe(false);
+  now = 150;
+  expect(runs.getOrCreate("replay", async () => "wrong").created).toBe(false);
+  now = 251;
+  expect(runs.getOrCreate("replay", async () => "fresh").created).toBe(true);
+  runs.clear();
+});
+
+test("native relay replay cache remains bounded across a long sequence of completed rounds", async () => {
+  const capacity = 64;
+  const runs = new ChatGptNativeRelayRuns<number>(10_000, capacity);
+
+  for (let index = 0; index < 5_000; index += 1) {
+    const run = runs.getOrCreate(`round-${index}`, async () => index);
+    expect(await run.entry.promise).toBe(index);
+  }
+  await Bun.sleep(0);
+
+  expect(runs.activeCount()).toBe(0);
+  expect(runs.cachedCount()).toBe(capacity);
+  expect(runs.getOrCreate("round-4999", async () => -1).created).toBe(false);
+  expect(runs.getOrCreate("round-0", async () => 0).created).toBe(true);
+  expect(runs.cachedCount()).toBe(capacity);
+  runs.clear();
 });
 
 test("turn broker creates its private runtime directory on a cold start", async () => {

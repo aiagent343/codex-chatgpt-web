@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { chatGptNativeRelayRuns } from "../src/adapters/chatgpt-web";
 import { ChatGptTextFeed, ChatGptTraceFeed, chatGptTurnSessions } from "../src/adapters/chatgpt-web/turn-execution";
 import { callTurnBroker, closeTurnBrokers } from "../src/adapters/chatgpt-web/turn-broker";
 import { defaultBrokerEndpoint, defaultConfig } from "../src/config";
@@ -116,6 +117,7 @@ test("authenticated lifecycle control cancels orphaned browser turns", async () 
   const server = startServer(config);
   let cancelled = 0;
   chatGptTurnSessions.clear();
+  chatGptNativeRelayRuns.clear();
   chatGptTurnSessions.getOrCreate("orphan", () => ({
     mode: "read-only",
     browser: new Promise<string>(() => {}),
@@ -147,6 +149,65 @@ test("authenticated lifecycle control cancels orphaned browser turns", async () 
     expect(chatGptTurnSessions.activeCount()).toBe(0);
   } finally {
     chatGptTurnSessions.clear();
+    chatGptNativeRelayRuns.clear();
+    await server.stop(true);
+  }
+});
+
+test("health and lifecycle control include active Native relay browser turns", async () => {
+  const config = { ...defaultConfig("browser-only"), port: 0 };
+  const server = startServer(config);
+  let aborted = false;
+  chatGptNativeRelayRuns.clear();
+  const active = chatGptNativeRelayRuns.getOrCreate("server-native-orphan", signal => (
+    new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => {
+        aborted = true;
+        reject(new DOMException("cancelled", "AbortError"));
+      }, { once: true });
+    })
+  ));
+
+  try {
+    expect(await (await fetch(`http://127.0.0.1:${server.port}/healthz`)).json()).toMatchObject({
+      active_http_turns: 0,
+      active_browser_turns: 1,
+      active_native_relay_turns: 1,
+      cached_native_relay_runs: 1,
+    });
+
+    const authorization = { authorization: `Bearer ${config.controlToken}` };
+    expect((await fetch(`http://127.0.0.1:${server.port}/admin/drain`, {
+      method: "POST",
+      headers: authorization,
+    })).status).toBe(200);
+    const refusedShutdown = await fetch(`http://127.0.0.1:${server.port}/admin/shutdown`, {
+      method: "POST",
+      headers: authorization,
+    });
+    expect(refusedShutdown.status).toBe(409);
+    expect(await refusedShutdown.json()).toMatchObject({
+      status: "refused",
+      active_browser_turns: 1,
+      active_native_relay_turns: 1,
+    });
+
+    const response = await fetch(`http://127.0.0.1:${server.port}/admin/cancel-browser-turns`, {
+      method: "POST",
+      headers: authorization,
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      status: "ok",
+      cancelled_browser_turns: 1,
+      active_browser_turns: 0,
+      active_native_relay_turns: 0,
+      cached_native_relay_runs: 0,
+    });
+    expect(aborted).toBe(true);
+    await expect(active.entry.promise).rejects.toMatchObject({ name: "AbortError" });
+  } finally {
+    chatGptNativeRelayRuns.clear();
     await server.stop(true);
   }
 });

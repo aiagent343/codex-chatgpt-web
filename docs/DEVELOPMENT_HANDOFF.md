@@ -3,7 +3,7 @@
 > **Purpose:** this is the authoritative development handoff for `aiagent343/codex-chatgpt-web`.
 > A new Codex session, developer, or AI agent must be able to read this file and continue development without access to the previous ChatGPT conversations.
 >
-> **Last consolidated:** 2026-08-10 00:00 +08:00
+> **Last consolidated:** 2026-08-10 00:41 +08:00
 >
 > **Important:** runtime code is the final truth. Several older repository documents (`STATUS.md`, `CURRENT_ISSUES.md`, parts of `README*` and `docs/architecture.md`) describe older architecture states. Where they conflict with this document, inspect current code and tests before acting.
 
@@ -31,6 +31,10 @@ current remote head inspected before the semantic-retry repair:
 current implementation head tested in section 43:
   014d3cdd3fc6d7880adcb9d6c1b9d8303f74691f
   fix(native-relay): canonicalize semantic retry identity
+
+current branch head inspected before the section-44 stability repair:
+  137ba326da1d6ccffeed2737bb605d394975ed12
+  docs: record semantic retry repair commit
 ```
 
 Important recent commits:
@@ -114,6 +118,10 @@ Already completed and validated:
     round, exact command syntax and authoritative declined-tool handling.
 14. A real Windows/authenticated natural inspection task completed four successful local commands,
     preserved every call identity and returned a truthful final summary from real results.
+15. Native relay work is now included in Provider health, drain, cancel and shutdown accounting;
+    reconnects still detach from HTTP without cancelling the owned browser round.
+16. Native replay memory is TTL- and capacity-bounded (10 minutes / 256 entries), renews from the
+    most recent replay and never evicts active work merely to admit another request.
 
 Remaining boundaries, not open evidence for rolling back the relay:
 
@@ -146,7 +154,16 @@ Known remaining risk:
   model-catalog passthrough needs an incoming official Bearer credential; do not copy credentials
   merely for this optional probe—the real `/v1/responses` loop is green;
 - Windows `bun run test` may invoke a temporary Bun shim rejected by durable-runtime safety tests;
-  direct execution with the installed durable Bun passed all 279 root tests.
+  direct `C:\Users\PC\.bun\bin\bun.exe test` at section 44 passed all 453 discovered tests with one
+  platform skip.
+- Settled Native relay replay state is intentionally in-memory. Graceful drain/cancel/shutdown is
+  covered, but a Provider process crash/restart cannot replay a terminal Native decision from the
+  previous process. Do not claim crash-spanning exactly-once behavior until a bounded private
+  persistence design is implemented and tested.
+- The section-44 authenticated precheck reached Temporary Chat but the current Web UI did not open
+  a semantic effort menu (`open=false; itemCount=0`). No real request was submitted in that run.
+  Treat this as a current Launcher/Web UI compatibility blocker, not evidence against the local
+  lifecycle registry tests or reason to retry without a bound.
 
 ## Control-plane rule
 
@@ -176,6 +193,17 @@ Before changing code, confirm the worktree is clean and record the exact SHA. Pr
 changes if it is not clean.
 
 ## Current next engineering objective
+
+Section 44 adds the first dedicated long-running lifecycle hardening pass. Native relay activity is
+now visible to `/healthz`, prevents graceful shutdown while active, participates in explicit cancel,
+and uses a 256-entry replay ceiling with a 10-minute replay TTL. The new registry passed a 5,000
+completed-round stress regression and the complete local validation matrix.
+
+The immediate next objective is to repair or revalidate the authenticated Launcher effort-control
+contract against the current ChatGPT Web UI, then run the repository-owned staged stability soak in
+`docs/LONG_RUNNING_STABILITY_RUNBOOK.md`. Do not bypass the owned Launcher control channel or use
+blind retries. After the Web precheck is green, run the deterministic full-chain marker before the
+natural task and before any multi-hour soak.
 
 Latest hardening status (section 43): the execution key now canonicalizes JSON object member order.
 The new regression was red before the implementation (`browserStarts=2`) and green after it
@@ -3364,3 +3392,188 @@ guaranteed completion of every user task: impossible while Web and Codex policy 
 The implementation is now stricter at the boundary that caused real duplicate conversations. It can
 complete normal allowed task loops when ChatGPT Web responds, replay transport retries without
 duplicate browser starts and report upstream failure truthfully when the Web service does not.
+
+---
+
+# 44. Long-running Native relay lifecycle hardening
+
+Date: 2026-08-10 +08:00. User priority: the Provider must remain stable during long-running use, not
+merely complete one short task.
+
+## Takeover and source anchor
+
+The official OpenAI-backed Desktop remained the control plane. Before code changes:
+
+```text
+git fetch origin                                      PASS
+branch                                                agent/dev-handoff-visible-text-ipc
+local HEAD / origin                                   equal
+source SHA                                            137ba326da1d6ccffeed2737bb605d394975ed12
+worktree                                              clean
+DEVELOPMENT_HANDOFF.md                                read completely
+CODEX_OPENAI_TAKEOVER_PROMPT.md                       read completely
+```
+
+The real user Codex configuration was not used as the test client and was not modified.
+
+## Evidence-driven audit
+
+The Native relay idempotency cache was a module-level `Map` with a 10-minute TTL. It correctly kept
+the underlying browser work alive across HTTP disconnects, but it had four lifecycle gaps for a
+long-lived Provider:
+
+1. `/healthz.active_browser_turns` counted ordinary turn sessions but not active Native relay
+   browser rounds, so an active process could report itself idle.
+2. `/admin/cancel-browser-turns` cleared only ordinary sessions. An active Native browser round
+   survived the explicit cancellation contract.
+3. `/admin/shutdown` used the incomplete active count and could accept graceful shutdown during
+   Native work.
+4. Settled Native entries expired by time but had no hard count ceiling. A high request rate within
+   the TTL could grow replay memory without a deterministic bound. The TTL also ran from settlement,
+   so a replay near expiry did not renew its useful replay window.
+
+The worker already has a five-active-tab account-safety limit. This repair does not raise it and
+does not make Web ChatGPT or MCP execute local commands.
+
+## Minimal implementation
+
+`src/adapters/chatgpt-web/turn-execution.ts` now owns a generic
+`ChatGptNativeRelayRuns<T>` lifecycle registry:
+
+- default replay TTL: 10 minutes;
+- default total entry limit: 256;
+- one independent `AbortController` per logical Native browser round;
+- active entries are never TTL- or capacity-evicted;
+- the oldest settled entry is evicted first at capacity;
+- replay updates `lastTouchedAt`, so expiry is measured from the most recent replay;
+- `activeCount()`, `cachedCount()` and `clear()` provide lifecycle observation/control;
+- `clear()` aborts active browser work, removes all replay state and returns the active-cancel count.
+
+`src/adapters/chatgpt-web/index.ts` replaces the raw Map with the exported singleton
+`chatGptNativeRelayRuns`. The registry's signal owns the browser turn. The incoming HTTP abort still
+applies only while awaiting the registry Promise: disconnecting Codex detaches that client and does
+not abort the shared browser operation. A reconnect attaches to the same Promise and same trace.
+
+`src/server.ts` now reports:
+
+```text
+active_http_turns
+active_browser_turns              ordinary + Native
+active_native_relay_turns
+cached_native_relay_runs
+```
+
+Admin cancel and process shutdown clear both registries. Drain/shutdown refusal now sees active
+Native work through the combined browser count.
+
+## Regression and stress coverage
+
+Changed tests:
+
+```text
+tests/native-relay-error-idempotency.test.ts
+tests/server-lifecycle.test.ts
+tests/turn-broker-lifecycle.test.ts
+```
+
+The new tests prove:
+
+- an HTTP disconnect returns `AbortError` to that client while the registry-owned browser signal
+  remains live; a replay receives the eventual final decision with `browserStarts=1`;
+- health exposes an active Native round;
+- drain followed by shutdown returns 409 while that round is active;
+- explicit cancel aborts it and returns all activity/cache counts to zero;
+- active work is never evicted at capacity;
+- settled replay expiry renews from the most recent replay;
+- 5,000 completed unique rounds leave exactly the configured 64-entry test cache bound.
+
+Red/green evidence:
+
+```text
+before implementation:
+  focused tests failed to import ChatGptNativeRelayRuns/chatGptNativeRelayRuns
+
+after implementation:
+  focused lifecycle/idempotency tests              31 pass / 0 fail / 5127 expectations
+  5,000-round bounded-cache stress                  PASS (cached=64)
+```
+
+## Complete local validation
+
+```text
+root typecheck                                      PASS
+all repository tests, durable installed Bun        453 pass / 0 fail / 1 skip / 6220 expectations
+Launcher typecheck + renderer build                 PASS
+Launcher tests, real bundled Node                   166 pass / 0 fail / 1 skip
+standalone runtime bundle                           PASS (dist/runtime)
+third-party notices                                 PASS (110 packages)
+relocatable runtime smoke                           RELOCATABLE_RUNTIME_SMOKE_OK
+git diff --check                                    PASS
+```
+
+The single Launcher skip is the Linux AppImage execution test on Windows. An earlier command spelling
+with a PowerShell `tests/*.test.ts` argument did not expand the glob; the correct full durable-Bun
+run above is the authoritative result.
+
+## Authenticated Windows result
+
+A uniquely named disposable root with isolated Codex/Provider homes and free loopback port 51893
+was created. The existing owner-only Launcher descriptor identified a live Launcher process. No
+descriptor contents, token, cookie, profile or Authorization header were printed.
+
+Initial current-source browser-only Setup reached the authenticated Launcher session and Temporary
+Chat, then stopped before configuration or request submission:
+
+```text
+Launcher ChatGPT session could not be verified:
+ChatGPT effort menu did not expose item index 0 (open=false; itemCount=0)
+```
+
+The descriptor PID remained live and the descriptor ownership shape was valid. One bounded direct
+CDP structural probe then reached the loopback browser endpoint but timed out opening a Playwright
+CDP session; no ownership bypass, forced page mutation or repeated ChatGPT submission was attempted.
+
+Classification:
+
+```text
+local lifecycle/resource validation                 PASS
+authenticated ownership/authentication path         reached
+current semantic effort-menu compatibility          BLOCKED
+real Native request submitted in this run            no
+new real browser replay/continuation evidence         not claimed
+```
+
+This result must not be rewritten as a successful real soak, and it is not evidence for rolling
+back Native JSON, IPC, continuation or idempotency fixes. The next real action is a bounded diagnosis
+of the current effort-control DOM/Launcher contract, followed by Stage A of
+`docs/LONG_RUNNING_STABILITY_RUNBOOK.md`.
+
+## Integrity and cleanup
+
+```text
+real Codex config SHA-256 before/after:
+  4E5576D4EE724BECDA89E47D85DA4D1B4D9C9C0F62EE438CDFF6F4E9911A11C3
+real Codex config mtime before/after:
+  2026-08-09T06:11:23.9703132Z
+isolated Setup files created:                       0
+isolated Provider/Codex child processes created:    0
+verified disposable root:                           removed
+selected port had no test listener:                 51893
+```
+
+The empty disposable root was removed after its resolved path was verified beneath the Windows temp
+directory. Removal is permanent; it contained no files or user data.
+
+## Remaining stability boundaries
+
+The repair gives bounded process-lifetime replay state and correct graceful lifecycle accounting. It
+does not honestly support these stronger claims yet:
+
+- exactly-once replay across a Provider crash/restart (settled Native decisions are memory-only);
+- guaranteed completion while authenticated ChatGPT Web/UI is unavailable or changes semantics;
+- multi-hour or 24-hour real-browser soak success on this implementation;
+- execution of commands that Codex sandbox/approval policy declines.
+
+The new staged runbook makes those boundaries testable. Do not claim “perfect” or “indefinite”
+stability until Stage C/D/E evidence exists and crash-spanning replay has a private, bounded,
+schema-versioned persistence design with recovery tests.

@@ -125,6 +125,117 @@ export type ChatGptTurnRuntime =
   | (ChatGptTurnRuntimeBase & { mode: "tools"; token: Promise<string> })
   | (ChatGptTurnRuntimeBase & { mode: "read-only" });
 
+export interface ChatGptNativeRelayRunEntry<T> {
+  readonly promise: Promise<T>;
+  readonly signal: AbortSignal;
+  settledAt?: number;
+}
+
+interface StoredNativeRelayRunEntry<T> extends ChatGptNativeRelayRunEntry<T> {
+  readonly abort: () => void;
+  lastTouchedAt: number;
+}
+
+/**
+ * Bounded lifecycle registry for Native Responses browser rounds.
+ *
+ * HTTP disconnects do not cancel these entries: a reconnect must attach to the
+ * same browser work. Explicit runtime lifecycle control does cancel them, and
+ * settled replay state is oldest-first bounded so a long-lived Provider cannot
+ * accumulate one Promise/decision per request without limit.
+ */
+export class ChatGptNativeRelayRuns<T> {
+  private readonly entries = new Map<string, StoredNativeRelayRunEntry<T>>();
+
+  constructor(
+    private readonly ttlMs = 10 * 60_000,
+    private readonly maxEntries = 256,
+    private readonly now: () => number = Date.now,
+  ) {
+    if (!Number.isFinite(ttlMs) || ttlMs < 0) throw new Error("Native relay replay TTL must be non-negative");
+    if (!Number.isInteger(maxEntries) || maxEntries < 1) throw new Error("Native relay replay capacity must be positive");
+  }
+
+  getOrCreate(
+    key: string,
+    start: (signal: AbortSignal) => Promise<T>,
+  ): { entry: ChatGptNativeRelayRunEntry<T>; created: boolean } {
+    this.prune();
+    const existing = this.entries.get(key);
+    if (existing) {
+      existing.lastTouchedAt = this.now();
+      return { entry: existing, created: false };
+    }
+
+    this.makeRoom();
+    const controller = new AbortController();
+    const promise = Promise.resolve().then(() => start(controller.signal));
+    const entry: StoredNativeRelayRunEntry<T> = {
+      promise,
+      signal: controller.signal,
+      abort: () => controller.abort(),
+      lastTouchedAt: this.now(),
+    };
+    this.entries.set(key, entry);
+
+    const settle = () => {
+      if (this.entries.get(key) === entry) {
+        entry.settledAt = this.now();
+        entry.lastTouchedAt = entry.settledAt;
+      }
+    };
+    void promise.then(settle, settle);
+    return { entry, created: true };
+  }
+
+  activeCount(): number {
+    this.prune();
+    let active = 0;
+    for (const entry of this.entries.values()) if (entry.settledAt === undefined) active += 1;
+    return active;
+  }
+
+  cachedCount(): number {
+    this.prune();
+    return this.entries.size;
+  }
+
+  /** Abort active browser work, remove all replay state, and return active cancellations. */
+  clear(): number {
+    let active = 0;
+    for (const entry of this.entries.values()) {
+      if (entry.settledAt === undefined) active += 1;
+      entry.abort();
+    }
+    this.entries.clear();
+    return active;
+  }
+
+  private prune(): void {
+    const cutoff = this.now() - this.ttlMs;
+    for (const [key, entry] of this.entries) {
+      if (entry.settledAt === undefined || entry.lastTouchedAt > cutoff) continue;
+      this.entries.delete(key);
+    }
+  }
+
+  private makeRoom(): void {
+    while (this.entries.size >= this.maxEntries) {
+      let oldestKey: string | undefined;
+      let oldestUse = Number.POSITIVE_INFINITY;
+      for (const [key, entry] of this.entries) {
+        if (entry.settledAt === undefined || entry.lastTouchedAt >= oldestUse) continue;
+        oldestKey = key;
+        oldestUse = entry.lastTouchedAt;
+      }
+      if (!oldestKey) {
+        throw new Error(`ChatGPT native relay registry is full (${this.maxEntries} active entries)`);
+      }
+      this.entries.delete(oldestKey);
+    }
+  }
+}
+
 function sortJsonObjectMembers(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortJsonObjectMembers);
   if (value === null || typeof value !== "object") return value;
