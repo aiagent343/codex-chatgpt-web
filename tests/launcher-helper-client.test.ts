@@ -12,7 +12,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-test("Bun daemon streams a prepared browser turn through the persistent Node helper", async () => {
+test("Bun daemon preserves response text mode through the persistent Node helper IPC", async () => {
   const root = mkdtempSync(join(tmpdir(), "codex-launcher-helper-client-"));
   roots.push(root);
   const helper = join(root, "helper.cjs");
@@ -27,7 +27,7 @@ test("Bun daemon streams a prepared browser turn through the persistent Node hel
       send({ type: "event", id: message.id, event: "reasoning", text: "Reading project" });
       send({ type: "event", id: message.id, event: "reasoning", text: " files", continuation: true });
       send({ type: "event", id: message.id, event: "text", text: "done" });
-      send({ type: "result", id: message.id, text: "done" });
+      send({ type: "result", id: message.id, text: message.turn.responseTextMode || "missing" });
     });
   `, { mode: 0o700 });
   const descriptorPath = join(root, "launcher.json");
@@ -66,11 +66,12 @@ test("Bun daemon streams a prepared browser turn through the persistent Node hel
       modelId: "gpt-5.6-sol",
       reasoning: "high",
       capabilities: { localToolsEnabled: false, proAvailable: false },
+      responseTextMode: "visible-text",
       prepare: async () => ({ text: "inspect", images: [], release: () => { released = true; } }),
       onReasoningSummary: (text, continuation) => reasoning.push({ text, continuation: continuation === true }),
       onTextDelta: text => deltas.push(text),
     });
-    expect(result).toBe("done");
+    expect(result).toBe("visible-text");
     expect(reasoning).toEqual([
       { text: "Reading project", continuation: false },
       { text: " files", continuation: true },
