@@ -101,11 +101,11 @@ Section 43 of the master handoff records this repair, which canonicalizes JSON o
 for Native execution keys. A following documentation-only commit may be the branch tip; use
 `git log -2` and the latest handoff text after takeover.
 
-The next implementation line starts from branch head
-`137ba326da1d6ccffeed2737bb605d394975ed12`. Section 44 records the long-running lifecycle repair:
+The long-running lifecycle implementation is commit `65dfbad`, built from branch head
+`137ba326da1d6ccffeed2737bb605d394975ed12`. Section 44 records the repair:
 Native work participates in health/drain/cancel/shutdown, replay state has a 256-entry hard bound and
 10-minute last-replay TTL, and HTTP disconnect still detaches without cancelling shared browser
-work. Use the exact later commit recorded at the end of section 44 after this change is committed.
+work.
 
 The Native relay/runtime fixes remain based on the fully green three-platform CI line. The current
 head additionally contains:

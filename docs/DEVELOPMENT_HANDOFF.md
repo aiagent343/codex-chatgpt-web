@@ -35,6 +35,10 @@ current implementation head tested in section 43:
 current branch head inspected before the section-44 stability repair:
   137ba326da1d6ccffeed2737bb605d394975ed12
   docs: record semantic retry repair commit
+
+section-44 long-running lifecycle implementation:
+  65dfbad
+  fix(native-relay): bound long-running lifecycle
 ```
 
 Important recent commits:
@@ -3577,3 +3581,10 @@ does not honestly support these stronger claims yet:
 The new staged runbook makes those boundaries testable. Do not claim “perfect” or “indefinite”
 stability until Stage C/D/E evidence exists and crash-spanning replay has a private, bounded,
 schema-versioned persistence design with recovery tests.
+
+Implementation commit:
+
+```text
+65dfbad
+fix(native-relay): bound long-running lifecycle
+```
