@@ -3,7 +3,7 @@
 > **Purpose:** this is the authoritative development handoff for `aiagent343/codex-chatgpt-web`.
 > A new Codex session, developer, or AI agent must be able to read this file and continue development without access to the previous ChatGPT conversations.
 >
-> **Last consolidated:** 2026-08-09 13:33 +08:00
+> **Last consolidated:** 2026-08-09 13:44 +08:00
 >
 > **Important:** runtime code is the final truth. Several older repository documents (`STATUS.md`, `CURRENT_ISSUES.md`, parts of `README*` and `docs/architecture.md`) describe older architecture states. Where they conflict with this document, inspect current code and tests before acting.
 
@@ -1739,3 +1739,134 @@ one change
 ```
 
 If a future change breaks the chain, use the `backup/codex-ready-20260809-1333` snapshot rather than reconstructing state from chat history.
+
+---
+
+# 34. Official OpenAI Codex takeover / control-plane transition
+
+## 2026-08-09 13:44 +08:00
+
+### User request
+
+The user requested that Codex be restored to the official OpenAI route and then take over continued development of this repository. The user also requested a reusable takeover keyword/prompt so a fresh Codex session can immediately continue from the current project state.
+
+### Control-plane decision
+
+The Codex session used to **develop and repair** this repository should use the official OpenAI provider rather than the `chatgpt-web/*` provider that the repository itself is modifying.
+
+Reason:
+
+```text
+control/development plane = known-good official OpenAI Codex
+system under test         = codex-chatgpt-web Web Provider
+```
+
+This avoids a circular failure mode in which the developer agent depends on the same experimental Provider it is trying to repair.
+
+When practical, real Provider E2E should be launched as an isolated test process / isolated `CODEX_HOME` rather than making the active development/control session depend on the experimental route. If an isolated real E2E is not practical, treat route switching as an explicit test step and preserve a known-good OpenAI recovery path first.
+
+### Verified safe restore mechanism
+
+Current repository source explicitly exposes:
+
+```text
+codex-chatgpt-web route status
+codex-chatgpt-web route connect
+codex-chatgpt-web route disconnect
+```
+
+In `src/cli.ts`, `route disconnect` calls `deactivateCodexIntegration()`.
+
+Current `src/codex-integration.ts` shows that `deactivateCodexIntegration()`:
+
+- reads the integration journal;
+- verifies the journal belongs to the active Codex config;
+- verifies managed route/features still match what this installation owns;
+- fails closed if the managed configuration has drifted;
+- restores the pre-install route from the journal;
+- restores managed feature values for supported journal versions;
+- writes the journal back with `active=false` so the route can later be reconnected;
+- invalidates `models_cache.json`.
+
+Therefore the preferred local restoration path is **not manual TOML surgery**. First use the project's reversible route-disconnect operation.
+
+Recommended external PowerShell sequence:
+
+```powershell
+$repo = 'F:\Tools\repos\codex-chatgpt-web'
+$codexConfig = Join-Path $env:USERPROFILE '.codex\config.toml'
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+
+Set-Location $repo
+Copy-Item -LiteralPath $codexConfig -Destination "$codexConfig.before-openai-$stamp" -Force
+
+bun src/cli.ts route status
+if ($LASTEXITCODE -ne 0) { throw 'route status failed' }
+
+bun src/cli.ts route disconnect
+if ($LASTEXITCODE -ne 0) { throw 'route disconnect failed; do not manually overwrite config yet' }
+
+bun src/cli.ts route status
+if ($LASTEXITCODE -ne 0) { throw 'route status after disconnect failed' }
+
+Get-Content -LiteralPath $codexConfig -Raw
+```
+
+Expected route status after a successful disconnect:
+
+```text
+installed: true
+active: false
+errors: []
+```
+
+The local restore is not considered complete until the user actually executes the commands and confirms the result.
+
+After disconnect, completely restart Codex and select an official OpenAI model. For difficult development work, the intended control model is official GPT-5.6 Sol (or another current official OpenAI model if the account/model picker dictates otherwise).
+
+### Takeover prompt created
+
+Created repository file:
+
+```text
+docs/CODEX_OPENAI_TAKEOVER_PROMPT.md
+```
+
+Creation commit:
+
+```text
+3832e680785c06e78600ab004eb1bd4b670070e3
+```
+
+The prompt instructs the next Codex session to:
+
+- remain on the official OpenAI control plane;
+- enter `F:\Tools\repos\codex-chatgpt-web`;
+- sync `agent/dev-handoff-visible-text-ipc`;
+- read this master handoff completely;
+- preserve the established architecture;
+- run the real Windows Native Responses E2E before Provider v7;
+- update this handoff at the end of every development session;
+- use the existing rollback branch instead of reconstructing state from memory.
+
+### Current development state
+
+No runtime behavior was changed in this transition turn.
+
+Runtime code remains based on:
+
+```text
+337894b3c4f4d2cc64681dd39f08af398de490e4
+```
+
+The only repository changes in this transition are documentation/takeover-control changes.
+
+### Exact next action
+
+1. User runs the reversible PowerShell route-disconnect sequence outside the Codex session being switched.
+2. Confirm `route status` reports `active=false` with no errors.
+3. Restart Codex and select official OpenAI GPT-5.6 Sol or another official OpenAI model available to the account.
+4. Start a fresh Codex development session.
+5. Give it the takeover keyword/prompt from `docs/CODEX_OPENAI_TAKEOVER_PROMPT.md`.
+6. Codex reads this handoff and proceeds with the real Windows E2E mission before Provider v7.
+7. If route disconnect fails closed, do not blindly edit `config.toml`; preserve the output and diagnose the journal/config ownership mismatch first.
