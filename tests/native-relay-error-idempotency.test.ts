@@ -1,0 +1,84 @@
+import { expect, test } from "bun:test";
+import { ChatGptWebAdapterError } from "../src/adapters/chatgpt-web/adapter-error";
+import { ChatGptBrowserWorker, type BrowserTurn } from "../src/adapters/chatgpt-web/browser-worker";
+import { createChatGptWebAdapter } from "../src/adapters/chatgpt-web/index";
+import { CHATGPT_WEB_MODEL_ID } from "../src/adapters/chatgpt-web/model";
+import type { CodexParsedRequest, CodexProviderConfig } from "../src/types";
+
+function nativeRelayRequest(): CodexParsedRequest {
+  const threadId = "thread_retryable_native_relay";
+  const turnId = "turn_retryable_native_relay";
+  return {
+    modelId: CHATGPT_WEB_MODEL_ID,
+    stream: true,
+    context: {
+      tools: [{
+        name: "exec_command",
+        description: "Run a command",
+        parameters: { type: "object" },
+      }],
+      messages: [{ role: "user", content: "Inspect the project", timestamp: 1 }],
+    },
+    options: { reasoning: "max" },
+    _rawBody: {
+      prompt_cache_key: threadId,
+      client_metadata: {
+        "x-codex-turn-metadata": JSON.stringify({ thread_id: threadId, turn_id: turnId }),
+      },
+      input: [{
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "Inspect the project" }],
+        internal_chat_message_metadata_passthrough: { turn_id: turnId },
+      }],
+    },
+  };
+}
+
+test("retryable Native Responses browser failure replays one cached failure instead of resubmitting ChatGPT", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-retry-idempotency-${Date.now()}`,
+    chatgptWeb: {
+      localToolsEnabled: false,
+      proAvailable: true,
+    },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let browserStarts = 0;
+
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    browserStarts += 1;
+    expect(turn.responseTextMode).toBe("visible-text");
+    throw new ChatGptWebAdapterError(
+      "ChatGPT ended the turn with 'Something went wrong'. Retry the turn.",
+      {
+        status: 502,
+        errorType: "server_error",
+        code: "upstream_server_error",
+        retryable: true,
+      },
+    );
+  };
+
+  const adapter = createChatGptWebAdapter(provider);
+  const request = nativeRelayRequest();
+  const run = () => adapter.runTurn!(request, { headers: new Headers() }, () => {});
+
+  try {
+    await expect(run()).rejects.toMatchObject({
+      status: 502,
+      code: "upstream_server_error",
+      retryable: true,
+    });
+    await expect(run()).rejects.toMatchObject({
+      status: 502,
+      code: "upstream_server_error",
+      retryable: true,
+    });
+    expect(browserStarts).toBe(1);
+  } finally {
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
