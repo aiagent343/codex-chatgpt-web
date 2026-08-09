@@ -13,10 +13,10 @@ The isolation model has already been proven manually:
 - a separate Codex CLI 0.146.1 completed a real Native Responses tool loop;
 - exact-request replay produced one browser start;
 - Provider v7 generated a formal named-provider configuration and completed a real Codex text E2E;
+- the combined v7-generated configuration/native tool loop passed at source `11edff0`;
 - the real user `~/.codex/config.toml` was not modified during those isolated runs.
 
-The next combined gate is to run the Native tool loop while the second CLI consumes the
-v7-generated configuration directly. The authoritative runbook and copyable triggers are in:
+The authoritative repeatable runbook and copyable triggers are in:
 
 ```text
 docs/FULL_CHAIN_E2E_TEST_GUIDE.md
@@ -158,11 +158,10 @@ The OpenAI developer Codex should eventually automate the following orchestratio
 1. verify main development Codex is still OpenAI
 2. build / typecheck current source
 3. start current Bridge / Launcher test runtime
-4. verify /health and /v1/models
+4. verify /health and process ownership; characterize anonymous /v1/models without copying auth
 5. create/reset disposable E2E fixture
 6. invoke:
-      codex exec -s read-only -a never -C <fixture>
-        --skip-git-repo-check --ephemeral --json <prompt>
+      Get-Content -LiteralPath $promptPath -Raw | codex -s read-only -a never -C $fixturePath exec --skip-git-repo-check --ephemeral --json -
    with the isolated CODEX_HOME and no model/provider override
 7. capture stdout/stderr/exit code
 8. collect sanitized Browser/Provider diagnostics
@@ -236,18 +235,9 @@ The CLI is not the primary developer. It is only a test instrument.
 
 This gives the strongest isolation with the least operational complexity.
 
-## Immediate implementation task for the next OpenAI Codex session
+## Next recommended hardening task
 
-1. Read `docs/DEVELOPMENT_HANDOFF.md`, this file and `docs/FULL_CHAIN_E2E_TEST_GUIDE.md`.
-2. Keep the current developer session on official OpenAI.
-3. Create isolated Codex/Provider homes, a disposable read-only fixture and a free loopback port.
-4. Use current Setup to generate journal v7 in the isolated Codex home.
-5. Start current-source Provider against the authenticated Launcher browser.
-6. Run a separate `codex.exe exec` without model/provider overrides and prove the complete native
-   fixture-read loop.
-7. Capture Provider, Browser, Responses and Codex evidence, including browser starts per unique
-   request and matching `call_id` continuity.
-8. If successful and the user authorizes implementation, add a repeatable repository-owned E2E
-   runner for future changes. The manual runbook alone does not claim such a runner exists.
-9. Update the master development handoff with exact commands, versions, sanitized evidence and
-   outcome.
+The first combined manual gate is complete. If the user authorizes further implementation, add a
+repeatable repository-owned E2E runner that preserves the same isolation, ownership checks,
+credential redaction, evidence assertions and exact-target cleanup. Until that runner exists, use
+`docs/FULL_CHAIN_E2E_TEST_GUIDE.md`; do not replace the proven control/test-plane separation.

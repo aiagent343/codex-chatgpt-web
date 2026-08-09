@@ -3,7 +3,7 @@
 > **Purpose:** this is the authoritative development handoff for `aiagent343/codex-chatgpt-web`.
 > A new Codex session, developer, or AI agent must be able to read this file and continue development without access to the previous ChatGPT conversations.
 >
-> **Last consolidated:** 2026-08-09 16:04 +08:00
+> **Last consolidated:** 2026-08-09 17:08 +08:00
 >
 > **Important:** runtime code is the final truth. Several older repository documents (`STATUS.md`, `CURRENT_ISSUES.md`, parts of `README*` and `docs/architecture.md`) describe older architecture states. Where they conflict with this document, inspect current code and tests before acting.
 
@@ -24,9 +24,9 @@ private repository: aiagent343/codex-chatgpt-web
 canonical base branch: live
 current development branch: agent/dev-handoff-visible-text-ipc
 preferred local path: F:\Tools\repos\codex-chatgpt-web
-current remote/source head before this documentation update:
-  a5141bdfc70b1e580d786a17c923ca11f52b196f
-  feat(codex): install named Responses provider v7
+tested source head before the full-chain evidence update:
+  11edff034f7c8edd37d00daa13a5721ccc906b73
+  docs: record full-chain precheck control-plane verification
 ```
 
 Important recent commits:
@@ -40,10 +40,13 @@ bccc1cd1a881c9d7b23d7159cc5fe489cbf24831
 
 a5141bdfc70b1e580d786a17c923ca11f52b196f
   named Responses Provider journal v7
+
+11edff034f7c8edd37d00daa13a5721ccc906b73
+  full-chain precheck control-plane verification; tested source for the combined E2E
 ```
 
-The branch and `origin/agent/dev-handoff-visible-text-ipc` were equal at `a5141bd` with a clean
-worktree before the current documentation update.
+The branch and `origin/agent/dev-handoff-visible-text-ipc` were equal at `11edff0` with a clean
+worktree before the combined E2E and this evidence update.
 
 Historical three-platform runtime CI anchor:
 
@@ -74,12 +77,18 @@ Already completed and validated:
 8. v7 installs the formal `chatgpt_web_http` named Responses provider, migrates v2-v6
    conservatively, restores the baseline, preserves unrelated providers and fails closed on drift.
 9. A real v7 named-provider Codex text E2E and isolated disconnect/reconnect passed.
+10. The combined v7-generated configuration/native tool loop passed on real Windows at `11edff0`:
+    `function_call -> Codex shell_command -> same call_id function_call_output -> Web continuation
+    -> exact final marker`.
 
 Known remaining risk:
 
 - authenticated ChatGPT Web UI is an external upstream dependency;
 - Codex CLI may warn that `chatgpt-web/high` uses fallback model metadata because v7 intentionally
   removed `model_catalog_json`;
+- anonymous `GET /v1/models` currently returns a structured authorization error because native
+  model-catalog passthrough needs an incoming official Bearer credential; do not copy credentials
+  merely for this optional probe—the real `/v1/responses` loop is green;
 - Windows `bun run test` may invoke a temporary Bun shim rejected by durable-runtime safety tests;
   direct execution with the installed durable Bun passed all 272 root tests.
 
@@ -112,8 +121,7 @@ changes if it is not clean.
 
 ## Current next engineering objective
 
-The next gate is not Provider v7 implementation; it is the combined Provider-v7/native-tool real
-Windows E2E:
+The combined Provider-v7/native-tool real Windows E2E is complete:
 
 ```text
 v7-generated isolated config
@@ -126,21 +134,27 @@ v7-generated isolated config
 -> exact final marker
 ```
 
-The executable manual runbook is:
+The executable repeatable manual runbook is:
 
 ```text
 docs/FULL_CHAIN_E2E_TEST_GUIDE.md
 ```
 
-Desktop trigger:
+Repeat-test Desktop trigger:
 
 ```text
 CODEX-WEBGPT-V7-FULL-CHAIN-E2E @ F:\Tools\repos\codex-chatgpt-web :: READ docs/FULL_CHAIN_E2E_TEST_GUIDE.md AND EXECUTE THE ISOLATED WINDOWS RUNBOOK
 ```
 
-One tool loop normally produces two unique Native request rounds. Each unique execution key must
-start exactly one browser turn; an exact replay/reconnect of either request must add no new
-Temporary Chat. Do not incorrectly require a single browser turn for the entire two-round loop.
+The 2026-08-09 combined run produced the expected two unique Native request rounds, one browser turn
+for each, and preserved `call_id` continuity. It did not itself force a reconnect; exact-request
+replay was already proven separately against the same unchanged runtime and remains covered by
+regression tests. Do not incorrectly require a single browser turn for the entire two-round loop.
+
+No runtime defect was found in this gate. The recommended next implementation, only when the user
+authorizes it, is a repository-owned repeatable E2E runner for the manual procedure. Do not redesign
+the Provider or change the control/test-plane architecture merely because the manual gate is now
+green.
 
 If the run returns `Something went wrong`, preserve it as independent Web/browser upstream evidence
 and require structured `upstream_server_error` behavior. Do not roll back already-tested IPC,
@@ -1602,12 +1616,12 @@ retryable failure idempotency    fixed + CI green
 structured Native upstream error fixed + CI green
 real authenticated Native E2E    passed before v7 (section 36)
 Provider v7                      implemented + validated at a5141bd
-combined v7 + native tool E2E    still required
+combined v7 + native tool E2E    passed at tested source 11edff0
 full final product stability     NOT yet declared
 ```
 
-The pre-v7 Native loop and the v7 text route were each proven separately; do not conflate those two
-proofs with the still-pending combined run.
+The pre-v7 Native loop, the v7 text route and the combined v7/native-tool run now each have separate
+evidence. Do not collapse them into one undifferentiated claim.
 
 ---
 
@@ -1891,7 +1905,7 @@ Runtime code remains based on:
 
 The only repository changes in this transition are documentation/takeover-control changes.
 
-### Exact next action
+### Historical next action, now completed
 
 1. User runs the reversible PowerShell route-disconnect sequence outside the Codex session being switched.
 2. Confirm `route status` reports `active=false` with no errors.
@@ -2188,12 +2202,12 @@ The E2E used repository-local ignored temporary Codex/Provider homes and the aut
 
 Codex CLI reports fallback metadata for the custom `chatgpt-web/high` model because Provider v7 intentionally removes `model_catalog_json`. The real named-provider request still completed successfully. Authenticated ChatGPT Web UI behavior remains an external upstream dependency.
 
-### Exact next action
+### Historical next action, now completed
 
 The Provider v7 implementation was committed and pushed as `a5141bd`, and the local/remote branch
-heads were verified equal. The current next action is the combined v7/native-tool test in
-`docs/FULL_CHAIN_E2E_TEST_GUIDE.md`. Do not switch the development/control Codex away from the
-official OpenAI provider.
+heads were verified equal. The combined v7/native-tool test named here later passed at tested source
+`11edff0`; see section 40. Do not switch the development/control Codex away from the official
+OpenAI provider.
 
 ---
 
@@ -2287,7 +2301,7 @@ targeted secret-pattern scan             PASS
 real Web/Browser E2E                     NOT RUN; intentionally deferred to the trigger above
 ```
 
-### Current exact next action
+### Historical exact next action, now completed
 
 No runtime behavior was changed in this documentation turn, and the combined test was not run as
 part of writing the runbook. The next explicit test request should use the Desktop trigger above.
@@ -2330,4 +2344,160 @@ The first PowerShell precheck script exposed an interaction quirk in the user's 
 
 No Provider process, isolated Codex CLI, test fixture, or E2E browser turn has been started yet. No runtime/source files were changed in this guide turn.
 
-Exact next action: sync this documentation-only handoff commit locally, then inspect the Launcher/browser prerequisite state without printing descriptor contents or secrets. Do not modify the real Codex config and do not start the isolated E2E client until the Launcher/authenticated browser prerequisite is verified.
+Historical exact next action, now completed: sync this documentation-only handoff commit locally, then inspect the Launcher/browser prerequisite state without printing descriptor contents or secrets. Do not modify the real Codex config and do not start the isolated E2E client until the Launcher/authenticated browser prerequisite is verified.
+
+---
+
+# 40. Provider-v7/native-tool full-chain Windows E2E passed
+
+## 2026-08-09 17:08 +08:00
+
+The official OpenAI-backed Codex Desktop executed the isolated Windows runbook from
+`docs/FULL_CHAIN_E2E_TEST_GUIDE.md`. The development/control task remained on the official OpenAI
+provider throughout; `codex-chatgpt-web`, the separate Codex CLI and the authenticated Launcher
+browser were the system under test.
+
+### Tested source and preconditions
+
+```text
+branch: agent/dev-handoff-visible-text-ipc
+tested local HEAD: 11edff034f7c8edd37d00daa13a5721ccc906b73
+tested remote HEAD: 11edff034f7c8edd37d00daa13a5721ccc906b73
+worktree before test: clean
+runtime delta a5141bd..11edff0: none; documentation only
+Codex CLI: 0.146.1
+Bun: 1.3.14
+Launcher browser check: authenticated surface reachable
+selected loopback port: 49796
+```
+
+The Launcher browser-host descriptor was passed by path and never printed. No cookie, token,
+Authorization header, browser profile or descriptor content was copied into diagnostics or this
+handoff.
+
+### Isolation and Provider v7 evidence
+
+A unique directory under the Windows temporary directory contained independent `codex-home`,
+`provider-home`, `fixture` and `logs` directories. Setup generated, rather than manually editing,
+the following isolated route:
+
+```text
+model: chatgpt-web/high
+model_provider: chatgpt_web_http
+provider base_url: http://127.0.0.1:49796/v1
+wire_api: responses
+requires_openai_auth: false
+supports_websockets: false
+supports_standalone_web_search: false
+stream_idle_timeout_ms: 300000
+journal version: 7
+journal active: true
+top-level openai_base_url: absent
+top-level model_catalog_json: absent
+route errors: none
+```
+
+The current-source Provider owned the single listener as durable Bun PID 11752. `/healthz` reported
+`codex-chatgpt-web`, `browser-only`, version `2.0.0` and the matching PID. An anonymous
+`GET /v1/models` returned the current structured `upstream_server_error` explaining that native
+model-catalog passthrough requires an incoming Bearer credential. No credential was injected for
+that optional diagnostic. Codex continued with the known fallback model metadata and the real
+Responses loop succeeded.
+
+### Real Native Responses tool loop
+
+The successful child invocation used the isolated v7 configuration directly and supplied no model
+or provider override:
+
+```text
+codex -s read-only -a never -C <fixture> exec --skip-git-repo-check --ephemeral --json -
+```
+
+For Codex CLI 0.146.1, the global `-s`, `-a` and `-C` options must precede `exec`. The first attempted
+spelling, `codex exec -s ...`, failed locally during argument parsing before any Provider request or
+browser start. This was a runbook compatibility issue, not a product failure; the two runbook
+documents now record the correct order.
+
+The successful JSONL evidence was:
+
+```text
+Codex thread ID: 019fe5c0-9c93-73d3-9eeb-9ae2cae51c29
+tool: shell_command
+command scope: Get-Content of fixture/TEST_MARKER.txt
+tool exit code: 0
+tool output: CODEX_WEBGPT_V7_FIXTURE_20260809
+final: FULL_CHAIN_E2E_OK:CODEX_WEBGPT_V7_FIXTURE_20260809
+turn status: completed
+```
+
+Responses-state continuity:
+
+```text
+round 1 response: resp_9d6125826d024f96890fffaa44bcac48
+round 1 function_call call_id: call_web_ec4da801ed9242a29d0548470c24da0c
+round 2 response: resp_719bc85f9e584c69b6068f577c86a893
+round 2 function_call_output call_id: call_web_ec4da801ed9242a29d0548470c24da0c
+call_id equality: true
+```
+
+Authenticated Launcher traces:
+
+```text
+nr-5b7718e95e97: tab_created=1, turn_started=1, tab_completed=1, turn_ended(completed)=1
+nr-f5a0456f4936: tab_created=1, turn_started=1, tab_completed=1, turn_ended(completed)=1
+unique browser surfaces: 1 per unique request/trace
+diagnostic completion checkpoint: 15-turn-completed for both traces
+```
+
+The two browser starts are expected: round 1 asks for the tool and round 2 contains
+`function_call_output` and asks Web ChatGPT to continue. This combined run had no retry or reconnect,
+so it created no replay browser start. Exact-request replay/reconnect idempotency had already passed
+in the separate real Native E2E and regression suite against the runtime unchanged in this test.
+
+### Failure-signature scan and fixture integrity
+
+The isolated evidence contained zero matches for:
+
+```text
+invalid JSON escape
+Reconnecting... 5/5
+stream disconnected before completion
+Something went wrong
+upstream_server_error
+```
+
+The last item refers to the full Responses-loop evidence; the separately invoked anonymous
+`/v1/models` diagnostic returned the structured authorization error described above. The fixture
+contained only `TEST_MARKER.txt`, and its SHA-256 remained
+`75976F7CA76D125DEDBADABD1F823D46B279E4C1D16A9D8382DC2BE54006937D` after the read-only run.
+
+### Cleanup and user-config integrity
+
+Only the verified test Provider PID 11752 was stopped. Port 49796 was released, the exact resolved
+temporary E2E root was removed, and the real user Codex configuration remained unchanged:
+
+```text
+real config SHA-256 before/after: 4E5576D4EE724BECDA89E47D85DA4D1B4D9C9C0F62EE438CDFF6F4E9911A11C3
+real config mtime before/after: 2026-08-09 14:11:23
+test Provider absent after cleanup: yes
+selected port free after cleanup: yes
+verified disposable root absent after cleanup: yes
+```
+
+### Outcome and next action
+
+The combined Provider-v7/native-tool gate is **PASS**. The exact target architecture worked:
+
+```text
+Web ChatGPT decides function_call
+-> Bridge emits Responses function_call
+-> Codex executes locally
+-> Codex returns same-call_id function_call_output
+-> Web ChatGPT continues
+-> final answer
+```
+
+No product code rollback or runtime fix is supported by this evidence. Authenticated ChatGPT Web UI
+availability remains an external dependency, and anonymous native model-catalog probing remains a
+documented diagnostic limitation. If further implementation is authorized, the recommended next
+hardening step is a repository-owned repeatable runner for this exact isolated runbook.

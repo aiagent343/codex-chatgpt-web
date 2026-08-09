@@ -1,8 +1,12 @@
 # Provider v7 full-chain E2E test guide
 
-This is the operational runbook for the next real Windows test. It is designed so an official
+This is the operational runbook for repeatable real Windows testing. It is designed so an official
 OpenAI-backed Codex Desktop session can control the test while a separate, isolated Codex CLI
 process exercises `codex-chatgpt-web` as the system under test.
+
+The first combined Provider-v7/native-tool run passed on 2026-08-09 at source `11edff0`. Exact
+sanitized evidence is recorded in section 40 of `docs/DEVELOPMENT_HANDOFF.md`; this file remains the
+authoritative procedure for repeating the gate.
 
 This guide does not authorize the Web page or Web ChatGPT to execute local commands directly.
 The local Codex CLI remains the only test-side tool executor.
@@ -28,7 +32,7 @@ At the time this guide was written:
 repository: aiagent343/codex-chatgpt-web
 local path: F:\Tools\repos\codex-chatgpt-web
 branch: agent/dev-handoff-visible-text-ipc
-source SHA before this documentation update: a5141bdfc70b1e580d786a17c923ca11f52b196f
+tested source SHA before the full-chain evidence update: 11edff034f7c8edd37d00daa13a5721ccc906b73
 current integration journal: 7
 Codex CLI observed on the Windows test machine: 0.146.1
 Bun observed on the Windows test machine: 1.3.14
@@ -45,7 +49,7 @@ Already completed:
 - real pre-v7 native tool loop, including `function_call_output` continuation;
 - Provider journal v7 implementation, migration tests and a real named-provider text E2E.
 
-The missing combined proof is:
+The combined proof completed successfully on 2026-08-09. Its repeatable contract is:
 
 ```text
 Provider v7 generated config
@@ -212,15 +216,20 @@ Start `bun src/cli.ts serve` as a hidden child process with only the isolated Pr
 and the selected port's generated configuration. Capture bounded stdout/stderr to the disposable
 logs directory.
 
-Probe:
+The mandatory ownership/readiness probe is:
 
 ```text
 GET http://127.0.0.1:<selected-port>/healthz
-GET http://127.0.0.1:<selected-port>/v1/models
 ```
 
 Do not start the test Codex until health, version/mode and process ownership match the child that
 was just launched.
+
+`GET /v1/models` is a diagnostic-only probe. The current native model-catalog passthrough requires
+an incoming official Bearer credential and an anonymous request returns a structured
+`upstream_server_error`. Do not copy a real credential into the runbook merely to make this probe
+green. The isolated Codex may use its documented custom-model fallback metadata; the authoritative
+gate is the real `/v1/responses` loop below.
 
 ### 6. Run the real Codex CLI tool loop
 
@@ -230,6 +239,15 @@ consumed directly.
 
 Use the disposable fixture as `-C`, explicit `read-only` sandbox, `never` approval policy,
 `--skip-git-repo-check`, `--ephemeral`, and JSONL output when supported by the installed CLI.
+
+For Codex CLI 0.146.1, `-s`, `-a`, and `-C` are global options and must precede `exec`:
+
+```powershell
+Get-Content -LiteralPath $promptPath -Raw | codex -s read-only -a never -C $fixturePath exec --skip-git-repo-check --ephemeral --json -
+```
+
+Feed the prompt on standard input. `codex exec -s ...` is rejected by this CLI before any Provider
+or browser work begins.
 
 The test prompt should be semantically equivalent to:
 
@@ -379,7 +397,8 @@ CODEX-WEBGPT-V7-FULL-CHAIN-E2E @ F:\Tools\repos\codex-chatgpt-web :: READ docs/F
 A. fetch/sync、clean status、记录 SHA，并完整阅读 DEVELOPMENT_HANDOFF.md 和 FULL_CHAIN_E2E_TEST_GUIDE.md；
 B. 确认桌面 Codex 仍是官方 OpenAI，Launcher 内 ChatGPT Web 已登录；
 C. 创建隔离 homes、fixture 和自由端口，通过当前 Setup 生成 journal v7 命名 Provider；
-D. 启动当前 Provider，核验 /healthz 和 /v1/models；
+D. 启动当前 Provider，核验 /healthz、进程和端口所有权；把匿名 /v1/models 仅作为诊断，
+   不得为了该探测复制真实 Bearer 凭据；
 E. 让独立 Codex CLI 不带 model/provider 覆盖，读取 v7 config，并在 read-only sandbox 中必须调用
    shell_command 读取 TEST_MARKER.txt；
 F. 核对 function_call -> Codex 执行 -> 同 call_id 的 function_call_output -> Web 继续 -> final；
