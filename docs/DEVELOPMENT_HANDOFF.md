@@ -3,7 +3,7 @@
 > **Purpose:** this is the authoritative development handoff for `aiagent343/codex-chatgpt-web`.
 > A new Codex session, developer, or AI agent must be able to read this file and continue development without access to the previous ChatGPT conversations.
 >
-> **Last consolidated:** 2026-08-09 13:44 +08:00
+> **Last consolidated:** 2026-08-09 14:02 +08:00
 >
 > **Important:** runtime code is the final truth. Several older repository documents (`STATUS.md`, `CURRENT_ISSUES.md`, parts of `README*` and `docs/architecture.md`) describe older architecture states. Where they conflict with this document, inspect current code and tests before acting.
 
@@ -1870,3 +1870,90 @@ The only repository changes in this transition are documentation/takeover-contro
 5. Give it the takeover keyword/prompt from `docs/CODEX_OPENAI_TAKEOVER_PROMPT.md`.
 6. Codex reads this handoff and proceeds with the real Windows E2E mission before Provider v7.
 7. If route disconnect fails closed, do not blindly edit `config.toml`; preserve the output and diagnose the journal/config ownership mismatch first.
+
+---
+
+# 35. OpenAI control-plane restoration completed successfully
+
+## 2026-08-09 14:02 +08:00
+
+The user executed the recovery procedure from a separate Administrator PowerShell session and supplied the complete console log.
+
+### What the first failure revealed
+
+Before the successful recovery, `route status` showed an ownership mismatch: the v6 integration journal still expected the older managed `openai_base_url=http://127.0.0.1:17841/v1` route, while the user's live Codex config had already moved to the newer `model_provider="chatgpt_web_http"` style. The existing fail-closed behavior correctly refused to overwrite the newer configuration.
+
+### Recovery procedure used
+
+A full backup was created at:
+
+```text
+C:\Users\PC\.codex\OPENAI_RESTORE_20260809-140135
+```
+
+The recovery then:
+
+1. read journal version 6 and confirmed its expected route;
+2. temporarily reconstructed the journal-owned legacy route state;
+3. verified `route status` returned no errors;
+4. ran the project's own `route disconnect`, which returned:
+
+```text
+changed: true
+active: false
+```
+
+5. verified disconnected state:
+
+```text
+installed: true
+active: false
+errors: []
+```
+
+6. ran `uninstallCodexIntegration()`, which returned `changed: true` and removed the stale journal ownership;
+7. explicitly set official OpenAI control-plane routing;
+8. removed the stale models cache.
+
+### Final verified Codex configuration
+
+The console log showed the final top-level routing values as exactly:
+
+```toml
+model = "gpt-5.6-sol"
+model_provider = "openai"
+```
+
+The validation search did **not** show a remaining top-level `openai_base_url` or `model_catalog_json` assignment.
+
+Final bridge route status was:
+
+```json
+{
+  "installed": false,
+  "active": false,
+  "errors": []
+}
+```
+
+Therefore the development/control Codex is now restored to the official OpenAI provider and the old Web Provider integration journal is no longer installed.
+
+### Important distinction for future Codex development
+
+A `[model_providers.chatgpt_web_http]` table may remain in `config.toml` as an inactive provider definition. That is not the active route when the top-level setting is:
+
+```toml
+model_provider = "openai"
+```
+
+Do not delete unrelated provider definitions merely to prove OpenAI is active.
+
+### Next action now
+
+The local control-plane restoration step is complete. The user should:
+
+1. completely exit/restart Codex so the model catalog/config is reloaded;
+2. start a fresh Codex development conversation using official OpenAI GPT-5.6 Sol;
+3. provide the takeover keyword/prompt in `docs/CODEX_OPENAI_TAKEOVER_PROMPT.md`;
+4. let Codex sync `agent/dev-handoff-visible-text-ipc`, read this handoff, and begin the real Windows/authenticated Native Responses E2E mission;
+5. keep the active developer Codex on official OpenAI while launching `codex-chatgpt-web` only as the system under test whenever practical.
