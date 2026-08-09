@@ -2072,3 +2072,90 @@ Local `bun run verify` still inherits Bun's temporary nested-script shim on this
 ### Exact next action
 
 The required real Native Responses E2E gate is now green. After this change is committed and pushed, read `PROVIDER_V7_IMPLEMENTATION_TASK.md` in full and begin Provider v7 from the current v6 journal implementation. Do not redesign the established model/agent/bridge boundary and do not use the Web Provider as the control plane.
+
+---
+
+# 37. Provider v7 named Responses integration implemented and validated
+
+## 2026-08-09 15:38 +08:00
+
+Provider v7 is now implemented from the existing journal v6 code after the real Native Responses E2E gate passed.
+
+Full implementation and validation details are recorded in:
+
+```text
+PROVIDER_V7_IMPLEMENTATION_REPORT.md
+```
+
+### Runtime configuration
+
+The managed active Codex route is now:
+
+```toml
+model = "chatgpt-web/high"
+model_provider = "chatgpt_web_http"
+
+[model_providers.chatgpt_web_http]
+name = "ChatGPT Web HTTP"
+base_url = "<routeUrl(config)>"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false
+supports_standalone_web_search = false
+stream_idle_timeout_ms = 300000
+```
+
+No top-level `openai_base_url` or `model_catalog_json` remains while the route is active.
+
+### Journal and restoration design
+
+- Current journal version is 7.
+- v2-v6 remain explicit legacy types with their original verification/restoration semantics.
+- v7 records the previous model, model provider, legacy route/catalog assignments, exact target provider table, three managed feature baselines, active state, config path, managed base URL, and text format.
+- Existing `[model_providers.chatgpt_web_http]` configuration requires explicit replacement and is restored byte-for-byte.
+- Unrelated providers such as `jdcloud_local` survive install/uninstall unchanged.
+- Repeated install with a new port changes only the managed provider `base_url`; the pre-install baseline remains unchanged.
+- Disconnect, reconnect, uninstall, config-path identity, atomic writes, compensation, cache invalidation, mixed line endings, missing final newline, and fail-closed ownership checks remain covered.
+
+### Legacy migration
+
+Legacy migration now:
+
+```text
+verify legacy v2-v6 state with original semantics
+-> reconstruct or accept the verified restored baseline in memory
+-> install formal v7 provider on that baseline
+-> transactionally write config + v7 journal
+```
+
+Regression fixtures cover active v6, inactive v6, active v5, active v4, and v2 static-catalog migration.
+
+### Validation result
+
+```text
+typecheck                                      PASS
+Provider v7 integration tests                 35 pass / 0 fail
+all root tests with durable installed Bun     272 pass / 0 fail
+Launcher typecheck                            PASS
+Launcher Node tests                           166 pass / 0 fail / 1 skip
+Launcher renderer build                       PASS
+standalone runtime bundle                     PASS
+third-party notices                           PASS (110 packages)
+relocatable runtime smoke                     RELOCATABLE_RUNTIME_SMOKE_OK
+real v7 named-provider Codex E2E               PASS: PROVIDER_V7_E2E_OK
+real isolated disconnect/reconnect             PASS
+```
+
+The repository's `bun run test` wrapper still fails six durable-runtime tests because Windows Bun executes the nested script through a temporary `bun-node-*` shim. Running the same test files directly with the installed Bun passes all 272 tests.
+
+### Real E2E isolation
+
+The E2E used repository-local ignored temporary Codex/Provider homes and the authenticated Launcher browser. Codex CLI used the v7-generated configuration directly, with no model/provider command-line override. The real user `~/.codex/config.toml` was not modified. The isolated port was released and temporary directories were removed afterward.
+
+### Remaining known risk
+
+Codex CLI reports fallback metadata for the custom `chatgpt-web/high` model because Provider v7 intentionally removes `model_catalog_json`. The real named-provider request still completed successfully. Authenticated ChatGPT Web UI behavior remains an external upstream dependency.
+
+### Exact next action
+
+Commit and push the Provider v7 implementation and this handoff update, then verify the remote branch SHA and CI. Do not switch the development/control Codex away from the official OpenAI provider.

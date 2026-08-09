@@ -14,6 +14,14 @@ const MANAGED_MULTI_AGENT_V2_LINE =
   "multi_agent_v2 = false # Managed by codex-chatgpt-web: keeps routed Web subagent payloads readable.";
 const MANAGED_MULTI_AGENT_V2_TABLE_LINE =
   "enabled = false # Managed by codex-chatgpt-web: keeps routed Web subagent payloads readable.";
+const MANAGED_MODEL = "chatgpt-web/high";
+const MANAGED_MODEL_PROVIDER = "chatgpt_web_http";
+const MANAGED_PROVIDER_TABLE = "model_providers.chatgpt_web_http";
+const MANAGED_MODEL_LINE = `model = ${JSON.stringify(MANAGED_MODEL)}`;
+const MANAGED_MODEL_PROVIDER_LINE = `model_provider = ${JSON.stringify(MANAGED_MODEL_PROVIDER)}`;
+const MANAGED_PROVIDER_NAME = "ChatGPT Web HTTP";
+const MANAGED_PROVIDER_WIRE_API = "responses";
+const MANAGED_PROVIDER_STREAM_IDLE_TIMEOUT_MS = 300_000;
 
 interface PreviousAssignment {
   present: boolean;
@@ -22,14 +30,55 @@ interface PreviousAssignment {
   index?: number;
 }
 
-type ManagedAssignmentKey = "openai_base_url" | "model_provider" | "model_catalog_json";
+type LegacyManagedAssignmentKey = "openai_base_url" | "model_provider" | "model_catalog_json";
+type ManagedAssignmentKey = "model" | LegacyManagedAssignmentKey;
 
 interface PreviousFeatureAssignment extends PreviousAssignment {
   tablePresent: boolean;
   tableName?: "features" | "features.multi_agent_v2";
 }
 
+interface PreviousProviderTable {
+  present: boolean;
+  headerIndex?: number;
+  rawText?: string;
+  precedingEnding?: string;
+}
+
+interface ManagedProviderValues {
+  name: typeof MANAGED_PROVIDER_NAME;
+  base_url: string;
+  wire_api: typeof MANAGED_PROVIDER_WIRE_API;
+  requires_openai_auth: false;
+  supports_websockets: false;
+  supports_standalone_web_search: false;
+  stream_idle_timeout_ms: typeof MANAGED_PROVIDER_STREAM_IDLE_TIMEOUT_MS;
+}
+
 export interface CodexIntegrationJournal {
+  version: 7;
+  active: boolean;
+  configPath: string;
+  installed: {
+    model: typeof MANAGED_MODEL;
+    model_provider: typeof MANAGED_MODEL_PROVIDER;
+    provider: ManagedProviderValues;
+    remote_compaction_v2: false;
+    multi_agent: true;
+    multi_agent_v2: false;
+  };
+  previous: Record<ManagedAssignmentKey, PreviousAssignment>;
+  previousProviderTable: PreviousProviderTable;
+  previousRemoteCompactionV2: PreviousFeatureAssignment;
+  previousMultiAgent: PreviousFeatureAssignment;
+  previousMultiAgentV2: PreviousFeatureAssignment;
+  format?: {
+    lineEnding: "\n" | "\r\n";
+    trailingNewline: boolean;
+  };
+}
+
+interface LegacyCodexIntegrationJournalV6 {
   version: 6;
   active: boolean;
   configPath: string;
@@ -39,7 +88,7 @@ export interface CodexIntegrationJournal {
     multi_agent: true;
     multi_agent_v2: false;
   };
-  previous: Record<ManagedAssignmentKey, PreviousAssignment>;
+  previous: Record<LegacyManagedAssignmentKey, PreviousAssignment>;
   previousRemoteCompactionV2: PreviousFeatureAssignment;
   previousMultiAgent: PreviousFeatureAssignment;
   previousMultiAgentV2: PreviousFeatureAssignment;
@@ -58,7 +107,7 @@ interface LegacyCodexIntegrationJournalV5 {
     remote_compaction_v2: false;
     multi_agent: true;
   };
-  previous: Record<ManagedAssignmentKey, PreviousAssignment>;
+  previous: Record<LegacyManagedAssignmentKey, PreviousAssignment>;
   previousRemoteCompactionV2: PreviousFeatureAssignment;
   previousMultiAgent: PreviousFeatureAssignment;
   format?: {
@@ -74,7 +123,7 @@ interface LegacyCodexIntegrationJournalV4 {
   installed: {
     openai_base_url: string;
   };
-  previous: Record<ManagedAssignmentKey, PreviousAssignment>;
+  previous: Record<LegacyManagedAssignmentKey, PreviousAssignment>;
   format?: {
     lineEnding: "\n" | "\r\n";
     trailingNewline: boolean;
@@ -87,7 +136,7 @@ interface LegacyCodexIntegrationJournalV3 {
   installed: {
     openai_base_url: string;
   };
-  previous: Record<ManagedAssignmentKey, PreviousAssignment>;
+  previous: Record<LegacyManagedAssignmentKey, PreviousAssignment>;
   format?: {
     lineEnding: "\n" | "\r\n";
     trailingNewline: boolean;
@@ -110,12 +159,12 @@ interface LegacyCodexIntegrationJournal {
   };
 }
 
-type ManagedRouteJournal =
-  | CodexIntegrationJournal
+type LegacyManagedRouteJournal =
+  | LegacyCodexIntegrationJournalV6
   | LegacyCodexIntegrationJournalV5
   | LegacyCodexIntegrationJournalV4
   | LegacyCodexIntegrationJournalV3;
-type AnyCodexIntegrationJournal = ManagedRouteJournal | LegacyCodexIntegrationJournal;
+type AnyCodexIntegrationJournal = CodexIntegrationJournal | LegacyManagedRouteJournal | LegacyCodexIntegrationJournal;
 
 interface FileSnapshot {
   path: string;
@@ -298,11 +347,18 @@ export function readCodexModelContextOverride(): CodexModelContextOverride | und
   return model ? { model, contextWindow } : undefined;
 }
 
-function assignments(lines: string[]): Record<ManagedAssignmentKey, PreviousAssignment> {
+function assignments(lines: string[]): Record<LegacyManagedAssignmentKey, PreviousAssignment> {
   return {
     openai_base_url: findTopLevelAssignment(lines, "openai_base_url"),
     model_provider: findTopLevelAssignment(lines, "model_provider"),
     model_catalog_json: findTopLevelAssignment(lines, "model_catalog_json"),
+  };
+}
+
+function managedAssignments(lines: string[]): Record<ManagedAssignmentKey, PreviousAssignment> {
+  return {
+    model: findTopLevelAssignment(lines, "model"),
+    ...assignments(lines),
   };
 }
 
@@ -364,7 +420,7 @@ function insertDocumentLine(document: CodexConfigDocument, index: number, line: 
     return;
   }
   document.lines.splice(position, 0, line);
-  document.endings.splice(position, 0, document.endings[position] ?? ending);
+  document.endings.splice(position, 0, document.endings[position] || ending);
 }
 
 function removeDocumentLine(document: CodexConfigDocument, index: number): void {
@@ -403,6 +459,142 @@ function findTomlTable(lines: string[], tableName: string): TomlTableRange | und
     headerIndex,
     endIndex: relativeEnd < 0 ? lines.length : headerIndex + 1 + relativeEnd,
   };
+}
+
+function snapshotProviderTable(document: CodexConfigDocument): PreviousProviderTable {
+  const table = findTomlTable(document.lines, MANAGED_PROVIDER_TABLE);
+  if (!table) return { present: false };
+  const rawText = document.lines
+    .slice(table.headerIndex, table.endIndex)
+    .map((line, offset) => `${line}${document.endings[table.headerIndex + offset] ?? ""}`)
+    .join("");
+  return {
+    present: true,
+    headerIndex: table.headerIndex,
+    rawText,
+    ...(table.headerIndex > 0
+      ? { precedingEnding: document.endings[table.headerIndex - 1] ?? "" }
+      : {}),
+  };
+}
+
+function removeProviderTable(document: CodexConfigDocument): PreviousProviderTable {
+  const snapshot = snapshotProviderTable(document);
+  if (!snapshot.present) return snapshot;
+  const table = findTomlTable(document.lines, MANAGED_PROVIDER_TABLE)!;
+  for (let index = table.endIndex - 1; index >= table.headerIndex; index -= 1) {
+    removeDocumentLine(document, index);
+  }
+  if (table.headerIndex > 0 && table.headerIndex - 1 < document.endings.length) {
+    document.endings[table.headerIndex - 1] = snapshot.precedingEnding ?? "";
+  }
+  return snapshot;
+}
+
+function restoreProviderTable(
+  document: CodexConfigDocument,
+  snapshot: PreviousProviderTable,
+): void {
+  if (!snapshot.present) return;
+  if (findTomlTable(document.lines, MANAGED_PROVIDER_TABLE)) {
+    throw new Error(`Codex [${MANAGED_PROVIDER_TABLE}] table already exists while restoring its baseline`);
+  }
+  if (snapshot.headerIndex === undefined || snapshot.rawText === undefined) {
+    throw new Error(`Codex integration journal is missing the prior [${MANAGED_PROVIDER_TABLE}] table`);
+  }
+  const block = parseDocument(snapshot.rawText);
+  if (block.lines.length === 0) {
+    throw new Error(`Codex integration journal contains an empty prior [${MANAGED_PROVIDER_TABLE}] table`);
+  }
+  const position = Math.max(0, Math.min(snapshot.headerIndex, document.lines.length));
+  if (position > 0 && snapshot.precedingEnding !== undefined) {
+    document.endings[position - 1] = snapshot.precedingEnding;
+  }
+  document.lines.splice(position, 0, ...block.lines);
+  document.endings.splice(position, 0, ...block.endings);
+}
+
+function managedProviderValues(baseUrl: string): ManagedProviderValues {
+  return {
+    name: MANAGED_PROVIDER_NAME,
+    base_url: baseUrl,
+    wire_api: MANAGED_PROVIDER_WIRE_API,
+    requires_openai_auth: false,
+    supports_websockets: false,
+    supports_standalone_web_search: false,
+    stream_idle_timeout_ms: MANAGED_PROVIDER_STREAM_IDLE_TIMEOUT_MS,
+  };
+}
+
+function managedProviderTableLines(baseUrl: string): string[] {
+  return [
+    `[${MANAGED_PROVIDER_TABLE}]`,
+    `name = ${JSON.stringify(MANAGED_PROVIDER_NAME)}`,
+    `base_url = ${JSON.stringify(baseUrl)}`,
+    `wire_api = ${JSON.stringify(MANAGED_PROVIDER_WIRE_API)}`,
+    "requires_openai_auth = false",
+    "supports_websockets = false",
+    "supports_standalone_web_search = false",
+    `stream_idle_timeout_ms = ${MANAGED_PROVIDER_STREAM_IDLE_TIMEOUT_MS}`,
+  ];
+}
+
+function installManagedProviderTable(document: CodexConfigDocument, baseUrl: string): void {
+  if (findTomlTable(document.lines, MANAGED_PROVIDER_TABLE)) {
+    throw new Error(`Codex [${MANAGED_PROVIDER_TABLE}] table already exists during managed installation`);
+  }
+  for (const line of managedProviderTableLines(baseUrl)) {
+    insertDocumentLine(document, document.lines.length, line);
+  }
+}
+
+function verifyManagedProviderTable(text: string, baseUrl: string): void {
+  const lines = splitLines(text);
+  const table = findTomlTable(lines, MANAGED_PROVIDER_TABLE);
+  if (!table) {
+    throw new Error(`Managed Codex [${MANAGED_PROVIDER_TABLE}] table is missing`);
+  }
+  const actual = lines.slice(table.headerIndex, table.endIndex);
+  const expected = managedProviderTableLines(baseUrl);
+  if (actual.length !== expected.length) {
+    throw new Error(
+      `Codex [${MANAGED_PROVIDER_TABLE}] fields changed after setup; refusing to overwrite the user's newer value`,
+    );
+  }
+  for (let index = 0; index < expected.length; index += 1) {
+    if (actual[index] === expected[index]) continue;
+    const field = index === 0 ? "table" : expected[index]!.split("=", 1)[0]!.trim();
+    throw new Error(
+      `Codex [${MANAGED_PROVIDER_TABLE}].${field} changed after setup; refusing to overwrite the user's newer value`,
+    );
+  }
+}
+
+function updateManagedProviderBaseUrl(
+  text: string,
+  journal: CodexIntegrationJournal,
+  baseUrl: string,
+): string {
+  verifyInstalledV7Route(text, journal);
+  const document = parseDocument(text);
+  const table = findTomlTable(document.lines, MANAGED_PROVIDER_TABLE)!;
+  const expected = `base_url = ${JSON.stringify(journal.installed.provider.base_url)}`;
+  const index = document.lines
+    .slice(table.headerIndex + 1, table.endIndex)
+    .findIndex(line => line === expected);
+  if (index < 0) throw new Error(`Managed Codex [${MANAGED_PROVIDER_TABLE}].base_url is missing`);
+  document.lines[table.headerIndex + 1 + index] = `base_url = ${JSON.stringify(baseUrl)}`;
+  return renderDocument(document);
+}
+
+function restoreTrailingFormat(
+  text: string,
+  format: CodexIntegrationJournal["format"],
+): string {
+  if (!format || text.length === 0) return text;
+  const hasTrailing = /(?:\r\n|\n|\r)$/.test(text);
+  if (format.trailingNewline) return hasTrailing ? text : `${text}${format.lineEnding}`;
+  return hasTrailing ? text.replace(/(?:\r\n|\n|\r)$/, "") : text;
 }
 
 function findBooleanAssignmentInTable(
@@ -628,7 +820,7 @@ function installManagedFeatures(text: string): {
 
 function verifyInstalledFeatures(
   text: string,
-  journal: CodexIntegrationJournal | LegacyCodexIntegrationJournalV5,
+  journal: CodexIntegrationJournal | LegacyCodexIntegrationJournalV6 | LegacyCodexIntegrationJournalV5,
 ): void {
   verifyInstalledBooleanFeature(
     text,
@@ -637,16 +829,16 @@ function verifyInstalledFeatures(
     MANAGED_REMOTE_COMPACTION_LINE,
   );
   verifyInstalledBooleanFeature(text, "multi_agent", "true", MANAGED_MULTI_AGENT_LINE);
-  if (journal.version === 6) {
+  if (journal.version === 6 || journal.version === 7) {
     verifyInstalledMultiAgentV2Feature(text, journal.previousMultiAgentV2);
   }
 }
 
 function restoreManagedFeatures(
   text: string,
-  journal: CodexIntegrationJournal | LegacyCodexIntegrationJournalV5,
+  journal: CodexIntegrationJournal | LegacyCodexIntegrationJournalV6 | LegacyCodexIntegrationJournalV5,
 ): string {
-  const withoutMultiAgentV2 = journal.version === 6
+  const withoutMultiAgentV2 = journal.version === 6 || journal.version === 7
     ? restoreMultiAgentV2Feature(text, journal.previousMultiAgentV2)
     : text;
   const withoutMultiAgent = restoreBooleanFeature(
@@ -665,63 +857,7 @@ function restoreManagedFeatures(
   );
 }
 
-function installIntegrationConfig(
-  text: string,
-  installedUrl: string,
-  replaceExistingRoute: boolean,
-): {
-  text: string;
-  previous: CodexIntegrationJournal["previous"];
-  previousRemoteCompactionV2: PreviousFeatureAssignment;
-  previousMultiAgent: PreviousFeatureAssignment;
-  previousMultiAgentV2: PreviousFeatureAssignment;
-} {
-  const route = installRoute(text, installedUrl, replaceExistingRoute);
-  const features = installManagedFeatures(route.text);
-  return {
-    text: features.text,
-    previous: route.previous,
-    previousRemoteCompactionV2: features.previousRemoteCompactionV2,
-    previousMultiAgent: features.previousMultiAgent,
-    previousMultiAgentV2: features.previousMultiAgentV2,
-  };
-}
-
-function installRoute(
-  text: string,
-  installedUrl: string,
-  replaceExistingRoute: boolean,
-): { text: string; previous: CodexIntegrationJournal["previous"] } {
-  const document = parseDocument(text);
-  const previous = assignments(document.lines);
-  const conflicts = (Object.entries(previous) as Array<[ManagedAssignmentKey, PreviousAssignment]>)
-    .filter(([key, assignment]) => assignment.present
-      && !(key === "model_provider" && assignment.value === "openai"))
-    .map(([key, assignment]) => `${key}=${JSON.stringify(assignment.value)}`);
-  if (conflicts.length > 0 && !replaceExistingRoute) {
-    throw new Error(
-      `Codex already configures model routing (${conflicts.join(", ")}). `
-      + "Rerun with --replace-codex-route to replace it reversibly.",
-    );
-  }
-
-  for (const key of ["model_provider", "model_catalog_json"] as const) {
-    const location = findTopLevelAssignment(document.lines, key);
-    if (location.index !== undefined) removeDocumentLine(document, location.index);
-  }
-  const currentBaseUrl = findTopLevelAssignment(document.lines, "openai_base_url");
-  if (currentBaseUrl.index !== undefined) {
-    document.lines[currentBaseUrl.index] = `openai_base_url = ${JSON.stringify(installedUrl)}`;
-  } else {
-    insertDocumentLine(document, firstTableIndex(document.lines), `openai_base_url = ${JSON.stringify(installedUrl)}`);
-  }
-  removeManagedComment(document);
-  const installedBaseUrl = findTopLevelAssignment(document.lines, "openai_base_url");
-  insertDocumentLine(document, installedBaseUrl.index!, MANAGED_COMMENT);
-  return { text: renderDocument(document), previous };
-}
-
-function verifyInstalledRoute(text: string, journal: ManagedRouteJournal): void {
+function verifyInstalledRoute(text: string, journal: LegacyManagedRouteJournal): void {
   const lines = splitLines(text);
   const current = assignments(lines);
   if (current.openai_base_url.value !== journal.installed.openai_base_url) {
@@ -743,7 +879,7 @@ function previousAssignmentMatches(current: PreviousAssignment, previous: Previo
 
 function verifyRestoredRoute(
   text: string,
-  journal: CodexIntegrationJournal | LegacyCodexIntegrationJournalV5 | LegacyCodexIntegrationJournalV4,
+  journal: LegacyCodexIntegrationJournalV6 | LegacyCodexIntegrationJournalV5 | LegacyCodexIntegrationJournalV4,
 ): void {
   const lines = splitLines(text);
   const current = assignments(lines);
@@ -779,17 +915,6 @@ function verifyRestoredRoute(
   }
 }
 
-function assertPreservedPreviousAssignments(
-  actual: CodexIntegrationJournal["previous"],
-  expected: CodexIntegrationJournal["previous"],
-): void {
-  for (const key of ["openai_base_url", "model_provider", "model_catalog_json"] as const) {
-    if (!previousAssignmentMatches(actual[key], expected[key])) {
-      throw new Error(`Codex ${key} changed while the bridge was disconnected; refusing to replace it`);
-    }
-  }
-}
-
 function assertPreservedPreviousFeature(
   actual: PreviousFeatureAssignment,
   expected: PreviousFeatureAssignment,
@@ -805,16 +930,7 @@ function assertPreservedPreviousFeature(
   }
 }
 
-function updateManagedRouteUrl(text: string, journal: ManagedRouteJournal, installedUrl: string): string {
-  verifyInstalledRoute(text, journal);
-  const document = parseDocument(text);
-  const current = findTopLevelAssignment(document.lines, "openai_base_url");
-  if (current.index === undefined) throw new Error("Managed Codex openai_base_url is missing");
-  document.lines[current.index] = `openai_base_url = ${JSON.stringify(installedUrl)}`;
-  return renderDocument(document);
-}
-
-function restoreManagedRoute(text: string, journal: ManagedRouteJournal): string {
+function restoreManagedRoute(text: string, journal: LegacyManagedRouteJournal): string {
   verifyInstalledRoute(text, journal);
   const document = parseDocument(text);
   removeManagedComment(document);
@@ -840,6 +956,230 @@ function restoreManagedRoute(text: string, journal: ManagedRouteJournal): string
   return journal.version === 5 || journal.version === 6
     ? restoreManagedFeatures(restoredRoute, journal)
     : restoredRoute;
+}
+
+interface InstalledV7Config {
+  text: string;
+  previous: CodexIntegrationJournal["previous"];
+  previousProviderTable: PreviousProviderTable;
+  previousRemoteCompactionV2: PreviousFeatureAssignment;
+  previousMultiAgent: PreviousFeatureAssignment;
+  previousMultiAgentV2: PreviousFeatureAssignment;
+}
+
+function installV7Route(
+  text: string,
+  installedUrl: string,
+  replaceExistingRoute: boolean,
+): Pick<InstalledV7Config, "text" | "previous" | "previousProviderTable"> {
+  const document = parseDocument(text);
+  const previous = managedAssignments(document.lines);
+  const previousProviderTable = snapshotProviderTable(document);
+  const conflicts: string[] = [];
+  if (previous.model_provider.present && previous.model_provider.value !== "openai") {
+    conflicts.push(`model_provider=${JSON.stringify(previous.model_provider.value)}`);
+  }
+  for (const key of ["openai_base_url", "model_catalog_json"] as const) {
+    const assignment = previous[key];
+    if (assignment.present) conflicts.push(`${key}=${JSON.stringify(assignment.value)}`);
+  }
+  if (previousProviderTable.present) conflicts.push(`[${MANAGED_PROVIDER_TABLE}]`);
+  if (conflicts.length > 0 && !replaceExistingRoute) {
+    throw new Error(
+      `Codex already configures model routing (${conflicts.join(", ")}). `
+      + "Rerun with --replace-codex-route to replace it reversibly.",
+    );
+  }
+
+  removeProviderTable(document);
+  const removed = (["openai_base_url", "model_catalog_json"] as const)
+    .map(key => findTopLevelAssignment(document.lines, key))
+    .filter((assignment): assignment is PreviousAssignment & { index: number } => assignment.index !== undefined)
+    .sort((left, right) => right.index - left.index);
+  for (const assignment of removed) removeDocumentLine(document, assignment.index);
+
+  const currentModel = findTopLevelAssignment(document.lines, "model");
+  if (currentModel.index === undefined) {
+    insertDocumentLine(document, firstTableIndex(document.lines), MANAGED_MODEL_LINE);
+  } else {
+    document.lines[currentModel.index] = MANAGED_MODEL_LINE;
+  }
+
+  const currentProvider = findTopLevelAssignment(document.lines, "model_provider");
+  if (currentProvider.index === undefined) {
+    const managedModel = findTopLevelAssignment(document.lines, "model");
+    insertDocumentLine(document, managedModel.index! + 1, MANAGED_MODEL_PROVIDER_LINE);
+  } else {
+    document.lines[currentProvider.index] = MANAGED_MODEL_PROVIDER_LINE;
+  }
+  installManagedProviderTable(document, installedUrl);
+  return { text: renderDocument(document), previous, previousProviderTable };
+}
+
+function installV7IntegrationConfig(
+  text: string,
+  installedUrl: string,
+  replaceExistingRoute: boolean,
+): InstalledV7Config {
+  const route = installV7Route(text, installedUrl, replaceExistingRoute);
+  const features = installManagedFeatures(route.text);
+  return {
+    text: features.text,
+    previous: route.previous,
+    previousProviderTable: route.previousProviderTable,
+    previousRemoteCompactionV2: features.previousRemoteCompactionV2,
+    previousMultiAgent: features.previousMultiAgent,
+    previousMultiAgentV2: features.previousMultiAgentV2,
+  };
+}
+
+function verifyInstalledV7Route(text: string, journal: CodexIntegrationJournal): void {
+  const lines = splitLines(text);
+  const current = managedAssignments(lines);
+  if (current.model.value !== MANAGED_MODEL || current.model.rawLine !== MANAGED_MODEL_LINE) {
+    throw new Error("Codex model changed after setup; refusing to overwrite the user's newer value");
+  }
+  if (current.model_provider.value !== MANAGED_MODEL_PROVIDER
+    || current.model_provider.rawLine !== MANAGED_MODEL_PROVIDER_LINE) {
+    throw new Error("Codex model_provider changed after setup; refusing to overwrite the user's newer value");
+  }
+  if (current.openai_base_url.present || current.model_catalog_json.present) {
+    throw new Error(
+      "Codex openai_base_url or model_catalog_json changed after setup; refusing to overwrite the user's newer value",
+    );
+  }
+  verifyManagedProviderTable(text, journal.installed.provider.base_url);
+  verifyInstalledFeatures(text, journal);
+}
+
+function previousAssignmentExactlyMatches(
+  current: PreviousAssignment,
+  previous: PreviousAssignment,
+): boolean {
+  return current.present === previous.present
+    && (!current.present || current.rawLine === previous.rawLine);
+}
+
+function providerTableExactlyMatches(
+  current: PreviousProviderTable,
+  previous: PreviousProviderTable,
+): boolean {
+  return current.present === previous.present
+    && (!current.present || current.rawText === previous.rawText);
+}
+
+function verifyRestoredV7Route(text: string, journal: CodexIntegrationJournal): void {
+  const document = parseDocument(text);
+  const current = managedAssignments(document.lines);
+  for (const key of ["model", "model_provider", "openai_base_url", "model_catalog_json"] as const) {
+    if (!previousAssignmentExactlyMatches(current[key], journal.previous[key])) {
+      throw new Error(`Codex ${key} changed while the bridge was disconnected; refusing to overwrite the user's newer value`);
+    }
+  }
+  if (!providerTableExactlyMatches(snapshotProviderTable(document), journal.previousProviderTable)) {
+    throw new Error(
+      `Codex [${MANAGED_PROVIDER_TABLE}] changed while the bridge was disconnected; refusing to overwrite the user's newer value`,
+    );
+  }
+  const previousFeatures: Array<readonly [string, PreviousFeatureAssignment]> = [
+    ["remote_compaction_v2", journal.previousRemoteCompactionV2],
+    ["multi_agent", journal.previousMultiAgent],
+    ["multi_agent_v2", journal.previousMultiAgentV2],
+  ];
+  for (const [key, previous] of previousFeatures) {
+    const feature = key === "multi_agent_v2"
+      ? findMultiAgentV2Assignment(document.lines)
+      : findFeatureAssignment(document.lines, key);
+    const matches = feature.present === previous.present
+      && (feature.tableName ?? "features") === (previous.tableName ?? "features")
+      && (!feature.present || feature.rawLine === previous.rawLine);
+    if (!matches) {
+      throw new Error(
+        `Codex [features].${key} changed while the bridge was disconnected; refusing to overwrite the user's newer value`,
+      );
+    }
+  }
+}
+
+function assertPreservedV7Baseline(
+  actual: InstalledV7Config,
+  expected: CodexIntegrationJournal,
+): void {
+  for (const key of ["model", "model_provider", "openai_base_url", "model_catalog_json"] as const) {
+    if (!previousAssignmentExactlyMatches(actual.previous[key], expected.previous[key])) {
+      throw new Error(`Codex ${key} changed while the bridge was disconnected; refusing to replace it`);
+    }
+  }
+  if (!providerTableExactlyMatches(actual.previousProviderTable, expected.previousProviderTable)) {
+    throw new Error(`Codex [${MANAGED_PROVIDER_TABLE}] changed while the bridge was disconnected; refusing to replace it`);
+  }
+  assertPreservedPreviousFeature(
+    actual.previousRemoteCompactionV2,
+    expected.previousRemoteCompactionV2,
+    "remote_compaction_v2",
+  );
+  assertPreservedPreviousFeature(actual.previousMultiAgent, expected.previousMultiAgent, "multi_agent");
+  assertPreservedPreviousFeature(actual.previousMultiAgentV2, expected.previousMultiAgentV2, "multi_agent_v2");
+}
+
+function restoreV7Route(text: string, journal: CodexIntegrationJournal): string {
+  verifyInstalledV7Route(text, journal);
+  const document = parseDocument(text);
+  removeProviderTable(document);
+
+  for (const key of ["model", "model_provider"] as const) {
+    const current = findTopLevelAssignment(document.lines, key);
+    if (current.index === undefined) throw new Error(`Managed Codex ${key} is missing`);
+    const previous = journal.previous[key];
+    if (previous.present) {
+      if (!previous.rawLine) throw new Error(`Codex integration journal is missing the prior ${key} line`);
+      document.lines[current.index] = previous.rawLine;
+    } else {
+      removeDocumentLine(document, current.index);
+    }
+  }
+
+  const removedAssignments = (["openai_base_url", "model_catalog_json"] as const)
+    .map(key => ({ key, previous: journal.previous[key] }))
+    .filter(item => item.previous.present)
+    .sort((left, right) => (left.previous.index ?? Number.MAX_SAFE_INTEGER) - (right.previous.index ?? Number.MAX_SAFE_INTEGER));
+  for (const item of removedAssignments) {
+    if (!item.previous.rawLine) throw new Error(`Codex integration journal is missing the prior ${item.key} line`);
+    const index = Math.min(item.previous.index ?? firstTableIndex(document.lines), firstTableIndex(document.lines));
+    insertDocumentLine(document, index, item.previous.rawLine);
+  }
+  const restoredRoute = renderDocument(document);
+  const restoredFeatures = restoreManagedFeatures(restoredRoute, journal);
+  const restoredDocument = parseDocument(restoredFeatures);
+  restoreProviderTable(restoredDocument, journal.previousProviderTable);
+  return restoreTrailingFormat(renderDocument(restoredDocument), journal.format);
+}
+
+function v7Journal(
+  configPath: string,
+  installedUrl: string,
+  patched: InstalledV7Config,
+  format: NonNullable<CodexIntegrationJournal["format"]>,
+): CodexIntegrationJournal {
+  return {
+    version: 7,
+    active: true,
+    configPath,
+    installed: {
+      model: MANAGED_MODEL,
+      model_provider: MANAGED_MODEL_PROVIDER,
+      provider: managedProviderValues(installedUrl),
+      remote_compaction_v2: false,
+      multi_agent: true,
+      multi_agent_v2: false,
+    },
+    previous: patched.previous,
+    previousProviderTable: patched.previousProviderTable,
+    previousRemoteCompactionV2: patched.previousRemoteCompactionV2,
+    previousMultiAgent: patched.previousMultiAgent,
+    previousMultiAgentV2: patched.previousMultiAgentV2,
+    format,
+  };
 }
 
 function restoreLegacyV2(text: string, journal: LegacyCodexIntegrationJournal): string {
@@ -873,6 +1213,17 @@ function readJournal(): AnyCodexIntegrationJournal | undefined {
   const path = getCodexJournalPath();
   if (!existsSync(path)) return undefined;
   const value = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+  if (value.version === 7
+    && typeof value.active === "boolean"
+    && value.installed
+    && value.previous
+    && value.previousProviderTable
+    && value.previousRemoteCompactionV2
+    && value.previousMultiAgent
+    && value.previousMultiAgentV2
+    && typeof value.configPath === "string") {
+    return value as unknown as CodexIntegrationJournal;
+  }
   if (value.version === 6
     && typeof value.active === "boolean"
     && value.installed
@@ -881,7 +1232,7 @@ function readJournal(): AnyCodexIntegrationJournal | undefined {
     && value.previousMultiAgent
     && value.previousMultiAgentV2
     && typeof value.configPath === "string") {
-    return value as unknown as CodexIntegrationJournal;
+    return value as unknown as LegacyCodexIntegrationJournalV6;
   }
   if (value.version === 5
     && typeof value.active === "boolean"
@@ -923,6 +1274,24 @@ function assertJournalTargetsConfig(
   }
 }
 
+function legacyBaseline(
+  text: string,
+  journal: LegacyManagedRouteJournal | LegacyCodexIntegrationJournal,
+): string {
+  if (journal.version === 2) {
+    if (existsSync(journal.catalogPath) && sha256(readFileSync(journal.catalogPath)) !== journal.catalogSha256) {
+      throw new Error(`Managed legacy catalog changed after setup; refusing migration: ${journal.catalogPath}`);
+    }
+    return restoreLegacyV2(text, journal);
+  }
+  if ((journal.version === 4 || journal.version === 5 || journal.version === 6) && !journal.active) {
+    verifyRestoredRoute(text, journal);
+    return text;
+  }
+  verifyInstalledRoute(text, journal);
+  return restoreManagedRoute(text, journal);
+}
+
 export function preflightCodexIntegration(
   config: AppConfig,
   options: InstallCodexIntegrationOptions = {},
@@ -932,21 +1301,17 @@ export function preflightCodexIntegration(
   const existing = readJournal();
   const installedUrl = routeUrl(config);
   if (existing) assertJournalTargetsConfig(existing, configPath);
-  if (existing?.version === 3 || existing?.version === 4 || existing?.version === 5 || existing?.version === 6) {
-    if ((existing.version === 4 || existing.version === 5 || existing.version === 6) && !existing.active) {
-      verifyRestoredRoute(currentText, existing);
-    }
-    else verifyInstalledRoute(currentText, existing);
+  if (existing?.version === 7) {
+    if (existing.active) verifyInstalledV7Route(currentText, existing);
+    else verifyRestoredV7Route(currentText, existing);
     return;
   }
-  let baseline = currentText;
-  if (existing?.version === 2) {
-    if (existsSync(existing.catalogPath) && sha256(readFileSync(existing.catalogPath)) !== existing.catalogSha256) {
-      throw new Error(`Managed legacy catalog changed after setup; refusing migration: ${existing.catalogPath}`);
-    }
-    baseline = restoreLegacyV2(currentText, existing);
-  }
-  installIntegrationConfig(baseline, installedUrl, options.replaceExistingRoute === true);
+  const baseline = existing ? legacyBaseline(currentText, existing) : currentText;
+  installV7IntegrationConfig(
+    baseline,
+    installedUrl,
+    existing ? true : options.replaceExistingRoute === true,
+  );
 }
 
 export function installCodexIntegration(
@@ -960,52 +1325,39 @@ export function installCodexIntegration(
   const installedUrl = routeUrl(config);
   if (existing) assertJournalTargetsConfig(existing, configPath);
 
-  if (existing?.version === 6) {
+  if (existing?.version === 7) {
     let installedText: string;
-    let previousRemoteCompactionV2 = existing.previousRemoteCompactionV2;
-    let previousMultiAgent = existing.previousMultiAgent;
-    let previousMultiAgentV2 = existing.previousMultiAgentV2;
-    if (!existing.active) {
-      verifyRestoredRoute(currentText, existing);
-      const patched = installIntegrationConfig(currentText, installedUrl, true);
-      assertPreservedPreviousAssignments(patched.previous, existing.previous);
-      assertPreservedPreviousFeature(
-        patched.previousRemoteCompactionV2,
-        existing.previousRemoteCompactionV2,
-        "remote_compaction_v2",
-      );
-      assertPreservedPreviousFeature(
-        patched.previousMultiAgent,
-        existing.previousMultiAgent,
-        "multi_agent",
-      );
-      assertPreservedPreviousFeature(
-        patched.previousMultiAgentV2,
-        existing.previousMultiAgentV2,
-        "multi_agent_v2",
-      );
-      installedText = patched.text;
-      // Preserve unrelated [features] edits made while disconnected by remembering whether the
-      // table itself now belongs to the user's baseline.
-      previousRemoteCompactionV2 = patched.previousRemoteCompactionV2;
-      previousMultiAgent = patched.previousMultiAgent;
-      previousMultiAgentV2 = patched.previousMultiAgentV2;
+    let updated: CodexIntegrationJournal;
+    if (existing.active) {
+      installedText = updateManagedProviderBaseUrl(currentText, existing, installedUrl);
+      updated = {
+        ...existing,
+        active: true,
+        installed: {
+          ...existing.installed,
+          provider: managedProviderValues(installedUrl),
+        },
+      };
     } else {
-      installedText = updateManagedRouteUrl(currentText, existing, installedUrl);
+      verifyRestoredV7Route(currentText, existing);
+      const patched = installV7IntegrationConfig(currentText, installedUrl, true);
+      assertPreservedV7Baseline(patched, existing);
+      installedText = patched.text;
+      updated = {
+        ...existing,
+        active: true,
+        installed: {
+          ...existing.installed,
+          provider: managedProviderValues(installedUrl),
+        },
+        previous: patched.previous,
+        previousProviderTable: patched.previousProviderTable,
+        previousRemoteCompactionV2: patched.previousRemoteCompactionV2,
+        previousMultiAgent: patched.previousMultiAgent,
+        previousMultiAgentV2: patched.previousMultiAgentV2,
+        format: textFormat(currentText),
+      };
     }
-    const updated: CodexIntegrationJournal = {
-      ...existing,
-      active: true,
-      installed: {
-        openai_base_url: installedUrl,
-        remote_compaction_v2: false,
-        multi_agent: true,
-        multi_agent_v2: false,
-      },
-      previousRemoteCompactionV2,
-      previousMultiAgent,
-      previousMultiAgentV2,
-    };
     writeFilesWithCompensation([
       { path: configPath, data: installedText },
       { path: getCodexJournalPath(), data: `${JSON.stringify(updated, null, 2)}\n` },
@@ -1013,121 +1365,20 @@ export function installCodexIntegration(
     return updated;
   }
 
-  if (existing?.version === 5) {
-    let installedText: string;
-    let previousRemoteCompactionV2 = existing.previousRemoteCompactionV2;
-    let previousMultiAgent = existing.previousMultiAgent;
-    let previousMultiAgentV2: PreviousFeatureAssignment;
-    if (!existing.active) {
-      verifyRestoredRoute(currentText, existing);
-      const patched = installIntegrationConfig(currentText, installedUrl, true);
-      assertPreservedPreviousAssignments(patched.previous, existing.previous);
-      assertPreservedPreviousFeature(
-        patched.previousRemoteCompactionV2,
-        existing.previousRemoteCompactionV2,
-        "remote_compaction_v2",
-      );
-      assertPreservedPreviousFeature(
-        patched.previousMultiAgent,
-        existing.previousMultiAgent,
-        "multi_agent",
-      );
-      installedText = patched.text;
-      previousRemoteCompactionV2 = patched.previousRemoteCompactionV2;
-      previousMultiAgent = patched.previousMultiAgent;
-      previousMultiAgentV2 = patched.previousMultiAgentV2;
-    } else {
-      const routedText = updateManagedRouteUrl(currentText, existing, installedUrl);
-      const multiAgentV2 = installMultiAgentV2Feature(routedText);
-      installedText = multiAgentV2.text;
-      previousMultiAgentV2 = multiAgentV2.previous;
-    }
-    const updated: CodexIntegrationJournal = {
-      version: 6,
-      active: true,
-      configPath: existing.configPath,
-      installed: {
-        openai_base_url: installedUrl,
-        remote_compaction_v2: false,
-        multi_agent: true,
-        multi_agent_v2: false,
-      },
-      previous: existing.previous,
-      previousRemoteCompactionV2,
-      previousMultiAgent,
-      previousMultiAgentV2,
-      ...(existing.format ? { format: existing.format } : {}),
-    };
-    writeFilesWithCompensation([
-      { path: configPath, data: installedText },
-      { path: getCodexJournalPath(), data: `${JSON.stringify(updated, null, 2)}\n` },
-    ], [getCodexModelsCachePath()]);
-    return updated;
-  }
-
-  if (existing?.version === 3 || existing?.version === 4) {
-    let routedText: string;
-    if (existing.version === 4 && !existing.active) {
-      verifyRestoredRoute(currentText, existing);
-      const patched = installRoute(currentText, installedUrl, true);
-      assertPreservedPreviousAssignments(patched.previous, existing.previous);
-      routedText = patched.text;
-    } else {
-      routedText = updateManagedRouteUrl(currentText, existing, installedUrl);
-    }
-    const features = installManagedFeatures(routedText);
-    const updated: CodexIntegrationJournal = {
-      version: 6,
-      active: true,
-      configPath: existing.configPath,
-      installed: {
-        openai_base_url: installedUrl,
-        remote_compaction_v2: false,
-        multi_agent: true,
-        multi_agent_v2: false,
-      },
-      previous: existing.previous,
-      previousRemoteCompactionV2: features.previousRemoteCompactionV2,
-      previousMultiAgent: features.previousMultiAgent,
-      previousMultiAgentV2: features.previousMultiAgentV2,
-      ...(existing.format ? { format: existing.format } : {}),
-    };
-    writeFilesWithCompensation([
-      { path: configPath, data: features.text },
-      { path: getCodexJournalPath(), data: `${JSON.stringify(updated, null, 2)}\n` },
-    ], [getCodexModelsCachePath()]);
-    return updated;
-  }
-
-  let baseline = currentText;
-  if (existing?.version === 2) {
-    if (existsSync(existing.catalogPath) && sha256(readFileSync(existing.catalogPath)) !== existing.catalogSha256) {
-      throw new Error(`Managed legacy catalog changed after setup; refusing migration: ${existing.catalogPath}`);
-    }
-    baseline = restoreLegacyV2(currentText, existing);
-  }
-  const patched = installIntegrationConfig(baseline, installedUrl, options.replaceExistingRoute === true);
-  const journal: CodexIntegrationJournal = {
-    version: 6,
-    active: true,
-    configPath,
-    installed: {
-      openai_base_url: installedUrl,
-      remote_compaction_v2: false,
-      multi_agent: true,
-      multi_agent_v2: false,
-    },
-    previous: patched.previous,
-    previousRemoteCompactionV2: patched.previousRemoteCompactionV2,
-    previousMultiAgent: patched.previousMultiAgent,
-    previousMultiAgentV2: patched.previousMultiAgentV2,
-    format: textFormat(baseline),
-  };
+  const baseline = existing ? legacyBaseline(currentText, existing) : currentText;
+  const patched = installV7IntegrationConfig(
+    baseline,
+    installedUrl,
+    existing ? true : options.replaceExistingRoute === true,
+  );
+  const journal = v7Journal(configPath, installedUrl, patched, textFormat(baseline));
   writeFilesWithCompensation([
     { path: configPath, data: patched.text },
     { path: getCodexJournalPath(), data: `${JSON.stringify(journal, null, 2)}\n` },
-  ], [getCodexModelsCachePath()]);
-  if (existing?.version === 2 && existsSync(existing.catalogPath)) rmSync(existing.catalogPath);
+  ], [
+    getCodexModelsCachePath(),
+    ...(existing?.version === 2 ? [existing.catalogPath] : []),
+  ]);
   return journal;
 }
 
@@ -1140,13 +1391,26 @@ export function deactivateCodexIntegration(): SetCodexIntegrationActiveResult {
   assertJournalTargetsConfig(existing, getCodexConfigPath());
   if (!existsSync(existing.configPath)) throw new Error(`Codex config is missing: ${existing.configPath}`);
   const current = readFileSync(existing.configPath, "utf8");
+  if (existing.version === 7) {
+    if (!existing.active) {
+      verifyRestoredV7Route(current, existing);
+      return { changed: false, active: false };
+    }
+    const restored = restoreV7Route(current, existing);
+    const disconnected: CodexIntegrationJournal = { ...existing, active: false };
+    writeFilesWithCompensation([
+      { path: existing.configPath, data: restored },
+      { path: getCodexJournalPath(), data: `${JSON.stringify(disconnected, null, 2)}\n` },
+    ], [getCodexModelsCachePath()]);
+    return { changed: true, active: false };
+  }
   if ((existing.version === 4 || existing.version === 5 || existing.version === 6) && !existing.active) {
     verifyRestoredRoute(current, existing);
     return { changed: false, active: false };
   }
   const restored = restoreManagedRoute(current, existing);
   const disconnected:
-    | CodexIntegrationJournal
+    | LegacyCodexIntegrationJournalV6
     | LegacyCodexIntegrationJournalV5
     | LegacyCodexIntegrationJournalV4 = existing.version === 6 || existing.version === 5
       ? { ...existing, active: false }
@@ -1167,83 +1431,41 @@ export function activateCodexIntegration(): SetCodexIntegrationActiveResult {
   assertJournalTargetsConfig(existing, getCodexConfigPath());
   if (!existsSync(existing.configPath)) throw new Error(`Codex config is missing: ${existing.configPath}`);
   const current = readFileSync(existing.configPath, "utf8");
-  if (existing.version === 6 && existing.active) {
-    verifyInstalledRoute(current, existing);
-    return { changed: false, active: true };
-  }
-  if (existing.version === 5 && existing.active) {
-    verifyInstalledRoute(current, existing);
-    const multiAgentV2 = installMultiAgentV2Feature(current);
+  if (existing.version === 7) {
+    if (existing.active) {
+      verifyInstalledV7Route(current, existing);
+      return { changed: false, active: true };
+    }
+    verifyRestoredV7Route(current, existing);
+    const patched = installV7IntegrationConfig(current, existing.installed.provider.base_url, true);
+    assertPreservedV7Baseline(patched, existing);
     const connected: CodexIntegrationJournal = {
-      version: 6,
+      ...existing,
       active: true,
-      configPath: existing.configPath,
-      installed: {
-        openai_base_url: existing.installed.openai_base_url,
-        remote_compaction_v2: false,
-        multi_agent: true,
-        multi_agent_v2: false,
-      },
-      previous: existing.previous,
-      previousRemoteCompactionV2: existing.previousRemoteCompactionV2,
-      previousMultiAgent: existing.previousMultiAgent,
-      previousMultiAgentV2: multiAgentV2.previous,
-      ...(existing.format ? { format: existing.format } : {}),
+      previous: patched.previous,
+      previousProviderTable: patched.previousProviderTable,
+      previousRemoteCompactionV2: patched.previousRemoteCompactionV2,
+      previousMultiAgent: patched.previousMultiAgent,
+      previousMultiAgentV2: patched.previousMultiAgentV2,
+      format: textFormat(current),
     };
     writeFilesWithCompensation([
-      { path: existing.configPath, data: multiAgentV2.text },
+      { path: existing.configPath, data: patched.text },
       { path: getCodexJournalPath(), data: `${JSON.stringify(connected, null, 2)}\n` },
     ], [getCodexModelsCachePath()]);
     return { changed: true, active: true };
   }
-  let routedText: string;
-  if ((existing.version === 4 || existing.version === 5 || existing.version === 6) && !existing.active) {
-    verifyRestoredRoute(current, existing);
-    const patched = installRoute(current, existing.installed.openai_base_url, true);
-    assertPreservedPreviousAssignments(patched.previous, existing.previous);
-    routedText = patched.text;
-  } else {
-    verifyInstalledRoute(current, existing);
-    routedText = current;
-  }
-  const features = installManagedFeatures(routedText);
-  if (existing.version === 5 || existing.version === 6) {
-    assertPreservedPreviousFeature(
-      features.previousRemoteCompactionV2,
-      existing.previousRemoteCompactionV2,
-      "remote_compaction_v2",
-    );
-    assertPreservedPreviousFeature(
-      features.previousMultiAgent,
-      existing.previousMultiAgent,
-      "multi_agent",
-    );
-    if (existing.version === 6) {
-      assertPreservedPreviousFeature(
-        features.previousMultiAgentV2,
-        existing.previousMultiAgentV2,
-        "multi_agent_v2",
-      );
-    }
-  }
-  const connected: CodexIntegrationJournal = {
-    version: 6,
-    active: true,
-    configPath: existing.configPath,
-    installed: {
-      openai_base_url: existing.installed.openai_base_url,
-      remote_compaction_v2: false,
-      multi_agent: true,
-      multi_agent_v2: false,
-    },
-    previous: existing.previous,
-    previousRemoteCompactionV2: features.previousRemoteCompactionV2,
-    previousMultiAgent: features.previousMultiAgent,
-    previousMultiAgentV2: features.previousMultiAgentV2,
-    ...(existing.format ? { format: existing.format } : {}),
-  };
+
+  const baseline = legacyBaseline(current, existing);
+  const patched = installV7IntegrationConfig(baseline, existing.installed.openai_base_url, true);
+  const connected = v7Journal(
+    existing.configPath,
+    existing.installed.openai_base_url,
+    patched,
+    textFormat(baseline),
+  );
   writeFilesWithCompensation([
-    { path: existing.configPath, data: features.text },
+    { path: existing.configPath, data: patched.text },
     { path: getCodexJournalPath(), data: `${JSON.stringify(connected, null, 2)}\n` },
   ], [getCodexModelsCachePath()]);
   return { changed: true, active: true };
@@ -1252,10 +1474,17 @@ export function activateCodexIntegration(): SetCodexIntegrationActiveResult {
 export function uninstallCodexIntegration(): UninstallCodexIntegrationResult {
   const journal = readJournal();
   if (!journal) return { changed: false };
+  assertJournalTargetsConfig(journal, getCodexConfigPath());
   if (!existsSync(journal.configPath)) throw new Error(`Codex config is missing: ${journal.configPath}`);
   const current = readFileSync(journal.configPath, "utf8");
   let restored: string;
-  if (journal.version === 2) {
+  if (journal.version === 7) {
+    if (journal.active) restored = restoreV7Route(current, journal);
+    else {
+      verifyRestoredV7Route(current, journal);
+      restored = current;
+    }
+  } else if (journal.version === 2) {
     if (existsSync(journal.catalogPath) && sha256(readFileSync(journal.catalogPath)) !== journal.catalogSha256) {
       throw new Error(`Managed legacy catalog changed after setup: ${journal.catalogPath}`);
     }
@@ -1306,7 +1535,11 @@ export function inspectCodexIntegration(): {
     try {
       assertJournalTargetsConfig(journal, getCodexConfigPath());
       const text = readFileSync(journal.configPath, "utf8");
-      if ((journal.version === 4 || journal.version === 5 || journal.version === 6) && !journal.active) {
+      if (journal.version === 7) {
+        if (journal.active) verifyInstalledV7Route(text, journal);
+        else verifyRestoredV7Route(text, journal);
+      }
+      else if ((journal.version === 4 || journal.version === 5 || journal.version === 6) && !journal.active) {
         verifyRestoredRoute(text, journal);
       }
       else if (journal.version === 3 || journal.version === 4 || journal.version === 5 || journal.version === 6) {
@@ -1327,13 +1560,15 @@ export function inspectCodexIntegration(): {
   }
   return {
     installed: Boolean(journal),
-    active: journal?.version === 4 || journal?.version === 5 || journal?.version === 6
+    active: journal?.version === 4 || journal?.version === 5 || journal?.version === 6 || journal?.version === 7
       ? journal.active
       : Boolean(journal),
     configPath: getCodexConfigPath(),
-    ...(journal?.version === 3 || journal?.version === 4 || journal?.version === 5 || journal?.version === 6
-      ? { routeUrl: journal.installed.openai_base_url }
-      : {}),
+    ...(journal?.version === 7
+      ? { routeUrl: journal.installed.provider.base_url }
+      : journal?.version === 3 || journal?.version === 4 || journal?.version === 5 || journal?.version === 6
+        ? { routeUrl: journal.installed.openai_base_url }
+        : {}),
     ...(journal ? { journal } : {}),
     errors,
   };
