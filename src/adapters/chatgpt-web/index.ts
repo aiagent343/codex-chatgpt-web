@@ -433,6 +433,20 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
               incoming.abortSignal,
             );
         }
+        catch (error) {
+          if (error instanceof ChatGptWebAdapterError) {
+            emit({
+              type: "error",
+              message: error.message,
+              status: error.status,
+              errorType: error.errorType,
+              code: error.code,
+              retryable: error.retryable,
+            });
+            return;
+          }
+          throw error;
+        }
         finally {
           clearInterval(
             heartbeat,
