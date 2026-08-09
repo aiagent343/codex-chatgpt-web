@@ -3,7 +3,7 @@
 > **Purpose:** this is the authoritative development handoff for `aiagent343/codex-chatgpt-web`.
 > A new Codex session, developer, or AI agent must be able to read this file and continue development without access to the previous ChatGPT conversations.
 >
-> **Last consolidated:** 2026-08-09 23:58 +08:00
+> **Last consolidated:** 2026-08-10 00:00 +08:00
 >
 > **Important:** runtime code is the final truth. Several older repository documents (`STATUS.md`, `CURRENT_ISSUES.md`, parts of `README*` and `docs/architecture.md`) describe older architecture states. Where they conflict with this document, inspect current code and tests before acting.
 
@@ -28,8 +28,9 @@ current remote head inspected before the semantic-retry repair:
   b56173b372fb93031639b18dd67fad2c71a6384f
   docs: record repaired natural E2E
 
-current local implementation awaiting the commit recorded in section 43:
-  canonical JSON-object execution identity for Native relay retries
+current implementation head tested in section 43:
+  014d3cdd3fc6d7880adcb9d6c1b9d8303f74691f
+  fix(native-relay): canonicalize semantic retry identity
 ```
 
 Important recent commits:
@@ -58,6 +59,9 @@ fdbab7c40cba0e4cd9ba85aad34efee398e5362d
 
 b56173b372fb93031639b18dd67fad2c71a6384f
   documentation of the repaired natural E2E and current operating truth
+
+014d3cdd3fc6d7880adcb9d6c1b9d8303f74691f
+  canonical JSON-object Native retry identity, regression, real replay evidence and updated runbooks
 ```
 
 The branch and `origin/agent/dev-handoff-visible-text-ipc` were equal at `b56173b` with a clean
@@ -3119,6 +3123,13 @@ branch: agent/dev-handoff-visible-text-ipc
 local/remote head: b56173b372fb93031639b18dd67fad2c71a6384f
 worktree: clean
 control model/provider: gpt-5.6-sol / openai
+```
+
+Repair commit created after validation:
+
+```text
+014d3cdd3fc6d7880adcb9d6c1b9d8303f74691f
+fix(native-relay): canonicalize semantic retry identity
 ```
 
 `docs/DEVELOPMENT_HANDOFF.md` and `docs/CODEX_OPENAI_TAKEOVER_PROMPT.md` were read completely before

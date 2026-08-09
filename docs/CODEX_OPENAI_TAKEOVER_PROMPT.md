@@ -84,16 +84,16 @@ Web model decision
 
 ## Current validated runtime state
 
-Current remote head before the semantic-retry repair:
+Current tested semantic-retry implementation:
 
 ```text
-b56173b372fb93031639b18dd67fad2c71a6384f
-docs: record repaired natural E2E
+014d3cdd3fc6d7880adcb9d6c1b9d8303f74691f
+fix(native-relay): canonicalize semantic retry identity
 ```
 
-Section 43 of the master handoff records the current local repair that canonicalizes JSON object
-member order for Native execution keys. After takeover, use `git log -2` and the latest handoff text
-to obtain the implementation/documentation commit SHAs pushed after this entry.
+Section 43 of the master handoff records this repair, which canonicalizes JSON object member order
+for Native execution keys. A following documentation-only commit may be the branch tip; use
+`git log -2` and the latest handoff text after takeover.
 
 The Native relay/runtime fixes remain based on the fully green three-platform CI line. The current
 head additionally contains:

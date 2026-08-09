@@ -46,6 +46,7 @@ branch: agent/dev-handoff-visible-text-ipc
 tested source SHA before the full-chain evidence update: 11edff034f7c8edd37d00daa13a5721ccc906b73
 repaired natural-task implementation: 63eec4e99cdc75ab2a07d9d277fecec6e987d7de
 semantic-retry repair baseline: b56173b372fb93031639b18dd67fad2c71a6384f
+semantic-retry implementation: 014d3cdd3fc6d7880adcb9d6c1b9d8303f74691f
 current integration journal: 7
 Codex CLI observed on the Windows test machine: 0.146.1
 Bun observed on the Windows test machine: 1.3.14
