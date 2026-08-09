@@ -8,10 +8,10 @@ The first combined Provider-v7/native-tool run passed on 2026-08-09 at source `1
 sanitized evidence is recorded in section 40 of `docs/DEVELOPMENT_HANDOFF.md`; this file remains the
 authoritative procedure for repeating the gate.
 
-A follow-up natural project-inspection task was intentionally run after that deterministic marker
-test. It is currently **red** at source `944ab2f`; section 41 of the handoff records the exact
-failure evidence. A deterministic marker pass must not be presented as proof that natural multi-tool
-workloads are already stable.
+A follow-up natural project-inspection task was red at source `944ab2f`; section 41 records that
+historical evidence. The relay was then repaired and a natural four-tool allowed-check task passed at
+implementation source `63eec4e`; section 42 records the exact evidence. A package-script command
+under `approval=never` remains an intentional local-policy boundary.
 
 This guide does not authorize the Web page or Web ChatGPT to execute local commands directly.
 The local Codex CLI remains the only test-side tool executor.
@@ -38,6 +38,7 @@ repository: aiagent343/codex-chatgpt-web
 local path: F:\Tools\repos\codex-chatgpt-web
 branch: agent/dev-handoff-visible-text-ipc
 tested source SHA before the full-chain evidence update: 11edff034f7c8edd37d00daa13a5721ccc906b73
+repaired natural-task implementation: 63eec4e99cdc75ab2a07d9d277fecec6e987d7de
 current integration journal: 7
 Codex CLI observed on the Windows test machine: 0.146.1
 Bun observed on the Windows test machine: 1.3.14
@@ -308,6 +309,10 @@ Collect a sanitized result containing:
 - exact final marker or structured error;
 - absence/presence of the failure signatures below.
 
+For a diagnosis run only, set `CODEX_CHATGPT_WEB_NATIVE_DIAGNOSTICS=1` in the isolated Provider
+environment. The current diagnostic contract logs structural/HMAC fingerprints and protocol
+classification only. Never add raw prompts, tool arguments/results or metadata values to it.
+
 Search sanitized evidence for:
 
 ```text
@@ -391,8 +396,14 @@ This natural gate passes only when:
 - a real Codex reconnect does not create another trace/Temporary Chat for the same logical request;
 - the fixture hash, real Codex config and cleanup invariants remain intact.
 
-The first natural follow-up did not satisfy these conditions. Do not mark this subsection green
-until a new run supplies all of the evidence above.
+The first natural follow-up did not satisfy these conditions. The repaired follow-up at `63eec4e`
+passed with four allowed read-only commands, including a designated `Get-Item` file check, and a
+fifth final Web round. Every trace had exactly one browser start and every call-id fingerprint was
+paired with its output. See section 42 of the master handoff.
+
+Do not reinterpret this result as authority to execute `bun run check` under `approval=never`. A
+second repaired run correctly stopped and reported the blocker when the package script was declined.
+Use interactive approval when a package script itself is the required check.
 
 ### 9. Cleanup and report
 

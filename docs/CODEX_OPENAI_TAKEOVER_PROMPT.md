@@ -84,11 +84,11 @@ Web model decision
 
 ## Current validated runtime state
 
-Current documentation head tested by the natural-task follow-up:
+Current implementation head tested by the repaired natural-task follow-up:
 
 ```text
-944ab2fab84524f8d7c44509e52d79786e514a57
-docs: record full-chain E2E success
+63eec4e99cdc75ab2a07d9d277fecec6e987d7de
+fix(native-relay): harden natural tool rounds
 ```
 
 The Native relay/runtime fixes remain based on the fully green three-platform CI line. The current
@@ -124,12 +124,16 @@ Already fixed and regression-tested:
   disconnect/reconnect.
 - The combined v7-generated configuration/native marker tool loop passed on real Windows and is
   recorded in section 40 of the master handoff.
+- Opt-in Native diagnostics now capture only structural/HMAC request evidence, bounded visible-text
+  escape evidence and SSE terminal classifications.
+- A repaired natural four-tool inspection/read/check/summarize task passed on real Windows; section
+  42 records the exact commands, call-id fingerprints and browser lifecycle.
 
 ## Immediate engineering mission
 
-Provider v7 and the deterministic combined marker loop are complete. Do not repeat them as if they
-were still pending. A later natural multi-step project-inspection task is red; read section 41 of
-`docs/DEVELOPMENT_HANDOFF.md` before acting.
+Provider v7, the deterministic marker and an allowed-command natural multi-step task are complete.
+Read sections 41-42 together: section 41 is the historical red evidence; section 42 is the diagnosis,
+minimal repair and passing follow-up.
 
 The red natural run proved all of the following simultaneously:
 
@@ -142,11 +146,14 @@ Something went wrong can surface to Codex as stream disconnected
 real Codex reconnects can produce new Native traces/Temporary Chats
 ```
 
-Do not change runtime code unless the user authorizes diagnosis/repair. When authorized, first add
-evidence collection that can compare only sanitized request-field hashes across reconnects, retain
-bounded/redacted raw visible machine output before parsing, and capture the actual SSE error event
-seen by Codex. Do not respond by weakening sandbox policy, adding broad JSON repair, or rolling back
-the already-proven visible-text/idempotency work without contrary evidence.
+Do not repeat the completed diagnosis. Raw Web visible text still contains narrow `\_` Markdown
+escapes, but the conservative parser recovered all repaired-run decisions. Real Codex retry probes
+sent identical request bodies. The Provider emits a correct structured `response.failed`; Codex
+0.146.1 wraps generic retryable failures as `stream disconnected before completion`.
+
+Future work should not weaken sandbox policy, add broad JSON repair, mislabel upstream errors or
+roll back visible-text/idempotency work. A package script under `approval=never` may still be declined;
+use a legitimate interactive approval path when that execution is part of the test contract.
 
 The repeatable deterministic and natural gates remain in:
 

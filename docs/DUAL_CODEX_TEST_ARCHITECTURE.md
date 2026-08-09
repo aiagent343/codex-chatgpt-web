@@ -14,8 +14,10 @@ The isolation model has already been proven manually:
 - exact-request replay produced one browser start;
 - Provider v7 generated a formal named-provider configuration and completed a real Codex text E2E;
 - the combined v7-generated configuration/native tool loop passed at source `11edff0`;
-- a later natural multi-step inspection task is red at source `944ab2f` and exposed command-policy,
-  invalid-machine-JSON, upstream-error and real-reconnect gaps;
+- a natural multi-step inspection task was red at source `944ab2f` and exposed command-policy,
+  machine-JSON, upstream-error and reconnect-observability gaps;
+- the repaired allowed-command natural task passed at implementation source `63eec4e`; a package
+  script under `approval=never` remains correctly blocked;
 - the real user `~/.codex/config.toml` was not modified during those isolated runs.
 
 The authoritative repeatable runbook and copyable triggers are in:
@@ -239,10 +241,8 @@ This gives the strongest isolation with the least operational complexity.
 
 ## Next recommended hardening task
 
-The first deterministic combined gate is complete, but the natural-task follow-up is red. If the
-user authorizes further implementation, diagnose the exact request-body delta across real Codex
-reconnects, capture bounded/redacted pre-parser visible text, and observe the actual SSE error event
-before changing runtime behavior. Add focused regressions for the evidenced cause. Only after that
-gate is green should a repository-owned E2E runner automate the same isolation, ownership checks,
-credential redaction, evidence assertions and exact-target cleanup. Do not replace the proven
-control/test-plane separation.
+The deterministic and repaired allowed-command natural gates are complete. Section 42 of the master
+handoff records the sanitized request/visible-text/SSE evidence and passing real E2E. A
+repository-owned runner may now automate the same isolation, ownership checks, credential redaction,
+evidence assertions and exact-target cleanup. It must preserve the proven control/test-plane
+separation and must not weaken Codex approvals to force package scripts through unattended tests.
