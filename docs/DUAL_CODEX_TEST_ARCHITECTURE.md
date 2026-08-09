@@ -6,6 +6,22 @@ Allow one Codex instance to continuously develop `codex-chatgpt-web` with the of
 
 The developer/control session must never depend on the system under test.
 
+## Current status
+
+The isolation model has already been proven manually:
+
+- a separate Codex CLI 0.146.1 completed a real Native Responses tool loop;
+- exact-request replay produced one browser start;
+- Provider v7 generated a formal named-provider configuration and completed a real Codex text E2E;
+- the real user `~/.codex/config.toml` was not modified during those isolated runs.
+
+The next combined gate is to run the Native tool loop while the second CLI consumes the
+v7-generated configuration directly. The authoritative runbook and copyable triggers are in:
+
+```text
+docs/FULL_CHAIN_E2E_TEST_GUIDE.md
+```
+
 ## Recommended architecture
 
 ```text
@@ -25,7 +41,7 @@ SYSTEM UNDER TEST
 
 second Codex CLI process
 started only for E2E
-profile = chatgpt-web-test
+CODEX_HOME = disposable v7-generated home
 workspace = isolated E2E fixture, NOT the main source tree
         |
         v
@@ -82,35 +98,32 @@ stream_idle_timeout_ms = 300000
 
 Do not run `route connect` against the developer/control Codex merely to perform ordinary E2E testing.
 
-## Dedicated CLI test profile
+## Isolated v7 CLI configuration
 
-Current Codex CLI supports launching with a profile layer. For current profile-v2 behavior, use a dedicated file under `CODEX_HOME` rather than changing the base top-level provider.
+The preferred current E2E path is a completely disposable `CODEX_HOME`. Run current-source Setup
+with that environment so Provider v7 generates `config.toml` and its integration journal exactly as
+the product would. Then run the second CLI with the same isolated `CODEX_HOME` and no model/provider
+command-line override.
 
-Recommended path:
+This is stronger than creating a permanent test profile under the real user Codex home because it
+also proves v7 installation and leaves the real home untouched.
+
+Use explicit CLI controls for the fixture:
 
 ```text
-C:\Users\PC\.codex\chatgpt-web-test.config.toml
+-C <disposable-fixture>
+-s read-only
+-a never
+--skip-git-repo-check
+--ephemeral
+--json
 ```
 
-Recommended content:
+Do not use `--ignore-user-config`, because the v7-generated isolated `config.toml` is the behavior
+being tested. Do not pass `-m`, `--model`, or `-c model_provider=...`.
 
-```toml
-model = "chatgpt-web/high"
-model_provider = "chatgpt_web_http"
-model_reasoning_effort = "high"
-```
-
-The provider definition itself remains in the base `config.toml`.
-
-Start the E2E client explicitly with:
-
-```powershell
-codex -p chatgpt-web-test -s workspace-write exec "<E2E prompt>"
-```
-
-Do not use the interactive `/model` picker inside this custom-provider test session. Current Codex versions have had custom-profile/model-picker regressions that can rewrite the model in a custom profile. Treat the test profile as immutable test configuration and launch it explicitly each time.
-
-Specify the sandbox explicitly on the command line for the test invocation because current profile-layer behavior has also had sandbox-field regressions.
+A dedicated profile layer remains a fallback for diagnosing Codex profile behavior, not the primary
+product E2E. Do not use the interactive `/model` picker inside a custom-provider test session.
 
 ## Isolated E2E workspace
 
@@ -148,13 +161,14 @@ The OpenAI developer Codex should eventually automate the following orchestratio
 4. verify /health and /v1/models
 5. create/reset disposable E2E fixture
 6. invoke:
-      codex -p chatgpt-web-test -s workspace-write exec <prompt>
+      codex exec -s read-only -a never -C <fixture>
+        --skip-git-repo-check --ephemeral --json <prompt>
+   with the isolated CODEX_HOME and no model/provider override
 7. capture stdout/stderr/exit code
 8. collect sanitized Browser/Provider diagnostics
 9. assert:
-      one executionKey
-      one browser start
-      one unique Temporary Chat surface
+      one browser start per unique request/executionKey
+      no extra start for exact replay
       function_call observed
       matching function_call_output observed
       final answer or structured upstream error
@@ -194,7 +208,7 @@ It does **not** prove that the real Codex client consumes the function_call, exe
 
 ### Level 3 — real Codex E2E
 
-Use the second Codex CLI process with `chatgpt-web-test` profile.
+Use the second Codex CLI process with the isolated v7-generated `CODEX_HOME`.
 
 This is the required final proof for the native tool loop.
 
@@ -214,7 +228,7 @@ Use:
 
 ```text
 Codex Desktop + OpenAI = developer/control agent
-Codex CLI profile       = disposable E2E client
+isolated Codex CLI      = disposable E2E client
 Web ChatGPT Provider    = system under test
 ```
 
@@ -224,12 +238,16 @@ This gives the strongest isolation with the least operational complexity.
 
 ## Immediate implementation task for the next OpenAI Codex session
 
-1. Read `docs/DEVELOPMENT_HANDOFF.md` and this file.
+1. Read `docs/DEVELOPMENT_HANDOFF.md`, this file and `docs/FULL_CHAIN_E2E_TEST_GUIDE.md`.
 2. Keep the current developer session on official OpenAI.
-3. Inspect the installed Codex CLI version and `codex --help` / profile behavior before creating the profile.
-4. Create `chatgpt-web-test.config.toml` without changing the base top-level provider.
-5. Create a disposable E2E fixture directory.
-6. Manually prove one read-only Native Responses tool loop using `codex -p chatgpt-web-test ... exec`.
-7. Capture the exact Provider, Browser, Responses and Codex evidence.
-8. If successful, implement a repeatable repository-owned E2E runner that the OpenAI developer Codex can invoke after future code changes.
-9. Update the master development handoff with exact commands, versions, logs and outcome.
+3. Create isolated Codex/Provider homes, a disposable read-only fixture and a free loopback port.
+4. Use current Setup to generate journal v7 in the isolated Codex home.
+5. Start current-source Provider against the authenticated Launcher browser.
+6. Run a separate `codex.exe exec` without model/provider overrides and prove the complete native
+   fixture-read loop.
+7. Capture Provider, Browser, Responses and Codex evidence, including browser starts per unique
+   request and matching `call_id` continuity.
+8. If successful and the user authorizes implementation, add a repeatable repository-owned E2E
+   runner for future changes. The manual runbook alone does not claim such a runner exists.
+9. Update the master development handoff with exact commands, versions, sanitized evidence and
+   outcome.

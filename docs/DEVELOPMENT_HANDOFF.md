@@ -3,7 +3,7 @@
 > **Purpose:** this is the authoritative development handoff for `aiagent343/codex-chatgpt-web`.
 > A new Codex session, developer, or AI agent must be able to read this file and continue development without access to the previous ChatGPT conversations.
 >
-> **Last consolidated:** 2026-08-09 14:02 +08:00
+> **Last consolidated:** 2026-08-09 16:04 +08:00
 >
 > **Important:** runtime code is the final truth. Several older repository documents (`STATUS.md`, `CURRENT_ISSUES.md`, parts of `README*` and `docs/architecture.md`) describe older architecture states. Where they conflict with this document, inspect current code and tests before acting.
 
@@ -11,74 +11,90 @@
 
 # 0. Codex takeover — read this first
 
-If you are Codex taking over this project, do **not** start by redesigning the system. The architecture has already gone through several iterations and multiple failure modes have already been isolated.
+If you are Codex taking over this project, do **not** start by redesigning the system. The
+architecture, Native Responses continuation fix and Provider v7 configuration migration have
+already been implemented and validated. Sections 4-35 below intentionally preserve chronological
+history; when an old section says a now-completed step is still next, this section and the latest
+dated decision-log entry are authoritative.
 
 ## Immediate operating context
 
-Private source repository:
-
 ```text
-aiagent343/codex-chatgpt-web
+private repository: aiagent343/codex-chatgpt-web
+canonical base branch: live
+current development branch: agent/dev-handoff-visible-text-ipc
+preferred local path: F:\Tools\repos\codex-chatgpt-web
+current remote/source head before this documentation update:
+  a5141bdfc70b1e580d786a17c923ca11f52b196f
+  feat(codex): install named Responses provider v7
 ```
 
-Canonical pre-PR source branch:
+Important recent commits:
 
 ```text
-live
+bccc1cd1a881c9d7b23d7159cc5fe489cbf24831
+  Native continuation request starts a new Web round after function_call_output
+
+3bd638b
+  dual-Codex control/test architecture documentation
+
+a5141bdfc70b1e580d786a17c923ca11f52b196f
+  named Responses Provider journal v7
 ```
 
-Baseline from `live` used by the current development branch:
+The branch and `origin/agent/dev-handoff-visible-text-ipc` were equal at `a5141bd` with a clean
+worktree before the current documentation update.
+
+Historical three-platform runtime CI anchor:
 
 ```text
-956b78d2c79a214a7ff46ce3aacb59864e9a222e
-Capture ChatGPT browser failure snapshots
-```
-
-Current development branch:
-
-```text
-agent/dev-handoff-visible-text-ipc
-```
-
-Current draft PR:
-
-```text
-PR #1
-Fix Native Responses browser relay reliability on Windows
-base: live
-head: agent/dev-handoff-visible-text-ipc
-```
-
-Latest runtime-code commit before the final handoff-document commits:
-
-```text
-337894b3c4f4d2cc64681dd39f08af398de490e4
-Emit structured native relay upstream errors
-```
-
-That runtime commit has a fully green CI run:
-
-```text
-GitHub Actions run: 31296668705
-Windows: verify PASS / package PASS / smoke PASS
-Ubuntu:  verify PASS / package PASS / smoke PASS
-macOS:   verify PASS / package PASS / smoke PASS
+GitHub Actions run 31296668705 at 337894b
+Windows / Ubuntu / macOS verify-package-smoke: PASS
 actionlint: PASS
 ```
 
-The commits after `337894b...` are handoff/documentation updates and do not alter runtime behavior.
+Later local validation and real E2E evidence is recorded in sections 36-37,
+`docs/NATIVE_RESPONSES_WINDOWS_E2E_20260809.md` and
+`PROVIDER_V7_IMPLEMENTATION_REPORT.md`.
 
-## Local Windows source path to prefer
+## Current product truth
 
-The current GitHub-centered development workflow uses:
+Already completed and validated:
+
+1. Windows Launcher IPC preserves `responseTextMode="visible-text"`.
+2. Native machine JSON bypasses Markdown serialization.
+3. Retryable failures and exact request replay remain idempotent for the same Native execution key.
+4. ChatGPT terminal browser failures map to structured `502 / server_error /
+   upstream_server_error` instead of a generic stream disconnect.
+5. Requests containing `function_call_output` use a new complete-request Native execution key and
+   therefore start the required continuation Web round.
+6. A real Windows/authenticated Native loop completed:
+   `function_call -> Codex local tool -> same call_id function_call_output -> Web continuation -> final`.
+7. Provider v7 is implemented in `src/codex-integration.ts`; current journal version is 7.
+8. v7 installs the formal `chatgpt_web_http` named Responses provider, migrates v2-v6
+   conservatively, restores the baseline, preserves unrelated providers and fails closed on drift.
+9. A real v7 named-provider Codex text E2E and isolated disconnect/reconnect passed.
+
+Known remaining risk:
+
+- authenticated ChatGPT Web UI is an external upstream dependency;
+- Codex CLI may warn that `chatgpt-web/high` uses fallback model metadata because v7 intentionally
+  removed `model_catalog_json`;
+- Windows `bun run test` may invoke a temporary Bun shim rejected by durable-runtime safety tests;
+  direct execution with the installed durable Bun passed all 272 root tests.
+
+## Control-plane rule
 
 ```text
-F:\Tools\repos\codex-chatgpt-web
+official OpenAI Codex Desktop = control/development plane
+separate isolated codex.exe   = disposable real E2E client
+codex-chatgpt-web + Launcher + authenticated Web ChatGPT = system under test
 ```
 
-Older `Downloads` directories (`clean`, `dev`, `sliderfix`, `productize-*`) are historical experiment/baseline directories. Do not resume active development in them unless explicitly doing archaeology or rollback verification.
+Do not switch the development/control Desktop task to `chatgpt-web`. The second Codex is a child
+CLI process, not a second Desktop task and not an agent delegated to edit the repository.
 
-Recommended first commands in a new Codex takeover session:
+## First commands in a new takeover session
 
 ```powershell
 Set-Location 'F:\Tools\repos\codex-chatgpt-web'
@@ -88,30 +104,47 @@ git pull --ff-only origin agent/dev-handoff-visible-text-ipc
 git status --short
 git rev-parse HEAD
 Get-Content .\docs\DEVELOPMENT_HANDOFF.md -Raw
+Get-Content .\docs\CODEX_OPENAI_TAKEOVER_PROMPT.md -Raw
 ```
 
-Before modifying code, confirm the branch is clean and note the exact SHA in the task log.
+Before changing code, confirm the worktree is clean and record the exact SHA. Preserve any user
+changes if it is not clean.
 
-## The next engineering objective
+## Current next engineering objective
 
-Do **not** begin Provider v7 implementation yet unless the real Windows authenticated E2E below has first been run against the current Native Responses relay fixes.
-
-Next authoritative step:
+The next gate is not Provider v7 implementation; it is the combined Provider-v7/native-tool real
+Windows E2E:
 
 ```text
-real Windows + authenticated ChatGPT Web + current development branch
+v7-generated isolated config
+-> separate real Codex CLI with no model/provider overrides
+-> current Provider and authenticated Launcher browser
+-> Web ChatGPT function_call
+-> Codex CLI executes a safe read-only fixture tool
+-> matching function_call_output
+-> new Web continuation request
+-> exact final marker
 ```
 
-Acceptance target:
+The executable manual runbook is:
 
-1. no historical `invalid JSON escape` failure;
-2. one Native execution key produces exactly one browser/Temporary Chat submission;
-3. reconnect/replay does not create 5 additional ChatGPT Temporary Chats;
-4. a ChatGPT terminal `Something went wrong` is returned as a structured `502 upstream_server_error`, not as `stream disconnected before completion`;
-5. a successful tool task completes:
-   `function_call -> Codex executes -> function_call_output -> ChatGPT continues -> final answer`.
+```text
+docs/FULL_CHAIN_E2E_TEST_GUIDE.md
+```
 
-Only after this E2E is understood should the next major milestone be Provider v7 productization.
+Desktop trigger:
+
+```text
+CODEX-WEBGPT-V7-FULL-CHAIN-E2E @ F:\Tools\repos\codex-chatgpt-web :: READ docs/FULL_CHAIN_E2E_TEST_GUIDE.md AND EXECUTE THE ISOLATED WINDOWS RUNBOOK
+```
+
+One tool loop normally produces two unique Native request rounds. Each unique execution key must
+start exactly one browser turn; an exact replay/reconnect of either request must add no new
+Temporary Chat. Do not incorrectly require a single browser turn for the entire two-round loop.
+
+If the run returns `Something went wrong`, preserve it as independent Web/browser upstream evidence
+and require structured `upstream_server_error` behavior. Do not roll back already-tested IPC,
+visible-text, idempotency or v7 fixes without contrary evidence.
 
 ---
 
@@ -515,17 +548,10 @@ It also requires:
 - CRLF / mixed line endings / missing-final-newline preservation;
 - `PROVIDER_V7_IMPLEMENTATION_REPORT.md` at completion.
 
-**Current truth:** Provider v7 is **NOT implemented yet** on this branch.
-
-Current `src/codex-integration.ts` still declares:
-
-```text
-CodexIntegrationJournal.version = 6
-```
-
-and still models the current integration around `openai_base_url`.
-
-Do not mark Provider v7 complete merely because the Native Responses browser/tool relay now has green CI.
+**Historical truth at Phase G:** Provider v7 was not implemented at that point. It was later
+implemented and validated at commit `a5141bd`; see section 37 and
+`PROVIDER_V7_IMPLEMENTATION_REPORT.md`. Current `src/codex-integration.ts` declares journal version
+7. This paragraph is retained only to explain the sequence of work.
 
 ## Phase H — GitHub became the development middle layer
 
@@ -846,7 +872,8 @@ macOS   verify/package/smoke PASS
 
 Therefore Bug A is complete at source/test/CI level.
 
-A real authenticated Windows E2E is still required to prove the historical symptom is absent in the user's environment.
+At that stage a real authenticated Windows E2E was still required. Section 36 records that it later
+passed on the user's Windows/authenticated path.
 
 ---
 
@@ -1172,9 +1199,11 @@ Before merging PR #1, inspect PR patch and verify that no unrelated generated/pu
 
 ---
 
-# 21. Provider v7 — exact current status
+# 21. Provider v7 — historical pre-implementation status
 
-This is the next major productization milestone, **not a completed feature**.
+This section records the requirements at the time v7 was still pending. Provider v7 was later
+implemented and validated at `a5141bd`; section 37 and `PROVIDER_V7_IMPLEMENTATION_REPORT.md` are
+the current evidence.
 
 Task specification:
 
@@ -1182,24 +1211,23 @@ Task specification:
 PROVIDER_V7_IMPLEMENTATION_TASK.md
 ```
 
-Expected report when truly complete:
+Completion report:
 
 ```text
 PROVIDER_V7_IMPLEMENTATION_REPORT.md
 ```
 
-At this handoff, that report does not exist and current code still uses journal v6.
-
-Therefore Provider v7 should be treated as:
+Current Provider v7 state:
 
 ```text
 SPECIFIED: yes
-IMPLEMENTED: no
-VALIDATED: no
-PRODUCTION READY: no
+IMPLEMENTED: yes
+VALIDATED: yes
+JOURNAL VERSION: 7
+COMBINED v7 + NATIVE TOOL E2E: next manual gate
 ```
 
-When beginning v7, inspect at minimum:
+The implementation inspected and changed these primary areas:
 
 ```text
 src/codex-integration.ts
@@ -1213,13 +1241,16 @@ Do not modify real user `~/.codex/config.toml` during automated tests.
 
 Use temporary `CODEX_HOME` fixtures.
 
-Do not fake migration by changing only the journal version number.
+The completed implementation did not fake migration by changing only the journal version number;
+explicit v2-v6 types and migration fixtures remain covered.
 
 ---
 
-# 22. Real Windows E2E — exact next procedure
+# 22. Real Windows E2E — historical procedure, completed
 
-This is now the highest-value next engineering action.
+The procedure below is retained as the plan that produced the evidence in section 36 and
+`docs/NATIVE_RESPONSES_WINDOWS_E2E_20260809.md`. It is no longer the current next task. The current
+combined v7/tool-loop runbook is `docs/FULL_CHAIN_E2E_TEST_GUIDE.md`.
 
 ## A. Sync current branch locally
 
@@ -1335,9 +1366,10 @@ Do not include private prompt contents unless necessary and explicitly sanitized
 
 ---
 
-# 23. Development sequence after real E2E
+# 23. Historical development sequence after the first real E2E
 
-Use this order unless new evidence proves a more urgent blocker.
+Steps 1 and 3 below are complete. This sequence is retained for decision history. Use section 0 and
+`docs/FULL_CHAIN_E2E_TEST_GUIDE.md` for the current next action.
 
 ## Step 1 — Real E2E of current Native relay fixes
 
@@ -1568,12 +1600,14 @@ native Responses tool path       implemented and tested in current architecture
 Windows visible-text IPC         fixed + CI green
 retryable failure idempotency    fixed + CI green
 structured Native upstream error fixed + CI green
-real authenticated current E2E   still required
-Provider v7                      NOT implemented
+real authenticated Native E2E    passed before v7 (section 36)
+Provider v7                      implemented + validated at a5141bd
+combined v7 + native tool E2E    still required
 full final product stability     NOT yet declared
 ```
 
-Do not equate one successful historical native tool loop with production readiness. The current exact branch must still pass the real E2E acceptance checklist.
+The pre-v7 Native loop and the v7 text route were each proven separately; do not conflate those two
+proofs with the still-pending combined run.
 
 ---
 
@@ -1642,28 +1676,24 @@ A production-quality completion requires all of the following:
 After reading this document, Codex should execute the following engineering mission unless the user gives a newer instruction:
 
 ```text
-MISSION: Validate current Native Responses relay on the real Windows/authenticated Web ChatGPT path.
+MISSION: Run the isolated Provider-v7 + Native-tool full-chain Windows E2E.
 
-1. Verify branch/SHA and clean working tree.
-2. Run current repository validation; do not modify code if it fails before diagnosing.
-3. Start the real Launcher/Responses runtime using the current branch.
-4. Run one safe task that requires a Codex local tool.
-5. Capture sanitized evidence for:
-   - native relay start/replay count
-   - trace ID
-   - unique Temporary Chat surface IDs
-   - responseTextMode path
-   - function_call + function_call_output continuity
-   - final/error outcome
-6. Check specifically for:
-   invalid JSON escape
-   stream disconnected before completion
-   Reconnecting... 5/5
-   Something went wrong
-   upstream_server_error
-7. If E2E succeeds, record it and then begin Provider v7 planning/implementation from PROVIDER_V7_IMPLEMENTATION_TASK.md.
-8. If Web ChatGPT still returns Something went wrong, do not undo the IPC/idempotency repairs without contrary evidence; isolate the upstream/browser cause with a controlled test matrix.
-9. Update this handoff before completing the session.
+1. Remain on official OpenAI in the development Codex Desktop task.
+2. Verify branch/SHA and preserve any dirty worktree changes.
+3. Read docs/FULL_CHAIN_E2E_TEST_GUIDE.md completely.
+4. Create disposable Codex/Provider homes, a read-only fixture and a free loopback port.
+5. Use current Setup to generate the journal-v7 named-provider config in isolation.
+6. Start the current Provider against the already authenticated Launcher browser.
+7. Launch a separate real codex.exe exec process with the isolated v7 config and no model/provider
+   override.
+8. Require a shell_command fixture read and prove:
+   function_call -> Codex execution -> same call_id function_call_output -> Web continuation ->
+   FULL_CHAIN_E2E_OK marker.
+9. Verify one browser start per unique request/execution key and no additional start for exact replay.
+10. Classify Something went wrong as Web/browser upstream evidence and require structured
+    upstream_server_error behavior.
+11. Stop only test processes, release the port and remove only the verified disposable root.
+12. Record sanitized evidence in this handoff if the user requests the run result to be preserved.
 ```
 
 ---
@@ -2069,9 +2099,11 @@ real exact-request replay E2E                       PASS (one browser start)
 
 Local `bun run verify` still inherits Bun's temporary nested-script shim on this workstation, which is intentionally rejected by the durable-runtime safety tests. Equivalent stages were run explicitly with the installed Bun 1.3.14 executable and the bundled real Node runtime and passed.
 
-### Exact next action
+### Historical next action, now completed
 
-The required real Native Responses E2E gate is now green. After this change is committed and pushed, read `PROVIDER_V7_IMPLEMENTATION_TASK.md` in full and begin Provider v7 from the current v6 journal implementation. Do not redesign the established model/agent/bridge boundary and do not use the Web Provider as the control plane.
+The required real Native Responses E2E gate became green at this point. Provider v7 was then
+implemented and validated in section 37. Do not repeat that already-completed step; use section 0
+for the current combined full-chain gate.
 
 ---
 
@@ -2158,4 +2190,114 @@ Codex CLI reports fallback metadata for the custom `chatgpt-web/high` model beca
 
 ### Exact next action
 
-Commit and push the Provider v7 implementation and this handoff update, then verify the remote branch SHA and CI. Do not switch the development/control Codex away from the official OpenAI provider.
+The Provider v7 implementation was committed and pushed as `a5141bd`, and the local/remote branch
+heads were verified equal. The current next action is the combined v7/native-tool test in
+`docs/FULL_CHAIN_E2E_TEST_GUIDE.md`. Do not switch the development/control Codex away from the
+official OpenAI provider.
+
+---
+
+# 38. Full-chain manual test handoff and copyable triggers
+
+## 2026-08-09 16:04 +08:00
+
+### User request
+
+The user asked for the development handoff to be detailed enough that any new developer or Codex
+session can continue without the previous conversation. The user also intends to send a keyword to
+the official OpenAI Codex Desktop to test the complete chain, and requested a separate copyable
+keyword/prompt for a normal ChatGPT Web conversation to guide the human through that test.
+
+### Baseline inspected
+
+```text
+branch: agent/dev-handoff-visible-text-ipc
+HEAD before documentation changes: a5141bdfc70b1e580d786a17c923ca11f52b196f
+origin branch before documentation changes: a5141bdfc70b1e580d786a17c923ca11f52b196f
+working tree before documentation changes: clean
+Codex CLI observed: 0.146.1
+```
+
+The current master handoff, official takeover prompt, dual-Codex architecture, Native Windows E2E
+report, Provider v7 task and Provider v7 report were read in full before editing.
+
+### Documentation changes
+
+Created:
+
+```text
+docs/FULL_CHAIN_E2E_TEST_GUIDE.md
+```
+
+Updated:
+
+```text
+docs/DEVELOPMENT_HANDOFF.md
+docs/CODEX_OPENAI_TAKEOVER_PROMPT.md
+docs/DUAL_CODEX_TEST_ARCHITECTURE.md
+```
+
+The new guide defines:
+
+- the exact control/test-plane split;
+- current completed and still-unproven milestones;
+- isolated homes/port/fixture requirements;
+- v7 generated-config checks;
+- separate real Codex CLI invocation constraints;
+- the safe read-only marker task;
+- per-request browser-start and replay semantics;
+- `call_id`/continuation evidence requirements;
+- failure-boundary classification;
+- cleanup and secret-redaction rules;
+- a copyable Desktop trigger;
+- a self-contained Web ChatGPT human-guide prompt.
+
+The official OpenAI configuration and function-calling documentation was checked while writing the
+guide. Those references support the Codex custom-provider and Responses `call_id` contracts only;
+they do not certify this unofficial ChatGPT Web browser automation.
+
+### Copyable Desktop trigger
+
+```text
+CODEX-WEBGPT-V7-FULL-CHAIN-E2E @ F:\Tools\repos\codex-chatgpt-web :: READ docs/FULL_CHAIN_E2E_TEST_GUIDE.md AND EXECUTE THE ISOLATED WINDOWS RUNBOOK
+```
+
+### Copyable Web ChatGPT guide package
+
+The Web keyword is:
+
+```text
+CHATGPT-WEB-GUIDE-CODEX-WEBGPT-V7-FULL-CHAIN-E2E
+```
+
+A bare keyword is intentionally not claimed to be globally discoverable. The complete prompt that
+must accompany it is stored under `Web ChatGPT guide prompt` in
+`docs/FULL_CHAIN_E2E_TEST_GUIDE.md` so a new Web conversation has all role, safety, acceptance and
+triage instructions even without private-repository access.
+
+### Validation for this documentation turn
+
+```text
+bun run typecheck                         PASS
+git diff --check                         PASS
+Markdown code-fence parity               PASS for all four edited/created documents
+strict UTF-8 replacement-character scan  PASS
+documentation-scope check                PASS (no runtime/source files changed)
+targeted secret-pattern scan             PASS
+real Web/Browser E2E                     NOT RUN; intentionally deferred to the trigger above
+```
+
+### Current exact next action
+
+No runtime behavior was changed in this documentation turn, and the combined test was not run as
+part of writing the runbook. The next explicit test request should use the Desktop trigger above.
+
+Passing final marker:
+
+```text
+FULL_CHAIN_E2E_OK:CODEX_WEBGPT_V7_FIXTURE_20260809
+```
+
+After that run, record the exact source SHA, generated v7 route evidence, Native trace/Responses
+IDs, browser-start count per unique execution key, `function_call`/`function_call_output` `call_id`
+continuity, final/error result, cleanup result and any remaining risk in this handoff.

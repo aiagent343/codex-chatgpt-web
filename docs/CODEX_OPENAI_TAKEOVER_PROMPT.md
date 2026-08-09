@@ -34,12 +34,22 @@ Primary handoff:
 docs/DEVELOPMENT_HANDOFF.md
 ```
 
-Rollback snapshot:
+Current full-chain test runbook:
 
 ```text
-backup/codex-ready-20260809-1333
-5032295f12615f95b0f58b5ce4c68b9ed89c00ad
+docs/FULL_CHAIN_E2E_TEST_GUIDE.md
 ```
+
+Emergency recovery snapshot requested by the user:
+
+```text
+backup/openai-codex-takeover-20260809-1344
+34620b79bf2659577c34d7244d096d3aaaf7a4d2
+```
+
+This snapshot predates the completed Native continuation and Provider v7 commits. The current
+development branch remains the source for completed work; use the snapshot only as the user's
+known-good takeover/recovery baseline and recover forward by evidence.
 
 ## First actions
 
@@ -74,13 +84,26 @@ Web model decision
 
 ## Current validated runtime state
 
-Latest runtime code before documentation-only handoff commits:
+Current source head before the full-chain-runbook documentation update:
 
 ```text
-337894b3c4f4d2cc64681dd39f08af398de490e4
+a5141bdfc70b1e580d786a17c923ca11f52b196f
+feat(codex): install named Responses provider v7
 ```
 
-CI run `31296668705` is green across Windows, Ubuntu and macOS for verify/package/smoke.
+The Native relay/runtime fixes remain based on the fully green three-platform CI line. The current
+head additionally contains:
+
+```text
+bccc1cd1a881c9d7b23d7159cc5fe489cbf24831
+fix(native-relay): continue after function output
+
+3bd638b
+Document dual-Codex development and E2E test architecture
+
+a5141bdfc70b1e580d786a17c923ca11f52b196f
+feat(codex): install named Responses provider v7
+```
 
 Already fixed and regression-tested:
 
@@ -90,14 +113,30 @@ Already fixed and regression-tested:
 - Same logical reconnect must not create another Temporary Chat.
 - Native ChatGPT adapter failures are emitted as structured errors such as `502 / upstream_server_error`, not disguised as stream disconnections.
 - Windows RuntimeHost CI isolation does not weaken production sandbox repair fail-closed behavior.
+- A real Windows Native Responses tool loop completed through a separate Codex CLI, including a
+  second Web round after `function_call_output` and an exact final marker.
+- Provider journal v7 installs the formal `chatgpt_web_http` named Responses provider and restores
+  prior configuration conservatively.
+- Provider v7 passed 35 focused integration tests, all 272 root tests with the durable installed
+  Bun, Launcher validation/package/smoke, a real named-provider Codex text E2E, and isolated
+  disconnect/reconnect.
 
 ## Immediate engineering mission
 
-Do not begin Provider v7 implementation first.
+Provider v7 is complete. The next test combines the two previously separate proofs: use the
+v7-generated named-provider config and a separate real Codex CLI to complete a Native tool loop
+through the current authenticated ChatGPT Web Launcher path.
 
-First run a real Windows E2E using the current branch and the authenticated ChatGPT Web Launcher path.
+Use this Desktop trigger:
 
-Use a safe task that genuinely requires at least one Codex local tool and collect sanitized evidence for:
+```text
+CODEX-WEBGPT-V7-FULL-CHAIN-E2E @ F:\Tools\repos\codex-chatgpt-web :: READ docs/FULL_CHAIN_E2E_TEST_GUIDE.md AND EXECUTE THE ISOLATED WINDOWS RUNBOOK
+```
+
+Read `docs/FULL_CHAIN_E2E_TEST_GUIDE.md` completely before running it. Use a disposable fixture and
+isolated `CODEX_HOME`/`CODEX_CHATGPT_WEB_HOME`; do not modify the real user Codex config.
+
+Collect sanitized evidence for:
 
 ```text
 trace ID
@@ -123,14 +162,18 @@ upstream_server_error
 Passing success path:
 
 ```text
-one browser start
+v7 named provider loaded without model/provider CLI overrides
  -> ChatGPT asks for tool
  -> Codex receives native function_call
  -> Codex executes it
  -> matching function_call_output returns
- -> ChatGPT continues
- -> final answer
+ -> ChatGPT continues in a new Native request round
+ -> exact final marker
 ```
+
+A one-tool loop normally has two unique Native request rounds. Each unique execution key must have
+exactly one browser start. An exact replay/reconnect of either request must not create another
+Temporary Chat.
 
 Passing upstream-error behavior:
 
@@ -145,11 +188,13 @@ If `Something went wrong` remains, investigate it as a separate upstream/browser
 
 ## Provider v7 status
 
-Provider v7 is specified but NOT implemented. Current `src/codex-integration.ts` still uses journal version 6.
+Provider v7 is implemented and validated. `src/codex-integration.ts` now uses journal version 7.
+The design, legacy migration strategy, exact test counts, real named-provider E2E and remaining risks
+are recorded in `PROVIDER_V7_IMPLEMENTATION_REPORT.md`.
 
-Only after the real E2E is understood should work proceed to `PROVIDER_V7_IMPLEMENTATION_TASK.md`.
-
-Provider v7 must remain reversible, preserve unrelated Codex provider tables, use temporary `CODEX_HOME` in tests, avoid hard-coded port 17841, preserve line-ending/format behavior, and produce `PROVIDER_V7_IMPLEMENTATION_REPORT.md` only after real validation.
+Do not repeat the v7 implementation task. Preserve its reversibility, unrelated-provider
+preservation, config-path identity, fail-closed ownership checks, atomic compensation and formatting
+behavior in future changes.
 
 ## Development discipline
 
@@ -168,7 +213,9 @@ Provider v7 must remain reversible, preserve unrelated Codex provider tables, us
 If takeover development becomes confused or corrupts the branch, do not reconstruct the state from memory. Start a recovery branch from:
 
 ```text
-origin/backup/codex-ready-20260809-1333
+origin/backup/openai-codex-takeover-20260809-1344
 ```
 
-and validate it with `bun run verify` before deciding how to recover forward.
+This recovery snapshot predates the completed Native continuation and Provider v7 commits. After
+opening it, read the latest `origin/agent/dev-handoff-visible-text-ipc` handoff and recover forward
+by evidence; do not silently treat the older snapshot as the current product head.
