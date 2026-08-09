@@ -84,12 +84,16 @@ Web model decision
 
 ## Current validated runtime state
 
-Current implementation head tested by the repaired natural-task follow-up:
+Current remote head before the semantic-retry repair:
 
 ```text
-63eec4e99cdc75ab2a07d9d277fecec6e987d7de
-fix(native-relay): harden natural tool rounds
+b56173b372fb93031639b18dd67fad2c71a6384f
+docs: record repaired natural E2E
 ```
+
+Section 43 of the master handoff records the current local repair that canonicalizes JSON object
+member order for Native execution keys. After takeover, use `git log -2` and the latest handoff text
+to obtain the implementation/documentation commit SHAs pushed after this entry.
 
 The Native relay/runtime fixes remain based on the fully green three-platform CI line. The current
 head additionally contains:
@@ -109,8 +113,10 @@ Already fixed and regression-tested:
 
 - Windows Launcher helper IPC preserves `responseTextMode="visible-text"` for Native machine JSON.
 - Machine JSON bypasses Markdown serialization.
-- Exact serialized Native request replay remains idempotent for the same execution key. The natural
-  test shows that a real Codex reconnect can change that key and is still an open gap.
+- Semantically identical Native JSON request replay is idempotent for the same execution key,
+  including retries whose JSON object members arrive in a different order. Array order and every
+  value remain identity-bearing. The red regression formerly opened two browser rounds; the repair
+  opens one.
 - Native ChatGPT adapter error emission has structured `502 / upstream_server_error` regression
   coverage. The natural run surfaced a generic disconnect at the Codex client, so the live wire
   boundary still needs direct observation.
@@ -128,12 +134,17 @@ Already fixed and regression-tested:
   escape evidence and SSE terminal classifications.
 - A repaired natural four-tool inspection/read/check/summarize task passed on real Windows; section
   42 records the exact commands, call-id fingerprints and browser lifecycle.
+- A real authenticated reordered-request probe passed with one browser start and one cached replay.
+  Two full Codex attempts in the same run reproduced Web `Something went wrong`; each initial request
+  plus five Codex retries remained on one trace/Temporary Chat and returned structured
+  `server_error / upstream_server_error`. Section 43 contains the exact bounded evidence.
 
 ## Immediate engineering mission
 
 Provider v7, the deterministic marker and an allowed-command natural multi-step task are complete.
-Read sections 41-42 together: section 41 is the historical red evidence; section 42 is the diagnosis,
-minimal repair and passing follow-up.
+Read sections 41-43 together: section 41 is the historical red natural evidence, section 42 is the
+prompt/parser repair and passing follow-up, and section 43 is the semantic JSON retry-identity repair
+plus its authenticated Windows replay evidence.
 
 The red natural run proved all of the following simultaneously:
 
@@ -147,9 +158,17 @@ real Codex reconnects can produce new Native traces/Temporary Chats
 ```
 
 Do not repeat the completed diagnosis. Raw Web visible text still contains narrow `\_` Markdown
-escapes, but the conservative parser recovered all repaired-run decisions. Real Codex retry probes
-sent identical request bodies. The Provider emits a correct structured `response.failed`; Codex
-0.146.1 wraps generic retryable failures as `stream disconnected before completion`.
+escapes, but the conservative parser recovered all repaired-run decisions. Real Codex retries can
+reorder JSON object members even when the canonical value is unchanged; the execution key now
+canonicalizes that order and real replay uses one browser start. The Provider emits a correct
+structured `response.failed`; Codex 0.146.1 wraps generic retryable failures as
+`stream disconnected before completion`.
+
+At 2026-08-09 23:45 +08:00, two full Codex-generated relay prompts (about 46.4k characters) hit the
+Web UI `Something went wrong`, while a 4.9k-character direct Native prompt completed and replayed.
+Treat this as a separate Web/browser upstream investigation. Do not truncate or discard Codex
+instructions/tools based on a size hypothesis without a controlled one-variable matrix and new
+regression coverage.
 
 Future work should not weaken sandbox policy, add broad JSON repair, mislabel upstream errors or
 roll back visible-text/idempotency work. A package script under `approval=never` may still be declined;

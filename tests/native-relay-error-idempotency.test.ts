@@ -90,6 +90,79 @@ test("retryable Native Responses browser failure replays one structured cached e
   }
 });
 
+test("semantically identical Native retry with reordered JSON members replays the failed browser round", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-reordered-retry-${Date.now()}`,
+    chatgptWeb: {
+      localToolsEnabled: false,
+      proAvailable: true,
+    },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let browserStarts = 0;
+
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async () => {
+    browserStarts += 1;
+    throw new ChatGptWebAdapterError(
+      "ChatGPT ended the turn with 'Something went wrong'. Retry the turn.",
+      {
+        status: 502,
+        errorType: "server_error",
+        code: "upstream_server_error",
+        retryable: true,
+      },
+    );
+  };
+
+  const adapter = createChatGptWebAdapter(provider);
+  const firstRequest = nativeRelayRequest();
+  const firstBody = firstRequest._rawBody as {
+    prompt_cache_key: string;
+    client_metadata: Record<string, unknown>;
+    input: Array<{
+      type: string;
+      role: string;
+      content: Array<{ type: string; text: string }>;
+      internal_chat_message_metadata_passthrough: Record<string, unknown>;
+    }>;
+  };
+  const reorderedRequest = structuredClone(firstRequest);
+  reorderedRequest._rawBody = {
+    input: firstBody.input.map(item => ({
+      internal_chat_message_metadata_passthrough: {
+        turn_id: item.internal_chat_message_metadata_passthrough.turn_id,
+      },
+      content: item.content.map(part => ({ text: part.text, type: part.type })),
+      role: item.role,
+      type: item.type,
+    })),
+    client_metadata: {
+      "x-codex-turn-metadata": firstBody.client_metadata["x-codex-turn-metadata"],
+    },
+    prompt_cache_key: firstBody.prompt_cache_key,
+  };
+
+  expect(reorderedRequest._rawBody).toEqual(firstRequest._rawBody);
+  expect(JSON.stringify(reorderedRequest._rawBody)).not.toBe(JSON.stringify(firstRequest._rawBody));
+
+  const run = async (request: CodexParsedRequest) => {
+    const events: AdapterEvent[] = [];
+    await adapter.runTurn!(request, { headers: new Headers() }, event => events.push(event));
+    return events;
+  };
+
+  try {
+    const first = await run(firstRequest);
+    const replay = await run(reorderedRequest);
+    expect(replay).toEqual(first);
+    expect(browserStarts).toBe(1);
+  } finally {
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
 test("Native Responses tool output starts one new browser round while exact retries replay each round", async () => {
   const provider: CodexProviderConfig = {
     adapter: "chatgpt-web",

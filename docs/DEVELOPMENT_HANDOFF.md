@@ -3,7 +3,7 @@
 > **Purpose:** this is the authoritative development handoff for `aiagent343/codex-chatgpt-web`.
 > A new Codex session, developer, or AI agent must be able to read this file and continue development without access to the previous ChatGPT conversations.
 >
-> **Last consolidated:** 2026-08-09 21:08 +08:00
+> **Last consolidated:** 2026-08-09 23:58 +08:00
 >
 > **Important:** runtime code is the final truth. Several older repository documents (`STATUS.md`, `CURRENT_ISSUES.md`, parts of `README*` and `docs/architecture.md`) describe older architecture states. Where they conflict with this document, inspect current code and tests before acting.
 
@@ -24,9 +24,12 @@ private repository: aiagent343/codex-chatgpt-web
 canonical base branch: live
 current development branch: agent/dev-handoff-visible-text-ipc
 preferred local path: F:\Tools\repos\codex-chatgpt-web
-current implementation head tested by the repaired natural-task follow-up:
-  63eec4e99cdc75ab2a07d9d277fecec6e987d7de
-  fix(native-relay): harden natural tool rounds
+current remote head inspected before the semantic-retry repair:
+  b56173b372fb93031639b18dd67fad2c71a6384f
+  docs: record repaired natural E2E
+
+current local implementation awaiting the commit recorded in section 43:
+  canonical JSON-object execution identity for Native relay retries
 ```
 
 Important recent commits:
@@ -52,11 +55,15 @@ fdbab7c40cba0e4cd9ba85aad34efee398e5362d
 
 63eec4e99cdc75ab2a07d9d277fecec6e987d7de
   strict Native JSON/atomic-shell relay guidance plus opt-in sanitized diagnostics
+
+b56173b372fb93031639b18dd67fad2c71a6384f
+  documentation of the repaired natural E2E and current operating truth
 ```
 
-The branch and `origin/agent/dev-handoff-visible-text-ipc` were equal at `fdbab7c` with a clean
-worktree before the repair. Implementation commit `63eec4e` contains the runtime/tests described
-in section 42; the following documentation commit records its evidence.
+The branch and `origin/agent/dev-handoff-visible-text-ipc` were equal at `b56173b` with a clean
+worktree before the section-43 repair. Implementation commit `63eec4e` contains the runtime/tests
+described in section 42; `b56173b` records that evidence. Section 43 records the later semantic
+JSON-object retry repair and its authenticated Windows evidence.
 
 Historical three-platform runtime CI anchor:
 
@@ -76,7 +83,9 @@ Already completed and validated:
 
 1. Windows Launcher IPC preserves `responseTextMode="visible-text"`.
 2. Native machine JSON bypasses Markdown serialization.
-3. Retryable failures and exact request replay remain idempotent for the same Native execution key.
+3. Retryable failures and semantically identical JSON request replay remain idempotent for the same
+   Native execution key, including retries that reorder JSON object members. Array order and values
+   remain identity-bearing.
 4. Regression coverage proves that the adapter maps ChatGPT terminal browser failures to structured
    `502 / server_error / upstream_server_error`; the natural run did not prove that the live Codex
    client preserves that presentation.
@@ -115,13 +124,18 @@ Remaining boundaries, not open evidence for rolling back the relay:
   wire coverage proves the Provider emits `response.failed` with
   `server_error / upstream_server_error / retryable=true / [DONE]`; this prefix is Codex client
   behavior, not missing Provider serialization.
-- The repaired authenticated Web runs did not happen to reproduce `Something went wrong`, so live
-  failed-browser replay was not re-observed after instrumentation. Exact request replay remains
-  covered by tests and the real retry probe proves Codex request bodies are stable.
+- The section-43 authenticated run reproduced `Something went wrong` twice. Each logical Codex
+  request produced one browser start and five cached replays, with all six wire responses carrying
+  structured `upstream_server_error`. A separate pair of raw-byte-different but semantically equal
+  JSON requests completed and replayed through one trace/Temporary Chat.
 
 Known remaining risk:
 
 - authenticated ChatGPT Web UI is an external upstream dependency;
+- at 2026-08-09 23:45 +08:00 the full Codex-generated relay prompt (about 46.4k characters) failed
+  twice at the Web UI while a 4.9k-character direct Native probe completed. This is bounded upstream
+  evidence, not yet proof that size alone is causal; investigate with a controlled size/content
+  matrix before changing context fidelity;
 - Codex CLI may warn that `chatgpt-web/high` uses fallback model metadata because v7 intentionally
   removed `model_catalog_json`;
 - anonymous `GET /v1/models` currently returns a structured authorization error because native
@@ -159,6 +173,19 @@ changes if it is not clean.
 
 ## Current next engineering objective
 
+Latest hardening status (section 43): the execution key now canonicalizes JSON object member order.
+The new regression was red before the implementation (`browserStarts=2`) and green after it
+(`browserStarts=1`). A real authenticated reordered-request probe also used one trace/browser start,
+returned `ORDER_REPLAY_PROBE_OK`, then replayed the same successful decision in 261 ms.
+
+The same isolated run attempted one deterministic Codex marker and one natural Codex task. Both
+were stopped by a real ChatGPT Web `Something went wrong` before the first function call. Each
+request was nevertheless correctly bounded to one Temporary Chat plus five cached replays. Do not
+retry until an accidental success or claim that this specific run proved a full tool continuation;
+the full closed loop remains established by sections 40 and 42. The next evidence-driven upstream
+investigation is a bounded prompt size/content matrix that preserves complete Codex semantics. Do
+not truncate, summarize or delete instructions/tools merely to make the Web UI green.
+
 The combined Provider-v7/native-tool real Windows E2E is complete:
 
 ```text
@@ -194,10 +221,10 @@ gate passed at `63eec4e`; see section 42. The Provider can now complete a natura
 inspection/read/check/summarize flow while Codex remains the local executor. A package-script check
 under `approval=never` is still a legitimate policy blocker rather than a Provider failure.
 
-The next hardening task may be a repository-owned isolated E2E runner, provided it preserves the
+Another hardening task may be a repository-owned isolated E2E runner, provided it preserves the
 same control/test-plane split, exact-target cleanup and credential redaction. Another useful gate is
 an interactive approval-aware package-script run. Do not redesign the Provider or normalize Native
-execution keys without new contradictory evidence.
+execution-key values beyond JSON object-member canonicalization without new contradictory evidence.
 
 If the run returns `Something went wrong`, preserve it as independent Web/browser upstream evidence
 and require structured `upstream_server_error` behavior. Do not roll back already-tested IPC,
@@ -3062,3 +3089,267 @@ Codex user-visible structured error code: client limitation
 The program has reached the requested closed-loop level for tasks whose local operations are allowed
 or approved by Codex. Provider must continue to respect Codex policy; it cannot promise completion of
 a command that the harness intentionally declines.
+
+---
+
+# 43. Semantic JSON retry identity repaired; authenticated replay passed, current long Codex prompts hit Web upstream failure
+
+Date: 2026-08-09 23:58 +08:00
+
+## User request and takeover baseline
+
+The user asked Codex to continue modifying the program until the Codex/Web/Provider task loop is
+reliable enough for normal user work. The official OpenAI Desktop task remained the development
+control plane throughout this work.
+
+The required takeover sequence was repeated before code changes:
+
+```text
+git fetch origin
+git switch agent/dev-handoff-visible-text-ipc
+git pull --ff-only origin agent/dev-handoff-visible-text-ipc
+git status --short
+git rev-parse HEAD
+```
+
+Observed baseline:
+
+```text
+branch: agent/dev-handoff-visible-text-ipc
+local/remote head: b56173b372fb93031639b18dd67fad2c71a6384f
+worktree: clean
+control model/provider: gpt-5.6-sol / openai
+```
+
+`docs/DEVELOPMENT_HANDOFF.md` and `docs/CODEX_OPENAI_TAKEOVER_PROMPT.md` were read completely before
+the repair. No production user configuration was changed.
+
+## New evidence that exposed the gap
+
+The user's earlier separate real Codex task was functionally successful: the deterministic marker
+and a natural multi-tool task completed, all six tool outputs matched their call IDs and every local
+command exited zero. Sanitized Provider diagnostics nevertheless showed a strict idempotency failure:
+
+```text
+two canonical request fingerprints occurred three times each
+each occurrence used a different Native trace/Temporary Chat
+12 traces / 12 browser starts total
+4 browser starts were duplicate retries
+Provider replay lines: 0
+```
+
+The request diagnostic already canonicalized JSON object keys before computing its fingerprint. The
+runtime Native execution key did not: `src/adapters/chatgpt-web/turn-execution.ts` hashed the direct
+`JSON.stringify` output. Therefore two JSON objects with identical members and values but a different
+member insertion order were semantically the same request to Responses while producing different
+execution keys. This reconciled the apparently contradictory evidence: canonical diagnostic
+fingerprint equality plus different traces.
+
+JSON object order is not semantically meaningful. Array order and all values are meaningful. This
+repair does not reorder messages, tools, content blocks or function outputs; it only sorts object
+member names recursively for hashing.
+
+## Minimal implementation and regression
+
+Changed runtime file:
+
+```text
+src/adapters/chatgpt-web/turn-execution.ts
+```
+
+The execution-key encoder now:
+
+1. serializes once with native `JSON.stringify` so `toJSON`, `undefined` and non-finite number
+   behavior stays consistent with JSON;
+2. parses the encoded JSON value;
+3. recursively sorts object member names while preserving array order and scalar values;
+4. hashes the resulting canonical JSON string.
+
+Changed test file:
+
+```text
+tests/native-relay-error-idempotency.test.ts
+```
+
+The new regression creates two deeply equal Native bodies whose top-level and nested object members
+are inserted in different orders. It verifies that raw `JSON.stringify` differs, both attempts return
+the same cached structured failure and the browser worker starts once.
+
+Red/green evidence:
+
+```text
+before runtime repair:
+  expected browserStarts=1
+  actual browserStarts=2
+  focused file: 2 pass / 1 fail
+
+after runtime repair:
+  browserStarts=1
+  focused file: 3 pass / 0 fail / 19 expectations
+```
+
+No browser transport, visible-text parser, Responses call identity, sandbox, Provider v7 or Codex
+configuration behavior was changed.
+
+## Local validation
+
+```text
+root typecheck                                      PASS
+focused Native relay/diagnostic/bridge tests       78 pass / 0 fail / 373 expectations
+all root tests, installed durable Bun              280 pass / 0 fail / 1181 expectations
+Launcher typecheck                                 PASS
+Launcher tests with real bundled Node              166 pass / 0 fail / 1 skip
+Launcher renderer build                            PASS
+standalone runtime bundle                          PASS (dist/runtime)
+third-party notices                                PASS (110 packages)
+relocatable runtime smoke                          RELOCATABLE_RUNTIME_SMOKE_OK
+git diff --check                                   PASS
+```
+
+As in section 42, the single Launcher skip is the Linux AppImage execution test. The real bundled
+Node path avoids the documented nested Bun/Node shim issue on this Windows host.
+
+## Authenticated Windows E2E isolation
+
+The real test used:
+
+```text
+disposable root: %TEMP%\codex-webgpt-order-fix-20260809-234011-e5603130
+isolated CODEX_HOME: disposable root\codex-home
+isolated CODEX_CHATGPT_WEB_HOME: disposable root\provider-home
+Provider loopback port: 51777
+Provider mode/browser host: browser-only / Launcher
+Provider journal route: chatgpt_web_http -> http://127.0.0.1:51777/v1
+real child client: installed Codex 0.146.1, no model/provider CLI override
+sandbox/approval: read-only / never
+```
+
+The Launcher browser precheck reached the authenticated ChatGPT surface. Setup generated only the
+isolated Codex/Provider homes. The Provider health response reported the expected PID, port, mode and
+`accepting_turns=true`.
+
+## Real Codex marker and natural-task results
+
+One deterministic marker task and one different natural project-inspection task were attempted once.
+Both reached the authenticated Temporary Chat, submitted the full Native relay prompt and then
+received ChatGPT Web's visible `Something went wrong` before any `function_call` decision.
+
+Each failed logical request produced exactly:
+
+```text
+canonical request fingerprints: 1
+Native traces: 1
+browser/Temporary Chat starts: 1
+Codex requests: 6 (initial + 5 retries)
+Provider cached replays: 5
+response.failed: 6
+error.type/code: server_error / upstream_server_error
+decision parser errors: 0
+```
+
+Codex 0.146.1 displayed its already-documented client wrapper:
+
+```text
+stream disconnected before completion: ChatGPT ended the turn with 'Something went wrong'.
+```
+
+The Provider wire still emitted a terminal structured `response.failed` and `[DONE]` for every
+connection. This run therefore proves live failed-browser idempotency and structured failure
+classification. It does not prove a new successful tool continuation because Web failed before the
+first tool decision. The historical successful closed loops in sections 40 and 42 remain valid and
+the new execution-key change does not alter continuation values.
+
+## Real reordered-JSON success/replay probe
+
+A separate direct Native Responses probe isolated the exact repaired behavior. The two request files
+had different raw bytes and different object-member insertion order but parsed to the same JSON value:
+
+```text
+raw bytes different: true
+canonical semantic equality: true
+request size: 1114 characters each
+```
+
+The first request advertised one function tool with `tool_choice=none` and asked for an exact final
+marker. Authenticated Web completed normally:
+
+```text
+first duration: 17.4 seconds
+browser starts: 1
+response.completed: 1
+final: ORDER_REPLAY_PROBE_OK
+```
+
+The reordered second request returned:
+
+```text
+duration: 261 ms
+same Native trace: yes
+additional browser/Temporary Chat start: 0
+Provider replay lines: 1
+response.completed: 1
+final: ORDER_REPLAY_PROBE_OK
+```
+
+Aggregate Provider metrics for the two Codex attempts plus the reordered success probe were:
+
+```text
+relay starts / unique traces: 3 / 3
+relay replays: 11
+browser opened: 3
+browser completed / failed: 1 / 2
+SSE response.completed / response.failed: 2 / 12
+decision errors: 0
+```
+
+This is the real Windows/authenticated counterpart to the new red/green regression: JSON member
+order no longer creates another Web conversation.
+
+## Upstream boundary and next evidence
+
+The direct probe compiled to about 4.9k prompt characters and completed. The two real Codex requests
+compiled to about 46.4k characters and both produced the Web UI failure shortly after submission.
+This is evidence that the authenticated browser/session and basic Native parser path were working at
+the same time. It is not proof that length alone caused the upstream failure: content, model load,
+temporary service state and Web policy are still possible variables.
+
+Do not respond by silently dropping Codex instructions, tool definitions or context. The next
+upstream investigation, if continued, should be a bounded controlled matrix that changes one factor
+at a time (prompt length, tool count/schema size, effort and content class), preserves credentials
+and records only sanitized structural fingerprints. Any context-reduction feature must be explicit,
+lossless for required semantics and regression-tested before adoption.
+
+## Integrity and cleanup
+
+```text
+real Codex config SHA-256 before/after:
+  4E5576D4EE724BECDA89E47D85DA4D1B4D9C9C0F62EE438CDFF6F4E9911A11C3
+real Codex config mtime before/after:
+  2026-08-09T06:11:23.9703132Z
+real Codex model/provider after test:
+  gpt-5.6-sol / openai
+owned Provider/Codex test processes after run: 0
+port 51777 after run: free
+verified disposable root: removed
+self-deleting cleanup helper: removed
+```
+
+No Cookie, token, API key, browser profile, Authorization header, raw call ID, prompt body or
+unredacted diagnostics were added to the repository.
+
+## Current conclusion
+
+```text
+semantic JSON-object retry identity: PASS
+exact and reordered success replay: PASS
+live retryable-failure replay: PASS
+one browser start per execution key: PASS
+structured upstream_server_error wire: PASS
+historical full Codex function-call continuation: PASS (sections 40 and 42)
+new full Codex continuation in this run: BLOCKED before first function_call by Web upstream
+guaranteed completion of every user task: impossible while Web and Codex policy are external bounds
+```
+
+The implementation is now stricter at the boundary that caused real duplicate conversations. It can
+complete normal allowed task loops when ChatGPT Web responds, replay transport retries without
+duplicate browser starts and report upstream failure truthfully when the Web service does not.

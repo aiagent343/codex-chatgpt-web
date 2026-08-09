@@ -13,6 +13,12 @@ historical evidence. The relay was then repaired and a natural four-tool allowed
 implementation source `63eec4e`; section 42 records the exact evidence. A package-script command
 under `approval=never` remains an intentional local-policy boundary.
 
+Section 43 records a later retry-identity repair. Native execution keys now canonicalize JSON object
+member order, because a real Codex retry can preserve the complete JSON value while changing member
+insertion order. A raw-byte-different/semantic-equal authenticated probe completed and replayed with
+one browser start. The same run also reproduced bounded Web `Something went wrong` failures for two
+full Codex prompts; those failures each stayed on one trace plus five cached replays.
+
 This guide does not authorize the Web page or Web ChatGPT to execute local commands directly.
 The local Codex CLI remains the only test-side tool executor.
 
@@ -39,6 +45,7 @@ local path: F:\Tools\repos\codex-chatgpt-web
 branch: agent/dev-handoff-visible-text-ipc
 tested source SHA before the full-chain evidence update: 11edff034f7c8edd37d00daa13a5721ccc906b73
 repaired natural-task implementation: 63eec4e99cdc75ab2a07d9d277fecec6e987d7de
+semantic-retry repair baseline: b56173b372fb93031639b18dd67fad2c71a6384f
 current integration journal: 7
 Codex CLI observed on the Windows test machine: 0.146.1
 Bun observed on the Windows test machine: 1.3.14
@@ -51,7 +58,7 @@ Already completed:
 
 - Windows `responseTextMode="visible-text"` IPC repair and regression coverage;
 - native machine JSON bypass of Markdown serialization;
-- exact-request replay/idempotency and structured upstream error mapping;
+- exact and semantically equal JSON-object replay/idempotency, plus structured upstream error mapping;
 - real pre-v7 native tool loop, including `function_call_output` continuation;
 - Provider journal v7 implementation, migration tests and a real named-provider text E2E.
 
@@ -290,8 +297,10 @@ round 2 request/executionKey, now containing function_call_output
 ```
 
 Do not incorrectly require one Temporary Chat for the whole two-round loop. The invariant is one
-browser start per unique Native request/execution key. An exact retry/reconnect of either request
-must reuse its settled browser work and must not add a browser start.
+browser start per unique Native request/execution key. An exact retry/reconnect of either request,
+including one that only reorders JSON object members, must reuse its settled browser work and must
+not add a browser start. Array order and every JSON value remain meaningful; a request containing a
+new `function_call_output` is a new model round and must not be collapsed into the prior round.
 
 Collect a sanitized result containing:
 
@@ -325,6 +334,41 @@ function_call
 function_call_output
 ```
 
+### 7A. Optional semantic-order replay diagnostic
+
+Run this diagnostic only when the change or failure concerns Native replay identity. It supplements
+the Codex tool-loop gate; it does not replace the required `function_call` continuation proof.
+
+Create two non-secret Responses request bodies that parse to the same complete JSON value but insert
+top-level and nested object members in different orders. Keep array order, strings, numbers,
+booleans and nulls identical. Use the same isolated thread/turn metadata, advertise one harmless
+function tool, set `tool_choice=none`, and ask for an exact final marker. Before sending either body,
+verify structurally that:
+
+```text
+raw serialized bytes differ
+recursively key-sorted JSON values are equal
+```
+
+Send body A once to the isolated `/v1/responses` endpoint and wait for its terminal response. Send
+body B once. Pass only when both return the same semantic final outcome, Provider diagnostics show
+one trace, exactly one relay/browser start and one replay, and body B does not navigate to another
+Temporary Chat. Response IDs and output item IDs may be regenerated per HTTP response; compare the
+model decision and trace/browser lifecycle, not wrapper IDs.
+
+The section-43 authenticated reference result was:
+
+```text
+body A: response.completed / ORDER_REPLAY_PROBE_OK / 17.4 seconds
+body B: response.completed / ORDER_REPLAY_PROBE_OK / 261 ms
+relay starts / replays / browser starts: 1 / 1 / 1
+```
+
+If body A receives Web `Something went wrong`, body B must replay the same structured cached
+`upstream_server_error` without another browser start. That is a replay/idempotency pass but not a
+functional model-completion pass. Do not keep resubmitting new identities until the Web happens to
+succeed.
+
 ### 8. Pass/fail classification
 
 Pass only when all of these are true:
@@ -338,6 +382,7 @@ Pass only when all of these are true:
 - a new continuation round returned the exact final marker;
 - each unique Native request had one browser start;
 - no exact replay created an additional Temporary Chat;
+- no semantically equal replay with only JSON object-member reordering created another Temporary Chat;
 - cleanup stopped only the test processes, released the port and removed only the verified
   disposable root.
 
@@ -351,7 +396,7 @@ malformed tool arguments          -> visible-text/JSON/parser path
 function_call not executed        -> Codex client/tool bridge
 output call_id mismatch           -> Responses call identity
 same tool repeats after output     -> continuation execution-key regression
-extra start for exact retry        -> idempotency/replay regression
+extra start for exact/semantic retry -> idempotency/replay regression
 Something went wrong              -> Web/browser upstream; expect structured upstream_server_error
 generic stream disconnect only     -> structured error/SSE regression
 ```

@@ -125,8 +125,28 @@ export type ChatGptTurnRuntime =
   | (ChatGptTurnRuntimeBase & { mode: "tools"; token: Promise<string> })
   | (ChatGptTurnRuntimeBase & { mode: "read-only" });
 
+function sortJsonObjectMembers(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortJsonObjectMembers);
+  if (value === null || typeof value !== "object") return value;
+  const record = value as Record<string, unknown>;
+  return Object.fromEntries(
+    Object.keys(record)
+      .sort()
+      .map(key => [key, sortJsonObjectMembers(record[key])]),
+  );
+}
+
+function canonicalJson(value: unknown): string {
+  // Normalize through the native JSON encoder first so undefined/toJSON/non-finite
+  // values keep JSON.stringify semantics. Native request bodies are already JSON,
+  // but the surrounding execution-key payload also carries derived identity fields.
+  const encoded = JSON.stringify(value);
+  if (encoded === undefined) throw new TypeError("ChatGPT execution identity must be JSON-serializable");
+  return JSON.stringify(sortJsonObjectMembers(JSON.parse(encoded)));
+}
+
 function executionKey(parsed: CodexParsedRequest, payload: unknown): string {
-  return createHash("sha256").update(JSON.stringify({
+  return createHash("sha256").update(canonicalJson({
     modelId: parsed.modelId,
     reasoning: parsed.options.reasoning,
     payload,
@@ -165,8 +185,9 @@ export function chatGptTurnExecutionKey(parsed: CodexParsedRequest): string {
  * MCP-brokered tools inside one browser response. Native Responses is different:
  * each function_call_output is a new model request and must start a new browser
  * reasoning round, while an HTTP/SSE retry of that same request must replay the
- * existing round. The complete native JSON body is the lossless boundary between
- * those two cases.
+ * existing round. The complete native JSON value is the lossless boundary between
+ * those two cases. Object member order is canonicalized because JSON objects are
+ * unordered; array order and every value remain identity-bearing.
  */
 export function chatGptNativeRelayExecutionKey(parsed: CodexParsedRequest): string {
   const identity = extractChatGptTurnIdentity(parsed);
