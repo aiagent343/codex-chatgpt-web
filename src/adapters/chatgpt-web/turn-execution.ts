@@ -158,6 +158,31 @@ export function chatGptTurnExecutionKey(parsed: CodexParsedRequest): string {
   });
 }
 
+/**
+ * Identify one exact Native Responses relay round.
+ *
+ * The ordinary ChatGPT turn key intentionally stays stable while Codex executes
+ * MCP-brokered tools inside one browser response. Native Responses is different:
+ * each function_call_output is a new model request and must start a new browser
+ * reasoning round, while an HTTP/SSE retry of that same request must replay the
+ * existing round. The complete native JSON body is the lossless boundary between
+ * those two cases.
+ */
+export function chatGptNativeRelayExecutionKey(parsed: CodexParsedRequest): string {
+  const identity = extractChatGptTurnIdentity(parsed);
+  if (!identity.turnId) throw new Error("ChatGPT web requires native Codex turn_id metadata for browser-session replay");
+  const body = parsed._rawBody;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new Error("ChatGPT native Responses relay requires the complete native Codex request body");
+  }
+  return executionKey(parsed, {
+    threadId: identity.threadId,
+    turnId: identity.turnId,
+    purpose: "native-response-round",
+    request: body,
+  });
+}
+
 /** Locate the browser response that a native mid-turn compaction replaces. */
 export function chatGptCompactionSourceExecutionKey(parsed: CodexParsedRequest): string {
   const identity = extractChatGptTurnIdentity(parsed);

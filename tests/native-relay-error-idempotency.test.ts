@@ -89,3 +89,99 @@ test("retryable Native Responses browser failure replays one structured cached e
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
   }
 });
+
+test("Native Responses tool output starts one new browser round while exact retries replay each round", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-tool-continuation-${process.pid}-${Date.now()}`,
+    chatgptWeb: {
+      localToolsEnabled: false,
+      proAvailable: false,
+    },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let browserStarts = 0;
+
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    browserStarts += 1;
+    expect(turn.responseTextMode).toBe("visible-text");
+    const prepared = await turn.prepare();
+    try {
+      if (browserStarts === 1) {
+        expect(prepared.text).not.toContain("NATIVE TOOL DECISION CURRENT SOURCE");
+        return JSON.stringify({
+          decision: "tool_call",
+          name: "exec_command",
+          arguments: {
+            command: "Get-Content -LiteralPath 'F:\\Tools\\repos\\codex-chatgpt-web\\NATIVE_TOOL_DECISION_CURRENT_SOURCE.txt' -TotalCount 1",
+          },
+        });
+      }
+      expect(prepared.text).toContain("NATIVE TOOL DECISION CURRENT SOURCE");
+      return JSON.stringify({
+        decision: "final",
+        content: "E2E_NATIVE_OK:NATIVE TOOL DECISION CURRENT SOURCE",
+      });
+    } finally {
+      prepared.release();
+    }
+  };
+
+  const adapter = createChatGptWebAdapter(provider);
+  const firstRequest = nativeRelayRequest();
+  firstRequest.options.reasoning = "high";
+  const run = async (request: CodexParsedRequest) => {
+    const events: AdapterEvent[] = [];
+    await adapter.runTurn!(request, { headers: new Headers() }, event => events.push(event));
+    return events;
+  };
+
+  try {
+    const first = await run(firstRequest);
+    const firstReplay = await run(firstRequest);
+    const toolCall = first.find(
+      (event): event is Extract<AdapterEvent, { type: "tool_call_start" }> => event.type === "tool_call_start",
+    );
+    expect(toolCall?.name).toBe("exec_command");
+    expect(firstReplay).toEqual(first);
+    expect(browserStarts).toBe(1);
+
+    const continuedRequest = structuredClone(firstRequest);
+    continuedRequest.context.messages.push({
+      role: "toolResult",
+      toolCallId: toolCall!.id,
+      toolName: "exec_command",
+      content: "NATIVE TOOL DECISION CURRENT SOURCE",
+      isError: false,
+      timestamp: 2,
+    });
+    ((continuedRequest._rawBody as { input: unknown[] }).input).push(
+      {
+        type: "function_call",
+        call_id: toolCall!.id,
+        name: "exec_command",
+        arguments: JSON.stringify({
+          command: "Get-Content -LiteralPath 'F:\\Tools\\repos\\codex-chatgpt-web\\NATIVE_TOOL_DECISION_CURRENT_SOURCE.txt' -TotalCount 1",
+        }),
+      },
+      {
+        type: "function_call_output",
+        call_id: toolCall!.id,
+        output: "NATIVE TOOL DECISION CURRENT SOURCE",
+      },
+    );
+
+    const continued = await run(continuedRequest);
+    const continuedReplay = await run(continuedRequest);
+    expect(browserStarts).toBe(2);
+    expect(continuedReplay).toEqual(continued);
+    expect(continued.filter(
+      (event): event is Extract<AdapterEvent, { type: "text_delta" }> => event.type === "text_delta",
+    ).map(event => event.text).join(""))
+      .toBe("E2E_NATIVE_OK:NATIVE TOOL DECISION CURRENT SOURCE");
+    expect(continued.at(-1)).toMatchObject({ type: "done", stopReason: "stop", endTurn: true });
+  } finally {
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});

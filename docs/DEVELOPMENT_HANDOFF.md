@@ -1957,3 +1957,118 @@ The local control-plane restoration step is complete. The user should:
 3. provide the takeover keyword/prompt in `docs/CODEX_OPENAI_TAKEOVER_PROMPT.md`;
 4. let Codex sync `agent/dev-handoff-visible-text-ipc`, read this handoff, and begin the real Windows/authenticated Native Responses E2E mission;
 5. keep the active developer Codex on official OpenAI while launching `codex-chatgpt-web` only as the system under test whenever practical.
+
+---
+
+# 36. Official Codex takeover: real Windows Native Responses E2E and continuation idempotency fix
+
+## 2026-08-09 15:05 +08:00
+
+The official OpenAI Codex development session completed the required real Windows + authenticated ChatGPT Web Native Responses E2E before starting Provider v7.
+
+Detailed sanitized evidence is recorded in:
+
+```text
+docs/NATIVE_RESPONSES_WINDOWS_E2E_20260809.md
+```
+
+### Takeover baseline
+
+```text
+branch: agent/dev-handoff-visible-text-ipc
+base SHA before this change: 1b457ca7e0ff6987100e22c9a5df7ff83f262a58
+official control route: installed=false, active=false, errors=[]
+```
+
+The real E2E used isolated temporary Codex and Provider homes and the current repository source. It did not modify the real user `~/.codex/config.toml` and did not make the development/control session depend on `chatgpt-web`.
+
+### Initial real E2E failure and evidence
+
+The first real run successfully reached:
+
+```text
+Web ChatGPT function_call
+-> Codex local shell execution
+-> function_call_output
+```
+
+Machine JSON was valid, the Windows path was correctly escaped, one browser trace was created, and one `call_id` was used. The failure occurred after tool output: the Provider replayed the same completed `function_call` indefinitely instead of starting the continuation model round.
+
+Root cause:
+
+```text
+Native relay cache key = chatGptTurnExecutionKey(parsed)
+```
+
+That key is deliberately stable across one logical Codex turn for the ordinary MCP/browser-session path. It therefore could not distinguish an exact transport retry from a new Native Responses request containing `function_call_output`.
+
+### Minimal fix
+
+Added `chatGptNativeRelayExecutionKey(parsed)`, which hashes the complete Native Responses request body under the native thread/turn identity. The Native relay now uses that key while the ordinary turn/session key remains unchanged.
+
+Behavior after the change:
+
+```text
+exact request retry                         -> replay one existing browser Promise
+request plus new function_call_output       -> start one new continuation browser round
+```
+
+Files changed:
+
+```text
+src/adapters/chatgpt-web/turn-execution.ts
+src/adapters/chatgpt-web/index.ts
+tests/native-relay-error-idempotency.test.ts
+docs/NATIVE_RESPONSES_WINDOWS_E2E_20260809.md
+docs/DEVELOPMENT_HANDOFF.md
+```
+
+The new regression test first failed against the old implementation because the continuation did not create a second browser round. It now proves both boundaries: exact replay per round and one new round after `function_call_output`.
+
+### Real E2E result after the fix
+
+The complete native loop passed:
+
+```text
+function_call(shell_command)
+-> Codex executed the requested local file read
+-> function_call_output used the original call_id
+-> Web ChatGPT continued in a second browser round
+-> E2E_NATIVE_OK:NATIVE TOOL DECISION CURRENT SOURCE
+```
+
+The first and continuation requests each produced exactly one completed browser trace. A separate real exact-request replay submitted the same serialized Responses request twice and produced only one browser trace / Temporary Chat.
+
+The isolated persisted state and logs contained no:
+
+```text
+invalid JSON escape
+stream disconnected
+Something went wrong
+upstream_server_error
+```
+
+The real service did not encounter an upstream `Something went wrong` event, so there was no live failure to classify. Existing regression coverage still verifies its structured retryable HTTP 502 / `server_error` / `upstream_server_error` mapping and idempotent failed-request replay.
+
+### Validation
+
+```text
+root typecheck                                      PASS
+targeted Native relay/harness/visible-text tests   45 pass / 0 fail
+all root tests with durable Bun                    264 pass / 0 fail
+Launcher typecheck                                 PASS
+Launcher Node tests                                166 pass / 0 fail / 1 skip
+Launcher renderer build                            PASS
+standalone runtime bundle                          PASS
+third-party notices                                PASS (110 packages)
+relocatable smoke                                  RELOCATABLE_RUNTIME_SMOKE_OK
+git diff --check                                   PASS
+real authenticated Native Responses E2E            PASS
+real exact-request replay E2E                       PASS (one browser start)
+```
+
+Local `bun run verify` still inherits Bun's temporary nested-script shim on this workstation, which is intentionally rejected by the durable-runtime safety tests. Equivalent stages were run explicitly with the installed Bun 1.3.14 executable and the bundled real Node runtime and passed.
+
+### Exact next action
+
+The required real Native Responses E2E gate is now green. After this change is committed and pushed, read `PROVIDER_V7_IMPLEMENTATION_TASK.md` in full and begin Provider v7 from the current v6 journal implementation. Do not redesign the established model/agent/bridge boundary and do not use the Web Provider as the control plane.

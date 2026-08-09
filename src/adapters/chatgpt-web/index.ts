@@ -11,7 +11,7 @@ import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity } from "./env
 import { resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
 import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt } from "./prompt";
 import { TurnBroker, type BrokerToolRequest, type BrokerToolResult } from "./turn-broker";
-import { ChatGptTextFeed, ChatGptTraceFeed, chatGptCompactionSourceExecutionKey, chatGptTurnExecutionKey, chatGptTurnSessions, type ChatGptBrowserOutcome, type ChatGptTraceEvent, type ChatGptTurnRuntime, type ChatGptTurnSession } from "./turn-execution";
+import { ChatGptTextFeed, ChatGptTraceFeed, chatGptCompactionSourceExecutionKey, chatGptNativeRelayExecutionKey, chatGptTurnExecutionKey, chatGptTurnSessions, type ChatGptBrowserOutcome, type ChatGptTraceEvent, type ChatGptTurnRuntime, type ChatGptTurnSession } from "./turn-execution";
 import { estimateChatGptWebUsage } from "./usage";
 import { ChatGptThreadEnvironmentStore } from "./thread-environment";
 
@@ -298,13 +298,14 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
          * A Codex/SSE reconnect is a retry of the SAME logical Responses
          * request, not permission to submit the prompt to ChatGPT again.
          *
-         * Use the same stable execution identity already used by the normal
-         * ChatGPT turn-session path.
+         * Native tool output starts a new Responses model round inside the
+         * same Codex turn. Its exact native request body distinguishes that
+         * continuation from a transport retry of the preceding round.
          */
         pruneNativeRelayRuns();
 
         const executionKey =
-          `${executionNamespace}:native:${chatGptTurnExecutionKey(parsed)}`;
+          `${executionNamespace}:native:${chatGptNativeRelayExecutionKey(parsed)}`;
 
         const executionDigest =
           createHash("sha256")
