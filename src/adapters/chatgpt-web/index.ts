@@ -380,7 +380,7 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                   Date.now();
               }
             },
-            error => {
+            () => {
               if (
                 nativeRelayRuns.get(executionKey) !== createdEntry
               ) {
@@ -388,25 +388,17 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
               }
 
               /*
-               * A retryable upstream browser failure is allowed to create a
-               * genuinely fresh Temporary Chat on the next Codex attempt.
-               *
-               * Parser/protocol errors are intentionally retained briefly:
-               * retries must replay the same failure rather than sending the
-               * same huge prompt to ChatGPT five more times.
+               * Transport/SSE retries are retries of the same logical
+               * Responses request even when ChatGPT's terminal outcome is a
+               * retryable upstream error. Keep that failure attached to the
+               * execution key so Codex reconnects replay it instead of
+               * opening a new Temporary Chat and resubmitting the same prompt
+               * up to five more times. A genuine user retry receives a new
+               * native turn identity/execution key; this TTL only bounds
+               * replay memory for an already-settled logical request.
                */
-              if (
-                error instanceof ChatGptWebAdapterError &&
-                error.retryable
-              ) {
-                nativeRelayRuns.delete(
-                  executionKey,
-                );
-              }
-              else {
-                createdEntry.settledAt =
-                  Date.now();
-              }
+              createdEntry.settledAt =
+                Date.now();
             },
           );
         }
