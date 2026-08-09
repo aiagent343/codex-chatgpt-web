@@ -3,7 +3,7 @@
 > This file is the persistent project-memory and development handoff record.
 > A new developer or AI should be able to read this file and continue work without reading previous chat history.
 
-Last updated: **2026-08-09 13:30 +08:00**
+Last updated: **2026-08-09 13:32 +08:00**
 
 ---
 
@@ -76,7 +76,7 @@ Current draft PR:
 
 ```text
 PR #1
-Fix visible-text propagation across launcher helper IPC
+Fix Native Responses browser relay reliability on Windows
 base: live
 ```
 
@@ -87,7 +87,7 @@ Latest runtime-code commit at this handoff update:
 Emit structured native relay upstream errors
 ```
 
-The handoff-document update itself creates a newer documentation-only commit after that runtime-code commit.
+The handoff-document updates after this runtime commit are documentation-only and do not alter runtime behavior.
 
 ---
 
@@ -220,7 +220,7 @@ src/adapters/chatgpt-web/browser-worker.ts
 
 There are two response-text modes.
 
-## 6.1 Normal Markdown mode
+## Normal Markdown mode
 
 Used for normal human-readable ChatGPT responses.
 
@@ -231,7 +231,7 @@ DOM
  -> Markdown output
 ```
 
-## 6.2 Visible-text mode
+## Visible-text mode
 
 Used for Native Responses machine JSON.
 
@@ -308,87 +308,44 @@ The initial visible-text implementation existed in `index.ts` and `browser-worke
 
 Therefore helper-side BrowserWorker received `undefined` and used the default Markdown path.
 
-## Repair
+## Repair commits
 
-### Client side
-
-File:
+Client IPC propagation:
 
 ```text
 src/adapters/chatgpt-web/launcher-helper-client.ts
-```
-
-Commit:
-
-```text
 e10cf35e9dfdce56a56bc165375b4b46ae1576b4
 ```
 
-Added:
-
-```ts
-responseTextMode: turn.responseTextMode
-```
-
-### Helper side
-
-File:
+Helper declaration/validation/restoration:
 
 ```text
 src/adapters/chatgpt-web/browser-helper-main.ts
-```
-
-Commit:
-
-```text
 d86130bdb030070949d2b2a5114d7c289bbb9124
 ```
 
-The helper now:
-
-1. declares `responseTextMode` in the run message;
-2. allows only `undefined`, `markdown`, or `visible-text`;
-3. rejects invalid protocol values;
-4. restores the value onto the reconstructed `BrowserTurn`.
-
-### Functional IPC regression test
-
-File:
+Functional Launcher IPC regression test:
 
 ```text
 tests/launcher-helper-client.test.ts
-```
-
-Commit:
-
-```text
 f183656bb8d4100821afe58b9bfad20158aed3e5
 ```
 
-The fake persistent Node helper returns the mode actually received through IPC. The test sends `visible-text` and requires `visible-text` back.
-
-### Static architecture contract test
-
-File:
+Static architecture contract test:
 
 ```text
 tests/native-visible-text-contract.test.ts
-```
-
-Commit:
-
-```text
 8da16875efa8510037f16245c278c73c0f82df80
 ```
 
-It verifies the full source contract:
+The tests jointly prove:
 
 ```text
 Native Relay requests visible-text
- -> Browser Worker consumes visibleText
- -> Launcher client transports responseTextMode
- -> Helper declares/validates/restores it
- -> normal browser turns still use Markdown by default
+ -> Launcher client transports it
+ -> Helper validates/restores it
+ -> Browser Worker consumes DOM visibleText
+ -> normal turns remain Markdown by default
 ```
 
 ---
@@ -407,23 +364,16 @@ Current production architecture correctly uses the Native Responses tool relay w
 
 The obsolete test was rewritten to model the current architecture.
 
-File:
-
 ```text
 tests/chatgpt-web-harness.test.ts
-```
-
-Commit:
-
-```text
 14fdb1958ff1dd3963fe29f1ed48e7250adf110e
 ```
 
-The replacement test verifies:
+The replacement verifies:
 
 - `turn.responseTextMode === "visible-text"`;
-- prompt contains the Native Responses function_call relay contract;
-- prompt does not expose `turn_token` / `codex_bind_turn`;
+- the prompt contains the Native Responses function_call relay contract;
+- the prompt does not expose `turn_token` / `codex_bind_turn`;
 - browser returns valid `NativeToolDecision` JSON;
 - final answer is emitted;
 - identical replay produces only one browser start.
@@ -434,35 +384,26 @@ Production code was NOT regressed to satisfy the stale wording.
 
 # 10. Windows CI sandbox-test isolation
 
-After the stale test was fixed, Windows CI exposed another unrelated test-environment problem.
+After the stale test was fixed, Windows CI exposed an unrelated test-environment problem.
 
 `RuntimeHost.setupCore()` intentionally runs Windows Codex sandbox repair fail-closed, but GitHub's Windows runner has no real `codex.exe` installation.
 
-Do NOT remove or weaken the production sandbox repair.
+Production sandbox repair was NOT weakened.
 
-Instead the RuntimeHost unit test isolates this external dependency.
-
-File:
+Instead RuntimeHost unit tests isolate this external dependency.
 
 ```text
 launcher/tests/runtime-host.test.cjs
-```
-
-Commit:
-
-```text
 c700ac629943e0981902c22891321ba5eb7c944a
 ```
 
-The test suite now stubs the sandbox repair for ordinary RuntimeHost tests and adds a specific safety test proving:
+A safety regression test explicitly proves:
 
 ```text
 if Windows Codex sandbox repair fails
  -> setupCore fails closed
  -> setup is not executed
 ```
-
-This preserves production safety while making CI deterministic.
 
 ---
 
@@ -532,7 +473,7 @@ Reconnecting... 5/5
 stream disconnected before completion: ChatGPT ended the turn with 'Something went wrong'. Retry the turn.
 ```
 
-The different `surfaceId` values for the same `nr-...` trace prove the same logical task was being submitted to multiple Temporary Chats.
+The different `surfaceId` values for the same `nr-...` trace prove the same logical task was submitted to multiple Temporary Chats.
 
 ---
 
@@ -548,8 +489,6 @@ The Native relay already had a stable `executionKey` and `nativeRelayRuns` Promi
 
 However its rejection handler previously treated a retryable `ChatGptWebAdapterError` as permission to delete the cached entry.
 
-That contradicted the surrounding invariant that an SSE reconnect is the same logical Responses request.
-
 Effect:
 
 ```text
@@ -562,42 +501,23 @@ ChatGPT returns retryable 502
  -> repeated up to reconnect limit
 ```
 
-This directly explains the six surfaces for one trace.
-
-## TDD regression test
-
-New file:
+Regression test introduced:
 
 ```text
 tests/native-relay-error-idempotency.test.ts
-```
-
-Initial test commit:
-
-```text
 c8c4f8d0b65364df6b810327cfbedccfdeea4493
 ```
 
-The test executes the same Native Responses request twice while BrowserWorker produces a retryable 502 and requires:
-
-```text
-browserStarts === 1
-```
-
-## Production fix
-
-Commit:
+Production repair:
 
 ```text
 2d2c917a06d89586cec3c1f4ff6bcce3b3f96c66
 Keep retryable native relay failures idempotent
 ```
 
-The Native relay no longer deletes its execution entry for retryable upstream failures.
+Successes and failures are now both retained for the existing 10-minute settled replay TTL.
 
-Successes and failures are both retained for the existing 10-minute settled replay TTL.
-
-Invariant after the fix:
+Invariant:
 
 ```text
 same native executionKey
@@ -606,7 +526,7 @@ same native executionKey
  -> reconnects replay the same settled outcome
 ```
 
-A genuine new user retry should have a new native turn identity / executionKey and may therefore start a new browser turn.
+A genuine new user retry should receive a new native turn identity / executionKey.
 
 ---
 
@@ -614,34 +534,34 @@ A genuine new user retry should have a new native turn identity / executionKey a
 
 The normal ChatGPT adapter path already converts `ChatGptWebAdapterError` into a structured adapter `error` event.
 
-The Native relay path did not.
+The Native relay path previously let the same error escape as an exception.
 
-It awaited the Native browser Promise without an error catch, so a terminal ChatGPT 502 escaped as a thrown exception.
-
-Codex then interpreted the closed stream as transport failure:
+Codex therefore saw:
 
 ```text
 stream disconnected before completion
 ```
 
-This was incorrect classification: ChatGPT had returned a terminal upstream failure, not a local network/SSE disconnect.
+instead of a structured upstream ChatGPT failure.
 
-## RED test change
+## TDD RED proof
 
-Test file:
+The regression test was intentionally changed first to require a structured error event:
 
 ```text
 tests/native-relay-error-idempotency.test.ts
+190fe8da3702a1a81b410a2259a5a1d8a2bc50f1
 ```
 
-Commit:
+RED CI:
 
 ```text
-190fe8da3702a1a81b410a2259a5a1d8a2bc50f1
-Expect structured native relay upstream errors
+31296632384
+262 pass
+1 fail
 ```
 
-The test was intentionally changed to require `runTurn()` to complete with a structured final error event instead of throwing.
+The one failure was exactly the new structured-error regression test because the old production path threw `ChatGptWebAdapterError`.
 
 Expected event:
 
@@ -656,42 +576,24 @@ Expected event:
 }
 ```
 
-RED CI run:
+## Production repair
 
 ```text
-31296632384
-```
-
-Before production code was changed, the new test failed exactly because `ChatGptWebAdapterError` escaped from `runTurn()`.
-
-Observed root-suite result:
-
-```text
-262 pass
-1 fail
-```
-
-This is intentional RED evidence that the regression test detects the real protocol bug.
-
-## Production fix
-
-Commit:
-
-```text
+src/adapters/chatgpt-web/index.ts
 337894b3c4f4d2cc64681dd39f08af398de490e4
 Emit structured native relay upstream errors
 ```
 
-The Native relay now catches `ChatGptWebAdapterError` while awaiting its shared Promise and emits the same structured error contract used elsewhere.
+Native relay now catches `ChatGptWebAdapterError`, emits the structured Responses error contract, and returns.
 
-Non-ChatGPT-programming errors still throw and remain real internal failures.
+Non-ChatGPT internal/programming errors still throw.
 
-Expected behavior after both Bug B fixes:
+Expected behavior after both Bug B repairs:
 
 ```text
 first logical request
  -> one ChatGPT Temporary Chat
- -> ChatGPT terminal 502
+ -> terminal ChatGPT 502
  -> shared Promise settles as failure
  -> adapter emits structured Responses error
 
@@ -703,42 +605,16 @@ same execution reconnect/replay
 
 ---
 
-# 15. Current validation status for Bug B
+# 15. Current CI state for latest Bug B runtime code
 
-## Test-only RED evidence
-
-Run:
-
-```text
-31296632384
-head contained structured-error expectation but not production catch
-```
-
-Result:
-
-```text
-262 pass
-1 fail
-```
-
-Failing test was exactly:
-
-```text
-retryable Native Responses browser failure replays one structured cached error without resubmitting ChatGPT
-```
-
-The failure showed the old uncaught `ChatGptWebAdapterError`, proving the test was meaningful.
-
-## Latest runtime-code CI
-
-Run:
+Runtime-code CI run:
 
 ```text
 31296668705
 head: 337894b3c4f4d2cc64681dd39f08af398de490e4
 ```
 
-Status at this handoff update:
+Current status at this handoff update:
 
 ```text
 actionlint                 PASS
@@ -749,19 +625,22 @@ macOS verify               PASS
 macOS package              PASS
 macOS smoke                PASS
 Windows installer check    PASS
-Windows verify             IN PROGRESS
-Windows package/smoke      pending behind verify
+Windows verify             PASS
+Windows package            PASS
+Windows smoke              IN PROGRESS
 ```
 
-Therefore the structured-error + retry-idempotency fix is green on Ubuntu and macOS at the full workflow level. Windows is the remaining CI confirmation at the moment this document was written.
+So the latest Bug B production code has already passed all root/launcher verification tests on Windows, Ubuntu, and macOS, and has packaged successfully on all three platforms.
 
-Do not state that the latest Bug B code has full three-platform CI until Windows run `31296668705` finishes successfully.
+Only the final Windows smoke step remains running at the moment this document was written.
+
+Do not call CI run `31296668705` fully complete until that Windows smoke step finishes successfully.
 
 ---
 
-# 16. Important distinction: fixes vs remaining upstream failure
+# 16. Important distinction: fixed retry behavior vs upstream ChatGPT failure
 
-The new Bug B changes fix **retry amplification and error classification**.
+The Bug B changes fix **retry amplification and error classification**.
 
 They do NOT prove that ChatGPT Web itself will stop producing:
 
@@ -775,15 +654,15 @@ After these changes, if ChatGPT still returns that error, the program should:
 - preserve the same trace;
 - return a structured 502 error;
 - not manufacture five additional Temporary Chats;
-- not mislabel the terminal upstream error as an SSE/network disconnect.
+- not mislabel the upstream failure as an SSE/network disconnect.
 
-The actual cause of ChatGPT's upstream `Something went wrong` is still a separate investigation after real E2E validation.
+The actual cause of the ChatGPT upstream `Something went wrong` condition remains a separate investigation after real E2E validation.
 
 ---
 
 # 17. Real Windows E2E acceptance checklist
 
-CI cannot reproduce the user's authenticated ChatGPT Web session. The next authoritative validation must run on the real Windows environment after the development branch changes are deployed locally.
+CI cannot reproduce the user's authenticated ChatGPT Web session. The next authoritative validation must run in the real Windows environment after the development branch is deployed locally.
 
 For one Native Responses test task, capture detailed logs and verify all of the following.
 
@@ -794,7 +673,7 @@ For one Native Responses test task, capture detailed logs and verify all of the 
 [ ] Launcher IPC transports responseTextMode=visible-text
 [ ] helper-side BrowserTurn receives visible-text
 [ ] Native decision parser no longer reports invalid JSON escape
-[ ] raw Windows paths do not require Markdown repair as the primary path
+[ ] raw Windows paths do not depend on Markdown repair as the primary path
 ```
 
 ## Retry / idempotency acceptance
@@ -818,7 +697,7 @@ If ChatGPT succeeds:
 [ ] NativeToolDecision JSON parses
 [ ] function/tool call reaches Codex
 [ ] Codex executes tool
-[ ] tool output returns through the native Responses chain
+[ ] tool output returns through the Native Responses chain
 [ ] ChatGPT continues or finalizes correctly
 [ ] final response reaches Codex
 ```
@@ -831,7 +710,7 @@ Do not merge PR #1 into `live` until the real Windows E2E has been reviewed unle
 
 ```text
 src/adapters/chatgpt-web/index.ts
-  Native Responses relay, execution identity, replay cache, error events
+  Native Responses relay, execution identity, replay cache, structured errors
 
 src/adapters/chatgpt-web/browser-worker.ts
   ChatGPT browser lifecycle, DOM extraction, diagnostics, responseTextMode
@@ -843,7 +722,7 @@ src/adapters/chatgpt-web/browser-helper-main.ts
   helper protocol validation and BrowserTurn reconstruction
 
 src/adapters/chatgpt-web/native-tool-decision.ts
-  NativeToolDecision JSON parsing / legacy repairs
+  NativeToolDecision JSON parser / fallback repairs
 
 src/adapters/chatgpt-web/prompt.ts
   context and Native Responses relay prompt contract
@@ -852,16 +731,16 @@ tests/native-visible-text-contract.test.ts
   visible-text architecture contract
 
 tests/launcher-helper-client.test.ts
-  functional launcher IPC test
+  functional Launcher IPC contract
 
 tests/native-relay-error-idempotency.test.ts
-  retryable upstream failure replay + structured error contract
+  retryable failure replay + structured error contract
 
 tests/chatgpt-web-harness.test.ts
-  broader Native Responses integration/idempotency tests
+  broader Native Responses integration/idempotency
 
 launcher/tests/runtime-host.test.cjs
-  launcher runtime setup safety/isolation
+  launcher setup safety and external Codex dependency isolation
 ```
 
 ---
@@ -873,39 +752,42 @@ launcher/tests/runtime-host.test.cjs
 ```text
 [done] permanent handoff document
 [done] mandatory per-conversation handoff updates
-[done] Native relay visible-text mode in Browser Worker
+[done] Native relay visible-text mode
 [done] Windows Launcher IPC responseTextMode propagation
-[done] helper-side responseTextMode validation/restoration
-[done] functional IPC regression test
-[done] visible-text source contract test
-[done] stale Pro harness test migrated to Native Responses architecture
+[done] helper responseTextMode validation/restoration
+[done] functional IPC regression coverage
+[done] visible-text source contract coverage
+[done] stale Pro harness test migrated to current Native Responses architecture
 [done] Windows RuntimeHost CI isolation without weakening fail-closed sandbox repair
 [done] Bug A full Windows/macOS/Ubuntu verify/package/smoke CI
 [done] Native relay retryable-failure cache retention
 [done] Native relay structured upstream-error emission
-[done] TDD RED evidence for structured-error behavior
-[done] Ubuntu/macOS validation for latest Bug B code
+[done] TDD RED evidence for the structured-error bug
+[done] latest Bug B verify passed on Windows/macOS/Ubuntu
+[done] latest Bug B package passed on Windows/macOS/Ubuntu
+[done] latest Bug B smoke passed on macOS/Ubuntu
+[done] PR #1 title/body synchronized to current scope
 ```
 
 ## Still open
 
 ```text
-[open] finish Windows CI run 31296668705 for latest Bug B code
-[open] deploy/test current branch on real Windows authenticated ChatGPT session
+[open] finish Windows smoke in CI run 31296668705
+[open] deploy/test current branch in real Windows authenticated ChatGPT environment
 [open] prove historical invalid JSON escape is gone in real E2E
 [open] prove one nr-* execution no longer creates six Temporary Chats
 [open] determine underlying ChatGPT Web "Something went wrong" cause if it still occurs once
-[open] review PR #1 for merge only after E2E decision
+[open] review PR #1 for merge after E2E decision
 ```
 
 ---
 
 # 20. Exact next action
 
-1. Check Windows result for CI run `31296668705`.
-2. If Windows verify/package/smoke is green, consider Bug B code/CI validation complete.
-3. Sync/deploy the branch to the user's Windows program environment.
-4. Run one real Native Responses E2E task with detailed logging.
+1. Confirm the Windows smoke result in CI run `31296668705`.
+2. If green, consider the latest Bug B code/CI validation complete.
+3. Sync/deploy this branch to the user's real Windows program environment.
+4. Run one Native Responses E2E task with detailed logging.
 5. Inspect:
    - `native Responses tool relay start` count;
    - `native Responses tool relay replay` count;
@@ -913,8 +795,8 @@ launcher/tests/runtime-host.test.cjs
    - `responseTextMode` path;
    - Native JSON parser errors;
    - structured 502 vs stream disconnect;
-   - function_call/tool-result/final path.
-6. If only one ChatGPT attempt still ends in `Something went wrong`, investigate that one failure snapshot separately rather than debugging retry/idempotency again.
+   - function_call -> tool result -> final path.
+6. If a single ChatGPT attempt still ends in `Something went wrong`, investigate that one failure snapshot separately instead of debugging retry/idempotency again.
 
 ---
 
@@ -952,4 +834,14 @@ The regression test was first changed to require a structured error. RED CI run 
 
 Commit `337894b...` then added structured Native relay error emission.
 
-At the time of this handoff update, latest CI run `31296668705` is fully green on Ubuntu/macOS and still running Windows verify.
+Latest runtime run `31296668705` has passed verify and package on all three supported CI operating systems; macOS/Ubuntu smoke are green and Windows smoke remains in progress at this exact document update.
+
+## 2026-08-09 — PR scope synchronized
+
+PR #1 was retitled from the narrower visible-text wording to:
+
+```text
+Fix Native Responses browser relay reliability on Windows
+```
+
+Its description now documents visible-text IPC, retry amplification, structured error semantics, TDD evidence, CI status, and the remaining real Windows E2E acceptance test.
