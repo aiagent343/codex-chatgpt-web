@@ -21,6 +21,7 @@ interface RunMessage {
     modelId: string;
     reasoning?: string;
     capabilities: ChatGptWebCapabilities;
+    responseTextMode?: BrowserTurn["responseTextMode"];
     prepared: CompiledChatGptWebPrompt;
   };
 }
@@ -93,6 +94,13 @@ async function run(message: RunMessage): Promise<void> {
   if (!message.turn.prepared || typeof message.turn.prepared.text !== "string" || !Array.isArray(message.turn.prepared.images)) {
     throw new Error("Browser helper prompt is invalid");
   }
+  if (
+    message.turn.responseTextMode !== undefined
+    && message.turn.responseTextMode !== "markdown"
+    && message.turn.responseTextMode !== "visible-text"
+  ) {
+    throw new Error("Browser helper response text mode is invalid");
+  }
   const provider: CodexProviderConfig = {
     adapter: "chatgpt-web",
     baseUrl: "https://chatgpt.com",
@@ -111,6 +119,7 @@ async function run(message: RunMessage): Promise<void> {
     modelId: message.turn.modelId,
     reasoning: message.turn.reasoning,
     capabilities: message.turn.capabilities,
+    responseTextMode: message.turn.responseTextMode,
     prepare: async () => ({ ...message.turn.prepared, release: () => {} }),
     abortSignal: abortController.signal,
     onHeartbeat: () => writeProtocol({ type: "event", id: message.id, event: "heartbeat" }),
