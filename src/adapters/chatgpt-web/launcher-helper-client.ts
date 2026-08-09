@@ -169,6 +169,7 @@ export class LauncherBrowserHelperClient {
             modelId: turn.modelId,
             reasoning: turn.reasoning,
             capabilities: turn.capabilities,
+            responseTextMode: turn.responseTextMode,
             prepared: { text: prepared.text, images: prepared.images } satisfies CompiledChatGptWebPrompt,
           },
         }).catch(error => this.finishWithError(turn.traceId, error instanceof Error ? error : new Error(String(error))));
