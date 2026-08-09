@@ -14,12 +14,77 @@ Any developer, AI agent, or maintainer who reads this file should understand:
 - Previous fixes
 - Next development tasks
 - Testing requirements
+- Recent project decisions and conversation history
 
-Before modifying code, update this document with the current status.
+This file is the project's continuity layer. It must stay synchronized with both code changes and development conversations.
 
 ---
 
-# 2. Project Overview
+# 2. Mandatory Conversation Synchronization Protocol
+
+## Rule
+
+Every project-related conversation turn between the user and the assistant must update this document before the assistant gives the final answer for that turn.
+
+This rule applies even when no source code is changed.
+
+Every turn must record, as applicable:
+
+- User request or decision
+- Assistant analysis or architectural conclusion
+- Code changes made
+- Files changed
+- Architecture impact
+- Test results
+- Newly discovered bugs or risks
+- Decisions that were rejected or deferred
+- Current status
+- Remaining problems
+- Exact next step
+
+## Required workflow for every project turn
+
+```
+1. Read the latest DEVELOPMENT_HANDOFF.md
+2. Read the latest relevant repository state
+3. Perform the requested analysis / code / test work
+4. Update DEVELOPMENT_HANDOFF.md with this turn's result
+5. Only then send the final response to the user
+```
+
+## If no code changed
+
+The document must still receive a short conversation-log entry stating:
+
+```
+- what was discussed
+- what was decided
+- whether architecture/status changed
+- what happens next
+```
+
+## If code changed
+
+The document must include:
+
+```
+- changed files
+- behavioral change
+- architecture impact
+- validation status
+- unresolved risk
+- next implementation step
+```
+
+## Why this rule exists
+
+A new developer or AI must be able to continue the project without relying on previous chat history.
+
+The handoff document is therefore treated as part of the implementation, not optional documentation.
+
+---
+
+# 3. Project Overview
 
 ## Project Name
 
@@ -53,9 +118,9 @@ The project is not a normal chatbot. It is a communication layer between:
 
 ---
 
-# 3. Core Architecture
+# 4. Core Architecture
 
-## 3.1 Responses Layer
+## 4.1 Responses Layer
 
 Responsible for:
 
@@ -74,7 +139,7 @@ Native Relay creates browser turns and controls the final decision pipeline.
 
 ---
 
-## 3.2 Browser Worker Layer
+## 4.2 Browser Worker Layer
 
 Responsible for:
 
@@ -123,7 +188,7 @@ Machine JSON must not pass through Markdown serialization because escaping can c
 
 ---
 
-# 4. Launcher Helper Architecture
+# 5. Launcher Helper Architecture
 
 The Windows launcher uses another process.
 
@@ -168,7 +233,7 @@ If a property is added to BrowserTurn, it must be passed through IPC.
 
 ---
 
-# 5. Current Confirmed Bug
+# 6. Current Confirmed Bug
 
 ## Problem
 
@@ -190,9 +255,9 @@ The project already added:
 responseTextMode = visible-text
 ```
 
-but this value is lost in the Launcher IPC path.
+but this value was lost in the Launcher IPC path.
 
-Current broken path:
+Original broken path:
 
 ```
 index.ts
@@ -216,9 +281,33 @@ Markdown serialization
 JSON corruption
 ```
 
+## Current repair state
+
+The first half of the IPC propagation has now been fixed:
+
+```
+src/adapters/chatgpt-web/launcher-helper-client.ts
+```
+
+now sends:
+
+```
+responseTextMode: turn.responseTextMode
+```
+
+The second half is still pending in:
+
+```
+src/adapters/chatgpt-web/browser-helper-main.ts
+```
+
+The helper must accept, validate, and restore the field onto the reconstructed BrowserTurn.
+
 ---
 
-# 6. Required Fix
+# 7. Required Fix
+
+## Completed
 
 Modify:
 
@@ -226,11 +315,13 @@ Modify:
 src/adapters/chatgpt-web/launcher-helper-client.ts
 ```
 
-Add:
+Added:
 
 ```
 responseTextMode: turn.responseTextMode
 ```
+
+## Pending
 
 Modify:
 
@@ -244,6 +335,14 @@ Add field:
 responseTextMode?: "markdown" | "visible-text"
 ```
 
+Validate that the value is only:
+
+```
+undefined
+markdown
+visible-text
+```
+
 Restore:
 
 ```
@@ -252,7 +351,7 @@ responseTextMode: message.turn.responseTextMode
 
 ---
 
-# 7. Testing Requirements
+# 8. Testing Requirements
 
 Every architecture change must add or update tests.
 
@@ -275,9 +374,11 @@ Native Relay
 
 Do not only test Browser Worker.
 
+A regression test must prove that `responseTextMode="visible-text"` survives the Launcher helper IPC boundary.
+
 ---
 
-# 8. Known Secondary Issue
+# 9. Known Secondary Issue
 
 There are browser failure snapshots showing:
 
@@ -291,15 +392,17 @@ Do not mix this with JSON corruption debugging.
 
 Order:
 
-1. Fix visible-text IPC propagation
+1. Finish visible-text IPC propagation
 2. Verify JSON corruption disappears
 3. Analyze ChatGPT upstream failures
 
 ---
 
-# 9. Development Rules
+# 10. Development Rules
 
-Before every code modification update:
+Every project turn must update this file.
+
+Every code modification must record:
 
 ```
 Current Status
@@ -312,9 +415,13 @@ Next Step
 
 Never leave undocumented architectural changes.
 
+Never rely on chat history as the only source of project state.
+
+When code and this document disagree, treat the code as runtime truth and immediately correct this document before continuing development.
+
 ---
 
-# 10. Current Development State
+# 11. Current Development State
 
 Date:
 
@@ -328,6 +435,51 @@ Current objective:
 
 Repair Native Responses JSON reliability by completing visible-text propagation through Launcher IPC.
 
-Next developer action:
+Completed in current branch:
 
-Implement the two-file IPC fix and add regression tests.
+1. Added this permanent development handoff document.
+2. Added mandatory per-conversation synchronization rules.
+3. Updated `launcher-helper-client.ts` so `responseTextMode` is transmitted in the run IPC frame.
+
+Pending implementation:
+
+1. Update `browser-helper-main.ts` to accept, validate, and restore `responseTextMode`.
+2. Add Launcher IPC regression coverage.
+3. Run targeted tests, typecheck, and full verify.
+4. Perform a real Native Responses test.
+5. If JSON corruption is resolved, investigate the separate browser `Something went wrong` failures.
+
+---
+
+# 12. Conversation / Decision Log
+
+## 2026-08-09 12:55 +08:00
+
+### User request
+
+The user required every conversation between the user and assistant about this project to include an update to the development handoff document.
+
+### Decision
+
+This is now a mandatory development protocol, not an optional documentation practice.
+
+Before every final assistant response in a project turn, `docs/DEVELOPMENT_HANDOFF.md` must be updated with the results of that turn.
+
+### Architecture impact
+
+No runtime architecture change in this turn.
+
+The project's development process now formally treats this document as the persistent project-memory and handoff layer.
+
+### Current implementation status
+
+- Handoff document: active
+- Per-conversation update protocol: active
+- `launcher-helper-client.ts` responseTextMode IPC propagation: completed
+- `browser-helper-main.ts` propagation: pending
+- IPC regression test: pending
+- Real Native Responses validation: pending
+
+### Next step
+
+Continue the visible-text IPC fix in `browser-helper-main.ts`, then add regression tests and validate the full chain.
