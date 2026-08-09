@@ -2301,3 +2301,33 @@ FULL_CHAIN_E2E_OK:CODEX_WEBGPT_V7_FIXTURE_20260809
 After that run, record the exact source SHA, generated v7 route evidence, Native trace/Responses
 IDs, browser-start count per unique execution key, `function_call`/`function_call_output` `call_id`
 continuity, final/error result, cleanup result and any remaining risk in this handoff.
+
+---
+
+# 39. Full-chain manual precheck started
+
+## 2026-08-09 16:33 +08:00
+
+The user chose to run the full-chain E2E manually through PowerShell, one guided step at a time, instead of handing the whole runbook to the Desktop task at once.
+
+Verified from the user's sanitized PowerShell output before starting any Provider or test Codex process:
+
+```text
+branch: agent/dev-handoff-visible-text-ipc
+local HEAD: 452f960e3d9004c4324a844a86e6fe6064b5cb9b
+remote HEAD observed at precheck: 452f960e3d9004c4324a844a86e6fe6064b5cb9b
+worktree: clean
+guide baseline present: yes
+Codex CLI: 0.146.1
+Bun: 1.3.14
+real Codex model: gpt-5.6-sol
+real Codex model_provider: openai
+```
+
+The real Codex configuration was read only; the user reported its last-modified time as `2026-08-09 14:11:23` and SHA-256 as `4E5576D4EE724BECDA89E47D85DA4D1B4D9C9C0F62EE438CDFF6F4E9911A11C3`. Keep those values as the before-test integrity anchor and verify them again after cleanup.
+
+The first PowerShell precheck script exposed an interaction quirk in the user's console helper: multi-line `if { ... } else { ... }` blocks can be submitted as separate commands, causing standalone `else` parse failures. This was a shell-input artifact, not a repository/runtime failure. Subsequent guide commands should prefer one-line expressions or avoid separated `else` blocks.
+
+No Provider process, isolated Codex CLI, test fixture, or E2E browser turn has been started yet. No runtime/source files were changed in this guide turn.
+
+Exact next action: sync this documentation-only handoff commit locally, then inspect the Launcher/browser prerequisite state without printing descriptor contents or secrets. Do not modify the real Codex config and do not start the isolated E2E client until the Launcher/authenticated browser prerequisite is verified.
