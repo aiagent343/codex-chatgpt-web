@@ -1,6 +1,6 @@
 ============================================================
 CODEX WEB GPT GITHUB DIAGNOSTIC
-Generated: 2026-08-09 11:50:01.479
+Generated: 2026-08-09 12:03:40.642
 ============================================================
 
 ===== ENVIRONMENT =====
@@ -54,21 +54,9 @@ PID: 40528
 NAME: electron.exe
 CMD: F:\Tools\repos\codex-chatgpt-web\launcher\node_modules\electron\dist\electron.exe F:\Tools\repos\codex-chatgpt-web\.launcher-runtime\browser-helper.cjs
 
-PID: 52680
+PID: 61224
 NAME: powershell.exe
 CMD: "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File F:\Tools\repos\codex-chatgpt-web\scripts\collect-github-diagnostics.ps1
-
-PID: 59892
-NAME: git.exe
-CMD: "C:\Program Files\Git\cmd\git.exe" -C F:\Tools\repos\codex-chatgpt-web fetch origin
-
-PID: 59840
-NAME: git.exe
-CMD: git.exe -C F:\Tools\repos\codex-chatgpt-web fetch origin
-
-PID: 60600
-NAME: sh.exe
-CMD: "C:/Program Files/Git/usr/bin/sh.exe" -c "C:/Windows/System32/OpenSSH/ssh.exe -i C:/Users/PC/.ssh/github_codex_web_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o CheckHostIP=no -o UserKnownHostsFile=C:/Users/PC/.ssh/known_hosts_github_codex_web \"$@\"" "C:/Windows/System32/OpenSSH/ssh.exe -i C:/Users/PC/.ssh/github_codex_web_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o CheckHostIP=no -o UserKnownHostsFile=C:/Users/PC/.ssh/known_hosts_github_codex_web" -o SendEnv=GIT_PROTOCOL -p 443 git@ssh.github.com "git-upload-pack '/aiagent343/codex-chatgpt-web.git'"
 
 ===== LAUNCHER LOG =====
 
