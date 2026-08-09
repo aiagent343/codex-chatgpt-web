@@ -3,6 +3,20 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const sandboxRepairModule = require("../electron/codex-sandbox-repair.cjs");
+const sandboxRepairCalls = [];
+let sandboxRepairFailure = null;
+sandboxRepairModule.repairCodexWindowsSandbox = (options) => {
+  sandboxRepairCalls.push(options);
+  if (sandboxRepairFailure) throw sandboxRepairFailure;
+  return {
+    version: "test",
+    releaseName: "test",
+    changed: false,
+    smokeTested: options?.smoke === true,
+    smokeOk: true,
+  };
+};
 const { RuntimeHost } = require("../electron/runtime.cjs");
 
 function hostFor(existingConfig) {
@@ -39,6 +53,26 @@ test("core setup starts in browser-only mode when no installation exists", async
   const result = await fixture.host.setupCore();
   assert.equal(result.mode, "browser-only");
   assert.deepEqual(fixture.invocation().args.slice(0, 2), ["setup", "--browser-only"]);
+});
+
+test("core setup remains fail-closed when Windows Codex sandbox repair fails", async () => {
+  const fixture = hostFor(null);
+  fixture.host.platform = "win32";
+  sandboxRepairCalls.length = 0;
+  sandboxRepairFailure = new Error("synthetic Windows sandbox repair failure");
+  try {
+    await assert.rejects(
+      fixture.host.setupCore(),
+      /synthetic Windows sandbox repair failure/,
+    );
+    assert.equal(fixture.invocation(), undefined);
+    assert.equal(sandboxRepairCalls.length, 1);
+    assert.equal(sandboxRepairCalls[0].codexHome, fixture.host.codexHome);
+    assert.equal(sandboxRepairCalls[0].smoke, true);
+  } finally {
+    sandboxRepairFailure = null;
+    sandboxRepairCalls.length = 0;
+  }
 });
 
 test("launcher update transaction upgrades its owned full runtime with saved configuration", async () => {
