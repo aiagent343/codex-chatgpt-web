@@ -110,11 +110,13 @@ Playwright Browser Automation
 chatgpt.com
 ```
 
-The project is not a normal chatbot. It is a communication layer between:
+The intended responsibility split is:
 
-- Codex execution layer
-- Local MCP/Responses compatible server
-- Browser controlled ChatGPT session
+- ChatGPT Web: reasoning/model layer
+- Codex: project context, files, shell, apply_patch, approvals, tools
+- Local bridge/provider: protocol, transport, state, idempotency, logging
+
+The provider/relay must not become a second reasoning layer.
 
 ---
 
@@ -125,8 +127,9 @@ The project is not a normal chatbot. It is a communication layer between:
 Responsible for:
 
 - Receiving Codex requests
-- Parsing tool decisions
-- Managing execution identity
+- Preserving Codex task/tool context
+- Managing Native Responses tool relay decisions
+- Managing execution identity and retry idempotency
 - Returning structured results
 
 Important module:
@@ -135,7 +138,15 @@ Important module:
 src/adapters/chatgpt-web/index.ts
 ```
 
-Native Relay creates browser turns and controls the final decision pipeline.
+For a non-local-tools ChatGPT Web mode with Codex tools available, the adapter uses the Native Responses tool relay path.
+
+That path creates a browser turn with:
+
+```
+responseTextMode: "visible-text"
+```
+
+and parses the returned machine JSON with `parseNativeToolDecision`.
 
 ---
 
@@ -159,56 +170,60 @@ Two response modes exist:
 
 ### Markdown mode
 
-Used for normal ChatGPT conversation.
+Used for normal ChatGPT conversation output.
 
 Flow:
 
 ```
 DOM
  -> Markdown segments
- -> Turndown
+ -> Turndown / Markdown buffer
  -> Markdown output
 ```
 
 ### Visible-text mode
 
-Used for machine JSON responses.
+Used for Native Responses machine JSON decisions.
 
 Flow:
 
 ```
 DOM visibleText
- -> Raw text
- -> Native parser
+ -> Raw visible text
+ -> Native tool decision parser
 ```
 
-Reason:
-
-Machine JSON must not pass through Markdown serialization because escaping can corrupt JSON strings.
+Machine JSON must not pass through Markdown serialization because escaping can corrupt JSON strings such as Windows paths or underscore escapes.
 
 ---
 
 # 5. Launcher Helper Architecture
 
-The Windows launcher uses another process.
+The Windows launcher delegates browser execution through a helper process.
 
 Flow:
 
 ```
-Browser Worker
+index.ts Native Relay
       |
-      | IPC
+      | BrowserTurn(responseTextMode="visible-text")
+      v
+ChatGptBrowserWorker.run()
       |
-Launcher Browser Helper Client
+      | launcher host selected
+      v
+LauncherBrowserHelperClient
       |
-      | stdin/stdout JSON protocol
+      | stdin/stdout JSON IPC
+      v
+browser-helper-main.ts
       |
-Browser Helper Process
+      | reconstruct BrowserTurn
+      v
+ChatGptBrowserWorker (helper process)
       |
-      |
-Playwright
-      |
-ChatGPT
+      v
+Playwright / ChatGPT Web
 ```
 
 Important modules:
@@ -218,28 +233,27 @@ src/adapters/chatgpt-web/launcher-helper-client.ts
 src/adapters/chatgpt-web/browser-helper-main.ts
 ```
 
-Any BrowserTurn property required by the browser worker must be checked here.
+Any BrowserTurn property required by the browser worker must be checked across this IPC boundary.
 
-Example:
+Examples:
 
 ```
 responseTextMode
-abortSignal
 reasoning
 capabilities
 ```
 
-If a property is added to BrowserTurn, it must be passed through IPC.
+If a BrowserTurn property is semantically required by the helper-side worker, the Launcher IPC contract must preserve it explicitly.
 
 ---
 
-# 6. Current Confirmed Bug
+# 6. Visible-Text IPC Bug
 
-## Problem
+## Original problem
 
-Native Responses JSON can still be corrupted.
+Native Responses JSON could still be corrupted after the initial visible-text implementation.
 
-Example symptoms:
+Observed symptom family:
 
 ```
 invalid JSON escape
@@ -247,15 +261,15 @@ invalid JSON escape
 Windows path escaping problems
 ```
 
-## Root Cause
+## Root cause
 
-The project already added:
+`index.ts` correctly created Native Responses browser turns with:
 
 ```
-responseTextMode = visible-text
+responseTextMode="visible-text"
 ```
 
-but this value was lost in the Launcher IPC path.
+but the Windows Launcher helper IPC did not transport that property.
 
 Original broken path:
 
@@ -263,142 +277,301 @@ Original broken path:
 index.ts
   |
   | responseTextMode="visible-text"
-  |
+  v
 LauncherBrowserHelperClient
   |
-  | NOT SENT
+  | responseTextMode DROPPED
+  v
+browser-helper-main.ts
   |
-BrowserHelperMain
+  | reconstructed BrowserTurn had undefined responseTextMode
+  v
+browser-worker.ts
   |
-  | undefined
-  |
-BrowserWorker
-  |
-  | defaults to Markdown
-  |
-Markdown serialization
-  |
-JSON corruption
+  | defaulted to Markdown serialization
+  v
+machine JSON could be altered before parsing
 ```
 
 ## Current repair state
 
-The first half of the IPC propagation has now been fixed:
+The code-level IPC repair is now COMPLETE on the development branch.
 
-```
-src/adapters/chatgpt-web/launcher-helper-client.ts
-```
+### Client side
 
-now sends:
-
-```
-responseTextMode: turn.responseTextMode
-```
-
-The second half is still pending in:
-
-```
-src/adapters/chatgpt-web/browser-helper-main.ts
-```
-
-The helper must accept, validate, and restore the field onto the reconstructed BrowserTurn.
-
----
-
-# 7. Required Fix
-
-## Completed
-
-Modify:
-
-```
-src/adapters/chatgpt-web/launcher-helper-client.ts
-```
-
-Added:
+`src/adapters/chatgpt-web/launcher-helper-client.ts` now sends:
 
 ```
 responseTextMode: turn.responseTextMode
 ```
 
-## Pending
-
-Modify:
+Commit:
 
 ```
-src/adapters/chatgpt-web/browser-helper-main.ts
+e10cf35e9dfdce56a56bc165375b4b46ae1576b4
 ```
 
-Add field:
+### Helper side
 
-```
-responseTextMode?: "markdown" | "visible-text"
-```
+`src/adapters/chatgpt-web/browser-helper-main.ts` now:
 
-Validate that the value is only:
+1. declares `responseTextMode` in the `RunMessage.turn` contract;
+2. accepts only `undefined`, `markdown`, or `visible-text`;
+3. rejects invalid protocol values;
+4. restores the value into the reconstructed `BrowserTurn`.
 
-```
-undefined
-markdown
-visible-text
-```
-
-Restore:
+Core restoration:
 
 ```
 responseTextMode: message.turn.responseTextMode
 ```
 
+Commit:
+
+```
+d86130bdb030070949d2b2a5114d7c289bbb9124
+```
+
+## Repaired path
+
+```
+Native Responses Relay
+  |
+  | responseTextMode="visible-text"
+  v
+LauncherBrowserHelperClient
+  |
+  | JSON IPC preserves responseTextMode
+  v
+browser-helper-main.ts
+  |
+  | validates + restores responseTextMode
+  v
+Browser Worker
+  |
+  | snapshot.visibleText
+  v
+Native tool decision parser
+```
+
 ---
 
-# 8. Testing Requirements
+# 7. Regression Coverage Added
 
-Every architecture change must add or update tests.
+## Functional Launcher IPC test
 
-Required checks:
-
-```
-bun test
-bun run typecheck
-bun run verify
-```
-
-For response mode changes test:
+File:
 
 ```
-Native Relay
- -> Launcher IPC
- -> Browser Helper
- -> Browser Worker
+tests/launcher-helper-client.test.ts
 ```
 
-Do not only test Browser Worker.
+The persistent fake Node helper now returns the `responseTextMode` it actually received over IPC.
 
-A regression test must prove that `responseTextMode="visible-text"` survives the Launcher helper IPC boundary.
+The caller sends:
+
+```
+responseTextMode: "visible-text"
+```
+
+and the test requires the helper to return:
+
+```
+visible-text
+```
+
+This proves the client-to-helper JSON IPC frame carries the property.
+
+Commit:
+
+```
+f183656bb8d4100821afe58b9bfad20158aed3e5
+```
+
+## Source contract test
+
+File:
+
+```
+tests/native-visible-text-contract.test.ts
+```
+
+The test now verifies:
+
+- Native Relay requests `visible-text`.
+- Browser Worker uses DOM visible text for that mode.
+- Launcher Helper Client transmits `responseTextMode`.
+- Browser Helper declares the field.
+- Browser Helper validates allowed values.
+- Browser Helper reconstructs BrowserTurn with the field.
+- ordinary turns still default to Markdown.
+
+Commit:
+
+```
+8da16875efa8510037f16245c278c73c0f82df80
+```
 
 ---
 
-# 9. Known Secondary Issue
+# 8. CI / Validation State
 
-There are browser failure snapshots showing:
+## Pull request
+
+Draft PR:
+
+```
+#1 Fix visible-text propagation across launcher helper IPC
+```
+
+Base:
+
+```
+live
+```
+
+Head:
+
+```
+agent/dev-handoff-visible-text-ipc
+```
+
+CI run:
+
+```
+31295737706
+```
+
+## Confirmed successful checks before the suite blocker
+
+Across CI logs:
+
+- Bun 1.3.14 setup succeeded.
+- dependency installation succeeded.
+- `bun audit` reported no vulnerabilities.
+- TypeScript `tsc --noEmit` completed successfully before tests.
+- Actionlint completed successfully.
+- The new Launcher IPC test passed on Windows and macOS logs inspected.
+- The new visible-text contract tests passed on Windows and macOS logs inspected.
+
+Examples of confirmed passing new tests:
+
+```
+(pass) Bun daemon preserves response text mode through the persistent Node helper IPC
+(pass) native Responses machine decisions use DOM visible text instead of Markdown serialization
+(pass) launcher helper preserves the native response text mode across IPC
+(pass) ordinary browser turns retain Markdown as the default response path
+```
+
+## Full `bun run verify` status
+
+NOT GREEN YET.
+
+Windows, Ubuntu, and macOS verify jobs all failed during the root `bun test` stage because of the same existing/stale harness test.
+
+Result pattern:
+
+```
+261 pass
+1 fail
+```
+
+Failing test:
+
+```
+ChatGPT outer-native harness v3 > runs Pro as one context-complete read-only browser turn with native warning, tracing, and exact replay
+```
+
+The failure occurs at the old assertion expecting:
+
+```
+ChatGPT Web Pro with no Codex Native bridge to the user's local computer
+```
+
+but current production prompt generation correctly emits the newer Native Responses tool relay contract when Codex tools are present, including:
+
+```
+Local Codex tools are executed by the outer Codex harness through the native Responses function_call protocol.
+```
+
+This failing test file was not changed by the visible-text IPC repair.
+
+The failure is therefore currently classified as TEST DRIFT / STALE ASSERTION, not evidence that the IPC repair failed.
+
+Because `bun run verify` stops at the root test failure, later launcher build/package/smoke steps did not execute in those jobs.
+
+---
+
+# 9. Newly Discovered Test-Contract Bug
+
+File:
+
+```
+tests/chatgpt-web-harness.test.ts
+```
+
+The test named:
+
+```
+runs Pro as one context-complete read-only browser turn with native warning, tracing, and exact replay
+```
+
+still models an older architecture.
+
+Current runtime architecture in `src/adapters/chatgpt-web/index.ts` is:
+
+```
+non-local-tools mode
++ Codex tools present
+=> nativeToolRelay = true
+=> responseTextMode = visible-text
+=> ChatGPT returns NativeToolDecision JSON
+=> Codex executes tools / receives final response
+```
+
+Therefore the stale test should be rewritten to validate the current Native Responses relay contract rather than the retired read-only warning contract.
+
+Recommended replacement behavior for that test:
+
+1. Assert `turn.responseTextMode === "visible-text"`.
+2. Assert the prepared prompt contains the Native Responses tool relay contract.
+3. Assert it does NOT expose `turn_token` or `codex_bind_turn`.
+4. Make the mocked browser return valid relay JSON such as:
+
+```
+{"decision":"final","content":"## Pro result\n\nPrepared context synthesized."}
+```
+
+5. Assert the adapter emits the final answer and done event.
+6. Replay the identical request and assert only one browser start, preserving idempotency.
+
+Do not change production code merely to satisfy the obsolete wording assertion.
+
+---
+
+# 10. Known Secondary Runtime Issue
+
+Browser failure snapshots also show:
 
 ```
 ChatGPT ended the turn with 'Something went wrong'. Retry the turn.
 ```
 
-This is a separate problem.
+This remains a separate issue.
 
-Do not mix this with JSON corruption debugging.
+Do not conflate it with the JSON/visible-text bug.
 
-Order:
+Required order:
 
-1. Finish visible-text IPC propagation
-2. Verify JSON corruption disappears
-3. Analyze ChatGPT upstream failures
+1. Finish code-level visible-text IPC propagation — COMPLETE.
+2. Repair the stale harness test and obtain green CI.
+3. Run a real Windows Native Responses end-to-end turn.
+4. Confirm `invalid JSON escape` no longer occurs.
+5. If JSON corruption is resolved, analyze the `Something went wrong` browser snapshots separately.
 
 ---
 
-# 10. Development Rules
+# 11. Development Rules
 
 Every project turn must update this file.
 
@@ -419,9 +592,11 @@ Never rely on chat history as the only source of project state.
 
 When code and this document disagree, treat the code as runtime truth and immediately correct this document before continuing development.
 
+Do not claim success when full validation is blocked or failing; distinguish targeted-pass results from whole-suite status.
+
 ---
 
-# 11. Current Development State
+# 12. Current Development State
 
 Date:
 
@@ -429,29 +604,46 @@ Date:
 
 Current branch:
 
+```
 agent/dev-handoff-visible-text-ipc
+```
+
+Current draft PR:
+
+```
+#1 -> live
+```
 
 Current objective:
 
-Repair Native Responses JSON reliability by completing visible-text propagation through Launcher IPC.
+Make Native Responses machine JSON survive the full Windows Launcher helper path without Markdown transformation, then validate the real E2E chain.
 
-Completed in current branch:
+## Completed
 
-1. Added this permanent development handoff document.
-2. Added mandatory per-conversation synchronization rules.
-3. Updated `launcher-helper-client.ts` so `responseTextMode` is transmitted in the run IPC frame.
+1. Permanent development handoff document created.
+2. Mandatory per-conversation synchronization rule added.
+3. `launcher-helper-client.ts` now transmits `responseTextMode`.
+4. `browser-helper-main.ts` now declares, validates, and restores `responseTextMode`.
+5. Functional Launcher IPC regression coverage added.
+6. Static native visible-text/helper contract coverage added.
+7. Draft PR #1 created against `live`.
+8. CI executed on Windows, Ubuntu, and macOS.
+9. New tests and typecheck passed before the unrelated stale-test blocker.
 
-Pending implementation:
+## Not yet complete
 
-1. Update `browser-helper-main.ts` to accept, validate, and restore `responseTextMode`.
-2. Add Launcher IPC regression coverage.
-3. Run targeted tests, typecheck, and full verify.
-4. Perform a real Native Responses test.
-5. If JSON corruption is resolved, investigate the separate browser `Something went wrong` failures.
+1. Full CI is not green because `tests/chatgpt-web-harness.test.ts` contains an obsolete Pro/read-only contract assertion.
+2. The stale harness test needs to be updated to the current Native Responses relay architecture.
+3. A real Windows Native Responses E2E run has not yet validated that the historical `invalid JSON escape` symptom is gone.
+4. The separate ChatGPT Web `Something went wrong` issue remains open.
+
+## Exact next step
+
+Update the obsolete Pro harness test so it validates Native Responses relay JSON + `responseTextMode="visible-text"` + retry idempotency, rerun PR CI, and only after CI is green proceed to real E2E validation.
 
 ---
 
-# 12. Conversation / Decision Log
+# 13. Conversation / Decision Log
 
 ## 2026-08-09 12:55 +08:00
 
@@ -467,19 +659,55 @@ Before every final assistant response in a project turn, `docs/DEVELOPMENT_HANDO
 
 ### Architecture impact
 
-No runtime architecture change in this turn.
+No runtime architecture change in that turn.
 
 The project's development process now formally treats this document as the persistent project-memory and handoff layer.
 
-### Current implementation status
+### Next step recorded at that time
 
-- Handoff document: active
-- Per-conversation update protocol: active
-- `launcher-helper-client.ts` responseTextMode IPC propagation: completed
-- `browser-helper-main.ts` propagation: pending
-- IPC regression test: pending
-- Real Native Responses validation: pending
+Continue the visible-text IPC fix in `browser-helper-main.ts`, then add regression tests and validate the full chain.
+
+---
+
+## 2026-08-09 13:02 +08:00
+
+### User request
+
+Continue developing the program.
+
+### Work completed
+
+- Completed helper-side `responseTextMode` propagation and validation.
+- Added functional Launcher IPC regression coverage.
+- Extended native visible-text contract coverage across both helper modules.
+- Opened draft PR #1 from `agent/dev-handoff-visible-text-ipc` to `live`.
+- Triggered GitHub Actions CI across Windows, Ubuntu, and macOS.
+- Inspected CI and failure logs.
+
+### Key result
+
+The visible-text IPC fix itself has strong targeted validation:
+
+- TypeScript typecheck passed before tests.
+- New functional IPC test passed in inspected Windows/macOS logs.
+- New visible-text contract tests passed in inspected Windows/macOS logs.
+
+Full verify is still red because all platform jobs encounter one stale, unrelated harness assertion that expects the retired Pro read-only prompt contract.
+
+### Architecture decision
+
+Do NOT regress production Native Responses tool relay behavior to satisfy the old test.
+
+The test must be updated to the current architecture instead.
+
+### Remaining problems
+
+1. Rewrite stale Pro harness test.
+2. Obtain green full CI.
+3. Run real Native Responses E2E on Windows.
+4. Verify no `invalid JSON escape` remains.
+5. Then investigate browser `Something went wrong` failures.
 
 ### Next step
 
-Continue the visible-text IPC fix in `browser-helper-main.ts`, then add regression tests and validate the full chain.
+Rewrite the stale harness test around Native Responses relay JSON and visible-text mode, then rerun CI.
