@@ -1,6 +1,6 @@
 ============================================================
 CODEX WEB GPT GITHUB DIAGNOSTIC
-Generated: 2026-08-09 12:03:40.642
+Generated: 2026-08-09 12:15:25.963
 ============================================================
 
 ===== ENVIRONMENT =====
@@ -54,7 +54,7 @@ PID: 40528
 NAME: electron.exe
 CMD: F:\Tools\repos\codex-chatgpt-web\launcher\node_modules\electron\dist\electron.exe F:\Tools\repos\codex-chatgpt-web\.launcher-runtime\browser-helper.cjs
 
-PID: 61224
+PID: 46184
 NAME: powershell.exe
 CMD: "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File F:\Tools\repos\codex-chatgpt-web\scripts\collect-github-diagnostics.ps1
 
@@ -6874,5 +6874,2541 @@ LINE 37: ERROR: Reconnecting... 4/5
 LINE 38: ERROR: Reconnecting... 5/5
 LINE 39: ERROR: stream disconnected before completion: ChatGPT ended the turn with 'Something went wrong'. Retry the turn.
 LINE 40: ERROR: stream disconnected before completion: ChatGPT ended the turn with 'Something went wrong'. Retry the turn.
+
+===== BROWSER TURN FAILURE SNAPSHOTS =====
+ROOT: C:\Users\PC\.codex-chatgpt-web\diagnostics\browser-turns
+FAILURE SNAPSHOTS FOUND: 6
+
+------------------------------------------------------------
+FILE: C:\Users\PC\.codex-chatgpt-web\diagnostics\browser-turns\nr-8f9a55450fde-28034c97\15-turn-failed.json
+SIZE: 9573
+MODIFIED: 08/09/2026 11:20:31
+------------------------------------------------------------
+{
+  "version": 1,
+  "capturedAt": "2026-08-09T03:20:31.590Z",
+  "traceId": "nr-8f9a55450fde",
+  "checkpoint": "turn-failed",
+  "error": "ChatGPT ended the turn with 'Something went wrong'. Retry the turn.",
+  "state": {
+    "url": "https://chatgpt.com/?temporary-chat=true",
+    "title": "ChatGPT",
+    "surfaceId": "Smi6t5YYiif9wmF8HEOCrbOwdmTk4HlK",
+    "bodyTextChars": 74307,
+    "composer": {
+      "visibleCount": 1,
+      "textChars": [
+        0
+      ],
+      "selectedConnectors": []
+    },
+    "effortControls": [
+      {
+        "tag": "button",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "高"
+      }
+    ],
+    "effortItems": [],
+    "menus": [],
+    "connectorRows": [
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "create-new-chat-button",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "新聊天"
+      },
+      {
+        "tag": "button",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "搜索"
+      },
+      {
+        "tag": "button",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "最近聊天"
+      },
+      {
+        "tag": "div",
+        "role": "button",
+        "testId": "accounts-profile-button",
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": ""
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "create-new-chat-button",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "新聊天"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "sidebar-item-recall",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "文件库"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "sidebar-item-projects",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "项目"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "sidebar-item-tasks",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "已安排"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "plugins-button",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "插件"
+      },
+      {
+        "tag": "div",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "更多"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "今天天气情况"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "青岛美食推荐"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "无法查询天气"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "天气查询请求"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "天气查询请求"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON Decision"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理验证"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求链路判定"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 原始 Responses 处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "工具调用决策"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求解析确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON 处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON 处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "链路测试响应确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex请求处理结果"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex模型推理模块"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "div",
+        "role": "button",
+        "testId": "accounts-profile-button",
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "Luopan Zhi Plus"
+      }
+    ],
+    "overlays": [
+      {
+        "tag": "div",
+        "role": "alert",
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": ""
+      },
+      {
+        "tag": "div",
+        "role": "status",
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "正在思考"
+      }
+    ],
+    "turns": {
+      "user": 0,
+      "assistant": [
+        {
+          "textChars": 118,
+          "htmlChars": 2485
+        }
+      ]
+    }
+  }
+}
+
+
+------------------------------------------------------------
+FILE: C:\Users\PC\.codex-chatgpt-web\diagnostics\browser-turns\nr-8f9a55450fde-ca882500\15-turn-failed.json
+SIZE: 9573
+MODIFIED: 08/09/2026 11:20:13
+------------------------------------------------------------
+{
+  "version": 1,
+  "capturedAt": "2026-08-09T03:20:13.655Z",
+  "traceId": "nr-8f9a55450fde",
+  "checkpoint": "turn-failed",
+  "error": "ChatGPT ended the turn with 'Something went wrong'. Retry the turn.",
+  "state": {
+    "url": "https://chatgpt.com/?temporary-chat=true",
+    "title": "ChatGPT",
+    "surfaceId": "CMgAi4HBgrl8rDCEKT1aWoNXaZSt_NGe",
+    "bodyTextChars": 74307,
+    "composer": {
+      "visibleCount": 1,
+      "textChars": [
+        0
+      ],
+      "selectedConnectors": []
+    },
+    "effortControls": [
+      {
+        "tag": "button",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "高"
+      }
+    ],
+    "effortItems": [],
+    "menus": [],
+    "connectorRows": [
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "create-new-chat-button",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "新聊天"
+      },
+      {
+        "tag": "button",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "搜索"
+      },
+      {
+        "tag": "button",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "最近聊天"
+      },
+      {
+        "tag": "div",
+        "role": "button",
+        "testId": "accounts-profile-button",
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": ""
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "create-new-chat-button",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "新聊天"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "sidebar-item-recall",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "文件库"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "sidebar-item-projects",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "项目"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "sidebar-item-tasks",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "已安排"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "plugins-button",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "插件"
+      },
+      {
+        "tag": "div",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "更多"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "今天天气情况"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "青岛美食推荐"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "无法查询天气"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "天气查询请求"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "天气查询请求"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON Decision"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理验证"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求链路判定"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 原始 Responses 处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "工具调用决策"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求解析确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON 处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON 处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "链路测试响应确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex请求处理结果"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex模型推理模块"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "div",
+        "role": "button",
+        "testId": "accounts-profile-button",
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "Luopan Zhi Plus"
+      }
+    ],
+    "overlays": [
+      {
+        "tag": "div",
+        "role": "alert",
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": ""
+      },
+      {
+        "tag": "div",
+        "role": "status",
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "回复完成"
+      }
+    ],
+    "turns": {
+      "user": 0,
+      "assistant": [
+        {
+          "textChars": 118,
+          "htmlChars": 2485
+        }
+      ]
+    }
+  }
+}
+
+
+------------------------------------------------------------
+FILE: C:\Users\PC\.codex-chatgpt-web\diagnostics\browser-turns\nr-8f9a55450fde-75ee2f51\15-turn-failed.json
+SIZE: 9573
+MODIFIED: 08/09/2026 11:19:57
+------------------------------------------------------------
+{
+  "version": 1,
+  "capturedAt": "2026-08-09T03:19:57.826Z",
+  "traceId": "nr-8f9a55450fde",
+  "checkpoint": "turn-failed",
+  "error": "ChatGPT ended the turn with 'Something went wrong'. Retry the turn.",
+  "state": {
+    "url": "https://chatgpt.com/?temporary-chat=true",
+    "title": "ChatGPT",
+    "surfaceId": "-wX14x1TrE5vxAZP2aP8CuFHvTJZ41Uo",
+    "bodyTextChars": 74307,
+    "composer": {
+      "visibleCount": 1,
+      "textChars": [
+        0
+      ],
+      "selectedConnectors": []
+    },
+    "effortControls": [
+      {
+        "tag": "button",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "高"
+      }
+    ],
+    "effortItems": [],
+    "menus": [],
+    "connectorRows": [
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "create-new-chat-button",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "新聊天"
+      },
+      {
+        "tag": "button",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "搜索"
+      },
+      {
+        "tag": "button",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "最近聊天"
+      },
+      {
+        "tag": "div",
+        "role": "button",
+        "testId": "accounts-profile-button",
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": ""
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "create-new-chat-button",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "新聊天"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "sidebar-item-recall",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "文件库"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "sidebar-item-projects",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "项目"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "sidebar-item-tasks",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "已安排"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "plugins-button",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "插件"
+      },
+      {
+        "tag": "div",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "更多"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "今天天气情况"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "青岛美食推荐"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "无法查询天气"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "天气查询请求"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "天气查询请求"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON Decision"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理验证"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求链路判定"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 原始 Responses 处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "工具调用决策"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求解析确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON 处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON 处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "链路测试响应确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex请求处理结果"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex模型推理模块"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "div",
+        "role": "button",
+        "testId": "accounts-profile-button",
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "Luopan Zhi Plus"
+      }
+    ],
+    "overlays": [
+      {
+        "tag": "div",
+        "role": "alert",
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": ""
+      },
+      {
+        "tag": "div",
+        "role": "status",
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "正在思考"
+      }
+    ],
+    "turns": {
+      "user": 0,
+      "assistant": [
+        {
+          "textChars": 118,
+          "htmlChars": 2485
+        }
+      ]
+    }
+  }
+}
+
+
+------------------------------------------------------------
+FILE: C:\Users\PC\.codex-chatgpt-web\diagnostics\browser-turns\nr-8f9a55450fde-bc396292\15-turn-failed.json
+SIZE: 9573
+MODIFIED: 08/09/2026 11:19:42
+------------------------------------------------------------
+{
+  "version": 1,
+  "capturedAt": "2026-08-09T03:19:42.093Z",
+  "traceId": "nr-8f9a55450fde",
+  "checkpoint": "turn-failed",
+  "error": "ChatGPT ended the turn with 'Something went wrong'. Retry the turn.",
+  "state": {
+    "url": "https://chatgpt.com/?temporary-chat=true",
+    "title": "ChatGPT",
+    "surfaceId": "WfEoDxwD3s2AFph-ywyPFByKR58mMRj0",
+    "bodyTextChars": 74307,
+    "composer": {
+      "visibleCount": 1,
+      "textChars": [
+        0
+      ],
+      "selectedConnectors": []
+    },
+    "effortControls": [
+      {
+        "tag": "button",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "高"
+      }
+    ],
+    "effortItems": [],
+    "menus": [],
+    "connectorRows": [
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "create-new-chat-button",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "新聊天"
+      },
+      {
+        "tag": "button",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "搜索"
+      },
+      {
+        "tag": "button",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "最近聊天"
+      },
+      {
+        "tag": "div",
+        "role": "button",
+        "testId": "accounts-profile-button",
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": ""
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "create-new-chat-button",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "新聊天"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "sidebar-item-recall",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "文件库"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "sidebar-item-projects",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "项目"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "sidebar-item-tasks",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "已安排"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "plugins-button",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "插件"
+      },
+      {
+        "tag": "div",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "更多"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "今天天气情况"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "青岛美食推荐"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "无法查询天气"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "天气查询请求"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "天气查询请求"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON Decision"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理验证"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求链路判定"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 原始 Responses 处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "工具调用决策"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求解析确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON 处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON 处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "链路测试响应确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex请求处理结果"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex模型推理模块"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "div",
+        "role": "button",
+        "testId": "accounts-profile-button",
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "Luopan Zhi Plus"
+      }
+    ],
+    "overlays": [
+      {
+        "tag": "div",
+        "role": "alert",
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": ""
+      },
+      {
+        "tag": "div",
+        "role": "status",
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "回复完成"
+      }
+    ],
+    "turns": {
+      "user": 0,
+      "assistant": [
+        {
+          "textChars": 118,
+          "htmlChars": 2485
+        }
+      ]
+    }
+  }
+}
+
+
+------------------------------------------------------------
+FILE: C:\Users\PC\.codex-chatgpt-web\diagnostics\browser-turns\nr-8f9a55450fde-b2fb4a8e\15-turn-failed.json
+SIZE: 9573
+MODIFIED: 08/09/2026 11:19:27
+------------------------------------------------------------
+{
+  "version": 1,
+  "capturedAt": "2026-08-09T03:19:27.804Z",
+  "traceId": "nr-8f9a55450fde",
+  "checkpoint": "turn-failed",
+  "error": "ChatGPT ended the turn with 'Something went wrong'. Retry the turn.",
+  "state": {
+    "url": "https://chatgpt.com/?temporary-chat=true",
+    "title": "ChatGPT",
+    "surfaceId": "H_VuL3biifdKqpimR-4MZkv5K8v425HR",
+    "bodyTextChars": 74307,
+    "composer": {
+      "visibleCount": 1,
+      "textChars": [
+        0
+      ],
+      "selectedConnectors": []
+    },
+    "effortControls": [
+      {
+        "tag": "button",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "高"
+      }
+    ],
+    "effortItems": [],
+    "menus": [],
+    "connectorRows": [
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "create-new-chat-button",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "新聊天"
+      },
+      {
+        "tag": "button",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "搜索"
+      },
+      {
+        "tag": "button",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "最近聊天"
+      },
+      {
+        "tag": "div",
+        "role": "button",
+        "testId": "accounts-profile-button",
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": ""
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "create-new-chat-button",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "新聊天"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "sidebar-item-recall",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "文件库"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "sidebar-item-projects",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "项目"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "sidebar-item-tasks",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "已安排"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "plugins-button",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "插件"
+      },
+      {
+        "tag": "div",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "更多"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "今天天气情况"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "青岛美食推荐"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "无法查询天气"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "天气查询请求"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "天气查询请求"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON Decision"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理验证"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求链路判定"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 原始 Responses 处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "工具调用决策"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求解析确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON 处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON 处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "链路测试响应确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex请求处理结果"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex模型推理模块"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "div",
+        "role": "button",
+        "testId": "accounts-profile-button",
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "Luopan Zhi Plus"
+      }
+    ],
+    "overlays": [
+      {
+        "tag": "div",
+        "role": "alert",
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": ""
+      },
+      {
+        "tag": "div",
+        "role": "status",
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "正在思考"
+      }
+    ],
+    "turns": {
+      "user": 0,
+      "assistant": [
+        {
+          "textChars": 118,
+          "htmlChars": 2485
+        }
+      ]
+    }
+  }
+}
+
+
+------------------------------------------------------------
+FILE: C:\Users\PC\.codex-chatgpt-web\diagnostics\browser-turns\nr-8f9a55450fde-31dd5e30\15-turn-failed.json
+SIZE: 9573
+MODIFIED: 08/09/2026 11:19:13
+------------------------------------------------------------
+{
+  "version": 1,
+  "capturedAt": "2026-08-09T03:19:13.743Z",
+  "traceId": "nr-8f9a55450fde",
+  "checkpoint": "turn-failed",
+  "error": "ChatGPT ended the turn with 'Something went wrong'. Retry the turn.",
+  "state": {
+    "url": "https://chatgpt.com/?temporary-chat=true",
+    "title": "ChatGPT",
+    "surfaceId": "JiwjPAK-GqsuTahOZrLv5BmJJSVWL757",
+    "bodyTextChars": 74307,
+    "composer": {
+      "visibleCount": 1,
+      "textChars": [
+        0
+      ],
+      "selectedConnectors": []
+    },
+    "effortControls": [
+      {
+        "tag": "button",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "高"
+      }
+    ],
+    "effortItems": [],
+    "menus": [],
+    "connectorRows": [
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "create-new-chat-button",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "新聊天"
+      },
+      {
+        "tag": "button",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "搜索"
+      },
+      {
+        "tag": "button",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "最近聊天"
+      },
+      {
+        "tag": "div",
+        "role": "button",
+        "testId": "accounts-profile-button",
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": ""
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "create-new-chat-button",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "新聊天"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "sidebar-item-recall",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "文件库"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "sidebar-item-projects",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "项目"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "sidebar-item-tasks",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "已安排"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": "plugins-button",
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "插件"
+      },
+      {
+        "tag": "div",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "更多"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "今天天气情况"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "青岛美食推荐"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "无法查询天气"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "天气查询请求"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "天气查询请求"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON Decision"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理验证"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求链路判定"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 原始 Responses 处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "工具调用决策"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求解析确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON 处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex JSON 处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "链路测试响应确认"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex请求处理结果"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex模型推理模块"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "a",
+        "role": null,
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "Codex CLI 请求处理"
+      },
+      {
+        "tag": "div",
+        "role": "button",
+        "testId": "accounts-profile-button",
+        "ariaExpanded": "false",
+        "ariaChecked": null,
+        "dataState": "closed",
+        "text": "Luopan Zhi Plus"
+      }
+    ],
+    "overlays": [
+      {
+        "tag": "div",
+        "role": "alert",
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": ""
+      },
+      {
+        "tag": "div",
+        "role": "status",
+        "testId": null,
+        "ariaExpanded": null,
+        "ariaChecked": null,
+        "dataState": null,
+        "text": "回复完成"
+      }
+    ],
+    "turns": {
+      "user": 0,
+      "assistant": [
+        {
+          "textChars": 118,
+          "htmlChars": 2485
+        }
+      ]
+    }
+  }
+}
+
 
 ===== END =====
