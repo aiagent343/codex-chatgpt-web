@@ -22,7 +22,7 @@ const managedProviderTable = (baseUrl = "http://127.0.0.1:17841/v1") => [
   'name = "ChatGPT Web HTTP"',
   `base_url = ${JSON.stringify(baseUrl)}`,
   'wire_api = "responses"',
-  "requires_openai_auth = false",
+  "requires_openai_auth = true",
   "supports_websockets = false",
   "supports_standalone_web_search = false",
   "stream_idle_timeout_ms = 300000",
@@ -99,7 +99,7 @@ describe("reversible native Codex route integration", () => {
       name: "ChatGPT Web HTTP",
       base_url: "http://127.0.0.1:17841/v1",
       wire_api: "responses",
-      requires_openai_auth: false,
+      requires_openai_auth: true,
       supports_websockets: false,
       supports_standalone_web_search: false,
       stream_idle_timeout_ms: 300000,
@@ -618,7 +618,7 @@ describe("reversible native Codex route integration", () => {
     installCodexIntegration(defaultConfig("browser-only"));
     const changed = readFileSync(configPath, "utf8").replace(
       'model = "chatgpt-web/high"',
-      'model = "chatgpt-web/low"',
+      'model = "chatgpt-web/medium"',
     );
     writeFileSync(configPath, changed);
 
@@ -677,6 +677,50 @@ describe("reversible native Codex route integration", () => {
     expect(readFileSync(configPath, "utf8")).toBe(
       'model = "gpt-5.6-sol"\nmodel_provider = "openai"\napproval_policy = "never"\n',
     );
+  });
+
+  test("upgrades the legacy unauthenticated combined provider before activating its catalog", () => {
+    const { codexHome } = fixture();
+    const configPath = join(codexHome, "config.toml");
+    writeFileSync(configPath, 'model = "gpt-5.5"\nmodel_provider = "openai"\n');
+    installCodexIntegration(defaultConfig("browser-only"));
+
+    const legacyConfig = readFileSync(configPath, "utf8")
+      .replace('model = "chatgpt-web/high"', 'model = "gpt-5.6-sol"')
+      .replace('model_provider = "chatgpt_web_http"', 'model_provider = "openai"')
+      .replace("requires_openai_auth = true", "requires_openai_auth = false");
+    writeFileSync(configPath, legacyConfig);
+    const journalPath = getCodexJournalPath();
+    const legacyJournal = JSON.parse(readFileSync(journalPath, "utf8")) as {
+      installed: { provider: { requires_openai_auth: boolean } };
+    };
+    legacyJournal.installed.provider.requires_openai_auth = false;
+    writeFileSync(journalPath, `${JSON.stringify(legacyJournal, null, 2)}\n`);
+    writeFileSync(getCodexModelsCachePath(), "stale official-only cache");
+
+    expect(inspectCodexIntegration()).toMatchObject({
+      installed: true,
+      active: true,
+      catalogActive: false,
+      errors: [],
+    });
+    expect(activateCodexIntegration()).toEqual({ changed: true, active: true });
+    const upgraded = readFileSync(configPath, "utf8");
+    expect(upgraded).toContain('model = "gpt-5.6-sol"');
+    expect(upgraded).toContain('model_provider = "chatgpt_web_http"');
+    expect(upgraded).toContain("requires_openai_auth = true");
+    expect(upgraded).not.toContain("requires_openai_auth = false");
+    expect(() => readFileSync(getCodexModelsCachePath(), "utf8")).toThrow();
+    expect(JSON.parse(readFileSync(journalPath, "utf8"))).toMatchObject({
+      version: 7,
+      installed: { provider: { requires_openai_auth: true } },
+    });
+    expect(inspectCodexIntegration()).toMatchObject({
+      installed: true,
+      active: true,
+      catalogActive: true,
+      errors: [],
+    });
   });
 
   test("keeps a newer native model selected through the combined provider", () => {

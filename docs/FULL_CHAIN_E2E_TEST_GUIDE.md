@@ -19,7 +19,7 @@ insertion order. A raw-byte-different/semantic-equal authenticated probe complet
 one browser start. The same run also reproduced bounded Web `Something went wrong` failures for two
 full Codex prompts; those failures each stayed on one trace plus five cached replays.
 
-Section 47 records the current native-picker coexistence design and the latest Windows evidence.
+Section 48 records the current native-picker coexistence design and the latest Windows evidence.
 After normal installation, the top-level Codex provider remains the aggregate
 `chatgpt_web_http` provider while both official OpenAI models and `chatgpt-web/*` models appear in
 Codex's own model picker. The user switches models in Codex, not with Launcher route buttons. The
@@ -217,7 +217,7 @@ model_provider = "chatgpt_web_http"
 name = "ChatGPT Web HTTP"
 base_url = "http://127.0.0.1:<selected-port>/v1"
 wire_api = "responses"
-requires_openai_auth = false
+requires_openai_auth = true
 supports_websockets = false
 supports_standalone_web_search = false
 stream_idle_timeout_ms = 300000
@@ -248,11 +248,21 @@ GET http://127.0.0.1:<selected-port>/healthz
 Do not start the test Codex until health, version/mode and process ownership match the child that
 was just launched.
 
-`GET /v1/models` is a diagnostic-only probe. The current native model-catalog passthrough requires
-an incoming official Bearer credential and an anonymous request returns a structured
-`upstream_server_error`. Do not copy a real credential into the runbook merely to make this probe
-green. The isolated Codex may use its documented custom-model fallback metadata; the authoritative
-gate is the real `/v1/responses` loop below.
+`GET /v1/models` is a diagnostic-only probe. The aggregate provider requires the incoming official
+Codex Bearer credential (`requires_openai_auth = true`) because it merges the authenticated OpenAI
+catalog with the browser-backed `chatgpt-web/*` entries and forwards official-model requests. Do
+not print, copy, or persist that credential merely to make a manual probe green. Let the isolated
+Codex process supply its normal credential; the authoritative gate is the real `/v1/responses`
+loop below.
+
+On Windows, `serve` adopts the enabled WinINET HTTP/HTTPS proxy only when no explicit proxy
+environment variable is present. Explicit `ALL_PROXY`, `HTTPS_PROXY`, or `HTTP_PROXY` values win.
+The adopted proxy value is never logged, credentials in a proxy URL are rejected, and loopback is
+added to `NO_PROXY` so local Provider traffic remains local.
+
+Every ChatGPT Web model round has a five-minute default deadline. A page that keeps rendering a
+generation state without text can no longer keep the Codex request alive indefinitely; the
+failure is returned through the existing structured error path and can be retried deliberately.
 
 ### 6. Run the real Codex CLI tool loop
 

@@ -12,13 +12,19 @@ model_provider = "chatgpt_web_http"
 name = "ChatGPT Web HTTP"
 base_url = "<routeUrl(config)>"
 wire_api = "responses"
-requires_openai_auth = false
+requires_openai_auth = true
 supports_websockets = false
 supports_standalone_web_search = false
 stream_idle_timeout_ms = 300000
 ```
 
 The active configuration has no top-level `openai_base_url` or `model_catalog_json`.
+
+> **2026-08-10 aggregate-provider correction:** the original v7 implementation used
+> `requires_openai_auth = false` while the Provider only exposed Web models. The Provider now owns
+> one combined official + Web catalog and forwards official-model requests, so the current managed
+> value is `true`. Existing v7 journals containing the old value are upgraded conservatively in
+> place; the journal version remains 7. Section 48 of `docs/DEVELOPMENT_HANDOFF.md` is authoritative.
 
 ## Files changed
 

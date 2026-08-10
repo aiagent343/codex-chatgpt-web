@@ -119,6 +119,8 @@ test("launcher directs users to the native Codex model picker", () => {
   assert.match(styles, /\.route-choice-card\.is-active\s*\{/);
   assert.match(i18nSource, /routeTitle: "Choose models directly in Codex"/);
   assert.match(i18nSource, /routeTitle: "直接在 Codex 中选择模型"/);
+  assert.match(i18nSource, /Keep Codex Web GPT running in the system tray/);
+  assert.match(i18nSource, /请让 Codex Web GPT 在系统托盘中持续运行/);
 });
 
 test("launcher startup reconciles persisted setup state with the owned Codex route", () => {

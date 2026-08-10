@@ -850,12 +850,13 @@ export class ChatGptBrowserWorker {
           );
         }
         if (current !== target) {
-          const sliderControl = effortSlider.locator('xpath=ancestor::*[@role="menuitem"][1]');
-          await sliderControl.waitFor({ state: "visible", timeout: 5_000 });
-          await sliderControl.focus();
+          // ChatGPT now renders the slider inside a non-interactive menu row on some turns. Focus
+          // the semantic slider itself so ArrowLeft/ArrowRight reaches the control that owns
+          // aria-valuenow instead of an incidental ancestor whose key handler may disappear.
+          await effortSlider.focus();
           const key = target > current ? "ArrowRight" : "ArrowLeft";
           while (current !== target) {
-            await sliderControl.press(key);
+            await effortSlider.press(key);
             current += key === "ArrowRight" ? 1 : -1;
           }
           const deadline = Date.now() + 40_000;

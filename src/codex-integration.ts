@@ -22,6 +22,7 @@ const MANAGED_MODEL_LINE = `model = ${JSON.stringify(MANAGED_MODEL)}`;
 const MANAGED_MODEL_PROVIDER_LINE = `model_provider = ${JSON.stringify(MANAGED_MODEL_PROVIDER)}`;
 const MANAGED_PROVIDER_NAME = "ChatGPT Web HTTP";
 const MANAGED_PROVIDER_WIRE_API = "responses";
+const MANAGED_PROVIDER_REQUIRES_OPENAI_AUTH = true;
 const MANAGED_PROVIDER_STREAM_IDLE_TIMEOUT_MS = 300_000;
 
 interface PreviousAssignment {
@@ -50,7 +51,8 @@ interface ManagedProviderValues {
   name: typeof MANAGED_PROVIDER_NAME;
   base_url: string;
   wire_api: typeof MANAGED_PROVIDER_WIRE_API;
-  requires_openai_auth: false;
+  /** False is retained only while upgrading an already-installed journal-v7 route. */
+  requires_openai_auth: boolean;
   supports_websockets: false;
   supports_standalone_web_search: false;
   stream_idle_timeout_ms: typeof MANAGED_PROVIDER_STREAM_IDLE_TIMEOUT_MS;
@@ -520,20 +522,23 @@ function managedProviderValues(baseUrl: string): ManagedProviderValues {
     name: MANAGED_PROVIDER_NAME,
     base_url: baseUrl,
     wire_api: MANAGED_PROVIDER_WIRE_API,
-    requires_openai_auth: false,
+    requires_openai_auth: MANAGED_PROVIDER_REQUIRES_OPENAI_AUTH,
     supports_websockets: false,
     supports_standalone_web_search: false,
     stream_idle_timeout_ms: MANAGED_PROVIDER_STREAM_IDLE_TIMEOUT_MS,
   };
 }
 
-function managedProviderTableLines(baseUrl: string): string[] {
+function managedProviderTableLines(
+  baseUrl: string,
+  requiresOpenAiAuth = MANAGED_PROVIDER_REQUIRES_OPENAI_AUTH,
+): string[] {
   return [
     `[${MANAGED_PROVIDER_TABLE}]`,
     `name = ${JSON.stringify(MANAGED_PROVIDER_NAME)}`,
     `base_url = ${JSON.stringify(baseUrl)}`,
     `wire_api = ${JSON.stringify(MANAGED_PROVIDER_WIRE_API)}`,
-    "requires_openai_auth = false",
+    `requires_openai_auth = ${requiresOpenAiAuth}`,
     "supports_websockets = false",
     "supports_standalone_web_search = false",
     `stream_idle_timeout_ms = ${MANAGED_PROVIDER_STREAM_IDLE_TIMEOUT_MS}`,
@@ -549,14 +554,18 @@ function installManagedProviderTable(document: CodexConfigDocument, baseUrl: str
   }
 }
 
-function verifyManagedProviderTable(text: string, baseUrl: string): void {
+function verifyManagedProviderTable(
+  text: string,
+  baseUrl: string,
+  requiresOpenAiAuth: boolean,
+): void {
   const lines = splitLines(text);
   const table = findTomlTable(lines, MANAGED_PROVIDER_TABLE);
   if (!table) {
     throw new Error(`Managed Codex [${MANAGED_PROVIDER_TABLE}] table is missing`);
   }
   const actual = lines.slice(table.headerIndex, table.endIndex);
-  const expected = managedProviderTableLines(baseUrl);
+  const expected = managedProviderTableLines(baseUrl, requiresOpenAiAuth);
   if (actual.length !== expected.length) {
     throw new Error(
       `Codex [${MANAGED_PROVIDER_TABLE}] fields changed after setup; refusing to overwrite the user's newer value`,
@@ -571,7 +580,7 @@ function verifyManagedProviderTable(text: string, baseUrl: string): void {
   }
 }
 
-function updateManagedProviderBaseUrl(
+function updateManagedProviderConfiguration(
   text: string,
   journal: CodexIntegrationJournal,
   baseUrl: string,
@@ -579,12 +588,23 @@ function updateManagedProviderBaseUrl(
   verifyInstalledV7Route(text, journal);
   const document = parseDocument(text);
   const table = findTomlTable(document.lines, MANAGED_PROVIDER_TABLE)!;
-  const expected = `base_url = ${JSON.stringify(journal.installed.provider.base_url)}`;
-  const index = document.lines
-    .slice(table.headerIndex + 1, table.endIndex)
-    .findIndex(line => line === expected);
-  if (index < 0) throw new Error(`Managed Codex [${MANAGED_PROVIDER_TABLE}].base_url is missing`);
-  document.lines[table.headerIndex + 1 + index] = `base_url = ${JSON.stringify(baseUrl)}`;
+  const replaceManagedLine = (expected: string, replacement: string, field: string): void => {
+    const index = document.lines
+      .slice(table.headerIndex + 1, table.endIndex)
+      .findIndex(line => line === expected);
+    if (index < 0) throw new Error(`Managed Codex [${MANAGED_PROVIDER_TABLE}].${field} is missing`);
+    document.lines[table.headerIndex + 1 + index] = replacement;
+  };
+  replaceManagedLine(
+    `base_url = ${JSON.stringify(journal.installed.provider.base_url)}`,
+    `base_url = ${JSON.stringify(baseUrl)}`,
+    "base_url",
+  );
+  replaceManagedLine(
+    `requires_openai_auth = ${journal.installed.provider.requires_openai_auth === true}`,
+    `requires_openai_auth = ${MANAGED_PROVIDER_REQUIRES_OPENAI_AUTH}`,
+    "requires_openai_auth",
+  );
   return renderDocument(document);
 }
 
@@ -1082,7 +1102,11 @@ function verifyInstalledV7Route(text: string, journal: CodexIntegrationJournal):
       "Codex openai_base_url or model_catalog_json changed after setup; refusing to overwrite the user's newer value",
     );
   }
-  verifyManagedProviderTable(text, journal.installed.provider.base_url);
+  verifyManagedProviderTable(
+    text,
+    journal.installed.provider.base_url,
+    journal.installed.provider.requires_openai_auth === true,
+  );
   verifyInstalledFeatures(text, journal);
 }
 
@@ -1372,7 +1396,7 @@ export function installCodexIntegration(
     let installedText: string;
     let updated: CodexIntegrationJournal;
     if (existing.active) {
-      installedText = updateManagedProviderBaseUrl(
+      installedText = updateManagedProviderConfiguration(
         selectInstalledV7Provider(currentText, existing),
         existing,
         installedUrl,
@@ -1480,10 +1504,25 @@ export function activateCodexIntegration(): SetCodexIntegrationActiveResult {
   const current = readFileSync(existing.configPath, "utf8");
   if (existing.version === 7) {
     if (existing.active) {
-      const connectedText = selectInstalledV7Provider(current, existing);
-      if (connectedText === current) return { changed: false, active: true };
+      const connectedText = updateManagedProviderConfiguration(
+        selectInstalledV7Provider(current, existing),
+        existing,
+        existing.installed.provider.base_url,
+      );
+      const upgraded: CodexIntegrationJournal = {
+        ...existing,
+        installed: {
+          ...existing.installed,
+          provider: managedProviderValues(existing.installed.provider.base_url),
+        },
+      };
+      if (connectedText === current
+        && existing.installed.provider.requires_openai_auth === MANAGED_PROVIDER_REQUIRES_OPENAI_AUTH) {
+        return { changed: false, active: true };
+      }
       writeFilesWithCompensation([
         { path: existing.configPath, data: connectedText },
+        { path: getCodexJournalPath(), data: `${JSON.stringify(upgraded, null, 2)}\n` },
       ], [getCodexModelsCachePath()]);
       return { changed: true, active: true };
     }
@@ -1493,6 +1532,10 @@ export function activateCodexIntegration(): SetCodexIntegrationActiveResult {
     const connected: CodexIntegrationJournal = {
       ...existing,
       active: true,
+      installed: {
+        ...existing.installed,
+        provider: managedProviderValues(existing.installed.provider.base_url),
+      },
       previous: patched.previous,
       previousProviderTable: patched.previousProviderTable,
       previousRemoteCompactionV2: patched.previousRemoteCompactionV2,
@@ -1592,6 +1635,7 @@ export function inspectCodexIntegration(): {
         if (journal.active) verifyInstalledV7Route(text, journal);
         else verifyRestoredV7Route(text, journal);
         catalogActive = journal.active
+          && journal.installed.provider.requires_openai_auth === MANAGED_PROVIDER_REQUIRES_OPENAI_AUTH
           && findTopLevelAssignment(splitLines(text), "model_provider").value === MANAGED_MODEL_PROVIDER;
       }
       else if ((journal.version === 4 || journal.version === 5 || journal.version === 6) && !journal.active) {

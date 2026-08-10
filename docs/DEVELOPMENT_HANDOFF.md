@@ -3,7 +3,7 @@
 > **Purpose:** this is the authoritative development handoff for `aiagent343/codex-chatgpt-web`.
 > A new Codex session, developer, or AI agent must be able to read this file and continue development without access to the previous ChatGPT conversations.
 >
-> **Last consolidated:** 2026-08-10 10:17 +08:00
+> **Last consolidated:** 2026-08-10 15:59 +08:00
 >
 > **Important:** runtime code is the final truth. Several older repository documents (`STATUS.md`, `CURRENT_ISSUES.md`, parts of `README*` and `docs/architecture.md`) describe older architecture states. Where they conflict with this document, inspect current code and tests before acting.
 
@@ -43,6 +43,10 @@ section-44 long-running lifecycle implementation:
 section-45 two-button Launcher route switcher:
   32d7f49
   feat(launcher): add two-button model route switcher
+
+section-48 aggregate-provider reliability baseline before the current repair:
+  b656af666b5b47d0c5310dad9499aac36cfd817f
+  fix: keep native and web models in one Codex picker
 ```
 
 Important recent commits:
@@ -138,6 +142,20 @@ Already completed and validated:
     for a model-catalog request that Codex cannot send. Explicit Setup also authorizes the existing
     reversible v7 route-replacement transaction, so an inactive preserved provider table can be
     adopted without manual TOML editing.
+19. The aggregate Provider now declares `requires_openai_auth=true`. Codex supplies its normal
+    OpenAI credential to the local Provider, which is required both to merge the official catalog
+    and to forward official-model Responses requests. Existing journal-v7 installs with the old
+    false value are verified against their recorded state and upgraded in place.
+20. On Windows, Provider startup adopts an enabled WinINET HTTP/HTTPS proxy only when the user has
+    not supplied an explicit proxy environment variable. Proxy values are never logged and
+    credential-bearing or unsupported proxy URLs are rejected.
+21. Every browser-backed model round has a five-minute default deadline, preventing an upstream
+    page that remains in an empty generating state from holding a Codex task forever.
+22. Effort selection sends trusted arrow keys directly to ChatGPT's semantic slider instead of an
+    incidental menu-row ancestor whose key handler is no longer reliable on the current Web UI.
+23. A fresh isolated Windows E2E on the section-48 source completed the entire deterministic
+    Native loop through `chatgpt-web/medium`, with one browser tab per execution key, matching
+    `call_id`, unchanged fixture, and the exact final marker.
 
 Remaining boundaries, not open evidence for rolling back the relay:
 
@@ -4345,3 +4363,352 @@ credentials/cookies/profile/Authorization content printed or committed: none
 The current implementation materially improves the chain and reaches real local execution plus
 continuation, but this specific live run is not a claim of perfect or final-answer-complete
 reliability because the second Web round failed upstream.
+
+# 48. Aggregate provider authentication, Windows proxying and final full-chain completion
+
+## User report, authority and starting point
+
+The user restarted Codex after the section-47 coexistence repair and observed two failures:
+
+1. Codex showed the local program route, but the official OpenAI connection/models disappeared.
+2. Entering the test keyword produced no visible reaction in the Launcher-owned ChatGPT browser.
+
+The requested product behavior is one native Codex model picker containing both official OpenAI
+models and `chatgpt-web/*` models. The user must not have to disconnect/reconnect providers to
+switch model families. Stability over long-running use is the primary requirement.
+
+The control session remained on the official OpenAI model. The tested program was always a child
+Provider/Codex/browser fixture, never the development control plane.
+
+Starting repository state:
+
+```text
+branch: agent/dev-handoff-visible-text-ipc
+HEAD/origin: b656af666b5b47d0c5310dad9499aac36cfd817f
+worktree: clean before this repair
+real Codex config: read-only evidence only
+```
+
+`docs/DEVELOPMENT_HANDOFF.md` and `docs/CODEX_OPENAI_TAKEOVER_PROMPT.md` were read completely before
+code changes. No reset/clean operation was used.
+
+The official Codex configuration contract was rechecked before implementation. It confirms that
+`model_provider` is one global provider selection, custom providers use the Responses wire, the
+user-level config is `~/.codex/config.toml`, and `requires_openai_auth` controls whether Codex sends
+its normal OpenAI credential to that provider. Therefore coexistence is implemented through one
+aggregate provider/catalog; it is not two simultaneously selected top-level providers.
+
+## Sanitized real-machine evidence
+
+Read-only inspection established:
+
+```text
+real config model: gpt-5.6-sol
+real config model_provider: openai
+installed local provider: chatgpt_web_http at 127.0.0.1:17841/v1
+installed provider requires_openai_auth: false (legacy section-47 state)
+route journal installed/active: true/true
+catalogActive: false
+real models cache: official entries only; no chatgpt-web/* entry
+listener on 17841: none
+Launcher/Electron/Bun program process: none
+launcher-state autoStart: true
+```
+
+The real config integrity anchor was recorded without printing its contents:
+
+```text
+SHA-256: 99C0948FBDDFE0981330F55B6850B99197F29C5AE9261679D45A3AD256F4300E
+mtime UTC: 2026-08-10T05:45:51.7275518Z
+```
+
+Launcher activity showed that an earlier source-development Launcher had started the Provider,
+repaired the route, authenticated the browser and recovered a Cloudflare challenge. That source
+process was no longer alive after the later Codex restart. Source-mode PowerShell development
+launches are not a durable login/tray installation; the packaged Launcher is the supported
+persistent owner.
+
+Windows network evidence was also decisive:
+
+```text
+proxy environment variables: absent
+WinHTTP: direct
+WinINET proxy: enabled on loopback
+Provider official-upstream socket: direct SYN_SENT / no useful response
+same Bun request with explicit HTTP_PROXY/HTTPS_PROXY: HTTP 200 from chatgpt.com
+```
+
+The proxy endpoint and owning process were inspected locally but are intentionally not copied into
+committed diagnostics. No authorization value, Cookie, browser descriptor token or profile content
+was printed or committed.
+
+## Root causes
+
+### 1. The runtime was not alive
+
+The provider configuration alone cannot move a Codex task into the browser. With no Launcher and
+no listener on the configured loopback port, Codex has nothing to call and the browser cannot
+react. The packaged app must stay running in the system tray; closing a source PowerShell process
+also closes its runtime ownership.
+
+### 2. The aggregate provider did not request the credential it needs
+
+Section 47 changed the provider into a combined catalog/router: official slugs are fetched from and
+forwarded to the official OpenAI backend; `chatgpt-web/*` slugs use the browser. The managed table
+still said `requires_openai_auth=false`. That was valid for the earlier Web-only provider but not
+for the aggregate design. The same local endpoint could not authenticate `/v1/models` or an
+official `/v1/responses` request.
+
+### 3. Bun did not inherit the user's Windows system proxy
+
+The installed browser and Codex could reach ChatGPT through WinINET. The Bun Provider tried the
+official upstream directly because no proxy environment variable was present. This explains why
+browser-backed traffic and official passthrough had different behavior on the same machine.
+
+### 4. An empty Web generation had no overall round deadline
+
+One real ChatGPT High turn stayed in a generating state with zero response text for fifteen
+minutes. Heartbeats kept the Responses stream open, so the existing stream-idle timeout was not an
+overall browser-turn limit. This is unacceptable for long-running task stability.
+
+### 5. ChatGPT changed which DOM node owns effort-slider keys
+
+The current Web UI sometimes renders the semantic slider inside a non-interactive menu row. The
+worker focused the row ancestor and pressed arrow keys there. During a continuation it waited the
+full 40-second verification budget because `aria-valuenow` never changed. The slider itself is the
+stable semantic target.
+
+## Minimal implementation
+
+### Aggregate provider and legacy upgrade
+
+`src/codex-integration.ts` now manages:
+
+```toml
+[model_providers.chatgpt_web_http]
+name = "ChatGPT Web HTTP"
+base_url = "http://127.0.0.1:<configured-port>/v1"
+wire_api = "responses"
+requires_openai_auth = true
+supports_websockets = false
+supports_standalone_web_search = false
+stream_idle_timeout_ms = 300000
+```
+
+Journal version remains 7. This is a compatible correction, not a new route schema. An existing v7
+journal with `requires_openai_auth=false` is first verified against its recorded table, then the
+managed base URL/auth fields and journal are upgraded transactionally. The current selected model
+is preserved, `model_provider` is normalized to `chatgpt_web_http`, and the stale model cache is
+invalidated. Foreign drift still fails closed. `catalogActive` remains false until both the
+aggregate provider is selected and the corrected auth flag is recorded, which makes Launcher
+startup repair old installations automatically.
+
+Regression: `tests/codex-integration.test.ts` creates an exact legacy unauthenticated v7 fixture,
+selects an official model, writes a stale cache, activates the route, and proves model preservation,
+auth upgrade, journal upgrade, cache invalidation and healthy catalog status.
+
+### Windows proxy adoption
+
+New `src/system-proxy.ts` is invoked by `src/cli.ts` immediately before `serve` loads its config.
+On Windows only, and only when none of the upper/lower-case `ALL_PROXY`, `HTTPS_PROXY` or
+`HTTP_PROXY` variables is already set, it reads the current user's Internet Settings with hidden,
+bounded `reg.exe` execution. It accepts an enabled single proxy or protocol map, normalizes only
+HTTP/HTTPS URLs, rejects embedded credentials and unsupported schemes, sets HTTP/HTTPS proxy
+variables in the child process, and adds `127.0.0.1`, `localhost` and `::1` to `NO_PROXY`.
+
+The function never logs the proxy value and fails open to the previous direct-network behavior if
+registry inspection or parsing fails. Explicit operator configuration always wins. Five isolated
+regressions cover parsing, protocol maps, unsafe values, precedence, loopback bypass and non-Windows
+behavior.
+
+### Bounded Web rounds and reliable effort input
+
+`src/config.ts` defines a five-minute default `chatgptWeb.turnTimeoutMs`. This is an overall Web
+model-round deadline in addition to stream idle detection; it bounds an upstream page that keeps
+generating without usable text.
+
+`src/adapters/chatgpt-web/browser-worker.ts` now focuses and presses the semantic effort slider
+directly. The existing value verification and 40-second bounded failure remain intact. Contract
+tests prevent a return to the non-interactive menu-row ancestor.
+
+### Durable product and UI instruction
+
+The product version is 2.0.1 across the root package, Launcher package, runtime constant and Unix
+installer. Launcher copy now explicitly tells the user to keep Codex Web GPT running in the system
+tray, restart Codex once after installation, and then switch model families in Codex's own model
+picker. Generated `launcher/artifacts/` output is ignored by Git but remains locally available to
+the tester.
+
+Changed implementation/release files:
+
+```text
+.gitignore
+package.json
+launcher/package.json
+scripts/install.sh
+src/version.ts
+src/codex-integration.ts
+src/system-proxy.ts
+src/cli.ts
+src/config.ts
+src/adapters/chatgpt-web/browser-worker.ts
+launcher/src/i18n.ts
+```
+
+Changed regression/documentation files:
+
+```text
+tests/codex-integration.test.ts
+tests/system-proxy.test.ts
+tests/runtime-layout.test.ts
+tests/browser-worker-contract.test.ts
+launcher/tests/design-contract.test.cjs
+launcher/tests/runtime-supervisor.test.cjs
+docs/FULL_CHAIN_E2E_TEST_GUIDE.md
+docs/DUAL_CODEX_TEST_ARCHITECTURE.md
+PROVIDER_V7_IMPLEMENTATION_TASK.md
+PROVIDER_V7_IMPLEMENTATION_REPORT.md
+docs/DEVELOPMENT_HANDOFF.md
+```
+
+The RuntimeHost test wait was increased from 1 ms to 50 ms because the full real-Node suite could
+assert before the first Windows clock tick. Ten isolated repetitions and the full suite passed;
+runtime behavior was not weakened.
+
+## Authenticated isolated Windows E2E
+
+The final gate used a disposable root under `%TEMP%`, an isolated `CODEX_HOME`, an isolated
+`CODEX_CHATGPT_WEB_HOME`, a copied Launcher user-data/profile directory, an immutable one-file
+fixture and a free loopback Provider port. The real authenticated profile was not mutated. Codex
+CLI `0.147.0-alpha.6.5` and its helper binaries were copied into the fixture. The control Codex
+remained the official Desktop session.
+
+Setup produced journal v7, `active=true`, `catalogActive=true`, no route errors and the corrected
+authenticated aggregate provider. An authenticated `/v1/models` request returned 11 entries,
+including `gpt-5.6-sol` and `chatgpt-web/light`, `chatgpt-web/medium`, and `chatgpt-web/high`.
+
+### Official-model forwarding
+
+With the isolated model set to `gpt-5.6-sol` and the provider still
+`chatgpt_web_http`, the auto-adopted Windows proxy reached the official backend in about 16
+seconds. The backend then returned the account's real structured usage-limit response, including a
+next-use date of 2026-08-16. This proves local aggregate routing and upstream connectivity, but the
+account quota prevents claiming a successful official-model answer until it resets or is increased.
+
+### Failure classification retained
+
+One High request displayed `Something went wrong while generating the response`. The Bridge
+returned `server_error/upstream_server_error`, retryable true. Five Codex reconnects were settled
+replays of the same execution key; the Launcher recorded one real `browser.tab_created`, not six
+Temporary Chats. The failure remains a Web upstream incident, not an IPC/idempotency regression.
+
+A separate High request remained in an empty generating state for fifteen minutes before the
+external test harness cancelled it; this directly motivated the five-minute product deadline.
+
+A Light response produced malformed/unsafe command JSON. The strict parser/policy failed closed,
+no local tool executed, and the fixture hash remained unchanged. This is model output quality, not
+the old native-machine-JSON Markdown serializer bug.
+
+### Final deterministic full-chain pass
+
+The passing task used `chatgpt-web/medium`, an ASCII-only deterministic prompt, read-only sandbox,
+approval `never`, and exactly this safe command:
+
+```powershell
+Get-Content -LiteralPath TEST_MARKER.txt
+```
+
+Observed result:
+
+```text
+Codex thread: 019fea9c-4688-7720-8034-aaa04fe55d02
+round 1 response: resp_272c423767874387b55b554cdc773322
+round 1 trace: nr-30bd29252d79
+round 2 response: resp_71b4935fc5834050b6c5b2f03cbc9fdd
+round 2 trace: nr-5bb555987b55
+call_id equality across function_call/function_call_output: true
+tool exit code: 0
+tool output: CODEX_WEBGPT_V7_FIXTURE_20260810
+final answer: FULL_CHAIN_E2E_OK:CODEX_WEBGPT_V7_FIXTURE_20260810
+Codex exit code: 0
+```
+
+For each trace the Launcher logged exactly one `browser.tab_created`, one `browser.turn_started`,
+one `browser.tab_completed`, one `browser.turn_ended`, and one tab release. Provider logs contained
+two `response.completed` events. The successful traces contained no `invalid JSON`,
+`upstream_server_error`, `stream disconnected` or browser-failure signature.
+
+The fixture SHA-256 remained:
+
+```text
+9971C249055F1510C8FF849AB747E43A1E43B4933F16EF334D18FDCB1221C94F
+```
+
+The real Codex config hash and mtime remained exactly equal to the anchors recorded above.
+
+## Complete validation and distributable
+
+Final local validation on Windows/Bun 1.3.14:
+
+```text
+bun test                                           468 pass / 0 fail / 1 Windows-irrelevant skip / 6268 expectations
+Launcher tests with real bundled Node              172 pass / 0 fail / 1 Windows-irrelevant skip
+root TypeScript typecheck                          PASS
+Launcher TypeScript typecheck                      PASS
+standalone runtime bundle                          PASS
+relocatable runtime smoke                          RELOCATABLE_RUNTIME_SMOKE_OK
+Launcher production build                          PASS
+version synchronization                            PASS after synchronizing scripts/install.sh
+Windows installer package                          PASS
+packaged relocated Launcher smoke                  PACKAGED_LAUNCHER_SMOKE_OK win32/x64
+```
+
+Final installer:
+
+```text
+F:\Tools\repos\codex-chatgpt-web\launcher\artifacts\codex-web-gpt-2.0.1-win-x64.exe
+size: 148303431 bytes
+SHA-256: 190D17F5736EBD1D907B070DC0776AB88B115761EAB5122ED8764CADC53329BC
+```
+
+The package was built through electron-builder checksum-verified downloads using reachable mirror
+endpoints because direct GitHub artifact downloads stalled on this machine. No download integrity
+check was disabled.
+
+## Cleanup and security
+
+Only the verified isolated Provider, Launcher, browser-helper and their child processes were
+stopped. Ports 60999, 4178 and 61066 were released. The exact resolved disposable E2E root was moved
+to the Windows Recycle Bin and is recoverable. The final real config hash/mtime were unchanged.
+
+No Cookie, token, API key, Authorization header, browser descriptor, browser profile or raw
+unsanitized diagnostic was added to Git. Automated tests used only isolated temporary homes.
+
+## Current operating procedure and remaining gates
+
+For the user's next Desktop test:
+
+1. Install the section-48 2.0.1 executable above.
+2. Open **Codex Web GPT**, log into ChatGPT if requested, complete Setup, and leave the app running
+   in the system tray.
+3. Fully exit and reopen Codex once so it refreshes the aggregate catalog.
+4. Use Codex's native model picker. Select an official slug for official OpenAI, or
+   `ChatGPT Web - Light/Medium/High` for the browser route. Do not disconnect the integration to
+   change model families.
+5. For the first Web test, use Medium and the deterministic read-only marker task from
+   `docs/FULL_CHAIN_E2E_TEST_GUIDE.md`. High remains valid but had two live upstream incidents in
+   this session; Light's malformed unsafe output was correctly rejected.
+6. After the deterministic marker passes in the installed app, run the fresh natural read-only
+   project-inspection gate from the same guide. This is the remaining product-level manual gate.
+
+Important honest boundaries:
+
+- The end-to-end browser tool loop is now proven complete, but no unofficial Web automation can be
+  guaranteed perfect against future ChatGPT DOM/upstream changes.
+- Official-model forwarding is connected, but the current OpenAI account quota prevented a green
+  official answer during this run. Retest after 2026-08-16 or after quota is increased.
+- `Something went wrong` and malformed model decisions remain structured/fail-closed incidents;
+  do not weaken parser, policy, call identity or replay invariants to hide them.
+- Long-duration soak testing is still valuable. The five-minute per-round deadline prevents one
+  silent Web page from blocking the whole harness indefinitely, while existing health/drain/replay
+  bounds remain in force.

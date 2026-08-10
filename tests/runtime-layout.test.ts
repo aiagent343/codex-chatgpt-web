@@ -4,6 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   assertDurableRuntimeCommand,
+  DEFAULT_CHATGPT_WEB_TURN_TIMEOUT_MS,
   defaultBrokerEndpoint,
   defaultConfig,
   expandUserPath,
@@ -139,5 +140,6 @@ test("launcher browser ownership is explicit in provider configuration", () => {
   expect(providerConfig(config).chatgptWeb).toMatchObject({
     browserHost: "launcher",
     browserHostDescriptorPath: config.browserHostDescriptorPath,
+    turnTimeoutMs: DEFAULT_CHATGPT_WEB_TURN_TIMEOUT_MS,
   });
 });

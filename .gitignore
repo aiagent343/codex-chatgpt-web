@@ -4,6 +4,7 @@
 node_modules/
 dist/
 build/
+launcher/artifacts/
 coverage/
 .launcher-runtime/
 .cache/

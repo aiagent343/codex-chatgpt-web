@@ -492,6 +492,9 @@ test("effort selection uses structural menu indices instead of localized labels"
   expect(sessionSource).not.toContain("data-radix-collection-item");
   expect(workerSource).toContain('getAttribute("aria-checked")');
   expect(workerSource).toContain('getAttribute("aria-expanded")');
+  expect(workerSource).toContain("await effortSlider.focus()");
+  expect(workerSource).toContain("await effortSlider.press(key)");
+  expect(workerSource).not.toContain("ancestor::*[@role=\"menuitem\"]");
   expect(workerSource).not.toContain("currentLabel === targetLabel");
   expect(workerSource).not.toContain("chatGptEffortLabelsMatch");
   expect(workerSource).not.toMatch(/getByRole\("button", \{\s*name: "(?:Instant|Medium|High|Extra High|Pro)"/);

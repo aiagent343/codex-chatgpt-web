@@ -27,7 +27,7 @@ model_provider = "chatgpt_web_http"
 name = "ChatGPT Web HTTP"
 base_url = "<routeUrl(config)>"
 wire_api = "responses"
-requires_openai_auth = false
+requires_openai_auth = true
 supports_websockets = false
 supports_standalone_web_search = false
 stream_idle_timeout_ms = 300000
@@ -198,7 +198,7 @@ The managed table must contain:
 name = "ChatGPT Web HTTP"
 base_url = "<route URL>"
 wire_api = "responses"
-requires_openai_auth = false
+requires_openai_auth = true
 supports_websockets = false
 supports_standalone_web_search = false
 stream_idle_timeout_ms = 300000

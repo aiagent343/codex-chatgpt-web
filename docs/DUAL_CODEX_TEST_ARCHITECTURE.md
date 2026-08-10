@@ -94,7 +94,7 @@ The inactive provider definition may remain in the base config:
 name = "ChatGPT Web HTTP"
 base_url = "http://127.0.0.1:17841/v1"
 wire_api = "responses"
-requires_openai_auth = false
+requires_openai_auth = true
 supports_websockets = false
 supports_standalone_web_search = false
 stream_idle_timeout_ms = 300000
