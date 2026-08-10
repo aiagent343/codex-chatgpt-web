@@ -187,7 +187,7 @@ test("mutating launcher operations are serialized before lifecycle changes begin
   assert.equal(fixture.invocation(), undefined);
 });
 
-function bridgeFixture({ active }) {
+function bridgeFixture({ active, catalogActive }) {
   const calls = [];
   const supervisor = {
     readConfig: () => ({ mode: "browser-only" }),
@@ -212,7 +212,7 @@ function bridgeFixture({ active }) {
     const action = args.join(" ");
     calls.push(action);
     if (action === "route status") {
-      return { stdout: JSON.stringify({ installed: true, active, errors: [] }) };
+      return { stdout: JSON.stringify({ installed: true, active, catalogActive, errors: [] }) };
     }
     if (action === "route connect") return { stdout: JSON.stringify({ changed: true, active: true }) };
     if (action === "route disconnect") return { stdout: JSON.stringify({ changed: true, active: false }) };
@@ -223,6 +223,13 @@ function bridgeFixture({ active }) {
 
 test("bridge connection starts a healthy runtime before routing Codex to it", async () => {
   const fixture = bridgeFixture({ active: false });
+  const result = await fixture.host.setBridgeEnabled(true);
+  assert.equal(result.active, true);
+  assert.deepEqual(fixture.calls, ["route status", "runtime:start", "route connect"]);
+});
+
+test("bridge connection repairs an official-only provider while preserving its selected model", async () => {
+  const fixture = bridgeFixture({ active: true, catalogActive: false });
   const result = await fixture.host.setBridgeEnabled(true);
   assert.equal(result.active, true);
   assert.deepEqual(fixture.calls, ["route status", "runtime:start", "route connect"]);

@@ -568,7 +568,7 @@ class RuntimeHost {
         if (runtime.status !== "ready") {
           throw new Error(`Local runtime is ${runtime.status}${runtime.detail ? `: ${runtime.detail}` : ""}`);
         }
-        if (current.active) return current;
+        if (current.active && current.catalogActive !== false) return current;
         try {
           const connected = await this.run(name, ["route", "connect"], {
             embedded: true,

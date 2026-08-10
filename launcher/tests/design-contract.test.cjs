@@ -93,41 +93,39 @@ test("closing the launcher follows the persisted background-runtime preference",
   assert.match(i18nSource, /keepRunningOnClose: "Keep server running when window closes"/);
 });
 
-test("settings expose a persistent fail-closed Codex bridge switch and status indicator", () => {
-  assert.match(appSource, /api!\.setBridgeEnabled\(enabled\)/);
+test("settings keep the provider available instead of exposing a route switch", () => {
+  assert.doesNotMatch(appSource, /api!\.setBridgeEnabled\(enabled\)/);
   assert.match(appSource, /snapshot\.state\.bridgeEnabled \? "success" : "error"/);
-  assert.match(appSource, /body=\{copy\.bridgeRouteBody\} label=\{copy\.bridgeRoute\}/);
+  assert.doesNotMatch(appSource, /body=\{copy\.bridgeRouteBody\} label=\{copy\.bridgeRoute\}/);
   assert.match(styles, /\.action-dot\.is-success\s*\{[^}]*background:\s*var\(--green-300\)/s);
   assert.match(styles, /\.action-dot\.is-error\s*\{[^}]*background:\s*var\(--red-300\)/s);
   assert.match(electronMain, /runtimeHost\.setBridgeEnabled\(enabled === true\)/);
   assert.match(electronMain, /codexRestartRequired:\s*true/);
-  assert.match(i18nSource, /Turning it off restores your previous model route without deleting setup or saved credentials/);
+  assert.doesNotMatch(i18nSource, /Turning it off restores your previous model route/);
 });
 
-test("launcher opens on an explicit two-button Codex model route switcher", () => {
+test("launcher directs users to the native Codex model picker", () => {
   const typesSource = fs.readFileSync(path.join(launcherRoot, "src", "types.ts"), "utf8");
   assert.match(typesSource, /Surface = "routing" \| "browser"/);
   assert.match(appSource, /const \[surface, setSurface\] = useState<Surface>\("routing"\)/);
   assert.match(appSource, /function RouteSurface\(/);
-  assert.match(appSource, /className="route-choice-grid"/);
-  assert.match(appSource, /copy\.connectOpenAi/);
-  assert.match(appSource, /copy\.connectThisProgram/);
-  assert.match(appSource, /aria-pressed=\{!bridgeEnabled\}/);
-  assert.match(appSource, /aria-pressed=\{bridgeEnabled\}/);
-  assert.match(appSource, /onClick=\{\(\) => void chooseRoute\(false\)\}/);
-  assert.match(appSource, /onClick=\{\(\) => void chooseRoute\(true\)\}/);
-  assert.match(appSource, /await api!\.setBridgeEnabled\(enabled\)/);
+  assert.match(appSource, /className=\{`route-choice-card/);
+  assert.match(appSource, /copy\.openAiRoute/);
+  assert.match(appSource, /copy\.programRoute/);
+  assert.doesNotMatch(appSource, /aria-pressed=/);
+  assert.doesNotMatch(appSource, /chooseRoute/);
   assert.match(appSource, /copy\.restartCodexAfterRouteChange/);
   assert.match(styles, /\.route-choice-grid\s*\{/);
-  assert.match(styles, /\.route-choice-button\.is-active\s*\{/);
-  assert.match(i18nSource, /connectOpenAi: "Connect Codex to OpenAI"/);
-  assert.match(i18nSource, /connectThisProgram: "Connect Codex to this program"/);
-  assert.match(i18nSource, /connectOpenAi: "让 Codex 连接 OpenAI 模型"/);
-  assert.match(i18nSource, /connectThisProgram: "让 Codex 连接本程序"/);
+  assert.match(styles, /\.route-choice-card\.is-active\s*\{/);
+  assert.match(i18nSource, /routeTitle: "Choose models directly in Codex"/);
+  assert.match(i18nSource, /routeTitle: "直接在 Codex 中选择模型"/);
 });
 
 test("launcher startup reconciles persisted setup state with the owned Codex route", () => {
   assert.match(electronMain, /bridgeRouteStartupPlan\(stateStore\.read\(\), route\)/);
+  assert.match(electronMain, /route\.catalogActive === false/);
+  assert.match(electronMain, /runtimeHost\.setBridgeEnabled\(true\)/);
+  assert.match(electronMain, /bridge\.combined_catalog_repaired/);
   assert.match(electronMain, /stateStore\.update\(plan\.patch\)/);
   assert.match(electronMain, /bridge\.route_state_reconciled/);
   assert.match(electronMain, /if \(!plan\.shouldStartRuntime\) return \{ status: "bridge-disabled" \}/);

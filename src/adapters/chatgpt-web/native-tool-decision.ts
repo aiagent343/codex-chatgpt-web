@@ -73,6 +73,17 @@ function repairMarkdownUnderscoreEscapes(input: string): string {
   });
 }
 
+/**
+ * ChatGPT sometimes renders an unfenced JSON object as prose and its
+ * typography layer replaces every structural ASCII quote with a curly quote.
+ * Keep this as a fallback candidate only: valid JSON is always attempted
+ * before this repair, so legitimate curly punctuation inside valid JSON is
+ * never changed.
+ */
+function repairTypographicJsonQuotes(input: string): string {
+  return input.replace(/[\u201c\u201d]/g, '"');
+}
+
 function repairInvalidJsonStringEscapes(input: string): string {
   let output = "";
   let inString = false;
@@ -353,6 +364,8 @@ function buildJsonAttempts(text: string): string[] {
 
     pushUnique(variants, base);
     pushUnique(variants, structural);
+    pushUnique(variants, repairTypographicJsonQuotes(base));
+    pushUnique(variants, repairTypographicJsonQuotes(structural));
 
     for (const variant of variants) {
       /*

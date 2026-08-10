@@ -77,6 +77,7 @@ test("native relay prompts require strict JSON and atomic Windows inspection com
 
   expect(compiled.text).toContain("The relay object must be strict JSON before display");
   expect(compiled.text).toContain("Never add Markdown punctuation escapes such as \\_");
+  expect(compiled.text).toContain("Use only ASCII U+0022 double quotes");
   expect(compiled.text).toContain("prefer one simple read-only command per tool call");
   expect(compiled.text).toContain("Preserve command syntax exactly, including $_ and underscores");
   expect(compiled.text).toContain("A declined tool result is authoritative: never repeat the identical call");

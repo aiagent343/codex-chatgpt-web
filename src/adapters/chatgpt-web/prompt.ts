@@ -237,6 +237,7 @@ export function compileChatGptWebPrompt(
       'For a freeform tool whose tool entry has "freeform":true, put its raw payload in arguments.input as a string.',
       'When no Codex tool is needed, return exactly: {"decision":"final","content":"THE COMPLETE USER-FACING ANSWER"}',
       "Do not wrap the relay JSON in Markdown fences. Do not emit commentary before or after it.",
+      "Use only ASCII U+0022 double quotes for every JSON key and string delimiter. Never substitute typographic quotes such as “ or ”.",
       "The relay object must be strict JSON before display. Never add Markdown punctuation escapes such as \\_; represent a literal backslash inside a JSON string with the required JSON escaping.",
       "For multi-step Windows inspection through a shell tool, prefer one simple read-only command per tool call. Do not pack unrelated reads, pipes, semicolons, variables, loops, conditionals, or synthetic success text into one command merely to reduce tool rounds.",
       "Preserve command syntax exactly, including $_ and underscores. A declined tool result is authoritative: never repeat the identical call. Report the blocker or split the next attempt into one materially simpler direct operation instead of generating an equivalent compound command.",

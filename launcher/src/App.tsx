@@ -562,11 +562,8 @@ function LauncherShell({
             {surface === "routing" ? (
               <RouteSurface
                 copy={copy}
-                operation={operation}
-                setError={setError}
                 showSetup={() => setSurface("setup")}
                 snapshot={snapshot}
-                updateState={updateState}
               />
             ) : null}
             {surface === "browser" ? (
@@ -813,83 +810,49 @@ function BrowserSurface({
 
 function RouteSurface({
   copy,
-  operation,
-  setError,
   showSetup,
   snapshot,
-  updateState,
 }: {
   copy: Copy;
-  operation: OperationState | null;
-  setError: (error: string | null) => void;
   showSetup: () => void;
   snapshot: LauncherSnapshot;
-  updateState: (state: LauncherState) => void;
 }) {
-  const [localBusy, setLocalBusy] = useState(false);
   const configured = snapshot.state.coreSetupComplete === true
     && snapshot.state.codexCatalogVerified === true;
-  const bridgeEnabled = configured && snapshot.state.bridgeEnabled;
-  const busy = localBusy || operation?.status === "running";
-
-  const chooseRoute = async (enabled: boolean) => {
-    if (busy || enabled === bridgeEnabled || (enabled && !configured)) return;
-    setLocalBusy(true);
-    setError(null);
-    try {
-      updateState(await api!.setBridgeEnabled(enabled));
-    } catch (cause) {
-      setError(messageOf(cause));
-    } finally {
-      setLocalBusy(false);
-    }
-  };
+  const modelsAvailable = configured && snapshot.state.bridgeEnabled;
 
   return (
     <ContentSurface narrow subtitle={copy.routeSubtitle} title={copy.routeTitle}>
       <div className="route-current" aria-live="polite">
-        <StateDot state={busy ? "busy" : "ready"} />
+        <StateDot state={modelsAvailable ? "ready" : "error"} />
         <span>
           <small>{copy.currentRoute}</small>
-          <strong>{bridgeEnabled ? copy.programRoute : copy.openAiRoute}</strong>
+          <strong>{modelsAvailable ? `${copy.openAiRoute} + ${copy.programRoute}` : copy.notConfigured}</strong>
         </span>
-        {busy ? <em>{copy.routeSwitching}</em> : null}
       </div>
 
-      <div className="route-choice-grid" aria-label={copy.routeTitle} role="group">
-        <button
-          aria-pressed={!bridgeEnabled}
-          className={`route-choice-button${!bridgeEnabled ? " is-active" : ""}`}
-          disabled={busy || !bridgeEnabled}
-          onClick={() => void chooseRoute(false)}
-          type="button"
-        >
+      <div className="route-choice-grid" aria-label={copy.routeTitle} role="list">
+        <div className={`route-choice-card${modelsAvailable ? " is-active" : ""}`} role="listitem">
           <span className="route-choice-icon"><Icon name="globe" /></span>
           <span className="route-choice-copy">
-            <strong>{copy.connectOpenAi}</strong>
+            <strong>{copy.openAiRoute}</strong>
             <small>{copy.openAiRouteBody}</small>
           </span>
           <span className="route-choice-state">
-            {!bridgeEnabled ? <><Icon name="check" /> {copy.routeSelected}</> : <Icon name="chevron" />}
+            {modelsAvailable ? <><Icon name="check" /> {copy.routeSelected}</> : copy.notConfigured}
           </span>
-        </button>
+        </div>
 
-        <button
-          aria-pressed={bridgeEnabled}
-          className={`route-choice-button${bridgeEnabled ? " is-active" : ""}`}
-          disabled={busy || bridgeEnabled || !configured}
-          onClick={() => void chooseRoute(true)}
-          type="button"
-        >
+        <div className={`route-choice-card${modelsAvailable ? " is-active" : ""}`} role="listitem">
           <span className="route-choice-icon"><BrandMark small /></span>
           <span className="route-choice-copy">
-            <strong>{copy.connectThisProgram}</strong>
+            <strong>{copy.programRoute}</strong>
             <small>{copy.programRouteBody}</small>
           </span>
           <span className="route-choice-state">
-            {bridgeEnabled ? <><Icon name="check" /> {copy.routeSelected}</> : <Icon name="chevron" />}
+            {modelsAvailable ? <><Icon name="check" /> {copy.routeSelected}</> : copy.notConfigured}
           </span>
-        </button>
+        </div>
       </div>
 
       {!configured ? (
@@ -898,7 +861,7 @@ function RouteSurface({
           <SecondaryButton onClick={showSetup}>{copy.openSetup}</SecondaryButton>
         </NoticeRow>
       ) : null}
-      <NoticeRow icon="alert" tone="warning">
+      <NoticeRow icon={modelsAvailable ? "check" : "alert"} tone={modelsAvailable ? "success" : "warning"}>
         {copy.restartCodexAfterRouteChange}
       </NoticeRow>
     </ContentSurface>
@@ -1372,17 +1335,6 @@ function SettingsSurface({
       setBusy(false);
     }
   };
-  const setBridgeEnabled = async (enabled: boolean) => {
-    setBusy(true);
-    setError(null);
-    try {
-      updateState(await api!.setBridgeEnabled(enabled));
-    } catch (cause) {
-      setError(messageOf(cause));
-    } finally {
-      setBusy(false);
-    }
-  };
   const uninstallIntegration = async () => {
     setBusy(true);
     setError(null);
@@ -1409,13 +1361,6 @@ function SettingsSurface({
             onChange={(checked) => void api!.setAutostart(checked)
               .then((result) => updateState(result.state))
               .catch((cause) => setError(messageOf(cause)))}
-          />
-        </SettingRow>
-        <SettingRow body={copy.bridgeRouteBody} label={copy.bridgeRoute}>
-          <Switch
-            checked={snapshot.state.bridgeEnabled}
-            disabled={busy || snapshot.state.coreSetupComplete !== true}
-            onChange={(checked) => void setBridgeEnabled(checked)}
           />
         </SettingRow>
         <SettingRow body={copy.keepRunningOnCloseBody} label={copy.keepRunningOnClose}>

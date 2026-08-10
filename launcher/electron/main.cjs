@@ -804,7 +804,24 @@ async function start() {
       });
     }
     try {
-      const route = await runtimeHost.bridgeStatus();
+      let route = await runtimeHost.bridgeStatus();
+      if (route.installed && route.active && route.catalogActive === false) {
+        const connected = await runtimeHost.setBridgeEnabled(true);
+        route = { ...route, ...connected, installed: true, catalogActive: true };
+        const current = stateStore.read();
+        const repairPatch = {
+          codexCatalogVerified: false,
+          codexRestartRequired: true,
+        };
+        if (Object.entries(repairPatch).some(([key, value]) => current[key] !== value)) {
+          const state = stateStore.update(repairPatch);
+          send("launcher:state-changed", state);
+        }
+        logger.info("bridge.combined_catalog_repaired", {
+          modelSelectionPreserved: true,
+          restartRequired: true,
+        });
+      }
       const plan = bridgeRouteStartupPlan(stateStore.read(), route);
       if (plan.patch) {
         const state = stateStore.update(plan.patch);

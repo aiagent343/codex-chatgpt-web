@@ -19,6 +19,15 @@ insertion order. A raw-byte-different/semantic-equal authenticated probe complet
 one browser start. The same run also reproduced bounded Web `Something went wrong` failures for two
 full Codex prompts; those failures each stayed on one trace plus five cached replays.
 
+Section 47 records the current native-picker coexistence design and the latest Windows evidence.
+After normal installation, the top-level Codex provider remains the aggregate
+`chatgpt_web_http` provider while both official OpenAI models and `chatgpt-web/*` models appear in
+Codex's own model picker. The user switches models in Codex, not with Launcher route buttons. The
+aggregate provider passes official-model requests through to OpenAI and sends only
+`chatgpt-web/*` requests through the browser relay. `route status` reports `catalogActive=true`
+when this combined catalog route is active. This product behavior does not relax the isolated E2E
+safety rules below: the official development/control task must still keep its real config untouched.
+
 This guide does not authorize the Web page or Web ChatGPT to execute local commands directly.
 The local Codex CLI remains the only test-side tool executor.
 

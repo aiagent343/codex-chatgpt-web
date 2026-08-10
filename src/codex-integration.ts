@@ -15,6 +15,7 @@ const MANAGED_MULTI_AGENT_V2_LINE =
 const MANAGED_MULTI_AGENT_V2_TABLE_LINE =
   "enabled = false # Managed by codex-chatgpt-web: keeps routed Web subagent payloads readable.";
 const MANAGED_MODEL = "chatgpt-web/high";
+const MANAGED_MODEL_PREFIX = "chatgpt-web/";
 const MANAGED_MODEL_PROVIDER = "chatgpt_web_http";
 const MANAGED_PROVIDER_TABLE = "model_providers.chatgpt_web_http";
 const MANAGED_MODEL_LINE = `model = ${JSON.stringify(MANAGED_MODEL)}`;
@@ -587,6 +588,24 @@ function updateManagedProviderBaseUrl(
   return renderDocument(document);
 }
 
+function selectInstalledV7Provider(text: string, journal: CodexIntegrationJournal): string {
+  verifyInstalledV7Route(text, journal);
+  const document = parseDocument(text);
+  const provider = findTopLevelAssignment(document.lines, "model_provider");
+  if (provider.rawLine === MANAGED_MODEL_PROVIDER_LINE) return text;
+  if (provider.index === undefined) {
+    const model = findTopLevelAssignment(document.lines, "model");
+    insertDocumentLine(
+      document,
+      model.index === undefined ? firstTableIndex(document.lines) : model.index + 1,
+      MANAGED_MODEL_PROVIDER_LINE,
+    );
+  } else {
+    document.lines[provider.index] = MANAGED_MODEL_PROVIDER_LINE;
+  }
+  return restoreTrailingFormat(renderDocument(document), textFormat(text));
+}
+
 function restoreTrailingFormat(
   text: string,
   format: CodexIntegrationJournal["format"],
@@ -1036,12 +1055,27 @@ function installV7IntegrationConfig(
 function verifyInstalledV7Route(text: string, journal: CodexIntegrationJournal): void {
   const lines = splitLines(text);
   const current = managedAssignments(lines);
-  if (current.model.value !== MANAGED_MODEL || current.model.rawLine !== MANAGED_MODEL_LINE) {
-    throw new Error("Codex model changed after setup; refusing to overwrite the user's newer value");
-  }
-  if (current.model_provider.value !== MANAGED_MODEL_PROVIDER
-    || current.model_provider.rawLine !== MANAGED_MODEL_PROVIDER_LINE) {
-    throw new Error("Codex model_provider changed after setup; refusing to overwrite the user's newer value");
+  const nativeSelectionCanCoexist = !journal.previous.openai_base_url.present
+    && !journal.previous.model_catalog_json.present
+    && (!journal.previous.model_provider.present || journal.previous.model_provider.value === "openai");
+  const provider = current.model_provider.value;
+  const model = current.model.value;
+  const providerIsBridge = provider === MANAGED_MODEL_PROVIDER;
+  const providerIsOpenAi = !current.model_provider.present || provider === "openai";
+  const modelIsWeb = typeof model === "string" && model.startsWith(MANAGED_MODEL_PREFIX);
+  const selectionCanUseInstalledCatalog = providerIsBridge
+    || (providerIsOpenAi && !modelIsWeb);
+  if (!nativeSelectionCanCoexist) {
+    if (model !== MANAGED_MODEL || current.model.rawLine !== MANAGED_MODEL_LINE) {
+      throw new Error("Codex model changed after setup; refusing to overwrite the user's newer value");
+    }
+    if (provider !== MANAGED_MODEL_PROVIDER || current.model_provider.rawLine !== MANAGED_MODEL_PROVIDER_LINE) {
+      throw new Error("Codex model_provider changed after setup; refusing to overwrite the user's newer value");
+    }
+  } else if (!selectionCanUseInstalledCatalog) {
+    throw new Error(
+      "Codex model/model_provider no longer names either the installed ChatGPT Web provider or the built-in OpenAI provider",
+    );
   }
   if (current.openai_base_url.present || current.model_catalog_json.present) {
     throw new Error(
@@ -1125,17 +1159,26 @@ function assertPreservedV7Baseline(
 function restoreV7Route(text: string, journal: CodexIntegrationJournal): string {
   verifyInstalledV7Route(text, journal);
   const document = parseDocument(text);
+  const preserveNativeSelection = !journal.previous.openai_base_url.present
+    && !journal.previous.model_catalog_json.present
+    && (!journal.previous.model_provider.present || journal.previous.model_provider.value === "openai");
   removeProviderTable(document);
 
   for (const key of ["model", "model_provider"] as const) {
-    const current = findTopLevelAssignment(document.lines, key);
-    if (current.index === undefined) throw new Error(`Managed Codex ${key} is missing`);
+    const assignment = findTopLevelAssignment(document.lines, key);
+    const keepUserSelection = preserveNativeSelection && (
+      key === "model"
+        ? !assignment.present || Boolean(assignment.value && !assignment.value.startsWith(MANAGED_MODEL_PREFIX))
+        : !assignment.present || assignment.value === "openai"
+    );
+    if (keepUserSelection) continue;
+    if (assignment.index === undefined) throw new Error(`Managed Codex ${key} is missing`);
     const previous = journal.previous[key];
     if (previous.present) {
       if (!previous.rawLine) throw new Error(`Codex integration journal is missing the prior ${key} line`);
-      document.lines[current.index] = previous.rawLine;
+      document.lines[assignment.index] = previous.rawLine;
     } else {
-      removeDocumentLine(document, current.index);
+      removeDocumentLine(document, assignment.index);
     }
   }
 
@@ -1329,7 +1372,11 @@ export function installCodexIntegration(
     let installedText: string;
     let updated: CodexIntegrationJournal;
     if (existing.active) {
-      installedText = updateManagedProviderBaseUrl(currentText, existing, installedUrl);
+      installedText = updateManagedProviderBaseUrl(
+        selectInstalledV7Provider(currentText, existing),
+        existing,
+        installedUrl,
+      );
       updated = {
         ...existing,
         active: true,
@@ -1433,8 +1480,12 @@ export function activateCodexIntegration(): SetCodexIntegrationActiveResult {
   const current = readFileSync(existing.configPath, "utf8");
   if (existing.version === 7) {
     if (existing.active) {
-      verifyInstalledV7Route(current, existing);
-      return { changed: false, active: true };
+      const connectedText = selectInstalledV7Provider(current, existing);
+      if (connectedText === current) return { changed: false, active: true };
+      writeFilesWithCompensation([
+        { path: existing.configPath, data: connectedText },
+      ], [getCodexModelsCachePath()]);
+      return { changed: true, active: true };
     }
     verifyRestoredV7Route(current, existing);
     const patched = installV7IntegrationConfig(current, existing.installed.provider.base_url, true);
@@ -1524,6 +1575,7 @@ export function uninstallCodexIntegration(): UninstallCodexIntegrationResult {
 export function inspectCodexIntegration(): {
   installed: boolean;
   active: boolean;
+  catalogActive: boolean;
   configPath: string;
   routeUrl?: string;
   journal?: AnyCodexIntegrationJournal;
@@ -1531,6 +1583,7 @@ export function inspectCodexIntegration(): {
 } {
   const journal = readJournal();
   const errors: string[] = [];
+  let catalogActive = false;
   if (journal) {
     try {
       assertJournalTargetsConfig(journal, getCodexConfigPath());
@@ -1538,6 +1591,8 @@ export function inspectCodexIntegration(): {
       if (journal.version === 7) {
         if (journal.active) verifyInstalledV7Route(text, journal);
         else verifyRestoredV7Route(text, journal);
+        catalogActive = journal.active
+          && findTopLevelAssignment(splitLines(text), "model_provider").value === MANAGED_MODEL_PROVIDER;
       }
       else if ((journal.version === 4 || journal.version === 5 || journal.version === 6) && !journal.active) {
         verifyRestoredRoute(text, journal);
@@ -1563,6 +1618,7 @@ export function inspectCodexIntegration(): {
     active: journal?.version === 4 || journal?.version === 5 || journal?.version === 6 || journal?.version === 7
       ? journal.active
       : Boolean(journal),
+    catalogActive,
     configPath: getCodexConfigPath(),
     ...(journal?.version === 7
       ? { routeUrl: journal.installed.provider.base_url }

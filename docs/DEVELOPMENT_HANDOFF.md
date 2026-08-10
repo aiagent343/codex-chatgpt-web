@@ -3681,6 +3681,8 @@ Changed renderer files:
 launcher/src/App.tsx
 launcher/src/i18n.ts
 launcher/src/styles.css
+launcher/electron/main.cjs
+launcher/electron/runtime.cjs
 launcher/src/types.ts
 ```
 
@@ -3688,6 +3690,7 @@ Changed user documentation/tests:
 
 ```text
 launcher/tests/design-contract.test.cjs
+launcher/tests/runtime-host.test.cjs
 README.md
 README.zh-CN.md
 docs/DEVELOPMENT_HANDOFF.md
@@ -4018,3 +4021,327 @@ Implementation and evidence commit:
 ca6815b325049067abdad17ff5e3cfc530c57799
 fix(launcher): reconcile stale Codex route setup
 ```
+
+# 47. Native Codex model-picker coexistence and typographic JSON recovery
+
+Date: 2026-08-10 (Asia/Shanghai)
+
+## User request and control-plane baseline
+
+The user reported two problems after a real Codex Desktop test:
+
+1. Official OpenAI models and ChatGPT Web models should be selectable directly from the same native
+   Codex model picker. The Launcher must not require an exclusive **OpenAI / this program** route
+   switch for normal use.
+2. The Native Responses loop was not stable enough to finish tasks. The user explicitly asked for
+   the recent real logs to be inspected and for evidence-backed repairs, with long-running stability
+   taking priority.
+
+The development/control task remained on the official OpenAI provider for the whole change and test.
+Before modifying code:
+
+```text
+repository: F:\Tools\repos\codex-chatgpt-web
+branch: agent/dev-handoff-visible-text-ipc
+local/origin HEAD: 1c01930ec1216da3470a0dc0a11e0c48165157e7
+git fetch/switch/pull: PASS / already synchronized
+worktree: clean
+DEVELOPMENT_HANDOFF.md: read completely (4,017 lines)
+CODEX_OPENAI_TAKEOVER_PROMPT.md: read completely (257 lines)
+```
+
+The official Codex configuration reference was checked before implementation. It confirms that
+`model_provider` selects a provider table and that custom providers can use the Responses wire API.
+The repository's existing `/v1/models` implementation already augments the official catalog with
+`chatgpt-web/*` entries and transparently passes native model requests through to OpenAI. No new
+protocol or second local tool executor was required.
+
+## Sanitized evidence from the user's preceding real Desktop test
+
+The prior Desktop test contained four unique Native traces. Each trace had exactly one real browser
+turn start. Two traces produced usable tool decisions; two traces completed in the browser but were
+reported to Codex as:
+
+```text
+ChatGPT native tool relay returned invalid JSON:
+JSON Parse error: Unterminated string
+```
+
+For each failed logical request, Codex made five retries. The Provider emitted five settled cached
+replays and did not start another browser turn or Temporary Chat. Therefore replay/idempotency was
+working; the retry loop was faithfully replaying one already-settled parser failure.
+
+The completed-turn screenshots for both parser failures showed a full, visually closed object, but
+the DOM had rendered the JSON's structural ASCII quotes as Unicode typographic quotes (`“` and `”`).
+This is invalid JSON even though the object looks complete to a human. The parser's later fallback
+attempt surfaced `Unterminated string`, which obscured the original typography transformation.
+
+Two unrelated browser diagnostic screenshots at the `send-accepted` checkpoint exceeded their
+five-second diagnostic timeout, but the corresponding browser turns later completed. This added
+diagnostic latency; it was not the task failure boundary.
+
+The real route journal and top-level config also disagreed before this repair:
+
+```text
+journal: installed=true, active=true, version=7
+top-level model: gpt-5.6-sol
+top-level model_provider: openai
+route status error: Codex model changed after setup; refusing to overwrite the user's newer value
+```
+
+The Provider table was still installed. Selecting an official model was a legitimate user model
+choice, but v7 verification incorrectly treated `model` and `model_provider` as immutable
+installation-owned fields.
+
+A later read-only check of the real `models_cache.json` found eight official slugs and zero
+`chatgpt-web/*` slugs. This proves that leaving the top-level provider on `openai` across a restart
+does not satisfy the user's coexistence requirement: the official provider refreshes an
+official-only catalog. The combined Provider must remain the routing/catalog layer even while the
+selected `model` is an official slug.
+
+## Root causes
+
+### 1. The Launcher UI modeled provider installation as an exclusive route switch
+
+The existing Provider already returns a combined native + ChatGPT Web catalog. Its native entries
+continue to the official OpenAI backend, while `chatgpt-web/*` entries use the browser relay. The
+two Launcher route buttons duplicated the model choice at the wrong layer and encouraged stopping
+the Provider/removing its route whenever the user wanted an official model.
+
+### 2. Provider v7 owned the user's mutable model selection
+
+`verifyInstalledV7Route()` required the exact setup-time pair:
+
+```text
+model=chatgpt-web/high
+model_provider=chatgpt_web_http
+```
+
+Codex can legitimately persist another installed Web model, a native model through the combined
+Provider, or an official model/provider pair selected from its UI. Treating those choices as
+configuration corruption caused false-negative setup/status results and made ordinary model-picker
+use conflict with the Launcher journal.
+
+### 3. ChatGPT prose typography can corrupt an unfenced machine JSON object
+
+The Native relay prompt already required strict, unfenced JSON and DOM visible-text transport.
+ChatGPT nevertheless rendered some machine objects as prose and substituted curly structural
+quotes. The existing repairs covered Markdown underscore escapes, raw Windows backslashes,
+one-level structural quote escaping and fenced/surrounded JSON, but not U+201C/U+201D delimiters.
+
+## Minimal implementation
+
+Changed product files:
+
+```text
+src/adapters/chatgpt-web/native-tool-decision.ts
+src/adapters/chatgpt-web/prompt.ts
+src/codex-integration.ts
+launcher/src/App.tsx
+launcher/src/i18n.ts
+launcher/src/styles.css
+```
+
+Changed regression files:
+
+```text
+tests/native-tool-decision.test.ts
+tests/prompt-contract.test.ts
+tests/codex-integration.test.ts
+launcher/tests/design-contract.test.cjs
+```
+
+### Parser repair
+
+`buildJsonAttempts()` now adds a fallback candidate that replaces U+201C/U+201D with ASCII U+0022.
+The exact received text and all pre-existing candidates are attempted first, so valid JSON containing
+legitimate curly punctuation is not modified. The Native relay prompt now also explicitly requires
+ASCII U+0022 delimiters and forbids typographic replacements.
+
+The regression fixture uses an unfenced, all-curly `tool_call` object and proves that it becomes one
+validated `shell_command` request with intact arguments.
+
+### Provider installation versus model selection
+
+The v7 journal still owns and verifies:
+
+```text
+[model_providers.chatgpt_web_http]
+provider base URL and Responses capabilities
+managed remote-compaction and multi-agent compatibility settings
+absence of conflicting openai_base_url/model_catalog_json overrides
+the exact reversible pre-install baseline
+```
+
+For a standard built-in OpenAI baseline with no foreign base URL or catalog override, it no longer
+owns the current model selection. These states are recognized without declaring journal corruption:
+
+```text
+chatgpt_web_http + any model from the Provider's combined catalog (catalog active)
+openai (or the built-in default) + a non-chatgpt-web model (detached catalog; repair required)
+```
+
+An inconsistent `chatgpt-web/* + openai` pair and foreign providers still fail closed. Preflight
+does not overwrite a legitimate official model selection. `route connect`, idempotent Setup and the
+Launcher startup repair preserve that selected model while normalizing only `model_provider` back
+to `chatgpt_web_http`; they also invalidate the official-only model cache so Codex fetches the
+combined catalog again. `route status` exposes this distinction as `catalogActive`.
+
+During uninstall/disconnect:
+
+- a newer native model selection is preserved;
+- a built-in OpenAI provider selection is preserved;
+- a selected `chatgpt-web/*` model is restored to the recorded pre-install native model;
+- the managed Provider table and managed feature values are removed/restored exactly as before.
+
+Foreign-route replacement keeps the original strict ownership behavior.
+
+### Launcher model page
+
+The Renderer no longer exposes the two mutually exclusive route buttons or the duplicate bridge
+route switch in Settings. The first page now reports both model families as simultaneously
+available and instructs the user to switch from Codex's native model picker after the one required
+post-install restart. On startup, an active journal with `catalogActive=false` starts the runtime,
+preserves the selected native model, reconnects the combined Provider, invalidates the stale model
+cache and sets the existing restart/catalog-verification flags. The underlying IPC remains for
+lifecycle/recovery compatibility, but normal UI use no longer disconnects the Provider merely to
+select an official model.
+
+## Regression and build evidence
+
+Focused tests after implementation:
+
+```text
+native-tool-decision + prompt-contract + codex-integration:
+  67 pass / 0 fail / 313 expectations
+
+Launcher tests with the real bundled Node runtime:
+  172 pass / 0 fail / 1 skip
+```
+
+Complete local validation:
+
+```text
+root TypeScript typecheck                         PASS
+Launcher TypeScript typecheck                     PASS
+all repository tests                              462 pass / 0 fail / 1 skip / 6,240 expectations
+standalone runtime bundle                         PASS (dist/runtime)
+relocatable runtime smoke                         RELOCATABLE_RUNTIME_SMOKE_OK
+Launcher renderer production build                PASS
+git diff --check                                  PASS
+read-only real route status after source repair   installed=true / active=true / catalogActive=false / errors=[]
+```
+
+The single skip is the Linux AppImage execution test on Windows. Automated tests used isolated
+homes and did not modify the real user config.
+
+## Authenticated isolated Windows E2E after the repair
+
+The current-source Provider was tested with:
+
+```text
+control plane: official OpenAI Codex Desktop
+test client: Codex CLI 0.147.0-alpha.6.5 copied from the installed Desktop package into the fixture
+CODEX_HOME: isolated disposable directory
+CODEX_CHATGPT_WEB_HOME: isolated disposable directory
+Provider port: 17842 (ownership verified before and after)
+Provider mode/browser host: browser-only / authenticated Launcher browser
+sandbox/approval: read-only / never
+fixture: one immutable TEST_MARKER.txt
+model/provider CLI overrides: none
+Native diagnostics: enabled, structural fingerprints only
+```
+
+Setup generated journal version 7, the named provider table and the exact managed bootstrap
+model/provider pair. `openai_base_url` and `model_catalog_json` were absent. The real config hash was
+unchanged before/after setup.
+
+### Round 1: parser and local execution passed
+
+The first Web round returned one `shell_command` decision. Its visible-text structural diagnostic
+reported a complete `{...}` object with raw invalid Windows-path escapes. The new parser produced:
+
+```text
+decision outcome: tool_calls
+tool call count: 1
+decision_error diagnostics: 0
+Codex command execution: completed
+local exit code: 0
+captured output length: 34 characters
+browser starts for this unique trace: 1
+```
+
+There was no `invalid JSON`, `Unterminated string` or generic stream-disconnect signature. This is
+real evidence that the repaired machine-JSON path can now reach local Codex execution instead of
+ending at the parser.
+
+### Round 2: continuation identity passed, Web upstream failed
+
+The continuation request contained both the originating `function_call` and its
+`function_call_output`. Their privacy-safe `call_id` fingerprints were identical. The Provider
+started exactly one new browser turn for this new execution key, as required.
+
+ChatGPT Web then displayed `Something went wrong` before returning a final decision. The Provider
+classified every client attempt as:
+
+```text
+response.failed
+error.type: server_error
+error.code: upstream_server_error
+retryable: true
+```
+
+Codex made five retries. All five were settled replays of the same continuation execution key; there
+was no second browser start or Temporary Chat for that key. This run therefore proves:
+
+```text
+function_call -> local Codex execution                  PASS
+same-call_id function_call_output in continuation       PASS
+one browser start per unique execution key              PASS
+retry/replay idempotency after upstream failure         PASS
+typographic/escape parser failure signature absent      PASS
+final answer marker                                     NOT REACHED (Web upstream failure)
+```
+
+Per the established failure policy, the last boundary is an independent ChatGPT Web/browser
+upstream failure. It is not evidence to roll back the visible-text IPC, parser, Responses call
+identity or replay fixes. A natural-task gate was not started because the deterministic marker did
+not reach final completion.
+
+## Integrity and cleanup
+
+```text
+fixture SHA-256 before/after: identical
+real config SHA-256 before/after:
+  505C8D330065ABB3613E23C01FA5E5B292B9635AEF9E006F94EF45484723F9C4
+isolated Provider process: stopped after PID/port ownership verification
+port 17842: released
+disposable root: moved to the Windows Recycle Bin; recoverable
+credentials/cookies/profile/Authorization content printed or committed: none
+```
+
+## Exact next steps for the next developer/tester
+
+1. Start the newly built Launcher source/package; the process that was already running during this
+   change still contains the previous Renderer and Provider code. Startup should preserve the
+   current official model, change only the provider layer back to `chatgpt_web_http`, invalidate the
+   official-only cache and request one Codex restart.
+2. Complete Setup once only if startup reports the integration absent, then fully restart Codex once
+   so the combined catalog is loaded.
+3. Confirm the Launcher **Models** page shows both **Official OpenAI models** and **ChatGPT Web
+   models** as available, with no route-switch buttons.
+4. In Codex's own model picker, select an official model, start a harmless task, then select
+   **ChatGPT Web — High** without using Launcher route controls. A read-only `route status` must stay
+   `errors=[]` after each legitimate choice.
+5. Repeat the deterministic isolated Runbook once when the Web surface is healthy. Pass requires the
+   final `FULL_CHAIN_E2E_OK` marker; do not retry new identities until an upstream failure happens to
+   disappear.
+6. Only after that marker passes, run the fresh natural project-inspection gate described in
+   `docs/FULL_CHAIN_E2E_TEST_GUIDE.md`.
+7. If `Something went wrong` recurs, preserve the structured `upstream_server_error`, browser-start
+   count and replay count as an upstream incident. Do not weaken idempotency or accept malformed
+   local commands to manufacture a green result.
+
+The current implementation materially improves the chain and reaches real local execution plus
+continuation, but this specific live run is not a claim of perfect or final-answer-complete
+reliability because the second Web round failed upstream.

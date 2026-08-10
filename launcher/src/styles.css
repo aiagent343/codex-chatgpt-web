@@ -936,7 +936,7 @@ code {
   gap: 12px;
 }
 
-.route-choice-button {
+.route-choice-card {
   display: grid;
   min-height: 174px;
   grid-template-rows: 32px minmax(0, 1fr) auto;
@@ -946,28 +946,12 @@ code {
   border-radius: var(--radius-lg);
   background: var(--color-background-control);
   text-align: left;
-  transition:
-    border-color var(--duration-micro) ease,
-    background var(--duration-micro) ease,
-    transform 100ms ease;
+  transition: border-color var(--duration-micro) ease, background var(--duration-micro) ease;
 }
 
-.route-choice-button:hover:not(:disabled) {
-  border-color: rgb(51 156 255 / 42%);
-  background: var(--color-background-control-hover);
-}
-
-.route-choice-button:active:not(:disabled) {
-  transform: translateY(0.5px);
-}
-
-.route-choice-button.is-active {
+.route-choice-card.is-active {
   border-color: rgb(51 156 255 / 58%);
   background: rgb(51 156 255 / 9%);
-}
-
-.route-choice-button.is-active:disabled {
-  opacity: 1;
 }
 
 .route-choice-icon {
@@ -1023,7 +1007,7 @@ code {
   height: 14px;
 }
 
-.route-choice-button.is-active .route-choice-state {
+.route-choice-card.is-active .route-choice-state {
   justify-content: flex-start;
   color: var(--color-text-accent);
 }

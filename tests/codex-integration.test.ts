@@ -611,7 +611,7 @@ describe("reversible native Codex route integration", () => {
     expect(readFileSync(configPath, "utf8")).toBe(changed);
   });
 
-  test("fails closed when the managed model changes after setup", () => {
+  test("allows Codex to select another installed ChatGPT Web model", () => {
     const { codexHome } = fixture();
     const configPath = join(codexHome, "config.toml");
     writeFileSync(configPath, 'model = "gpt-5.6-sol"\n');
@@ -622,11 +622,12 @@ describe("reversible native Codex route integration", () => {
     );
     writeFileSync(configPath, changed);
 
-    expect(() => uninstallCodexIntegration()).toThrow("model changed after setup");
-    expect(readFileSync(configPath, "utf8")).toBe(changed);
+    expect(inspectCodexIntegration()).toMatchObject({ installed: true, active: true, errors: [] });
+    expect(uninstallCodexIntegration()).toEqual({ changed: true });
+    expect(readFileSync(configPath, "utf8")).toBe('model = "gpt-5.6-sol"\n');
   });
 
-  test("fails closed when the managed model_provider changes after setup", () => {
+  test("rejects a ChatGPT Web model paired with the built-in OpenAI provider", () => {
     const { codexHome } = fixture();
     const configPath = join(codexHome, "config.toml");
     writeFileSync(configPath, 'model = "gpt-5.6-sol"\n');
@@ -637,8 +638,64 @@ describe("reversible native Codex route integration", () => {
     );
     writeFileSync(configPath, changed);
 
-    expect(() => uninstallCodexIntegration()).toThrow("model_provider changed after setup");
+    expect(() => uninstallCodexIntegration()).toThrow("model/model_provider");
     expect(readFileSync(configPath, "utf8")).toBe(changed);
+  });
+
+  test("keeps a newer official model selection while removing the installed provider", () => {
+    const { codexHome } = fixture();
+    const configPath = join(codexHome, "config.toml");
+    const original = 'model = "gpt-5.5"\nmodel_provider = "openai"\napproval_policy = "never"\n';
+    writeFileSync(configPath, original);
+    installCodexIntegration(defaultConfig("browser-only"));
+    const selectedOfficial = readFileSync(configPath, "utf8")
+      .replace('model = "chatgpt-web/high"', 'model = "gpt-5.6-sol"')
+      .replace('model_provider = "chatgpt_web_http"', 'model_provider = "openai"');
+    writeFileSync(configPath, selectedOfficial);
+
+    expect(inspectCodexIntegration()).toMatchObject({
+      installed: true,
+      active: true,
+      catalogActive: false,
+      errors: [],
+    });
+    expect(() => preflightCodexIntegration(defaultConfig("browser-only"))).not.toThrow();
+    writeFileSync(getCodexModelsCachePath(), "stale official-only cache");
+    expect(activateCodexIntegration()).toEqual({ changed: true, active: true });
+    expect(readFileSync(configPath, "utf8")).toContain('model = "gpt-5.6-sol"');
+    expect(readFileSync(configPath, "utf8")).toContain('model_provider = "chatgpt_web_http"');
+    expect(() => readFileSync(getCodexModelsCachePath(), "utf8")).toThrow();
+    expect(inspectCodexIntegration()).toMatchObject({
+      installed: true,
+      active: true,
+      catalogActive: true,
+      errors: [],
+    });
+    expect(activateCodexIntegration()).toEqual({ changed: false, active: true });
+
+    expect(uninstallCodexIntegration()).toEqual({ changed: true });
+    expect(readFileSync(configPath, "utf8")).toBe(
+      'model = "gpt-5.6-sol"\nmodel_provider = "openai"\napproval_policy = "never"\n',
+    );
+  });
+
+  test("keeps a newer native model selected through the combined provider", () => {
+    const { codexHome } = fixture();
+    const configPath = join(codexHome, "config.toml");
+    const original = 'model = "gpt-5.5"\nmodel_provider = "openai"\n';
+    writeFileSync(configPath, original);
+    installCodexIntegration(defaultConfig("browser-only"));
+    const selectedNative = readFileSync(configPath, "utf8")
+      .replace('model = "chatgpt-web/high"', 'model = "gpt-5.6-sol"');
+    writeFileSync(configPath, selectedNative);
+
+    expect(inspectCodexIntegration()).toMatchObject({ installed: true, active: true, errors: [] });
+    installCodexIntegration(defaultConfig("browser-only"));
+    expect(readFileSync(configPath, "utf8")).toContain('model = "gpt-5.6-sol"');
+    expect(readFileSync(configPath, "utf8")).toContain('model_provider = "chatgpt_web_http"');
+
+    expect(uninstallCodexIntegration()).toEqual({ changed: true });
+    expect(readFileSync(configPath, "utf8")).toBe('model = "gpt-5.6-sol"\nmodel_provider = "openai"\n');
   });
 
   test("fails closed when another managed provider field changes after setup", () => {

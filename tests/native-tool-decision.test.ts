@@ -12,6 +12,28 @@ const parsed = {
   },
 } as unknown as CodexParsedRequest;
 
+const parsedWithShellCommand = {
+  context: {
+    tools: [{
+      type: "function",
+      name: "shell_command",
+      description: "Run a safe shell command",
+      parameters: {
+        type: "object",
+        properties: {
+          command: { type: "string" },
+          timeout_ms: { type: "number" },
+        },
+        required: ["command"],
+      },
+    }],
+  },
+  options: {
+    toolChoice: "auto",
+    parallelToolCalls: true,
+  },
+} as unknown as CodexParsedRequest;
+
 function finalContent(text: string): string {
   const result =
     parseNativeToolDecision(
@@ -185,4 +207,22 @@ test("parses fenced JSON", () => {
       '```json\n{"decision":"final","content":"FENCED"}\n```',
     ),
   ).toBe("FENCED");
+});
+
+test("repairs typographic quotes from an unfenced ChatGPT machine decision", () => {
+  const result = parseNativeToolDecision(
+    "{“decision”:“tool_call”,“name”:“shell_command”,“arguments”:{“command”:“Write-Output SAFE”,“timeout_ms”:10000}}",
+    parsedWithShellCommand,
+  );
+
+  expect(result.type).toBe("tool_calls");
+  if (result.type !== "tool_calls") throw new Error("Expected tool calls");
+  expect(result.requests).toHaveLength(1);
+  expect(result.requests[0]).toMatchObject({
+    wireName: "shell_command",
+    arguments: {
+      command: "Write-Output SAFE",
+      timeout_ms: 10000,
+    },
+  });
 });
