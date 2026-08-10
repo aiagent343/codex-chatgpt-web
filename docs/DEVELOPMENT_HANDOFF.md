@@ -4924,3 +4924,10 @@ Remaining user-visible gate:
 Do not reintroduce the named global-provider v7 route merely because it historically passed CLI
 tests. Do not promise that unofficial browser automation can eliminate ChatGPT Web upstream latency,
 DOM changes or service failures. Preserve structured errors, strict local policy and replay identity.
+
+Implementation, regression, package and installation evidence commit:
+
+```text
+989ce9b
+fix(codex): preserve OpenAI identity in v8 route
+```
