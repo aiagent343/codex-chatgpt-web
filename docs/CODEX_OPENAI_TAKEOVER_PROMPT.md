@@ -110,7 +110,7 @@ work.
 The Launcher UI after section 45 has a dedicated startup **Model route** surface with two buttons:
 restore the pre-install OpenAI route or connect Codex to this program. The buttons call the existing
 fail-closed `RuntimeHost.setBridgeEnabled` transaction; they do not directly edit Codex TOML. A
-route change requires a complete Codex restart.
+route change requires a complete Codex restart. Implementation commit: `32d7f49`.
 
 The Native relay/runtime fixes remain based on the fully green three-platform CI line. The current
 head additionally contains:

@@ -39,6 +39,10 @@ current branch head inspected before the section-44 stability repair:
 section-44 long-running lifecycle implementation:
   65dfbad
   fix(native-relay): bound long-running lifecycle
+
+section-45 two-button Launcher route switcher:
+  32d7f49
+  feat(launcher): add two-button model route switcher
 ```
 
 Important recent commits:
@@ -3775,3 +3779,10 @@ overwrite or “repair” this external state from the feature branch without se
 ```
 
 Switching does not uninstall the integration or delete the private ChatGPT login profile.
+
+Implementation commit:
+
+```text
+32d7f49
+feat(launcher): add two-button model route switcher
+```
