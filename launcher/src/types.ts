@@ -1,5 +1,5 @@
 export type Language = "en" | "zh-CN";
-export type Surface = "browser" | "setup" | "mcp" | "activity" | "settings";
+export type Surface = "routing" | "browser" | "setup" | "mcp" | "activity" | "settings";
 
 export interface LauncherState {
   version: 1;

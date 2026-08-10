@@ -3,7 +3,7 @@
 > **Purpose:** this is the authoritative development handoff for `aiagent343/codex-chatgpt-web`.
 > A new Codex session, developer, or AI agent must be able to read this file and continue development without access to the previous ChatGPT conversations.
 >
-> **Last consolidated:** 2026-08-10 00:41 +08:00
+> **Last consolidated:** 2026-08-10 09:25 +08:00
 >
 > **Important:** runtime code is the final truth. Several older repository documents (`STATUS.md`, `CURRENT_ISSUES.md`, parts of `README*` and `docs/architecture.md`) describe older architecture states. Where they conflict with this document, inspect current code and tests before acting.
 
@@ -126,6 +126,9 @@ Already completed and validated:
     reconnects still detach from HTTP without cancelling the owned browser round.
 16. Native replay memory is TTL- and capacity-bounded (10 minutes / 256 entries), renews from the
     most recent replay and never evicts active work merely to admit another request.
+17. The Launcher opens on a dedicated two-button model-route page. One button restores the
+    pre-install OpenAI route; the other starts and health-checks the local Provider before routing
+    Codex through this program. Both use the existing transactional route lifecycle.
 
 Remaining boundaries, not open evidence for rolling back the relay:
 
@@ -202,6 +205,12 @@ Section 44 adds the first dedicated long-running lifecycle hardening pass. Nativ
 now visible to `/healthz`, prevents graceful shutdown while active, participates in explicit cancel,
 and uses a 256-entry replay ceiling with a 10-minute replay TTL. The new registry passed a 5,000
 completed-round stress regression and the complete local validation matrix.
+
+Section 45 adds the user-facing route switcher requested for repeated testing. Normal Launcher opens
+now land on **Model route** rather than the embedded browser. The current route is explicit, the two
+choices are buttons rather than a hidden Settings toggle, and the page always warns that Codex must
+be fully restarted after a change. This UI reuses `RuntimeHost.setBridgeEnabled`; do not replace it
+with direct TOML editing.
 
 The immediate next objective is to repair or revalidate the authenticated Launcher effort-control
 contract against the current ChatGPT Web UI, then run the repository-owned staged stability soak in
@@ -3588,3 +3597,181 @@ Implementation commit:
 65dfbad
 fix(native-relay): bound long-running lifecycle
 ```
+
+---
+
+# 45. Launcher startup model-route page with two safe switch buttons
+
+Date: 2026-08-10 +08:00.
+
+## User request and baseline
+
+The user wants normal program startup to display a simple local page with two buttons:
+
+```text
+让 Codex 连接 OpenAI 模型
+让 Codex 连接本程序
+```
+
+The goal is fast manual switching during Web Provider testing without editing `config.toml`.
+
+Takeover baseline:
+
+```text
+branch: agent/dev-handoff-visible-text-ipc
+local/remote HEAD before changes: 8820578c6af89b0ef1051cdba9c611b8a96f3498
+worktree before changes: clean
+control plane: official OpenAI Codex Desktop
+```
+
+The Sites existing-interface workflow was used only for the React renderer implementation rules.
+This remains a local Electron Launcher page; it is not a public hosted site and does not add a new
+network listener.
+
+## Architecture decision
+
+The Launcher already had the correct reversible backend operation:
+
+```text
+renderer api.setBridgeEnabled(boolean)
+-> authenticated Electron IPC
+-> RuntimeHost.setBridgeEnabled(boolean)
+```
+
+Connecting this program performs:
+
+```text
+read and verify installed route ownership
+-> start configured local runtime
+-> require runtime status=ready
+-> route connect
+-> update persisted Launcher state
+```
+
+If route connect fails, the newly started unused runtime is stopped. Switching away performs:
+
+```text
+prove the runtime can stop safely
+-> stop it
+-> route disconnect
+-> restore the journal-recorded pre-install route
+```
+
+If route restoration fails after stopping, the Launcher attempts to restart the previous local
+runtime. Active work, drift, missing installation and concurrent operations remain fail-closed.
+
+Therefore the UI change reuses this transaction. It does not add direct TOML editing, shell commands
+from the page, a second route journal, a public HTTP control endpoint or a Web-executed local tool
+path.
+
+## User interface implementation
+
+Changed renderer files:
+
+```text
+launcher/src/App.tsx
+launcher/src/i18n.ts
+launcher/src/styles.css
+launcher/src/types.ts
+```
+
+Changed user documentation/tests:
+
+```text
+launcher/tests/design-contract.test.cjs
+README.md
+README.zh-CN.md
+docs/DEVELOPMENT_HANDOFF.md
+docs/CODEX_OPENAI_TAKEOVER_PROMPT.md
+```
+
+Behavior:
+
+- after onboarding, every normal Launcher render starts on the new `routing` surface;
+- the sidebar exposes **Model route / 模型连接** as a permanent first item;
+- current selection is displayed above the buttons;
+- the OpenAI button calls `setBridgeEnabled(false)`;
+- the local-program button calls `setBridgeEnabled(true)`;
+- the current selection cannot be redundantly submitted;
+- both choices are disabled during any active Launcher operation;
+- if setup/catalog verification is incomplete, the local-program choice is disabled and the page
+  links to Setup; the OpenAI choice remains the displayed safe route;
+- route errors use the existing error toast and do not optimistically change state;
+- the page explicitly requires completely closing and reopening Codex after a successful change;
+- English and Simplified Chinese copy are both complete;
+- the existing Settings toggle remains available as a secondary control.
+
+The two-button page uses the existing Electron renderer that already opens on a normal manual app
+launch. `--hidden` autostart remains hidden in the tray by design and does not interrupt login.
+
+## Red/green evidence
+
+The design contract was added before implementation. Initial real-Node result:
+
+```text
+18 pass / 1 fail
+failure: routing Surface/start page/two buttons did not exist
+```
+
+After implementation:
+
+```text
+design contract: 19 pass / 0 fail
+```
+
+The contract checks the default `routing` surface, both button labels in both languages,
+`aria-pressed` current state, false/true route calls, restart warning and required CSS states.
+Existing RuntimeHost regressions continue to prove start-before-connect, idle-stop-before-disconnect,
+failure compensation, ownership checks and state persistence.
+
+## Validation
+
+```text
+Launcher typecheck + renderer production build       PASS
+Launcher real-Node tests                             167 pass / 0 fail / 1 skip
+root typecheck                                       PASS
+all repository tests, durable installed Bun         454 pass / 0 fail / 1 skip / 6220 expectations
+focused design contract                              19 pass / 0 fail
+```
+
+The single skip is the Linux AppImage execution test on Windows.
+
+An additional Windows installer build was attempted with `bun run app:package`. Renderer build and
+runtime preparation completed, but Electron Builder did not produce an installer before the bounded
+304-second command timeout. Its exact owned process tree was stopped, no installer was reported as
+complete, and the empty verified temporary package directory was removed. This is recorded as
+`PACKAGE TIMEOUT`, not a product pass and not a renderer/test failure. No unrelated Electron or
+Launcher process was stopped.
+
+No real route switch was performed from the official development/control Codex. That would mutate
+the real user route and make this development task depend on the system under test. Manual use of the
+new page is the explicit next user test after installing/running this source.
+
+Final read-only control-config observation:
+
+```text
+model/provider: gpt-5.6-sol / openai
+top-level openai_base_url: absent
+observed SHA-256: 1385A3661D129CC4BB5585D0A6F1E92D6AE00AE29584EE05AE38C5C876CB1F9E
+observed mtime UTC: 2026-08-10T00:57:42.6368280Z
+```
+
+This differs from the previous section-44 integrity anchor. The timestamp precedes this turn's
+package attempt, and this turn invoked no route/config mutation command. Because a fresh hash was not
+captured before the first read-only takeover commands, the actor cannot be proven; it may be Codex
+Desktop, the user or another concurrent task. The active route is still official OpenAI. Do not
+overwrite or “repair” this external state from the feature branch without separate evidence.
+
+## Manual use
+
+```text
+1. Start Codex Web GPT normally (not with --hidden).
+2. The Model route / 模型连接 page opens automatically.
+3. Click the inactive choice.
+4. Wait until it is shown as the current Codex route.
+5. Completely exit all Codex windows/processes and reopen Codex.
+6. When testing is finished, reopen the Launcher, choose OpenAI, wait for confirmation, then restart
+   Codex again.
+```
+
+Switching does not uninstall the integration or delete the private ChatGPT login profile.

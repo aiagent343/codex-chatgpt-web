@@ -292,9 +292,7 @@ function LauncherShell({
   snapshot: LauncherSnapshot;
   updateState: (state: LauncherState) => void;
 }) {
-  const [surface, setSurface] = useState<Surface>(
-    snapshot.state.coreSetupComplete && snapshot.state.codexCatalogVerified ? "browser" : "setup",
-  );
+  const [surface, setSurface] = useState<Surface>("routing");
   const compactAtMount = useRef(window.matchMedia(COMPACT_SIDEBAR_QUERY).matches).current;
   const [sidebarOpen, setSidebarOpen] = useState(!compactAtMount);
   const [compactSidebar, setCompactSidebar] = useState(compactAtMount);
@@ -485,6 +483,15 @@ function LauncherShell({
             <nav className="sidebar-nav" aria-label={copy.workspace}>
               <SidebarGroup label={copy.workspace}>
                 <SidebarItem
+                  active={surface === "routing"}
+                  badge={snapshot.state.coreSetupComplete
+                    ? <ActionDot tone={snapshot.state.bridgeEnabled ? "success" : "optional"} />
+                    : <ActionDot tone="required" />}
+                  icon="globe"
+                  label={copy.routing}
+                  onClick={() => navigateSurface("routing")}
+                />
+                <SidebarItem
                   active={surface === "browser"}
                   badge={needsBrowser
                     ? <ActionDot pulse tone="required" />
@@ -552,6 +559,16 @@ function LauncherShell({
             key={surface}
             transition={{ duration: 0.16 }}
           >
+            {surface === "routing" ? (
+              <RouteSurface
+                copy={copy}
+                operation={operation}
+                setError={setError}
+                showSetup={() => setSurface("setup")}
+                snapshot={snapshot}
+                updateState={updateState}
+              />
+            ) : null}
             {surface === "browser" ? (
               <BrowserSurface
                 browser={browser}
@@ -791,6 +808,100 @@ function BrowserSurface({
         )}
       </div>
     </section>
+  );
+}
+
+function RouteSurface({
+  copy,
+  operation,
+  setError,
+  showSetup,
+  snapshot,
+  updateState,
+}: {
+  copy: Copy;
+  operation: OperationState | null;
+  setError: (error: string | null) => void;
+  showSetup: () => void;
+  snapshot: LauncherSnapshot;
+  updateState: (state: LauncherState) => void;
+}) {
+  const [localBusy, setLocalBusy] = useState(false);
+  const configured = snapshot.state.coreSetupComplete === true
+    && snapshot.state.codexCatalogVerified === true;
+  const bridgeEnabled = configured && snapshot.state.bridgeEnabled;
+  const busy = localBusy || operation?.status === "running";
+
+  const chooseRoute = async (enabled: boolean) => {
+    if (busy || enabled === bridgeEnabled || (enabled && !configured)) return;
+    setLocalBusy(true);
+    setError(null);
+    try {
+      updateState(await api!.setBridgeEnabled(enabled));
+    } catch (cause) {
+      setError(messageOf(cause));
+    } finally {
+      setLocalBusy(false);
+    }
+  };
+
+  return (
+    <ContentSurface narrow subtitle={copy.routeSubtitle} title={copy.routeTitle}>
+      <div className="route-current" aria-live="polite">
+        <StateDot state={busy ? "busy" : "ready"} />
+        <span>
+          <small>{copy.currentRoute}</small>
+          <strong>{bridgeEnabled ? copy.programRoute : copy.openAiRoute}</strong>
+        </span>
+        {busy ? <em>{copy.routeSwitching}</em> : null}
+      </div>
+
+      <div className="route-choice-grid" aria-label={copy.routeTitle} role="group">
+        <button
+          aria-pressed={!bridgeEnabled}
+          className={`route-choice-button${!bridgeEnabled ? " is-active" : ""}`}
+          disabled={busy || !bridgeEnabled}
+          onClick={() => void chooseRoute(false)}
+          type="button"
+        >
+          <span className="route-choice-icon"><Icon name="globe" /></span>
+          <span className="route-choice-copy">
+            <strong>{copy.connectOpenAi}</strong>
+            <small>{copy.openAiRouteBody}</small>
+          </span>
+          <span className="route-choice-state">
+            {!bridgeEnabled ? <><Icon name="check" /> {copy.routeSelected}</> : <Icon name="chevron" />}
+          </span>
+        </button>
+
+        <button
+          aria-pressed={bridgeEnabled}
+          className={`route-choice-button${bridgeEnabled ? " is-active" : ""}`}
+          disabled={busy || bridgeEnabled || !configured}
+          onClick={() => void chooseRoute(true)}
+          type="button"
+        >
+          <span className="route-choice-icon"><BrandMark small /></span>
+          <span className="route-choice-copy">
+            <strong>{copy.connectThisProgram}</strong>
+            <small>{copy.programRouteBody}</small>
+          </span>
+          <span className="route-choice-state">
+            {bridgeEnabled ? <><Icon name="check" /> {copy.routeSelected}</> : <Icon name="chevron" />}
+          </span>
+        </button>
+      </div>
+
+      {!configured ? (
+        <NoticeRow icon="alert" tone="warning">
+          <span>{copy.setupRequiredForProgram}</span>
+          <SecondaryButton onClick={showSetup}>{copy.openSetup}</SecondaryButton>
+        </NoticeRow>
+      ) : null}
+      <NoticeRow icon="alert" tone="warning">
+        {copy.restartCodexAfterRouteChange}
+      </NoticeRow>
+    </ContentSurface>
   );
 }
 
