@@ -94,6 +94,35 @@ function validateSidebarState(value) {
   return { sidebarOpen: value.open, sidebarWidth: Math.round(value.width) };
 }
 
+function bridgeRouteStartupPlan(current, route) {
+  if (!current || typeof current !== "object") throw new Error("Launcher state is invalid");
+  if (!route || typeof route.installed !== "boolean" || typeof route.active !== "boolean") {
+    throw new Error("Codex bridge route state is invalid");
+  }
+  if (!route.installed && route.active) {
+    throw new Error("Codex bridge route cannot be active when the integration is not installed");
+  }
+
+  const expected = route.installed
+    ? {
+        bridgeEnabled: route.active,
+        coreSetupComplete: true,
+      }
+    : {
+        bridgeEnabled: false,
+        coreSetupComplete: false,
+        codexCatalogVerified: false,
+        codexRestartRequired: false,
+      };
+  const patch = Object.fromEntries(
+    Object.entries(expected).filter(([key, value]) => current[key] !== value),
+  );
+  return {
+    patch: Object.keys(patch).length > 0 ? patch : null,
+    shouldStartRuntime: route.installed && route.active,
+  };
+}
+
 function createStateStore(filePath) {
   let state = readState(filePath);
   return {
@@ -113,6 +142,7 @@ module.exports = {
   SESSION_REFRESH_REMINDER_INTERVAL_MS,
   SIDEBAR_MAX_WIDTH,
   SIDEBAR_MIN_WIDTH,
+  bridgeRouteStartupPlan,
   createStateStore,
   nextSessionRefreshReminderAt,
   validateSidebarState,

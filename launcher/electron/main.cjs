@@ -30,6 +30,7 @@ const { RuntimeSupervisor } = require("./runtime-supervisor.cjs");
 const { runtimeBundlePaths } = require("./runtime-command.cjs");
 const { createUpdateController } = require("./update.cjs");
 const {
+  bridgeRouteStartupPlan,
   createStateStore,
   nextSessionRefreshReminderAt,
   validateSidebarState,
@@ -804,14 +805,17 @@ async function start() {
     }
     try {
       const route = await runtimeHost.bridgeStatus();
-      if (route.installed) {
-        const current = stateStore.read();
-        if (current.bridgeEnabled !== route.active) {
-          const state = stateStore.update({ bridgeEnabled: route.active });
-          send("launcher:state-changed", state);
-        }
-        if (!route.active) return { status: "bridge-disabled" };
+      const plan = bridgeRouteStartupPlan(stateStore.read(), route);
+      if (plan.patch) {
+        const state = stateStore.update(plan.patch);
+        send("launcher:state-changed", state);
+        logger.info("bridge.route_state_reconciled", {
+          installed: route.installed,
+          active: route.active,
+          resetSetup: !route.installed,
+        });
       }
+      if (!plan.shouldStartRuntime) return { status: "bridge-disabled" };
     } catch (error) {
       logger.warn("bridge.route_status_failed", {
         message: error instanceof Error ? error.message : String(error),

@@ -3,7 +3,7 @@
 > **Purpose:** this is the authoritative development handoff for `aiagent343/codex-chatgpt-web`.
 > A new Codex session, developer, or AI agent must be able to read this file and continue development without access to the previous ChatGPT conversations.
 >
-> **Last consolidated:** 2026-08-10 09:25 +08:00
+> **Last consolidated:** 2026-08-10 10:17 +08:00
 >
 > **Important:** runtime code is the final truth. Several older repository documents (`STATUS.md`, `CURRENT_ISSUES.md`, parts of `README*` and `docs/architecture.md`) describe older architecture states. Where they conflict with this document, inspect current code and tests before acting.
 
@@ -133,6 +133,11 @@ Already completed and validated:
 17. The Launcher opens on a dedicated two-button model-route page. One button restores the
     pre-install OpenAI route; the other starts and health-checks the local Provider before routing
     Codex through this program. Both use the existing transactional route lifecycle.
+18. Launcher startup now reconciles persisted setup state against the real journal-backed route.
+    A missing integration clears stale `coreSetupComplete`/restart state instead of waiting forever
+    for a model-catalog request that Codex cannot send. Explicit Setup also authorizes the existing
+    reversible v7 route-replacement transaction, so an inactive preserved provider table can be
+    adopted without manual TOML editing.
 
 Remaining boundaries, not open evidence for rolling back the relay:
 
@@ -3786,3 +3791,213 @@ Implementation commit:
 32d7f49
 feat(launcher): add two-button model route switcher
 ```
+
+---
+
+# 46. Launcher stale setup state and reinstall path repaired after first manual route test
+
+Date: 2026-08-10 10:17 +08:00.
+
+## User report and source baseline
+
+The user ran the new source Launcher and opened **Model route -> Setup**. ChatGPT login and the
+browser smoke test were green, but step 3 remained disabled as **Restart Codex**. Completely exiting
+and reopening Codex, then waiting ten seconds, did not change step 3 to **Installed**.
+
+Development/control remained the official OpenAI-backed Codex Desktop. Before code changes:
+
+```text
+branch: agent/dev-handoff-visible-text-ipc
+local/origin HEAD: d7d33dda84a92995f2ea623364b049f92ed9eaa7
+worktree: clean
+git fetch/switch/pull: PASS / already synchronized
+DEVELOPMENT_HANDOFF.md: read completely (3,785 lines)
+CODEX_OPENAI_TAKEOVER_PROMPT.md: read completely (248 lines)
+```
+
+No route connect/disconnect/setup command and no direct config edit was executed by the development
+task while diagnosing or implementing this repair.
+
+## Sanitized real-machine evidence
+
+The Launcher renderer was not merely slow. Its persisted state disagreed with the journal-backed
+route source of truth:
+
+```text
+Launcher state path:
+  C:\Users\PC\AppData\Roaming\Codex Web GPT\launcher-state.json
+
+persisted Launcher state:
+  coreSetupComplete=true
+  codexCatalogVerified=false
+  codexRestartRequired=true
+  bridgeEnabled=true
+  last write UTC=2026-08-09T12:00:02Z
+
+project route status (read only):
+  installed=false
+  active=false
+  errors=[]
+
+real top-level Codex route (read only):
+  model="gpt-5.6-sol"
+  model_provider="openai"
+  no top-level openai_base_url/model_catalog_json
+
+inactive provider definition still present:
+  [model_providers.chatgpt_web_http]
+  base_url="http://127.0.0.1:17841/v1"
+  wire_api="responses"
+  requires_openai_auth=false
+```
+
+The old source Launcher had also started a healthy browser-only Provider on port 17841, but
+`/healthz.successful_model_catalog_requests` remained exactly zero. That was expected because Codex
+was routed to OpenAI and there was no active v7 journal for Codex to reach the local `/v1/models`.
+
+Codex started at `2026-08-10T01:49:31Z`; the real config mtime observed afterward was
+`2026-08-10T01:50:02Z`. That timing alone does not prove which process wrote the file. The decisive
+evidence is the missing active journal plus the older persisted Launcher state, so this repair does
+not claim that Codex overwrote a valid Launcher install.
+
+## Root causes
+
+### 1. Startup did not clear stale setup state when the integration was absent
+
+Startup called `RuntimeHost.bridgeStatus()`, but `launcher/electron/main.cjs` only reconciled state
+inside `if (route.installed)`. When the authoritative result was `installed=false`, it left
+`coreSetupComplete=true`, `bridgeEnabled=true` and `codexRestartRequired=true` untouched, started the
+configured Provider anyway and launched the catalog-verification monitor. The UI then permanently
+showed **Restart Codex**, while the local-program route button stayed disabled because catalog
+verification could never occur.
+
+### 2. The next reinstall would have failed on the preserved provider table
+
+The prior safe OpenAI restoration intentionally allowed the inactive
+`[model_providers.chatgpt_web_http]` definition to remain. Provider v7 correctly requires explicit
+`--replace-codex-route` authority before adopting any pre-existing table with that identifier, even
+though it records and restores the previous table byte-for-byte. Launcher `setupCore()` did not pass
+that flag. Therefore resetting the stale UI alone would have exposed a second deterministic failure
+when the user clicked Install.
+
+## Minimal implementation
+
+Changed:
+
+```text
+launcher/electron/state.cjs
+launcher/electron/main.cjs
+launcher/electron/runtime.cjs
+launcher/tests/state.test.cjs
+launcher/tests/design-contract.test.cjs
+launcher/tests/runtime-host.test.cjs
+```
+
+`bridgeRouteStartupPlan(current, route)` is a pure, validated startup reconciliation function:
+
+```text
+route installed + active
+  -> core setup true
+  -> bridge state active
+  -> start configured runtime
+
+route installed + disconnected
+  -> core setup true
+  -> bridge state false
+  -> do not start runtime
+
+route not installed
+  -> bridge state false
+  -> core setup false
+  -> catalog verification false
+  -> restart-required false
+  -> do not start runtime
+```
+
+An impossible `installed=false, active=true` result fails closed. Startup writes only changed fields,
+publishes the corrected state and emits the sanitized `bridge.route_state_reconciled` event.
+
+The explicit user-triggered core Setup now supplies `--replace-codex-route`. This reuses Provider
+v7's existing journal, exact-baseline restoration, ownership checks, atomic write/compensation and
+model-cache invalidation. Automatic runtime upgrade was not changed and still follows the existing
+journal ownership path. No renderer directly edits TOML.
+
+## Red/green evidence
+
+State reconciliation test before implementation:
+
+```text
+state.test.cjs: 4 pass / 2 fail
+failure: bridgeRouteStartupPlan is not a function
+```
+
+After implementation, one assertion initially required a redundant write of an already-false field.
+The test was corrected to verify the projected final state rather than implementation noise. Final
+focused state/design result:
+
+```text
+26 pass / 0 fail
+```
+
+Setup replacement test before the runtime flag:
+
+```text
+runtime-host.test.cjs: 22 pass / 1 fail
+failure: --replace-codex-route absent
+```
+
+After the one-argument implementation, combined focused result:
+
+```text
+runtime-host + state + design: 49 pass / 0 fail
+```
+
+## Complete validation
+
+```text
+root typecheck                                      PASS
+all repository tests, durable installed Bun        458 pass / 0 fail / 1 skip / 6220 expectations
+Launcher tests, real bundled Node                   171 pass / 0 fail / 1 skip
+Launcher typecheck + renderer production build     PASS
+git diff --check                                    PASS
+read-only project route status                      installed=false / active=false / errors=[]
+```
+
+The single skip is the Linux AppImage execution test on Windows. Automated tests did not use or
+modify the real user Codex config.
+
+A read-only projection using the user's actual four Launcher state fields and the real route-status
+result produced:
+
+```text
+before: core=true, catalog=false, restart=true, bridge=true
+after:  core=false, catalog=false, restart=false, bridge=false
+shouldStartRuntime=false
+```
+
+This proves the next updated Launcher process will leave the impossible waiting state without manual
+state-file editing. It is not yet a claim that the subsequent authenticated user install/catalog
+refresh passed; that is the exact manual gate below.
+
+## Exact next manual gate
+
+The currently running source Electron process still contains the old code. After this change is
+committed and pushed, the user should:
+
+```text
+1. Fully exit Codex Web GPT from the tray and stop the old `bun run app` PowerShell process.
+2. Start the updated source again from F:\Tools\repos\codex-chatgpt-web with `bun run app`.
+3. Wait a few seconds for startup route reconciliation.
+4. Open Setup. Step 3 must now show an enabled Install action, not a disabled Restart Codex action.
+5. Click Install once. The Launcher will explicitly invoke the reversible v7 replacement path.
+6. Wait until Setup asks for one Codex restart; keep the Launcher running.
+7. Completely exit/reopen Codex.
+8. Wait for the first successful native model-catalog request. Step 3 must become Installed/green.
+9. Open a new Codex task and choose ChatGPT Web — High for the full-chain test.
+```
+
+Do not manually delete the preserved provider table or edit `config.toml`. If step 4, 5 or 8 fails,
+capture the visible sanitized error and the Launcher Activity event names; do not retry repeatedly.
+
+Implementation commit: pending at the time this section was authored; record the exact commit below
+after creating it.

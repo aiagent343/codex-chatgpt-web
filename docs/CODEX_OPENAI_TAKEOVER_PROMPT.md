@@ -112,6 +112,14 @@ restore the pre-install OpenAI route or connect Codex to this program. The butto
 fail-closed `RuntimeHost.setBridgeEnabled` transaction; they do not directly edit Codex TOML. A
 route change requires a complete Codex restart. Implementation commit: `32d7f49`.
 
+Section 46 records the first manual route-page failure and its repair. Launcher startup now treats
+the journal-backed `route status` as authoritative: if the integration is absent it clears stale
+setup/restart state and does not start the Provider or an impossible catalog monitor. The explicit
+Setup action also supplies the existing reversible `--replace-codex-route` authorization so a
+preserved inactive provider table can be adopted and later restored without manual TOML editing.
+The exact remaining gate is one user-run updated-Launcher install, Codex restart and successful model
+catalog verification; do not diagnose an unchanged old Launcher process by waiting longer.
+
 The Native relay/runtime fixes remain based on the fully green three-platform CI line. The current
 head additionally contains:
 

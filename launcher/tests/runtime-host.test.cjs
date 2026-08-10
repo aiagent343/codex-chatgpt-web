@@ -55,6 +55,12 @@ test("core setup starts in browser-only mode when no installation exists", async
   assert.deepEqual(fixture.invocation().args.slice(0, 2), ["setup", "--browser-only"]);
 });
 
+test("core setup explicitly authorizes reversible replacement of the previous Codex route", async () => {
+  const fixture = hostFor(null);
+  await fixture.host.setupCore();
+  assert.equal(fixture.invocation().args.includes("--replace-codex-route"), true);
+});
+
 test("core setup remains fail-closed when Windows Codex sandbox repair fails", async () => {
   const fixture = hostFor(null);
   fixture.host.platform = "win32";

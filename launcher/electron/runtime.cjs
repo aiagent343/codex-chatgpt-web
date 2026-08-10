@@ -708,6 +708,7 @@ class RuntimeHost {
       "--browser-host-descriptor",
       this.browserDescriptorPath,
       "--acknowledge-unofficial",
+      "--replace-codex-route",
       "--restart-service",
     ];
     const result = await this.runSetup("core-setup", args, {

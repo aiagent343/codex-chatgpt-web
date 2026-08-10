@@ -126,6 +126,13 @@ test("launcher opens on an explicit two-button Codex model route switcher", () =
   assert.match(i18nSource, /connectThisProgram: "让 Codex 连接本程序"/);
 });
 
+test("launcher startup reconciles persisted setup state with the owned Codex route", () => {
+  assert.match(electronMain, /bridgeRouteStartupPlan\(stateStore\.read\(\), route\)/);
+  assert.match(electronMain, /stateStore\.update\(plan\.patch\)/);
+  assert.match(electronMain, /bridge\.route_state_reconciled/);
+  assert.match(electronMain, /if \(!plan\.shouldStartRuntime\) return \{ status: "bridge-disabled" \}/);
+});
+
 test("doctor summary never hides failed checks behind trailing healthy checks", () => {
   assert.match(
     appSource,
