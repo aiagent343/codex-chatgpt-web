@@ -17,30 +17,11 @@ import {
 import { defaultConfig } from "../src/config";
 
 const roots: string[] = [];
-const managedProviderTable = (baseUrl = "http://127.0.0.1:17841/v1") => [
-  "[model_providers.chatgpt_web_http]",
-  'name = "ChatGPT Web HTTP"',
-  `base_url = ${JSON.stringify(baseUrl)}`,
-  'wire_api = "responses"',
-  "requires_openai_auth = true",
-  "supports_websockets = false",
-  "supports_standalone_web_search = false",
-  "stream_idle_timeout_ms = 300000",
-].join("\n");
-
 function expectManagedRoute(text: string, baseUrl = "http://127.0.0.1:17841/v1"): void {
   const normalized = text.replaceAll("\r\n", "\n");
-  expect(normalized).toMatch(/^model = "chatgpt-web\/high"$/m);
-  expect(normalized).toMatch(/^model_provider = "chatgpt_web_http"$/m);
-  expect(normalized).not.toMatch(/^openai_base_url\s*=/m);
+  expect(normalized).toMatch(/^model_provider = "openai"$/m);
+  expect(normalized).toContain(`openai_base_url = ${JSON.stringify(baseUrl)}`);
   expect(normalized).not.toMatch(/^model_catalog_json\s*=/m);
-  const headers = [...normalized.matchAll(/^\[model_providers\.chatgpt_web_http\]$/gm)];
-  expect(headers).toHaveLength(1);
-  const start = headers[0]!.index;
-  const afterHeader = normalized.indexOf("\n", start);
-  const nextHeader = normalized.slice(afterHeader + 1).search(/^\[/m);
-  const end = nextHeader < 0 ? normalized.length : afterHeader + 1 + nextHeader;
-  expect(normalized.slice(start, end).trimEnd()).toBe(managedProviderTable(baseUrl));
 }
 
 function fixture(): { root: string; codexHome: string; appHome: string } {
@@ -80,7 +61,7 @@ describe("reversible native Codex route integration", () => {
     });
   });
 
-  test("installs the exact named Responses provider and restores the original config", () => {
+  test("keeps the built-in OpenAI provider identity and restores the original config", () => {
     const { codexHome } = fixture();
     const configPath = join(codexHome, "config.toml");
     const original = `model = "gpt-5.6-sol"\n\n[features]\nmulti_agent = false # user choice\ngoals = true\n`;
@@ -88,21 +69,17 @@ describe("reversible native Codex route integration", () => {
 
     const journal = installCodexIntegration(defaultConfig("browser-only"));
     const installed = readFileSync(configPath, "utf8");
-    expect(journal.version).toBe(7);
+    expect(journal.version).toBe(8);
     expectManagedRoute(installed);
+    expect(installed).toContain('model = "gpt-5.6-sol"');
     expect(installed).toContain("remote_compaction_v2 = false # Managed by codex-chatgpt-web");
     expect(installed).toContain("multi_agent = true # Managed by codex-chatgpt-web");
     expect(installed).toContain("multi_agent_v2 = false # Managed by codex-chatgpt-web");
     expect(installed).not.toContain("multi_agent = false");
     expect(installed).toContain("goals = true");
-    expect(journal.installed.provider).toEqual({
-      name: "ChatGPT Web HTTP",
-      base_url: "http://127.0.0.1:17841/v1",
-      wire_api: "responses",
-      requires_openai_auth: true,
-      supports_websockets: false,
-      supports_standalone_web_search: false,
-      stream_idle_timeout_ms: 300000,
+    expect(journal.installed).toMatchObject({
+      openai_base_url: "http://127.0.0.1:17841/v1",
+      model_provider: "openai",
     });
 
     expect(uninstallCodexIntegration()).toEqual({ changed: true });
@@ -251,7 +228,7 @@ describe("reversible native Codex route integration", () => {
     expect(readFileSync(configPath, "utf8")).toBe(original);
   });
 
-  test("replaces a pre-existing chatgpt_web_http table only explicitly and restores it byte-for-byte", () => {
+  test("preserves a pre-existing chatgpt_web_http table while replacing its active route explicitly", () => {
     const { codexHome } = fixture();
     const configPath = join(codexHome, "config.toml");
     const original = [
@@ -315,11 +292,10 @@ describe("reversible native Codex route integration", () => {
     const secondInstalled = readFileSync(configPath, "utf8");
     const secondJournal = JSON.parse(readFileSync(getCodexJournalPath(), "utf8"));
     expect(secondInstalled).toBe(firstInstalled.replace(
-      'base_url = "http://127.0.0.1:17841/v1"',
-      'base_url = "http://127.0.0.1:17842/v1"',
+      'openai_base_url = "http://127.0.0.1:17841/v1"',
+      'openai_base_url = "http://127.0.0.1:17842/v1"',
     ));
     expect(secondJournal.previous).toEqual(firstJournal.previous);
-    expect(secondJournal.previousProviderTable).toEqual(firstJournal.previousProviderTable);
     expectManagedRoute(secondInstalled, "http://127.0.0.1:17842/v1");
     uninstallCodexIntegration();
     expect(readFileSync(configPath, "utf8")).toBe('model = "gpt-5.6-sol"\n');
@@ -359,7 +335,7 @@ describe("reversible native Codex route integration", () => {
     deactivateCodexIntegration();
 
     expect(JSON.parse(readFileSync(getCodexJournalPath(), "utf8"))).toMatchObject({
-      version: 7,
+      version: 8,
       active: false,
     });
     expect(inspectCodexIntegration()).toMatchObject({ installed: true, active: false, errors: [] });
@@ -384,7 +360,7 @@ describe("reversible native Codex route integration", () => {
     expect(readFileSync(configPath, "utf8")).toBe(editedBaseline);
   });
 
-  test("migrates an active v6 journal to v7 without losing the original route or features", () => {
+  test("migrates an active v6 journal to v8 without losing the original route or features", () => {
     const { codexHome } = fixture();
     const configPath = join(codexHome, "config.toml");
     const original = [
@@ -432,7 +408,7 @@ describe("reversible native Codex route integration", () => {
     }, null, 2)}\n`);
 
     const upgraded = installCodexIntegration(defaultConfig("browser-only"));
-    expect(upgraded.version).toBe(7);
+    expect(upgraded.version).toBe(8);
     expectManagedRoute(readFileSync(configPath, "utf8"));
     uninstallCodexIntegration();
     expect(readFileSync(configPath, "utf8")).toBe(original);
@@ -464,7 +440,7 @@ describe("reversible native Codex route integration", () => {
       format: { lineEnding: "\n", trailingNewline: true },
     }, null, 2)}\n`);
 
-    expect(installCodexIntegration(defaultConfig("browser-only")).version).toBe(7);
+    expect(installCodexIntegration(defaultConfig("browser-only")).version).toBe(8);
     expectManagedRoute(readFileSync(configPath, "utf8"));
     uninstallCodexIntegration();
     expect(readFileSync(configPath, "utf8")).toBe(original);
@@ -487,7 +463,7 @@ describe("reversible native Codex route integration", () => {
       format: { lineEnding: "\n", trailingNewline: true },
     }, null, 2)}\n`);
 
-    expect(installCodexIntegration(defaultConfig("full")).version).toBe(7);
+    expect(installCodexIntegration(defaultConfig("full")).version).toBe(8);
     expect(readFileSync(configPath, "utf8")).toContain("multi_agent_v2 = false # Managed by codex-chatgpt-web");
     uninstallCodexIntegration();
     expect(readFileSync(configPath, "utf8")).toBe(original);
@@ -508,7 +484,7 @@ describe("reversible native Codex route integration", () => {
       format: { lineEnding: "\n", trailingNewline: true },
     }, null, 2)}\n`);
 
-    expect(installCodexIntegration(defaultConfig("browser-only")).version).toBe(7);
+    expect(installCodexIntegration(defaultConfig("browser-only")).version).toBe(8);
     expectManagedRoute(readFileSync(configPath, "utf8"));
     uninstallCodexIntegration();
     expect(readFileSync(configPath, "utf8")).toBe(original);
@@ -565,7 +541,7 @@ describe("reversible native Codex route integration", () => {
     installCodexIntegration(defaultConfig("browser-only"));
     const installed = readFileSync(configPath, "utf8");
     expectManagedRoute(installed);
-    expect(installed).toContain('\r\nbase_url = "http://127.0.0.1:17841/v1"\r\n');
+    expect(installed).toContain('\r\nopenai_base_url = "http://127.0.0.1:17841/v1"\r\n');
     expect(installed.endsWith("\n")).toBe(false);
 
     uninstallCodexIntegration();
@@ -616,10 +592,8 @@ describe("reversible native Codex route integration", () => {
     const configPath = join(codexHome, "config.toml");
     writeFileSync(configPath, 'model = "gpt-5.6-sol"\n');
     installCodexIntegration(defaultConfig("browser-only"));
-    const changed = readFileSync(configPath, "utf8").replace(
-      'model = "chatgpt-web/high"',
-      'model = "chatgpt-web/medium"',
-    );
+    const changed = readFileSync(configPath, "utf8")
+      .replace('model = "gpt-5.6-sol"', 'model = "chatgpt-web/medium"');
     writeFileSync(configPath, changed);
 
     expect(inspectCodexIntegration()).toMatchObject({ installed: true, active: true, errors: [] });
@@ -627,44 +601,45 @@ describe("reversible native Codex route integration", () => {
     expect(readFileSync(configPath, "utf8")).toBe('model = "gpt-5.6-sol"\n');
   });
 
-  test("rejects a ChatGPT Web model paired with the built-in OpenAI provider", () => {
+  test("routes a ChatGPT Web model through the built-in OpenAI provider identity", () => {
     const { codexHome } = fixture();
     const configPath = join(codexHome, "config.toml");
     writeFileSync(configPath, 'model = "gpt-5.6-sol"\n');
     installCodexIntegration(defaultConfig("browser-only"));
-    const changed = readFileSync(configPath, "utf8").replace(
-      'model_provider = "chatgpt_web_http"',
-      'model_provider = "openai"',
-    );
+    const changed = readFileSync(configPath, "utf8")
+      .replace('model = "gpt-5.6-sol"', 'model = "chatgpt-web/medium"');
     writeFileSync(configPath, changed);
 
-    expect(() => uninstallCodexIntegration()).toThrow("model/model_provider");
-    expect(readFileSync(configPath, "utf8")).toBe(changed);
+    expect(inspectCodexIntegration()).toMatchObject({
+      installed: true,
+      active: true,
+      catalogActive: true,
+      errors: [],
+    });
+    expect(uninstallCodexIntegration()).toEqual({ changed: true });
+    expect(readFileSync(configPath, "utf8")).toBe('model = "gpt-5.6-sol"\n');
   });
 
-  test("keeps a newer official model selection while removing the installed provider", () => {
+  test("keeps a newer official model selection while removing the local base URL", () => {
     const { codexHome } = fixture();
     const configPath = join(codexHome, "config.toml");
     const original = 'model = "gpt-5.5"\nmodel_provider = "openai"\napproval_policy = "never"\n';
     writeFileSync(configPath, original);
     installCodexIntegration(defaultConfig("browser-only"));
     const selectedOfficial = readFileSync(configPath, "utf8")
-      .replace('model = "chatgpt-web/high"', 'model = "gpt-5.6-sol"')
-      .replace('model_provider = "chatgpt_web_http"', 'model_provider = "openai"');
+      .replace('model = "gpt-5.5"', 'model = "gpt-5.6-sol"');
     writeFileSync(configPath, selectedOfficial);
 
     expect(inspectCodexIntegration()).toMatchObject({
       installed: true,
       active: true,
-      catalogActive: false,
+      catalogActive: true,
       errors: [],
     });
     expect(() => preflightCodexIntegration(defaultConfig("browser-only"))).not.toThrow();
-    writeFileSync(getCodexModelsCachePath(), "stale official-only cache");
-    expect(activateCodexIntegration()).toEqual({ changed: true, active: true });
+    expect(activateCodexIntegration()).toEqual({ changed: false, active: true });
     expect(readFileSync(configPath, "utf8")).toContain('model = "gpt-5.6-sol"');
-    expect(readFileSync(configPath, "utf8")).toContain('model_provider = "chatgpt_web_http"');
-    expect(() => readFileSync(getCodexModelsCachePath(), "utf8")).toThrow();
+    expect(readFileSync(configPath, "utf8")).toContain('model_provider = "openai"');
     expect(inspectCodexIntegration()).toMatchObject({
       installed: true,
       active: true,
@@ -679,48 +654,138 @@ describe("reversible native Codex route integration", () => {
     );
   });
 
-  test("upgrades the legacy unauthenticated combined provider before activating its catalog", () => {
+  test("migrates an active named-provider v7 route to the built-in OpenAI identity", () => {
     const { codexHome } = fixture();
     const configPath = join(codexHome, "config.toml");
-    writeFileSync(configPath, 'model = "gpt-5.5"\nmodel_provider = "openai"\n');
-    installCodexIntegration(defaultConfig("browser-only"));
-
-    const legacyConfig = readFileSync(configPath, "utf8")
-      .replace('model = "chatgpt-web/high"', 'model = "gpt-5.6-sol"')
-      .replace('model_provider = "chatgpt_web_http"', 'model_provider = "openai"')
-      .replace("requires_openai_auth = true", "requires_openai_auth = false");
-    writeFileSync(configPath, legacyConfig);
-    const journalPath = getCodexJournalPath();
-    const legacyJournal = JSON.parse(readFileSync(journalPath, "utf8")) as {
-      installed: { provider: { requires_openai_auth: boolean } };
-    };
-    legacyJournal.installed.provider.requires_openai_auth = false;
-    writeFileSync(journalPath, `${JSON.stringify(legacyJournal, null, 2)}\n`);
-    writeFileSync(getCodexModelsCachePath(), "stale official-only cache");
-
-    expect(inspectCodexIntegration()).toMatchObject({
-      installed: true,
-      active: true,
-      catalogActive: false,
-      errors: [],
-    });
-    expect(activateCodexIntegration()).toEqual({ changed: true, active: true });
-    const upgraded = readFileSync(configPath, "utf8");
-    expect(upgraded).toContain('model = "gpt-5.6-sol"');
-    expect(upgraded).toContain('model_provider = "chatgpt_web_http"');
-    expect(upgraded).toContain("requires_openai_auth = true");
-    expect(upgraded).not.toContain("requires_openai_auth = false");
-    expect(() => readFileSync(getCodexModelsCachePath(), "utf8")).toThrow();
-    expect(JSON.parse(readFileSync(journalPath, "utf8"))).toMatchObject({
+    const original = 'model = "gpt-5.6-sol"\nmodel_provider = "openai"\n\n';
+    const active = [
+      'model = "chatgpt-web/high"',
+      'model_provider = "chatgpt_web_http"',
+      "",
+      "[model_providers.chatgpt_web_http]",
+      'name = "ChatGPT Web HTTP"',
+      'base_url = "http://127.0.0.1:17841/v1"',
+      'wire_api = "responses"',
+      "requires_openai_auth = true",
+      "supports_websockets = false",
+      "supports_standalone_web_search = false",
+      "stream_idle_timeout_ms = 300000",
+      "[features]",
+      "remote_compaction_v2 = false # Managed by codex-chatgpt-web: bounds retained Web image history.",
+      "multi_agent = true # Managed by codex-chatgpt-web: enables routed Web subagents.",
+      "multi_agent_v2 = false # Managed by codex-chatgpt-web: keeps routed Web subagent payloads readable.",
+      "",
+    ].join("\n");
+    writeFileSync(configPath, active);
+    writeFileSync(getCodexJournalPath(), `${JSON.stringify({
       version: 7,
-      installed: { provider: { requires_openai_auth: true } },
-    });
+      active: true,
+      configPath,
+      installed: {
+        model: "chatgpt-web/high",
+        model_provider: "chatgpt_web_http",
+        provider: {
+          name: "ChatGPT Web HTTP",
+          base_url: "http://127.0.0.1:17841/v1",
+          wire_api: "responses",
+          requires_openai_auth: true,
+          supports_websockets: false,
+          supports_standalone_web_search: false,
+          stream_idle_timeout_ms: 300000,
+        },
+        remote_compaction_v2: false,
+        multi_agent: true,
+        multi_agent_v2: false,
+      },
+      previous: {
+        model: { present: true, rawLine: 'model = "gpt-5.6-sol"', value: "gpt-5.6-sol", index: 0 },
+        model_provider: { present: true, rawLine: 'model_provider = "openai"', value: "openai", index: 1 },
+        openai_base_url: { present: false },
+        model_catalog_json: { present: false },
+      },
+      previousProviderTable: { present: false },
+      previousRemoteCompactionV2: { present: false, tablePresent: false, tableName: "features" },
+      previousMultiAgent: { present: false, tablePresent: false, tableName: "features" },
+      previousMultiAgentV2: { present: false, tablePresent: false, tableName: "features" },
+      format: { lineEnding: "\n", trailingNewline: true },
+    }, null, 2)}\n`);
+
+    expect(installCodexIntegration(defaultConfig("browser-only")).version).toBe(8);
+    const upgraded = readFileSync(configPath, "utf8");
+    expectManagedRoute(upgraded);
+    expect(upgraded).toContain('model = "gpt-5.6-sol"');
+    expect(upgraded).not.toContain("[model_providers.chatgpt_web_http]");
+    expect(inspectCodexIntegration()).toMatchObject({ catalogActive: true, errors: [] });
+
+    uninstallCodexIntegration();
+    expect(readFileSync(configPath, "utf8")).toBe(original);
+  });
+
+  test("migrates an inactive v7 route without overwriting newer inactive provider-table fields", () => {
+    const { codexHome } = fixture();
+    const configPath = join(codexHome, "config.toml");
+    const baselineTable = [
+      "[model_providers.chatgpt_web_http]",
+      'name = "ChatGPT Web HTTP"',
+      'base_url = "http://127.0.0.1:17841/v1"',
+      'wire_api = "responses"',
+      "requires_openai_auth = false",
+      "supports_websockets = false",
+      "supports_standalone_web_search = false",
+      "stream_idle_timeout_ms = 300000",
+      "",
+    ].join("\n");
+    const currentTable = baselineTable.replace(
+      "stream_idle_timeout_ms = 300000\n",
+      "stream_idle_timeout_ms = 300000\nCODEX_CLI_PATH = 'C:\\\\Codex\\\\codex.exe'\n",
+    );
+    const original = `model = "gpt-5.5"\nmodel_provider = "openai"\n\n${currentTable}`;
+    writeFileSync(configPath, original);
+    writeFileSync(getCodexJournalPath(), `${JSON.stringify({
+      version: 7,
+      active: false,
+      configPath,
+      installed: {
+        model: "chatgpt-web/high",
+        model_provider: "chatgpt_web_http",
+        provider: {
+          name: "ChatGPT Web HTTP",
+          base_url: "http://127.0.0.1:17841/v1",
+          wire_api: "responses",
+          requires_openai_auth: true,
+          supports_websockets: false,
+          supports_standalone_web_search: false,
+          stream_idle_timeout_ms: 300000,
+        },
+        remote_compaction_v2: false,
+        multi_agent: true,
+        multi_agent_v2: false,
+      },
+      previous: {
+        model: { present: true, rawLine: 'model = "gpt-5.5"', value: "gpt-5.5", index: 0 },
+        model_provider: { present: true, rawLine: 'model_provider = "openai"', value: "openai", index: 1 },
+        openai_base_url: { present: false },
+        model_catalog_json: { present: false },
+      },
+      previousProviderTable: { present: true, headerIndex: 3, rawText: baselineTable },
+      previousRemoteCompactionV2: { present: false, tablePresent: false, tableName: "features" },
+      previousMultiAgent: { present: false, tablePresent: false, tableName: "features" },
+      previousMultiAgentV2: { present: false, tablePresent: false, tableName: "features" },
+      format: { lineEnding: "\n", trailingNewline: true },
+    }, null, 2)}\n`);
+
+    expect(installCodexIntegration(defaultConfig("browser-only")).version).toBe(8);
+    const upgraded = readFileSync(configPath, "utf8");
+    expectManagedRoute(upgraded);
+    expect(upgraded).toContain("CODEX_CLI_PATH = 'C:\\\\Codex\\\\codex.exe'");
     expect(inspectCodexIntegration()).toMatchObject({
       installed: true,
       active: true,
       catalogActive: true,
       errors: [],
     });
+    uninstallCodexIntegration();
+    expect(readFileSync(configPath, "utf8")).toBe(original);
   });
 
   test("keeps a newer native model selected through the combined provider", () => {
@@ -730,22 +795,23 @@ describe("reversible native Codex route integration", () => {
     writeFileSync(configPath, original);
     installCodexIntegration(defaultConfig("browser-only"));
     const selectedNative = readFileSync(configPath, "utf8")
-      .replace('model = "chatgpt-web/high"', 'model = "gpt-5.6-sol"');
+      .replace('model = "gpt-5.5"', 'model = "gpt-5.6-sol"');
     writeFileSync(configPath, selectedNative);
 
     expect(inspectCodexIntegration()).toMatchObject({ installed: true, active: true, errors: [] });
     installCodexIntegration(defaultConfig("browser-only"));
     expect(readFileSync(configPath, "utf8")).toContain('model = "gpt-5.6-sol"');
-    expect(readFileSync(configPath, "utf8")).toContain('model_provider = "chatgpt_web_http"');
+    expect(readFileSync(configPath, "utf8")).toContain('model_provider = "openai"');
 
     expect(uninstallCodexIntegration()).toEqual({ changed: true });
     expect(readFileSync(configPath, "utf8")).toBe('model = "gpt-5.6-sol"\nmodel_provider = "openai"\n');
   });
 
-  test("fails closed when another managed provider field changes after setup", () => {
+  test("leaves inactive named-provider table edits outside v8 ownership", () => {
     const { codexHome } = fixture();
     const configPath = join(codexHome, "config.toml");
-    writeFileSync(configPath, 'model = "gpt-5.6-sol"\n');
+    const original = 'model = "gpt-5.6-sol"\n\n[model_providers.chatgpt_web_http]\nsupports_websockets = false\n';
+    writeFileSync(configPath, original);
     installCodexIntegration(defaultConfig("browser-only"));
     const changed = readFileSync(configPath, "utf8").replace(
       "supports_websockets = false",
@@ -753,8 +819,9 @@ describe("reversible native Codex route integration", () => {
     );
     writeFileSync(configPath, changed);
 
-    expect(() => uninstallCodexIntegration()).toThrow("supports_websockets changed after setup");
-    expect(readFileSync(configPath, "utf8")).toBe(changed);
+    expect(inspectCodexIntegration()).toMatchObject({ errors: [] });
+    expect(uninstallCodexIntegration()).toEqual({ changed: true });
+    expect(readFileSync(configPath, "utf8")).toBe(original.replace("false", "true"));
   });
 
   test("fails closed when the managed compaction feature changes after setup", () => {
@@ -811,7 +878,7 @@ describe("reversible native Codex route integration", () => {
     ]) {
       expect(installed).toContain(line);
     }
-    expect(installed).toContain('model = "chatgpt-web/high"\r\n');
+    expect(installed).toContain('model = "gpt-5.6-sol"\r\n');
     expectManagedRoute(installed);
 
     uninstallCodexIntegration();

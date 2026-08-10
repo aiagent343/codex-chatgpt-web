@@ -14,6 +14,8 @@ The isolation model has already been proven manually:
 - exact-request replay produced one browser start;
 - Provider v7 generated a formal named-provider configuration and completed a real Codex text E2E;
 - the combined v7-generated configuration/native tool loop passed at source `11edff0`;
+- Provider v8 keeps the built-in OpenAI identity, migrates v2-v7, and completed a real
+  `chatgpt-web/medium` tool loop with the exact v8 marker;
 - a natural multi-step inspection task was red at source `944ab2f` and exposed command-policy,
   machine-JSON, upstream-error and reconnect-observability gaps;
 - the repaired allowed-command natural task passed at implementation source `63eec4e`; a package
@@ -45,11 +47,11 @@ SYSTEM UNDER TEST
 
 second Codex CLI process
 started only for E2E
-CODEX_HOME = disposable v7-generated home
+CODEX_HOME = disposable v8-generated home
 workspace = isolated E2E fixture, NOT the main source tree
         |
         v
-chatgpt_web_http Responses Provider
+built-in OpenAI provider identity + local openai_base_url
         |
         v
 codex-chatgpt-web Bridge / Launcher / Browser Worker
@@ -87,7 +89,7 @@ model = "gpt-5.6-sol"
 model_provider = "openai"
 ```
 
-The inactive provider definition may remain in the base config:
+An inactive historical provider definition may remain in the base config; v8 leaves it untouched:
 
 ```toml
 [model_providers.chatgpt_web_http]
@@ -102,15 +104,15 @@ stream_idle_timeout_ms = 300000
 
 Do not run `route connect` against the developer/control Codex merely to perform ordinary E2E testing.
 
-## Isolated v7 CLI configuration
+## Isolated v8 CLI configuration
 
 The preferred current E2E path is a completely disposable `CODEX_HOME`. Run current-source Setup
-with that environment so Provider v7 generates `config.toml` and its integration journal exactly as
+with that environment so Provider v8 generates `config.toml` and its integration journal exactly as
 the product would. Then run the second CLI with the same isolated `CODEX_HOME` and no model/provider
 command-line override.
 
 This is stronger than creating a permanent test profile under the real user Codex home because it
-also proves v7 installation and leaves the real home untouched.
+also proves v8 installation and leaves the real home untouched.
 
 Use explicit CLI controls for the fixture:
 
@@ -123,11 +125,12 @@ Use explicit CLI controls for the fixture:
 --json
 ```
 
-Do not use `--ignore-user-config`, because the v7-generated isolated `config.toml` is the behavior
+Do not use `--ignore-user-config`, because the v8-generated isolated `config.toml` is the behavior
 being tested. Do not pass `-m`, `--model`, or `-c model_provider=...`.
 
 A dedicated profile layer remains a fallback for diagnosing Codex profile behavior, not the primary
-product E2E. Do not use the interactive `/model` picker inside a custom-provider test session.
+product E2E. Select the Web model only inside the isolated config, then launch the child without
+model/provider command-line overrides.
 
 ## Isolated E2E workspace
 

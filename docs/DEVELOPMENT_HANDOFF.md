@@ -3,7 +3,7 @@
 > **Purpose:** this is the authoritative development handoff for `aiagent343/codex-chatgpt-web`.
 > A new Codex session, developer, or AI agent must be able to read this file and continue development without access to the previous ChatGPT conversations.
 >
-> **Last consolidated:** 2026-08-10 15:59 +08:00
+> **Last consolidated:** 2026-08-10 18:10 +08:00
 >
 > **Important:** runtime code is the final truth. Several older repository documents (`STATUS.md`, `CURRENT_ISSUES.md`, parts of `README*` and `docs/architecture.md`) describe older architecture states. Where they conflict with this document, inspect current code and tests before acting.
 
@@ -12,7 +12,7 @@
 # 0. Codex takeover — read this first
 
 If you are Codex taking over this project, do **not** start by redesigning the system. The
-architecture, Native Responses continuation fix and Provider v7 configuration migration have
+architecture, Native Responses continuation fix and Provider v8 OpenAI-identity route have
 already been implemented and validated. Sections 4-35 below intentionally preserve chronological
 history; when an old section says a now-completed step is still next, this section and the latest
 dated decision-log entry are authoritative.
@@ -47,6 +47,10 @@ section-45 two-button Launcher route switcher:
 section-48 aggregate-provider reliability baseline before the current repair:
   b656af666b5b47d0c5310dad9499aac36cfd817f
   fix: keep native and web models in one Codex picker
+
+section-49 v8 starting source / origin before implementation:
+  ccd2807fba3b08e623face6ac1c834d0f5cecb64
+  fix: stabilize aggregate OpenAI and WebGPT routing
 ```
 
 Important recent commits:
@@ -113,11 +117,16 @@ Already completed and validated:
    therefore start the required continuation Web round.
 6. A real Windows/authenticated Native loop completed:
    `function_call -> Codex local tool -> same call_id function_call_output -> Web continuation -> final`.
-7. Provider v7 is implemented in `src/codex-integration.ts`; current journal version is 7.
-8. v7 installs the formal `chatgpt_web_http` named Responses provider, migrates v2-v6
-   conservatively, restores the baseline, preserves unrelated providers and fails closed on drift.
-9. A real v7 named-provider Codex text E2E and isolated disconnect/reconnect passed.
-10. The combined v7-generated configuration/native tool loop passed on real Windows at `11edff0`:
+7. Provider v8 is implemented in `src/codex-integration.ts`; current journal version is 8. v7 is
+   retained as an explicit migration format, not the active architecture.
+8. v8 keeps `model_provider="openai"`, sets the built-in provider's `openai_base_url` to the local
+   Bridge, and leaves the selected model untouched during installation. This preserves Codex's
+   built-in OpenAI identity and existing Desktop task view while the Bridge supplies one combined
+   official + `chatgpt-web/*` model catalog.
+9. v8 migrates active v7, inactive v7 (including newer unowned fields in the inactive named-provider
+   table), and v2-v6 conservatively. Disconnect/uninstall restores the prior route and never owns or
+   deletes an inactive `[model_providers.chatgpt_web_http]` table.
+10. Historical v7 and current v8 generated configurations have both completed the real Windows loop:
     `function_call -> Codex shell_command -> same call_id function_call_output -> Web continuation
     -> exact final marker`.
 11. An opt-in Native diagnostic mode records request-field shapes/keyed fingerprints, bounded raw
@@ -134,18 +143,17 @@ Already completed and validated:
     reconnects still detach from HTTP without cancelling the owned browser round.
 16. Native replay memory is TTL- and capacity-bounded (10 minutes / 256 entries), renews from the
     most recent replay and never evicts active work merely to admit another request.
-17. The Launcher opens on a dedicated two-button model-route page. One button restores the
-    pre-install OpenAI route; the other starts and health-checks the local Provider before routing
-    Codex through this program. Both use the existing transactional route lifecycle.
+17. The old two-button exclusive route switcher is historical. The current Launcher opens on a
+    Models page and directs the user to Codex's native model picker; ordinary model selection must
+    not disconnect/reconnect the Provider.
 18. Launcher startup now reconciles persisted setup state against the real journal-backed route.
     A missing integration clears stale `coreSetupComplete`/restart state instead of waiting forever
     for a model-catalog request that Codex cannot send. Explicit Setup also authorizes the existing
-    reversible v7 route-replacement transaction, so an inactive preserved provider table can be
+    reversible route-replacement transaction, so an inactive preserved provider table can be
     adopted without manual TOML editing.
-19. The aggregate Provider now declares `requires_openai_auth=true`. Codex supplies its normal
-    OpenAI credential to the local Provider, which is required both to merge the official catalog
-    and to forward official-model Responses requests. Existing journal-v7 installs with the old
-    false value are verified against their recorded state and upgraded in place.
+19. Under v8, Codex uses its built-in authenticated OpenAI provider identity, so it supplies its
+    normal credential to the local `openai_base_url`. The Bridge uses that incoming credential both
+    to merge the official catalog and to forward official-model Responses requests.
 20. On Windows, Provider startup adopts an enabled WinINET HTTP/HTTPS proxy only when the user has
     not supplied an explicit proxy environment variable. Proxy values are never logged and
     credential-bearing or unsupported proxy URLs are rejected.
@@ -156,6 +164,12 @@ Already completed and validated:
 23. A fresh isolated Windows E2E on the section-48 source completed the entire deterministic
     Native loop through `chatgpt-web/medium`, with one browser tab per execution key, matching
     `call_id`, unchanged fixture, and the exact final marker.
+24. A fresh v8 isolated real-config migration and authenticated Windows E2E completed with
+    `model_provider=openai`, `model=chatgpt-web/medium`, and no model/provider CLI override. The
+    browser chose `shell_command`; Codex executed it locally (one Windows sandbox launch failure was
+    truthfully returned and retried); the final marker was
+    `FULL_CHAIN_E2E_OK:CODEX_WEBGPT_V8_IDENTITY_FIXTURE_20260810`. An authenticated `/v1/models`
+    probe returned 11 models: 8 official and 3 Web models.
 
 Remaining boundaries, not open evidence for rolling back the relay:
 
@@ -182,8 +196,8 @@ Known remaining risk:
   twice at the Web UI while a 4.9k-character direct Native probe completed. This is bounded upstream
   evidence, not yet proof that size alone is causal; investigate with a controlled size/content
   matrix before changing context fidelity;
-- Codex CLI may warn that `chatgpt-web/high` uses fallback model metadata because v7 intentionally
-  removed `model_catalog_json`;
+- historical v7 clients could fall back to built-in metadata; the authenticated v8 catalog probe
+  returned all 8 official models plus `chatgpt-web/light|medium|high`;
 - anonymous `GET /v1/models` currently returns a structured authorization error because native
   model-catalog passthrough needs an incoming official Bearer credential; do not copy credentials
   merely for this optional probe—the real `/v1/responses` loop is green;
@@ -4712,3 +4726,201 @@ Important honest boundaries:
 - Long-duration soak testing is still valuable. The five-minute per-round deadline prevents one
   silent Web page from blocking the whole harness indefinitely, while existing health/drain/replay
   bounds remain in force.
+
+# 49. Provider v8 preserves the Codex OpenAI identity and existing Desktop tasks
+
+Date: 2026-08-10 (Asia/Shanghai).
+
+## User report and recovery first
+
+After installing 2.0.1 and restarting Codex, the user saw the local connection but the original
+Desktop conversations/tasks and official OpenAI connection appeared to be gone. The requirement is
+one unchanged Codex Desktop: existing tasks remain visible and both official OpenAI models and the
+browser-backed models are selectable from Codex's native model picker.
+
+Read-only Desktop task inspection found the current task plus many earlier pinned/recent tasks in the
+app index. No conversation was deleted. The visible loss correlated with v7 changing the global
+provider identity from built-in `openai` to `chatgpt_web_http`.
+
+Before changing source, the installed 2.0.1 route was disconnected with the project's own reversible
+transaction. The real top-level route returned to:
+
+```toml
+model = "gpt-5.6-sol"
+model_provider = "openai"
+```
+
+The current development/control task remained on official OpenAI throughout. The running 2.0.1
+Provider was treated only as the system under test.
+
+## Takeover baseline and official configuration evidence
+
+```text
+repository: F:\Tools\repos\codex-chatgpt-web
+branch: agent/dev-handoff-visible-text-ipc
+starting local/origin HEAD: ccd2807fba3b08e623face6ac1c834d0f5cecb64
+starting worktree: clean
+DEVELOPMENT_HANDOFF.md: read completely
+CODEX_OPENAI_TAKEOVER_PROMPT.md: read completely
+```
+
+The official Codex configuration reference was checked before implementation. It establishes that:
+
+- `model_provider` is one global provider ID and defaults to `openai`;
+- `openai_base_url` overrides the API base URL of the built-in OpenAI provider;
+- `model_catalog_json` is only a startup-loaded catalog and does not bind individual models to
+  different providers;
+- project config cannot override provider-routing keys.
+
+Therefore the product cannot model this as two concurrently selected top-level providers. The
+correct identity-preserving route is one built-in OpenAI provider pointed at the local Bridge. The
+Bridge already routes official slugs to OpenAI and `chatgpt-web/*` slugs to the browser.
+
+## Root cause
+
+The 2.0.1/journal-v7 active route was:
+
+```toml
+model_provider = "chatgpt_web_http"
+```
+
+That custom global identity made combined model forwarding work, but it changed the Desktop's
+provider identity and therefore changed which task/account surface the user saw after restart. A
+combined model catalog is not sufficient if it replaces the native provider identity.
+
+The user's inactive v7 journal also reported drift after the safe disconnect. Sanitized comparison
+showed that the restored inactive `[model_providers.chatgpt_web_http]` table still contained every
+recorded baseline field, but a newer unowned `CODEX_CLI_PATH` assignment and comment had later been
+added inside that table. v8 has no reason to modify that inactive table, so treating this harmless
+newer field as a migration blocker would be both unnecessary and user-hostile.
+
+## Provider v8 design and implementation
+
+The new managed active route is:
+
+```toml
+model = "<current user selection; Setup does not replace it>"
+model_provider = "openai"
+# Managed by codex-chatgpt-web; uninstall restores prior values.
+openai_base_url = "http://127.0.0.1:<configured-port>/v1"
+```
+
+`model_catalog_json` remains absent. Codex authenticates as its built-in OpenAI provider and the
+Bridge's `/v1/models?client_version=...` endpoint returns the authenticated official catalog plus
+`chatgpt-web/light`, `chatgpt-web/medium`, and `chatgpt-web/high`.
+
+Journal v8:
+
+- owns the exact top-level `model_provider="openai"`, local `openai_base_url`, absence of
+  `model_catalog_json`, and the three managed feature values;
+- records the prior model only so disconnect/uninstall can replace an active `chatgpt-web/*`
+  selection with the last native baseline; it does not own ordinary model selection;
+- preserves a newer official model selection on disconnect/uninstall;
+- does not create, delete, replace or verify the inactive historical
+  `[model_providers.chatgpt_web_http]` table;
+- migrates active v7 by verifying/restoring the v7 route first;
+- migrates inactive v7 while verifying every still-owned route/feature baseline but deliberately
+  leaves newer inactive-table fields byte-for-byte;
+- retains v2-v6 migration, config-path identity, explicit foreign-route replacement, atomic
+  compensation, model-cache invalidation, mixed-line-ending behavior and fail-closed drift checks.
+
+The product version is 2.0.2. Launcher copy now explicitly tells the user that the built-in OpenAI
+identity and existing tasks are retained. Historical Provider-v7 task/report files are marked as
+superseded rather than rewritten as if v7 never existed.
+
+## Regression and real-machine validation
+
+```text
+focused integration tests: 39 pass / 0 fail
+all repository tests before final packaging: 469 pass / 0 fail / 1 Windows-only skip
+root TypeScript typecheck: PASS
+Launcher real-Node tests: 172 pass / 0 fail / 1 Windows-only skip
+Launcher typecheck/Renderer build: PASS
+standalone runtime/licenses/relocatable smoke: PASS
+```
+
+The focused suite includes fresh v8 install/uninstall, active-v7 migration, inactive-v7 migration
+with the exact newer-table-field shape seen on this machine, v2-v6 migrations, Web/native model
+selection, port update, disconnect/reconnect, cache invalidation, exact restoration, foreign drift,
+feature drift and Windows/mixed line endings.
+
+A copy of the real config plus real inactive v7 journal was migrated only inside a repository-ignored
+isolated directory. Result:
+
+```text
+journal version: 8
+active/catalogActive/errors: true / true / []
+model_provider: openai
+openai_base_url: http://127.0.0.1:17841/v1
+model_catalog_json: absent
+newer inactive-table CODEX_CLI_PATH: preserved
+real ~/.codex/config.toml: not modified by the isolated test
+```
+
+An authenticated model-catalog probe supplied the copied credential in-memory without printing or
+committing it:
+
+```text
+HTTP status: 200
+models: 11
+official: 8
+Web: chatgpt-web/light, chatgpt-web/medium, chatgpt-web/high
+```
+
+The isolated config then selected `chatgpt-web/medium` and launched the installed Codex CLI without
+`-m` or provider overrides. Real result:
+
+```text
+model_provider: openai
+openai_base_url: local Bridge
+browser function_call: shell_command reading TEST_MARKER.txt
+first local execution: failed truthfully because Windows cancelled the sandbox setup helper
+second local execution: exit 0, real marker returned
+continuation: one client decoding reconnect, then completed
+final: FULL_CHAIN_E2E_OK:CODEX_WEBGPT_V8_IDENTITY_FIXTURE_20260810
+Codex exit: 0
+elapsed: about 444 seconds across the complete multi-round task
+```
+
+This proves the exact requested identity-preserving closed loop. It also shows an honest remaining
+stability cost: Web model rounds can take several minutes, and one transport retry still occurred.
+No local result was fabricated and the task progressed through the real failure.
+
+## Exact next actions
+
+Completed after the source E2E:
+
+```text
+2.0.2 installer: F:\Tools\repos\codex-chatgpt-web\launcher\artifacts\codex-web-gpt-2.0.2-win-x64.exe
+size: 148303555 bytes
+SHA-256: A30C929A9EAA7C8B1EC8B21D0B6E5654D60248E8E870C62A1D15F999BF39F937
+packaged relocated smoke: PACKAGED_LAUNCHER_SMOKE_OK win32/x64
+installed file version: 2.0.2
+installed Provider health version: 2.0.2
+installed route: v8 / active=true / catalogActive=true / errors=[]
+installed selected model/provider: gpt-5.6-sol / openai
+installed authenticated catalog: 11 total / 8 official / 3 Web
+Launcher state: core=true / bridge=true / catalog=true / browser smoke=true
+autostart + keep-running-on-close: true / true
+current Desktop task index after v8 install: 21 pinned + 10 requested recent entries accessible
+real config SHA-256 after authorized v8 install: E0EA60B8F288CBEE65F22EB45A0F085223EBF09EBD4F33E163B874BF715E1772
+real config mtime UTC: 2026-08-10T10:46:19.6110397Z
+```
+
+The first package command used Bun's temporary Node shim and remained silent until its 15-minute
+bound. Only the exact owned Builder PID was stopped; its empty temporary directory was recycled.
+The successful package used the bundled real Node runtime and checksum-verifying Electron mirrors,
+then finished NSIS in about 8 minutes 55 seconds. No download integrity check was disabled.
+
+Remaining user-visible gate:
+
+1. Fully restart Codex once. Confirm the original task list remains visible and the native model
+   picker contains official models plus ChatGPT Web Light/Medium/High.
+2. Run the deterministic v8 marker once from the installed Desktop, then one fresh natural read-only
+   project inspection task.
+3. Record task-list/model-picker observation and installed Desktop E2E
+   outcome here; commit and push the final evidence.
+
+Do not reintroduce the named global-provider v7 route merely because it historically passed CLI
+tests. Do not promise that unofficial browser automation can eliminate ChatGPT Web upstream latency,
+DOM changes or service failures. Preserve structured errors, strict local policy and replay identity.

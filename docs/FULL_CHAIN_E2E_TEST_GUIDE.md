@@ -1,4 +1,4 @@
-# Provider v7 full-chain E2E test guide
+# Provider v8 full-chain E2E test guide
 
 This is the operational runbook for repeatable real Windows testing. It is designed so an official
 OpenAI-backed Codex Desktop session can control the test while a separate, isolated Codex CLI
@@ -19,11 +19,11 @@ insertion order. A raw-byte-different/semantic-equal authenticated probe complet
 one browser start. The same run also reproduced bounded Web `Something went wrong` failures for two
 full Codex prompts; those failures each stayed on one trace plus five cached replays.
 
-Section 48 records the current native-picker coexistence design and the latest Windows evidence.
-After normal installation, the top-level Codex provider remains the aggregate
-`chatgpt_web_http` provider while both official OpenAI models and `chatgpt-web/*` models appear in
-Codex's own model picker. The user switches models in Codex, not with Launcher route buttons. The
-aggregate provider passes official-model requests through to OpenAI and sends only
+Section 49 records the current native-picker coexistence design and the latest Windows evidence.
+After normal installation, Codex keeps its built-in `openai` provider identity and the local Bridge
+is selected through `openai_base_url`. Both official OpenAI models and `chatgpt-web/*` models appear
+in Codex's own model picker. The user switches models in Codex, not with Launcher route buttons. The
+Bridge passes official-model requests through to OpenAI and sends only
 `chatgpt-web/*` requests through the browser relay. `route status` reports `catalogActive=true`
 when this combined catalog route is active. This product behavior does not relax the isolated E2E
 safety rules below: the official development/control task must still keep its real config untouched.
@@ -36,7 +36,7 @@ The local Codex CLI remains the only test-side tool executor.
 Send this line to the official OpenAI Codex Desktop task that will run the test:
 
 ```text
-CODEX-WEBGPT-V7-FULL-CHAIN-E2E @ F:\Tools\repos\codex-chatgpt-web :: READ docs/FULL_CHAIN_E2E_TEST_GUIDE.md AND EXECUTE THE ISOLATED WINDOWS RUNBOOK
+CODEX-WEBGPT-V8-OPENAI-IDENTITY-E2E @ F:\Tools\repos\codex-chatgpt-web :: READ docs/FULL_CHAIN_E2E_TEST_GUIDE.md AND EXECUTE THE ISOLATED WINDOWS RUNBOOK
 ```
 
 Send the complete prompt in [Web ChatGPT guide prompt](#web-chatgpt-guide-prompt) to a normal
@@ -56,8 +56,8 @@ tested source SHA before the full-chain evidence update: 11edff034f7c8edd37d00da
 repaired natural-task implementation: 63eec4e99cdc75ab2a07d9d277fecec6e987d7de
 semantic-retry repair baseline: b56173b372fb93031639b18dd67fad2c71a6384f
 semantic-retry implementation: 014d3cdd3fc6d7880adcb9d6c1b9d8303f74691f
-current integration journal: 7
-Codex CLI observed on the Windows test machine: 0.146.1
+current integration journal: 8
+Codex CLI observed on the latest Windows test machine: 0.147.0-alpha.6.5
 Bun observed on the Windows test machine: 1.3.14
 ```
 
@@ -70,12 +70,12 @@ Already completed:
 - native machine JSON bypass of Markdown serialization;
 - exact and semantically equal JSON-object replay/idempotency, plus structured upstream error mapping;
 - real pre-v7 native tool loop, including `function_call_output` continuation;
-- Provider journal v7 implementation, migration tests and a real named-provider text E2E.
+- Provider journal v8 OpenAI-identity routing, v2-v7 migration tests and a real tool-loop E2E.
 
 The combined proof completed successfully on 2026-08-09. Its repeatable contract is:
 
 ```text
-Provider v7 generated config
+Provider v8 generated config
 -> separate real Codex CLI
 -> current Responses Provider
 -> authenticated Launcher-owned ChatGPT Web
@@ -97,7 +97,7 @@ Official OpenAI Codex Desktop
 
 Separate codex.exe exec process
   disposable E2E client
-  reads the v7 config from an isolated CODEX_HOME
+  reads the v8 config from an isolated CODEX_HOME
   operates only inside a disposable fixture
   is not a second Desktop task and is not a subagent
 
@@ -125,8 +125,8 @@ Human tester / optional normal Web ChatGPT conversation
 6. Do not print or commit cookies, tokens, `auth.json`, browser-host descriptor contents,
    Authorization headers, browser profiles or raw unsanitized diagnostics.
 7. Do not use `git reset --hard` or `git clean -fdx`.
-8. Do not treat the custom-model fallback-metadata warning as a failure by itself; the v7 report
-   records that known warning.
+8. Verify the authenticated `/v1/models?client_version=...` result contains both official and Web
+   models without printing or persisting the Bearer credential.
 9. Stop on an ownership mismatch, unknown process/port, dirty worktree conflict or authentication
    failure and preserve the sanitized evidence.
 
@@ -192,13 +192,13 @@ e2e-root/
 Use a non-secret marker such as:
 
 ```text
-CODEX_WEBGPT_V7_FIXTURE_20260809
+CODEX_WEBGPT_V8_IDENTITY_FIXTURE_20260810
 ```
 
 Resolve and record the exact absolute test root. Cleanup may remove only that verified test root
 after all child processes have stopped and the selected port has been released.
 
-### 4. Generate the v7 route in isolation
+### 4. Generate the v8 route in isolation
 
 Set `CODEX_HOME` to `e2e-root/codex-home` and `CODEX_CHATGPT_WEB_HOME` to
 `e2e-root/provider-home` only in the child-process environment used for setup/runtime/testing.
@@ -210,26 +210,18 @@ TOML manually.
 Verify, without printing secrets, that the generated configuration contains:
 
 ```toml
-model = "chatgpt-web/high"
-model_provider = "chatgpt_web_http"
-
-[model_providers.chatgpt_web_http]
-name = "ChatGPT Web HTTP"
-base_url = "http://127.0.0.1:<selected-port>/v1"
-wire_api = "responses"
-requires_openai_auth = true
-supports_websockets = false
-supports_standalone_web_search = false
-stream_idle_timeout_ms = 300000
+model = "<the existing selected model; Setup must not replace it>"
+model_provider = "openai"
+openai_base_url = "http://127.0.0.1:<selected-port>/v1"
 ```
 
 Also verify:
 
 ```text
-journal version = 7
+journal version = 8
 journal active = true
-top-level openai_base_url = absent
 top-level model_catalog_json = absent
+inactive model-provider tables = preserved and unowned by v8
 real user config mtime/hash = unchanged, if a safe before/after check is available
 ```
 
@@ -248,8 +240,8 @@ GET http://127.0.0.1:<selected-port>/healthz
 Do not start the test Codex until health, version/mode and process ownership match the child that
 was just launched.
 
-`GET /v1/models` is a diagnostic-only probe. The aggregate provider requires the incoming official
-Codex Bearer credential (`requires_openai_auth = true`) because it merges the authenticated OpenAI
+`GET /v1/models?client_version=<installed-codex-version>` is a diagnostic-only probe. The Bridge
+requires the incoming official Codex Bearer credential because it merges the authenticated OpenAI
 catalog with the browser-backed `chatgpt-web/*` entries and forwards official-model requests. Do
 not print, copy, or persist that credential merely to make a manual probe green. Let the isolated
 Codex process supply its normal credential; the authoritative gate is the real `/v1/responses`
@@ -266,9 +258,10 @@ failure is returned through the existing structured error path and can be retrie
 
 ### 6. Run the real Codex CLI tool loop
 
-Launch the installed `codex.exe` as a separate process with the isolated `CODEX_HOME`. Do not pass
-`-m`, `--model`, or `-c model_provider=...`; the point is to prove that the v7-generated config is
-consumed directly.
+Select `chatgpt-web/medium` only in the isolated config, exactly as the native model picker would
+persist a choice. Launch the installed `codex.exe` as a separate process with that isolated
+`CODEX_HOME`. Do not pass `-m`, `--model`, or `-c model_provider=...`; the point is to prove that the
+v8-generated OpenAI-identity config is consumed directly.
 
 Use the disposable fixture as `-C`, explicit `read-only` sandbox, `never` approval policy,
 `--skip-git-repo-check`, `--ephemeral`, and JSONL output when supported by the installed CLI.
@@ -294,7 +287,7 @@ FULL_CHAIN_E2E_OK:<文件的完整单行内容>
 Expected final output:
 
 ```text
-FULL_CHAIN_E2E_OK:CODEX_WEBGPT_V7_FIXTURE_20260809
+FULL_CHAIN_E2E_OK:CODEX_WEBGPT_V8_IDENTITY_FIXTURE_20260810
 ```
 
 ### 7. Verify the evidence, not only the final text
@@ -395,7 +388,8 @@ Pass only when all of these are true:
 
 - the Desktop development task remained on official OpenAI;
 - the real user Codex config was not changed;
-- v7 generated the named provider without model/provider CLI overrides;
+- v8 kept `model_provider=openai`, installed the local `openai_base_url`, and used no model/provider
+  CLI overrides;
 - Web ChatGPT returned a native `function_call`;
 - the separate Codex CLI executed the fixture read;
 - the same `call_id` returned in `function_call_output`;
@@ -409,7 +403,7 @@ Pass only when all of these are true:
 Classify failures at the first broken boundary:
 
 ```text
-setup/config failure              -> Provider v7 integration
+setup/config failure              -> Provider v8 integration
 health/process mismatch           -> runtime ownership/lifecycle
 no function_call                  -> native selection/prompt/model decision
 malformed tool arguments          -> visible-text/JSON/parser path
@@ -487,7 +481,7 @@ asked to preserve the result in the repository.
 Copy the entire block below into a normal ChatGPT Web conversation:
 
 ```text
-接力关键词：CHATGPT-WEB-GUIDE-CODEX-WEBGPT-V7-FULL-CHAIN-E2E
+接力关键词：CHATGPT-WEB-GUIDE-CODEX-WEBGPT-V8-OPENAI-IDENTITY-E2E
 
 你现在是 codex-chatgpt-web 的人工 E2E 测试向导，不是本地命令执行器，也不是开发控制面。
 请用中文一次只给我一个短步骤，等待我贴回脱敏结果后再继续；不要假装你能看到我的本地文件、
@@ -497,7 +491,7 @@ Copy the entire block below into a normal ChatGPT Web conversation:
 项目路径：F:\Tools\repos\codex-chatgpt-web
 分支：agent/dev-handoff-visible-text-ipc
 桌面测试触发词：
-CODEX-WEBGPT-V7-FULL-CHAIN-E2E @ F:\Tools\repos\codex-chatgpt-web :: READ docs/FULL_CHAIN_E2E_TEST_GUIDE.md AND EXECUTE THE ISOLATED WINDOWS RUNBOOK
+CODEX-WEBGPT-V8-OPENAI-IDENTITY-E2E @ F:\Tools\repos\codex-chatgpt-web :: READ docs/FULL_CHAIN_E2E_TEST_GUIDE.md AND EXECUTE THE ISOLATED WINDOWS RUNBOOK
 
 角色必须保持：
 1. 当前 Codex Desktop 始终使用官方 OpenAI，是控制/开发面。
@@ -517,10 +511,10 @@ CODEX-WEBGPT-V7-FULL-CHAIN-E2E @ F:\Tools\repos\codex-chatgpt-web :: READ docs/F
 你要指导我让桌面 Codex 完成并逐项核对：
 A. fetch/sync、clean status、记录 SHA，并完整阅读 DEVELOPMENT_HANDOFF.md 和 FULL_CHAIN_E2E_TEST_GUIDE.md；
 B. 确认桌面 Codex 仍是官方 OpenAI，Launcher 内 ChatGPT Web 已登录；
-C. 创建隔离 homes、fixture 和自由端口，通过当前 Setup 生成 journal v7 命名 Provider；
+C. 创建隔离 homes、fixture 和自由端口，通过当前 Setup 生成 journal v8 OpenAI 身份路由；
 D. 启动当前 Provider，核验 /healthz、进程和端口所有权；把匿名 /v1/models 仅作为诊断，
    不得为了该探测复制真实 Bearer 凭据；
-E. 让独立 Codex CLI 不带 model/provider 覆盖，读取 v7 config，并在 read-only sandbox 中必须调用
+E. 让独立 Codex CLI 不带 model/provider 覆盖，读取 v8 config，并在 read-only sandbox 中必须调用
    shell_command 读取 TEST_MARKER.txt；
 F. 核对 function_call -> Codex 执行 -> 同 call_id 的 function_call_output -> Web 继续 -> final；
 G. 核对每个唯一 executionKey 只有一次 browser start。一个单工具闭环通常有两个不同请求轮次，
@@ -534,11 +528,11 @@ J. 确定性 marker 通过后，再使用全新的一次性项目执行“结构
    danger-full-access 或重试到偶然成功。
 
 成功标记必须是：
-FULL_CHAIN_E2E_OK:CODEX_WEBGPT_V7_FIXTURE_20260809
+FULL_CHAIN_E2E_OK:CODEX_WEBGPT_V8_IDENTITY_FIXTURE_20260810
 
 如果出现 Something went wrong，把它归为独立 Web/Browser upstream 问题，并要求看到结构化
 502/server_error/upstream_server_error；没有证据时不要建议回滚已经通过回归测试的 IPC、JSON、
-幂等或 Provider v7 修复。
+幂等或 Provider v8 修复。
 
 现在先让我把上面的“桌面测试触发词”发送给官方 OpenAI Codex Desktop。等我贴回它的第一份
 脱敏预检结果后，再指导下一步。
@@ -546,11 +540,10 @@ FULL_CHAIN_E2E_OK:CODEX_WEBGPT_V7_FIXTURE_20260809
 
 ## Official contract references
 
-The v7 route shape follows the official Codex custom-provider configuration contract: a
-`model_provider` selects an entry under `model_providers`, and the supported custom-provider wire
-API is `responses`. The native tool-loop expectation follows the official Responses function-call
-contract: execute the function and return a `function_call_output` carrying the original
-`call_id`.
+The v8 route shape follows the official Codex configuration contract: `model_provider="openai"`
+keeps the built-in provider identity, while `openai_base_url` overrides that provider's API base.
+The native tool-loop expectation follows the official Responses function-call contract: execute the
+function and return a `function_call_output` carrying the original `call_id`.
 
 - <https://learn.chatgpt.com/docs/config-file/config-reference>
 - <https://developers.openai.com/api/docs/guides/function-calling>

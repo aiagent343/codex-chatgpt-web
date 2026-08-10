@@ -1,5 +1,9 @@
 # Provider v7 implementation report
 
+> Historical report: v7 was validated, then superseded by journal v8 after the real Desktop showed
+> that selecting a named global provider hid the user's normal OpenAI task view. Current behavior is
+> documented in section 49 of `docs/DEVELOPMENT_HANDOFF.md`.
+
 ## Outcome
 
 Provider v7 is implemented in the current working copy. The active Codex integration now installs the named Responses provider required by `PROVIDER_V7_IMPLEMENTATION_TASK.md`:

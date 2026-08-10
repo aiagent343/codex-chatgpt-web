@@ -8,6 +8,41 @@ The Codex session that develops this repository must remain on the official Open
 
 The Web provider may be started only as the system under test for explicit E2E validation.
 
+## Current v8 correction (authoritative over historical v7 text below)
+
+The current integration journal is version 8. v7 remains only as a migration format. v8 does not
+replace Codex's global provider identity with `chatgpt_web_http`; that design hid the user's normal
+Desktop task view and official connection after restart.
+
+The active route is now:
+
+```toml
+model = "<user selection; Setup does not replace it>"
+model_provider = "openai"
+openai_base_url = "http://127.0.0.1:<configured-port>/v1"
+```
+
+The local Bridge's authenticated `/v1/models?client_version=...` response combines official OpenAI
+models with `chatgpt-web/light|medium|high`. Official slugs are forwarded to OpenAI; Web slugs use
+the signed-in Launcher browser. Codex therefore keeps its built-in OpenAI identity and existing
+tasks while both model families are selected in the same native model picker.
+
+Fresh install, active v7, inactive v7 (including a newer unowned field in the inactive provider
+table), v2-v6 migration, disconnect, reconnect, uninstall, line endings, cache invalidation and
+fail-closed drift are regression-tested. A real Windows v8 run completed:
+
+```text
+model_provider=openai + model=chatgpt-web/medium
+-> browser function_call(shell_command)
+-> Codex local execution and function_call_output
+-> browser continuation
+-> FULL_CHAIN_E2E_OK:CODEX_WEBGPT_V8_IDENTITY_FIXTURE_20260810
+```
+
+An authenticated catalog probe returned 11 models (8 official + 3 Web). The browser loop took about
+seven minutes across its model rounds and one client transport retry, so upstream Web latency remains
+a stability risk even though the closed loop passed.
+
 ## Project
 
 Repository:
@@ -167,6 +202,12 @@ Already fixed and regression-tested:
 
 ## Immediate engineering mission
 
+The historical effort-menu blocker described below was repaired in section 48. The current next
+gate is the packaged 2.0.2 installation: migrate the real inactive v7 journal to v8, confirm the
+Launcher remains in the tray, restart Codex once, verify the original task list remains visible and
+verify the native picker contains both official and Web models. Then run the deterministic v8 marker
+and one natural read-only task. Do not switch the development/control task away from official OpenAI.
+
 Read section 44 before doing more Native relay work. The local lifecycle/resource repair and its
 5,000-round stress regression are complete. The immediate real-world blocker is the authenticated
 Launcher precheck: Temporary Chat was reached, but the current ChatGPT page did not expose/open the
@@ -222,15 +263,12 @@ The repeatable deterministic and natural gates remain in:
 docs/FULL_CHAIN_E2E_TEST_GUIDE.md
 ```
 
-## Provider v7 status
+## Provider v8 status
 
-Provider v7 is implemented and validated. `src/codex-integration.ts` now uses journal version 7.
-The design, legacy migration strategy, exact test counts, real named-provider E2E and remaining risks
-are recorded in `PROVIDER_V7_IMPLEMENTATION_REPORT.md`.
-
-Do not repeat the v7 implementation task. Preserve its reversibility, unrelated-provider
-preservation, config-path identity, fail-closed ownership checks, atomic compensation and formatting
-behavior in future changes.
+Provider v8 is the current implementation. `PROVIDER_V7_IMPLEMENTATION_REPORT.md` and
+`PROVIDER_V7_IMPLEMENTATION_TASK.md` are historical inputs, not the active route contract. Preserve
+their reversibility, unrelated-provider preservation, config-path identity, fail-closed ownership
+checks, atomic compensation and formatting behavior while using the v8 OpenAI-identity route.
 
 ## Development discipline
 
