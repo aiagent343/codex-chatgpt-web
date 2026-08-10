@@ -3979,6 +3979,19 @@ This proves the next updated Launcher process will leave the impossible waiting 
 state-file editing. It is not yet a claim that the subsequent authenticated user install/catalog
 refresh passed; that is the exact manual gate below.
 
+Final post-push control-plane observation remained read-only:
+
+```text
+model/provider: gpt-5.6-sol / openai
+route status: installed=false / active=false / errors=[]
+config SHA-256: 8FE2BEAE603EC331DF18D8B0D2191BDAD7DDEBC4109E0A67E1F8AEA03D40D3E5
+config mtime UTC: 2026-08-10T01:50:02.1539067Z
+```
+
+The mtime was already observed during diagnosis immediately after the user's Codex restart. This
+development turn executed no route/setup/config mutation command, so it does not attribute that
+external write to a specific actor or attempt to restore an older hash.
+
 ## Exact next manual gate
 
 The currently running source Electron process still contains the old code. After this change is
