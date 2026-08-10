@@ -3999,5 +3999,9 @@ committed and pushed, the user should:
 Do not manually delete the preserved provider table or edit `config.toml`. If step 4, 5 or 8 fails,
 capture the visible sanitized error and the Launcher Activity event names; do not retry repeatedly.
 
-Implementation commit: pending at the time this section was authored; record the exact commit below
-after creating it.
+Implementation and evidence commit:
+
+```text
+ca6815b325049067abdad17ff5e3cfc530c57799
+fix(launcher): reconcile stale Codex route setup
+```

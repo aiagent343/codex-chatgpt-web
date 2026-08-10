@@ -119,6 +119,7 @@ Setup action also supplies the existing reversible `--replace-codex-route` autho
 preserved inactive provider table can be adopted and later restored without manual TOML editing.
 The exact remaining gate is one user-run updated-Launcher install, Codex restart and successful model
 catalog verification; do not diagnose an unchanged old Launcher process by waiting longer.
+Implementation and evidence commit: `ca6815b325049067abdad17ff5e3cfc530c57799`.
 
 The Native relay/runtime fixes remain based on the fully green three-platform CI line. The current
 head additionally contains:
