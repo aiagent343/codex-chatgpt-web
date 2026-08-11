@@ -321,3 +321,121 @@ test("Native Responses tool output starts one new browser round while exact retr
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
   }
 });
+
+test("one Codex thread completes three sequential tasks across two tool continuations", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-three-task-session-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: false },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let browserStarts = 0;
+
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    browserStarts += 1;
+    expect(turn.reasoning).toBe("medium");
+    const prepared = await turn.prepare();
+    try {
+      if (prepared.text.includes("TASK_ONE_OUTPUT")) {
+        return JSON.stringify({ decision: "final", content: "TASK_ONE_FINAL" });
+      }
+      if (prepared.text.includes("TASK_TWO_OUTPUT")) {
+        return JSON.stringify({ decision: "final", content: "TASK_TWO_FINAL" });
+      }
+      if (prepared.text.includes("TASK_THREE")) {
+        return JSON.stringify({ decision: "final", content: "TASK_THREE_FINAL" });
+      }
+      if (prepared.text.includes("TASK_ONE")) {
+        return JSON.stringify({ decision: "tool_call", name: "exec_command", arguments: { command: "TASK_ONE" } });
+      }
+      if (prepared.text.includes("TASK_TWO")) {
+        return JSON.stringify({ decision: "tool_call", name: "exec_command", arguments: { command: "TASK_TWO" } });
+      }
+      throw new Error("unexpected three-task browser prompt");
+    } finally {
+      prepared.release();
+    }
+  };
+
+  const adapter = createChatGptWebAdapter(provider);
+  const requestForTask = (task: string, turnId: string): CodexParsedRequest => {
+    const request = nativeRelayRequest();
+    request.options.reasoning = "medium";
+    request.context.messages = [{ role: "user", content: task, timestamp: 1 }];
+    const raw = request._rawBody as {
+      client_metadata: { "x-codex-turn-metadata": string };
+      input: Array<Record<string, unknown>>;
+    };
+    raw.client_metadata["x-codex-turn-metadata"] = JSON.stringify({
+      thread_id: "thread_same_session_three_tasks",
+      turn_id: turnId,
+    });
+    raw.input = [{
+      type: "message",
+      role: "user",
+      content: [{ type: "input_text", text: task }],
+      internal_chat_message_metadata_passthrough: { turn_id: turnId },
+    }];
+    return request;
+  };
+  const run = async (request: CodexParsedRequest): Promise<AdapterEvent[]> => {
+    const events: AdapterEvent[] = [];
+    await adapter.runTurn!(request, { headers: new Headers() }, event => events.push(event));
+    return events;
+  };
+  const continueWithToolOutput = (
+    request: CodexParsedRequest,
+    call: Extract<AdapterEvent, { type: "tool_call_start" }>,
+    output: string,
+  ): CodexParsedRequest => {
+    const continued = structuredClone(request);
+    continued.context.messages.push({
+      role: "toolResult",
+      toolCallId: call.id,
+      toolName: call.name,
+      content: output,
+      isError: false,
+      timestamp: 2,
+    });
+    ((continued._rawBody as { input: unknown[] }).input).push(
+      { type: "function_call", call_id: call.id, name: call.name, arguments: "{}" },
+      { type: "function_call_output", call_id: call.id, output },
+    );
+    return continued;
+  };
+  const finalText = (events: AdapterEvent[]): string => events
+    .filter((event): event is Extract<AdapterEvent, { type: "text_delta" }> => event.type === "text_delta")
+    .map(event => event.text)
+    .join("");
+
+  try {
+    const taskOne = requestForTask("TASK_ONE", "turn_same_session_1");
+    const taskOneInitial = await run(taskOne);
+    const callOne = taskOneInitial.find(
+      (event): event is Extract<AdapterEvent, { type: "tool_call_start" }> => event.type === "tool_call_start",
+    )!;
+    const taskOneFinal = await run(continueWithToolOutput(taskOne, callOne, "TASK_ONE_OUTPUT"));
+
+    const taskTwo = requestForTask("TASK_TWO", "turn_same_session_2");
+    const taskTwoInitial = await run(taskTwo);
+    const callTwo = taskTwoInitial.find(
+      (event): event is Extract<AdapterEvent, { type: "tool_call_start" }> => event.type === "tool_call_start",
+    )!;
+    const taskTwoFinal = await run(continueWithToolOutput(taskTwo, callTwo, "TASK_TWO_OUTPUT"));
+
+    const taskThreeFinal = await run(requestForTask("TASK_THREE", "turn_same_session_3"));
+
+    expect(callOne.name).toBe("exec_command");
+    expect(finalText(taskOneFinal)).toBe("TASK_ONE_FINAL");
+    expect(callTwo.name).toBe("exec_command");
+    expect(finalText(taskTwoFinal)).toBe("TASK_TWO_FINAL");
+    expect(finalText(taskThreeFinal)).toBe("TASK_THREE_FINAL");
+    expect(taskOneFinal.at(-1)).toMatchObject({ type: "done", stopReason: "stop", endTurn: true });
+    expect(taskTwoFinal.at(-1)).toMatchObject({ type: "done", stopReason: "stop", endTurn: true });
+    expect(taskThreeFinal.at(-1)).toMatchObject({ type: "done", stopReason: "stop", endTurn: true });
+    expect(browserStarts).toBe(5);
+  } finally {
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});

@@ -6,7 +6,12 @@ import { atomicWriteFile, defaultChromeExecutable, expandUserPath, getConfigDir 
 import type { CodexProviderConfig } from "../../types";
 import { parseDataUrl } from "../image";
 import { ChatGptMarkdownBuffer, type ChatGptMarkdownSegment } from "./markdown";
-import { resolveChatGptWebModelMode, type ChatGptWebCapabilities, type ChatGptWebModelMode } from "./model";
+import {
+  chatGptEffortLabelsMatch,
+  resolveChatGptWebModelMode,
+  type ChatGptWebCapabilities,
+  type ChatGptWebModelMode,
+} from "./model";
 import { CHATGPT_MAX_INPUT_IMAGES, type CompiledChatGptWebPrompt, type ChatGptWebPromptImage } from "./prompt";
 import { estimateCompiledChatGptWebInputTokens } from "./usage";
 import {
@@ -23,6 +28,7 @@ import {
   CHATGPT_TEMPORARY_CHAT_URL,
   CHATGPT_USER_TURN_SELECTOR,
   parseChatGptEffortSliderState,
+  selectChatGptEffortSliderIndex,
 } from "../../chatgpt-session";
 import { loginVerificationMarkerPath } from "../../browser-login";
 import { connectLauncherBrowserHost, notifyLauncherTurn } from "../../launcher-browser-host";
@@ -482,7 +488,13 @@ class ChatGptBrowserDiagnostics {
       const stem = `${sequence}-${browserDiagnosticCheckpoint(checkpoint)}`;
       const [screenshot, state] = await Promise.all([
         page.screenshot({ animations: "disabled", caret: "hide", timeout: 5_000, type: "png" }),
-        page.evaluate(({ composerSelector, effortControlSelector, effortItemSelector, assistantTurnSelector }) => {
+        page.evaluate(({
+          composerSelector,
+          effortControlSelector,
+          effortItemSelector,
+          effortSliderSelector,
+          assistantTurnSelector,
+        }) => {
           const visible = (element: Element): boolean => {
             const candidate = element as HTMLElement;
             const style = getComputedStyle(candidate);
@@ -509,6 +521,11 @@ class ChatGptBrowserDiagnostics {
               testId: element.getAttribute("data-testid"),
               ariaExpanded: element.getAttribute("aria-expanded"),
               ariaChecked: element.getAttribute("aria-checked"),
+              ariaLabel: element.getAttribute("aria-label"),
+              ariaValueMin: element.getAttribute("aria-valuemin"),
+              ariaValueMax: element.getAttribute("aria-valuemax"),
+              ariaValueNow: element.getAttribute("aria-valuenow"),
+              ariaValueText: element.getAttribute("aria-valuetext"),
               dataState: element.getAttribute("data-state"),
               text: boundedText(element),
             }));
@@ -527,6 +544,7 @@ class ChatGptBrowserDiagnostics {
             },
             effortControls: rows(effortControlSelector, 10),
             effortItems: rows(effortItemSelector, 20),
+            effortSliders: rows(effortSliderSelector, 10),
             menus: rows('[role="menu"], [role="listbox"], [data-testid="composer-intelligence-picker-content"]', 20),
             connectorRows: rows('.__menu-item[tabindex="0"]', 40),
             overlays: rows('[role="dialog"], [role="alert"], [role="status"]', 30),
@@ -542,6 +560,7 @@ class ChatGptBrowserDiagnostics {
           composerSelector: CHATGPT_COMPOSER_SELECTOR,
           effortControlSelector: CHATGPT_EFFORT_CONTROL_SELECTOR,
           effortItemSelector: CHATGPT_EFFORT_ITEM_SELECTOR,
+          effortSliderSelector: CHATGPT_EFFORT_SLIDER_SELECTOR,
           assistantTurnSelector: CHATGPT_ASSISTANT_TURN_SELECTOR,
         }),
       ]);
@@ -811,94 +830,138 @@ export class ChatGptBrowserWorker {
     await settleChatGptUi();
     await throwIfChatGptRateLimitDialog(page);
     await captureDiagnostic?.("effort-control-ready");
-    const effortMenu = page.locator(CHATGPT_EFFORT_MENU_SELECTOR).last();
-    const menuVisible = await effortMenu.isVisible().catch(() => false);
-    const menuExpanded = await currentEffort.getAttribute("aria-expanded").catch(() => null);
-    if (!menuVisible && menuExpanded !== "true") {
-      await throwIfChatGptRateLimitDialog(page);
-      await currentEffort.click();
+
+    const readControlSignals = async (): Promise<(string | null)[]> => Promise.all([
+      currentEffort.innerText().catch(() => null),
+      currentEffort.getAttribute("aria-label").catch(() => null),
+      currentEffort.getAttribute("aria-valuetext").catch(() => null),
+      currentEffort.getAttribute("data-value").catch(() => null),
+    ]);
+    const controlMatchesRequestedEffort = async (): Promise<boolean> => (
+      chatGptEffortLabelsMatch(mode.effort, await readControlSignals())
+    );
+
+    // A fresh Temporary Chat often inherits the last confirmed effort. The visible/accessibility
+    // control is authoritative enough to avoid reopening a menu that has nothing to change.
+    if (await controlMatchesRequestedEffort()) {
+      await captureDiagnostic?.("effort-control-confirmed-noop");
+      return mode;
     }
-    await captureDiagnostic?.("effort-menu-open-requested");
-    const effortChoices = effortMenu.locator(CHATGPT_EFFORT_ITEM_SELECTOR);
-    const effortChoice = effortChoices.nth(mode.uiEffortIndex);
+
+    const effortMenu = page.locator(CHATGPT_EFFORT_MENU_SELECTOR).filter({ visible: true }).last();
+    const effortChoices = page.locator(CHATGPT_EFFORT_ITEM_SELECTOR).filter({ visible: true });
     const effortSlider = page.locator(CHATGPT_EFFORT_SLIDER_SELECTOR).filter({ visible: true }).last();
-    const waitAbort = new AbortController();
-    try {
-      const ready = await Promise.race([
-        effortChoice.waitFor({ state: "visible", timeout: 70_000, signal: waitAbort.signal }).then(() => "effort" as const),
-        effortSlider.waitFor({ state: "visible", timeout: 70_000, signal: waitAbort.signal }).then(() => "slider" as const),
-        chatGptRateLimitDialog(page).waitFor({ state: "visible", timeout: 70_000, signal: waitAbort.signal }).then(() => "rate-limit" as const),
-      ]);
-      if (ready === "rate-limit") await throwIfChatGptRateLimitDialog(page);
-      if (ready === "slider") {
-        await captureDiagnostic?.("effort-slider-visible");
-        const sliderState = parseChatGptEffortSliderState(
-          await effortSlider.getAttribute("aria-valuemin"),
-          await effortSlider.getAttribute("aria-valuemax"),
-          await effortSlider.getAttribute("aria-valuenow"),
-        );
-        if (!sliderState) {
-          throw new Error("ChatGPT effort slider did not expose a safe integer range and current value");
-        }
-        const { min, max } = sliderState;
-        let current = sliderState.value;
-        const target = min + mode.uiEffortIndex;
-        if (mode.uiEffortIndex < 0 || target > max) {
-          throw new Error(
-            `ChatGPT effort slider does not expose item index ${mode.uiEffortIndex}`
-            + ` (min=${min}; max=${max})`,
-          );
-        }
-        if (current !== target) {
-          // ChatGPT now renders the slider inside a non-interactive menu row on some turns. Focus
-          // the semantic slider itself so ArrowLeft/ArrowRight reaches the control that owns
-          // aria-valuenow instead of an incidental ancestor whose key handler may disappear.
-          await effortSlider.focus();
-          const key = target > current ? "ArrowRight" : "ArrowLeft";
-          while (current !== target) {
-            await effortSlider.press(key);
-            current += key === "ArrowRight" ? 1 : -1;
-          }
-          const deadline = Date.now() + 40_000;
-          let confirmedState = sliderState;
-          while (Date.now() < deadline) {
-            confirmedState = parseChatGptEffortSliderState(
-              await effortSlider.getAttribute("aria-valuemin"),
-              await effortSlider.getAttribute("aria-valuemax"),
-              await effortSlider.getAttribute("aria-valuenow"),
-            ) ?? sliderState;
-            if (confirmedState.min === min && confirmedState.max === max && confirmedState.value === target) break;
-            await new Promise(resolveSleep => setTimeout(resolveSleep, 100));
-          }
-          if (confirmedState.min !== min || confirmedState.max !== max || confirmedState.value !== target) {
-            throw new Error(
-              `ChatGPT did not confirm effort slider index ${mode.uiEffortIndex}`
-              + ` (aria-valuenow=${JSON.stringify(confirmedState.value)})`,
-            );
-          }
-        }
-        await captureDiagnostic?.("effort-selected");
-        await page.keyboard.press("Escape");
+    type EffortSurface = "effort" | "slider";
+    let ready: EffortSurface | null = null;
+    let lastSurfaceError: unknown;
+
+    for (let attempt = 1; attempt <= 2 && !ready; attempt += 1) {
+      const menuVisible = await effortMenu.isVisible().catch(() => false);
+      const menuExpanded = await currentEffort.getAttribute("aria-expanded").catch(() => null);
+      if (!menuVisible && menuExpanded !== "true") {
+        await throwIfChatGptRateLimitDialog(page);
+        await currentEffort.click();
+      }
+      await captureDiagnostic?.(attempt === 1 ? "effort-menu-open-requested" : "effort-menu-open-retried");
+
+      const waitAbort = new AbortController();
+      try {
+        ready = await Promise.race([
+          effortChoices.first().waitFor({ state: "visible", timeout: 25_000, signal: waitAbort.signal })
+            .then(() => "effort" as const),
+          effortSlider.waitFor({ state: "visible", timeout: 25_000, signal: waitAbort.signal })
+            .then(() => "slider" as const),
+          chatGptRateLimitDialog(page).waitFor({ state: "visible", timeout: 25_000, signal: waitAbort.signal })
+            .then(() => "rate-limit" as const),
+        ]).then(result => {
+          if (result === "rate-limit") return null;
+          return result;
+        });
+        if (!ready) await throwIfChatGptRateLimitDialog(page);
+      } catch (error) {
+        lastSurfaceError = error;
+        if (error instanceof ChatGptWebAdapterError) throw error;
+        await throwIfChatGptRateLimitDialog(page);
+      } finally {
+        waitAbort.abort();
+      }
+
+      if (!ready && await controlMatchesRequestedEffort()) {
+        await captureDiagnostic?.("effort-control-confirmed-after-wait");
+        await page.keyboard.press("Escape").catch(() => {});
         return mode;
       }
-      await captureDiagnostic?.("effort-choice-visible");
-    } catch (error) {
-      if (error instanceof ChatGptWebAdapterError) throw error;
-      await throwIfChatGptRateLimitDialog(page);
-      throw new ChatGptWebAdapterError(
-        `ChatGPT effort menu did not expose item index ${mode.uiEffortIndex}`
-        + `; item count: ${await effortChoices.count().catch(() => 0)}`,
-        { status: 502, errorType: "server_error", code: "upstream_server_error", retryable: false },
-      );
-    } finally {
-      waitAbort.abort();
+      if (!ready && attempt < 2) {
+        await page.keyboard.press("Escape").catch(() => {});
+        await settleChatGptUi();
+      }
     }
+
+    if (!ready) {
+      const signals = (await readControlSignals()).filter((value): value is string => Boolean(value));
+      throw new ChatGptWebAdapterError(
+        `ChatGPT reasoning-effort selector did not expose radio items or an accessible slider after 2 attempts`
+        + ` (requested=${mode.effort}; control=${JSON.stringify(signals.slice(0, 4))};`
+        + ` radioItems=${await effortChoices.count().catch(() => 0)};`
+        + ` sliders=${await page.locator(CHATGPT_EFFORT_SLIDER_SELECTOR).count().catch(() => 0)};`
+        + ` lastError=${JSON.stringify(lastSurfaceError instanceof Error ? lastSurfaceError.message : null)})`,
+        { status: 502, errorType: "server_error", code: "chatgpt_effort_control_unavailable", retryable: true },
+      );
+    }
+
+    if (ready === "slider") {
+      await captureDiagnostic?.("effort-slider-visible");
+      const readSliderState = async () => parseChatGptEffortSliderState(
+        await effortSlider.getAttribute("aria-valuemin").catch(() => null),
+        await effortSlider.getAttribute("aria-valuemax").catch(() => null),
+        await effortSlider.getAttribute("aria-valuenow").catch(() => null),
+      );
+      const selection = await selectChatGptEffortSliderIndex({
+        targetIndex: mode.uiEffortIndex,
+        readState: readSliderState,
+        press: async (key) => {
+          await effortSlider.focus();
+          await effortSlider.press(key);
+        },
+        settle: settleChatGptUi,
+      });
+      await captureDiagnostic?.(selection.changed ? "effort-slider-selected" : "effort-slider-confirmed-noop");
+      await page.keyboard.press("Escape");
+      return mode;
+    }
+
+    const effortCount = await effortChoices.count();
+    const semanticMatches: number[] = [];
+    for (let index = 0; index < effortCount; index += 1) {
+      const choice = effortChoices.nth(index);
+      const signals = await Promise.all([
+        choice.innerText().catch(() => null),
+        choice.getAttribute("aria-label").catch(() => null),
+        choice.getAttribute("aria-valuetext").catch(() => null),
+        choice.getAttribute("data-value").catch(() => null),
+      ]);
+      if (chatGptEffortLabelsMatch(mode.effort, signals)) semanticMatches.push(index);
+    }
+    if (semanticMatches.length > 1) {
+      throw new Error(`ChatGPT exposed ${semanticMatches.length} semantic matches for effort ${mode.effort}`);
+    }
+    const effortIndex = semanticMatches[0] ?? mode.uiEffortIndex;
+    if (effortIndex < 0 || effortIndex >= effortCount) {
+      throw new ChatGptWebAdapterError(
+        `ChatGPT reasoning-effort radio group cannot represent ${mode.effort}`
+        + ` (semanticMatches=${semanticMatches.length}; radioItems=${effortCount}; fallbackIndex=${mode.uiEffortIndex})`,
+        { status: 502, errorType: "server_error", code: "chatgpt_effort_option_unavailable", retryable: false },
+      );
+    }
+    if (semanticMatches.length === 0) await captureDiagnostic?.("effort-choice-index-fallback");
+    const effortChoice = effortChoices.nth(effortIndex);
+    await captureDiagnostic?.("effort-choice-visible");
     const selected = await effortChoice.getAttribute("aria-checked");
     if (selected !== "true" && selected !== "false") {
-      throw new Error(`ChatGPT effort item index ${mode.uiEffortIndex} has no semantic checked state`);
+      throw new Error(`ChatGPT effort option for ${mode.effort} has no semantic checked state`);
     }
     if (selected === "true") {
-      await captureDiagnostic?.("effort-selected");
+      await captureDiagnostic?.("effort-radio-confirmed-noop");
       await page.keyboard.press("Escape");
       return mode;
     }
@@ -922,17 +985,17 @@ export class ChatGptBrowserWorker {
       }
       confirmed = await effortChoice.getAttribute("aria-checked");
       if (confirmed === "true") {
-        await captureDiagnostic?.("effort-selected");
+        await captureDiagnostic?.("effort-radio-selected");
         await page.keyboard.press("Escape");
         return mode;
       }
       if (confirmed !== "false") {
-        throw new Error(`ChatGPT effort item index ${mode.uiEffortIndex} lost its semantic checked state`);
+        throw new Error(`ChatGPT effort option for ${mode.effort} lost its semantic checked state`);
       }
       await new Promise(resolveSleep => setTimeout(resolveSleep, 100));
     }
     throw new Error(
-      `ChatGPT did not confirm effort item index ${mode.uiEffortIndex}`
+      `ChatGPT did not confirm reasoning effort ${mode.effort}`
       + ` (aria-checked=${JSON.stringify(confirmed)})`,
     );
   }

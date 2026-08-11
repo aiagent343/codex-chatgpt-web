@@ -478,13 +478,19 @@ test("image attachment readiness uses exact file tiles and not localized remove-
   expect(workerSource).not.toContain('aria-label^="Remove file "');
 });
 
-test("effort selection uses structural menu indices instead of localized labels", () => {
+test("effort selection prefers semantic no-op and adaptively confirms slider state", () => {
   const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
   const sessionSource = readFileSync(new URL("../src/chatgpt-session.ts", import.meta.url), "utf8");
+  const modelSource = readFileSync(new URL("../src/adapters/chatgpt-web/model.ts", import.meta.url), "utf8");
   expect(workerSource).toContain("mode.uiEffortIndex");
+  expect(workerSource).toContain("chatGptEffortLabelsMatch");
+  expect(workerSource).toContain("effort-control-confirmed-noop");
+  expect(workerSource).toContain("selectChatGptEffortSliderIndex");
+  expect(workerSource).toContain('getAttribute("aria-label")');
+  expect(workerSource).toContain('getAttribute("data-value")');
   expect(workerSource).toContain("CHATGPT_EFFORT_MENU_SELECTOR");
   expect(workerSource).toContain("CHATGPT_EFFORT_ITEM_SELECTOR");
-  expect(workerSource).toContain('timeout: 70_000');
+  expect(workerSource).toContain('timeout: 25_000');
   expect(sessionSource).toContain('[role="menu"]:has([role="menuitemradio"])');
   expect(sessionSource).toContain('[role="group"]:has([role="menuitemradio"])');
   expect(sessionSource).toContain('[role="menuitemradio"]');
@@ -493,10 +499,12 @@ test("effort selection uses structural menu indices instead of localized labels"
   expect(workerSource).toContain('getAttribute("aria-checked")');
   expect(workerSource).toContain('getAttribute("aria-expanded")');
   expect(workerSource).toContain("await effortSlider.focus()");
-  expect(workerSource).toContain("await effortSlider.press(key)");
+  expect(sessionSource).toContain("observedValues");
+  expect(sessionSource).toContain('before.value < target ? "ArrowRight" : "ArrowLeft"');
+  expect(modelSource).toContain('medium: ["medium", "中"]');
+  expect(workerSource).not.toContain("item count:");
+  expect(workerSource).not.toContain("current +=");
   expect(workerSource).not.toContain("ancestor::*[@role=\"menuitem\"]");
-  expect(workerSource).not.toContain("currentLabel === targetLabel");
-  expect(workerSource).not.toContain("chatGptEffortLabelsMatch");
   expect(workerSource).not.toMatch(/getByRole\("button", \{\s*name: "(?:Instant|Medium|High|Extra High|Pro)"/);
 });
 
@@ -743,7 +751,10 @@ test("browser stage diagnostics preserve every critical local checkpoint", () =>
     "session-verified",
     "effort-control-ready",
     "effort-menu-open-requested",
-    "effort-selected",
+    "effort-control-confirmed-noop",
+    "effort-menu-open-retried",
+    "effort-slider-selected",
+    "effort-radio-selected",
     "connector-mention-triggered",
     "connector-menu-visible",
     "connector-menu-missing",

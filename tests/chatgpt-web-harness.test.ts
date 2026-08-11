@@ -662,11 +662,11 @@ describe("ChatGPT outer-native harness v3", () => {
 
     const missingEffort = buildResponseJSON([{
       type: "error",
-      message: "ChatGPT effort menu did not expose item index 1; item count: 0",
+      message: "ChatGPT reasoning-effort selector did not expose radio items or an accessible slider after 2 attempts (requested=medium; control=[\"Instant\"]; radioItems=0; sliders=0; lastError=\"timeout\")",
       status: 502,
       errorType: "server_error",
-      code: "upstream_server_error",
-      retryable: false,
+      code: "chatgpt_effort_control_unavailable",
+      retryable: true,
     }], CHATGPT_WEB_MODEL_ID) as {
       status: string;
       retryable: boolean;
@@ -674,8 +674,8 @@ describe("ChatGPT outer-native harness v3", () => {
     };
     expect(missingEffort).toMatchObject({
       status: "failed",
-      retryable: false,
-      error: { type: "server_error", code: "upstream_server_error" },
+      retryable: true,
+      error: { type: "server_error", code: "chatgpt_effort_control_unavailable" },
     });
     expect(missingEffort.error.code).not.toBe("server_is_overloaded");
 

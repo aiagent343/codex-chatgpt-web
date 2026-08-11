@@ -728,6 +728,35 @@ test("smoke effort selection is idempotent without comparing localized labels", 
   ]);
 });
 
+test("launcher effort slider re-reads DOM state and corrects an overshoot", async () => {
+  let value = 0;
+  const keys = [];
+  const fixture = {
+    readEffortMenu: async () => ({
+      open: true,
+      count: 3,
+      target: null,
+      slider: { min: 0, max: 2, value },
+    }),
+    focusEffortSlider: async () => true,
+    pressTrustedBrowserKey: async key => {
+      keys.push(key);
+      value = key === "ArrowRight" ? 2 : 1;
+    },
+  };
+
+  const changed = await BrowserHost.prototype.chooseEffortSlider.call(
+    fixture,
+    1,
+    { open: true, count: 3, target: null, slider: { min: 0, max: 2, value: 0 } },
+    { timeoutMs: 100, pollMs: 1 },
+  );
+
+  assert.equal(changed, true);
+  assert.equal(value, 1);
+  assert.deepEqual(keys, ["ArrowRight", "ArrowLeft"]);
+});
+
 test("smoke effort selection fails closed with rendering diagnostics", async () => {
   const fixture = {
     pressBrowserKey: BrowserHost.prototype.pressBrowserKey,

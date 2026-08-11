@@ -41,10 +41,10 @@ The 2.0.3 repair now:
 Final working-tree regression:
 
 ```text
-487 pass
+494 pass
 1 platform skip (Linux AppImage execution on Windows)
 0 fail
-488 total across 48 files
+495 total across 49 files
 Launcher TypeScript: passed
 Provider and Launcher production builds: passed
 Windows packaged smoke: PACKAGED_LAUNCHER_SMOKE_OK win32/x64
@@ -54,17 +54,88 @@ Final Windows artifact:
 
 ```text
 path: launcher\artifacts\codex-web-gpt-2.0.3-win-x64.exe
-size: 148307082 bytes
-SHA-256: F3655773F39F2F884D9C4C4D9FDE267DB4E2849FE17DB446B1BCE73B65D66BC3
+size: 148309076 bytes
+SHA-256: D8D1701324772A85ED0AB4E6DAF84DC1630F7A378E39B1C975E8EBC900FA152C
 installed ProductVersion: 2.0.3.0
-package app.asar SHA-256: A6BDAE1F85D372AA0491DF36C58B42859672E300AA3402B91A8B2F88EE10DCF3
-installed app.asar SHA-256: A6BDAE1F85D372AA0491DF36C58B42859672E300AA3402B91A8B2F88EE10DCF3
-package runtime manifest SHA-256: D16CBE0F47E7FE01EC543F1F882FC7504B8C02D74D931A64F2E60D6A50F12ECD
-installed runtime manifest SHA-256: D16CBE0F47E7FE01EC543F1F882FC7504B8C02D74D931A64F2E60D6A50F12ECD
+package app.asar SHA-256: AAA12E5568E5CE6D696AA7EE7E73F9B5C242274C8B16BB0CED6AFB54E7158C86
+installed app.asar SHA-256: AAA12E5568E5CE6D696AA7EE7E73F9B5C242274C8B16BB0CED6AFB54E7158C86
+package runtime manifest SHA-256: C41BCA242F95818E8A621C19B8C1D2534AB6712EAB6EA5943324C137E023B644
+installed runtime manifest SHA-256: C41BCA242F95818E8A621C19B8C1D2534AB6712EAB6EA5943324C137E023B644
 ```
 
 Package smoke extracted the NSIS artifact to a scratch directory and ran the unpacked application;
 it did not silently install the package as part of smoke verification.
+
+## multi-turn same-session continuation / reasoning-effort selector regression
+
+### Root cause and repair
+
+Each native tool result continuation is rendered as a new BrowserTurn in a fresh temporary ChatGPT
+chat. `runBrowserTurn` therefore re-enters `selectModelAndEffort` for every continuation, even when
+the Codex CLI session id is unchanged. The current ChatGPT UI no longer exposes the old
+`[role="menuitemradio"]` effort choices on this surface. It exposes an accessible three-position
+`[role="slider"]` instead. The old implementation observed zero radio items and ultimately wrapped
+the real slider-selection failure as `ChatGPT effort menu did not expose item index 1; item count:
+0`. It also advanced a local integer after an Arrow key without re-reading the ARIA value; in real
+failed captures one ArrowRight moved the hydrated control from Instant directly to High.
+
+The repair is in `src/adapters/chatgpt-web/browser-worker.ts`,
+`src/chatgpt-session.ts`, `src/adapters/chatgpt-web/model.ts`, and the packaged Launcher smoke path
+in `launcher/electron/browser-host.cjs`. It now:
+
+- recognizes exact semantic effort labels and no-ops when the requested effort is already selected;
+- prefers semantic accessible attributes/text over a fixed menu order;
+- supports both radio and ARIA slider surfaces;
+- reads the slider min/max/current value after every key, reverses transient overshoot, and uses
+  bounded hydration retries;
+- reports the requested and observed values when selection cannot converge instead of returning the
+  obsolete `item count: 0` wrapper.
+
+### Automated regression
+
+The focused regression names are:
+
+- `reasoning-effort control uses exact semantic labels for pre-menu no-op`;
+- `already-correct slider effort is a no-op`;
+- `zero radio items use the accessible slider and correct a transient overshoot`;
+- `temporarily unhydrated effort slider is retried within a bound`;
+- `non-converging slider reports requested target and observed values`;
+- `launcher effort slider re-reads DOM state and corrects an overshoot`;
+- `one Codex thread completes three sequential tasks across two tool continuations`.
+
+The new focused Browser/relay coverage passed 89 tests; the Launcher browser-host suite passed 43
+tests. The complete repository result is the 494-pass, 0-fail, 1-platform-skip result recorded
+above. Root and Launcher typechecks, production build, NSIS packaging, and packaged smoke all
+passed.
+
+### Real reproduction evidence
+
+The pre-fix failed diagnostics were captured under traces `nr-31e67f6ee5df` and
+`nr-30272589e02d`. Both showed `effort-control-ready`, `effort-menu-open-requested`, and
+`effort-slider-visible` before `turn-failed`. Their DOM snapshots contained zero radio items but a
+real ARIA slider. One capture began at `Instant` and the failed capture ended at `High`, confirming
+that the old fixed-index/radio assumption and local counter had diverged from the live UI.
+
+### Installed same-session acceptance
+
+The repaired 2.0.3 package was installed and launched. An isolated installed Codex CLI using
+`chatgpt-web/medium` then completed three different tasks in the same persisted session
+`019fef0c-1666-7463-9f0a-57057136794a`:
+
+1. repository architecture analysis: three read-only Shell calls, all exit code 0, then a complete
+   architecture final answer;
+2. system and memory inspection: two real PowerShell calls, both exit code 0, then a final answer
+   with 31.79 GB total, 16.20 GB used, 15.58 GB available, 50.98% used, and the ten largest
+   working-set processes;
+3. current time and PowerShell/Codex process inspection: two real PowerShell calls, both exit code
+   0, then a complete concise final answer.
+
+All three CLI invocations exited 0 and emitted zero error events. The acceptance window contained
+ten BrowserTurns; all ten started, ended, and reached `tab_completed`. Every live diagnostic showed
+`effortItems = 0`, while the accessible slider was re-read from ARIA value 2 (`High`) and selected
+at value 1 (`Medium`) before the turn continued. The acceptance-window log counts were zero for
+the old effort-menu error, `item count: 0`, `stream disconnected`, `10061`, `502`, and reconnect
+messages.
 
 ## Real full-chain E2E
 
