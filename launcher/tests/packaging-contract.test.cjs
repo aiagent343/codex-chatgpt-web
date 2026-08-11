@@ -99,7 +99,9 @@ test("packaged smoke executes the relocated runtime instead of only checking cop
   assert.match(main, /runtimeCommand\(\["--version"\]\)/);
   assert.match(main, /runtimeVerified:\s*true/);
   assert.match(smoke, /marker\.runtimeVerified\s*!==\s*true/);
-  assert.match(smoke, /launcherManifest\.name/);
   assert.match(smoke, /launcherManifest\.build\.productName/);
+  assert.match(smoke, /getPath7za/);
+  assert.match(smoke, /\["x", "-bd", installer, `-o\$\{stage\}`, "-y"\]/);
+  assert.doesNotMatch(smoke, /run\(installer, \["\/S"\]/);
   assert.doesNotMatch(smoke, /"Programs",\s*"Codex Web GPT"/);
 });

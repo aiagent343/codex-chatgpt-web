@@ -107,6 +107,8 @@ function bridgeRouteStartupPlan(current, route) {
     ? {
         bridgeEnabled: route.active,
         coreSetupComplete: true,
+        codexCatalogVerified: route.active && route.catalogActive !== false,
+        codexRestartRequired: false,
       }
     : {
         bridgeEnabled: false,

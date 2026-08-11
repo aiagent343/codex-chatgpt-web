@@ -162,13 +162,14 @@ function isChatGptCloudflareChallengeResponse(details) {
 }
 
 class BrowserHost {
-  constructor({ window, descriptorPath, cdpPort, control, helper, logger, publishState }) {
+  constructor({ window, descriptorPath, cdpPort, control, helper, logger, lifecycle, publishState }) {
     this.window = window;
     this.descriptorPath = descriptorPath;
     this.cdpPort = cdpPort;
     this.control = control;
     this.helper = helper;
     this.logger = logger;
+    this.lifecycle = lifecycle || null;
     this.publishState = publishState;
     this.dispatchTrustedClick = dispatchTrustedClick;
     this.dispatchTrustedKey = dispatchTrustedKey;
@@ -358,6 +359,11 @@ class BrowserHost {
       this.publishState?.(this.snapshot());
     });
     contents.on("render-process-gone", (_event, details) => {
+      this.lifecycle?.error("browser.turn_renderer_gone", {
+        reason: details.reason,
+        exitCode: details.exitCode,
+        traceId: tab.traceId,
+      });
       tab.status = "error";
       tab.loading = false;
       tab.message = `Browser renderer stopped: ${details.reason}`;
@@ -416,6 +422,7 @@ class BrowserHost {
     });
     contents.on("render-process-gone", (_event, details) => {
       this.logger.error("browser.renderer_gone", { reason: details.reason, exitCode: details.exitCode });
+      this.lifecycle?.error("browser.renderer_gone", { reason: details.reason, exitCode: details.exitCode });
       this.setState({ status: "error", message: `Browser renderer stopped: ${details.reason}` });
     });
   }
@@ -647,6 +654,7 @@ class BrowserHost {
     });
     contents.on("render-process-gone", (_event, details) => {
       this.logger.error("browser.auth_renderer_gone", { reason: details.reason, exitCode: details.exitCode });
+      this.lifecycle?.error("browser.auth_renderer_gone", { reason: details.reason, exitCode: details.exitCode });
       this.closeAuthView(authView, false);
     });
     contents.setWindowOpenHandler(({ url }) => {

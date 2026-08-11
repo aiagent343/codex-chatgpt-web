@@ -6,7 +6,9 @@ import { chatGptNativeRelayRuns } from "../src/adapters/chatgpt-web";
 import { ChatGptTextFeed, ChatGptTraceFeed, chatGptTurnSessions } from "../src/adapters/chatgpt-web/turn-execution";
 import { callTurnBroker, closeTurnBrokers } from "../src/adapters/chatgpt-web/turn-broker";
 import { defaultBrokerEndpoint, defaultConfig } from "../src/config";
+import { bridgeToResponsesSSE } from "../src/bridge";
 import { HttpTurnCounter, startServer } from "../src/server";
+import type { AdapterEvent } from "../src/types";
 
 async function waitForTurnCount(turns: HttpTurnCounter, expected: number): Promise<void> {
   const deadline = Date.now() + 1_000;
@@ -21,7 +23,7 @@ test("HTTP turn tracking follows the response stream instead of Bun's global req
     start(controller) {
       source = controller;
     },
-  })));
+  })), undefined, "darwin");
   const reader = response.body!.getReader();
 
   expect(turns.count()).toBe(1);
@@ -37,8 +39,10 @@ test("HTTP turn tracking releases a cancelled response stream", async () => {
   const turns = new HttpTurnCounter();
   const request = new AbortController();
   const response = await turns.track(
-    async () => new Response(new ReadableStream<Uint8Array>()),
+    async () => new Response(new ReadableStream<Uint8Array>({
+    })),
     request.signal,
+    "darwin",
   );
 
   expect(turns.count()).toBe(1);
@@ -48,19 +52,54 @@ test("HTTP turn tracking releases a cancelled response stream", async () => {
   await waitForTurnCount(turns, 0);
 });
 
-test("HTTP turn tracking uses a tee branch on Windows", async () => {
+test("HTTP turn tracking returns the original body without teeing on Windows", async () => {
   const turns = new HttpTurnCounter();
   let source!: ReadableStreamDefaultController<Uint8Array>;
   const original = new ReadableStream<Uint8Array>({
     start(controller) { source = controller; },
   });
   const response = await turns.track(async () => new Response(original), undefined, "win32");
+  expect(turns.count()).toBe(0);
+  expect(response.body === original).toBe(true);
   const reader = response.body!.getReader();
 
   source.enqueue(new TextEncoder().encode("safe"));
   expect(new TextDecoder().decode((await reader.read()).value)).toBe("safe");
   source.close();
   expect((await reader.read()).done).toBe(true);
+  await waitForTurnCount(turns, 0);
+});
+
+test("Windows HTTP turn tracking follows bridge SSE completion without observing the body", async () => {
+  const turns = new HttpTurnCounter();
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  async function* events(): AsyncGenerator<AdapterEvent> {
+    yield { type: "text_delta", text: "working" };
+    await gate;
+    yield { type: "done", endTurn: true };
+  }
+  const original = bridgeToResponsesSSE(
+    events(),
+    "chatgpt-web/test",
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    2_000,
+    { streamPlatform: "win32" },
+  );
+  const response = await turns.track(async () => new Response(original), undefined, "win32");
+  const reader = response.body!.getReader();
+
+  expect(response.body === original).toBe(true);
+  expect(turns.count()).toBe(1);
+  expect((await reader.read()).done).toBe(false);
+  expect(turns.count()).toBe(1);
+  finish();
+  while (!(await reader.read()).done) {
+    // Drain the client branch exactly as Bun's HTTP sink would.
+  }
   await waitForTurnCount(turns, 0);
 });
 
@@ -82,25 +121,82 @@ test("HTTP turn tracking uses direct pull and cancellation outside Windows", asy
   expect(sourceCancelled).toBe(true);
 });
 
-test("HTTP turn tracking releases a stream whose client disconnected without cancelling", async () => {
+test("Windows HTTP turn tracking releases immediately without cancelling the native body", async () => {
   const turns = new HttpTurnCounter();
   const client = new AbortController();
   let cancelled = false;
+  let source!: ReadableStreamDefaultController<Uint8Array>;
   const response = await turns.track(
     async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        source = controller;
+      },
       cancel() {
         cancelled = true;
       },
     })),
     client.signal,
+    "win32",
   );
 
-  expect(turns.count()).toBe(1);
+  expect(turns.count()).toBe(0);
   client.abort();
   await Bun.sleep(0);
   expect(turns.count()).toBe(0);
-  expect(cancelled).toBe(true);
+  expect(cancelled).toBe(false);
   expect(response.body).not.toBeNull();
+  source.close();
+  await response.body!.cancel("HTTP server released its client branch");
+  expect(cancelled).toBe(false);
+});
+
+test("Windows Bun HTTP streaming survives repeated external client disconnects", async () => {
+  const turns = new HttpTurnCounter();
+  const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+      async function* events(): AsyncGenerator<AdapterEvent> {
+        yield { type: "text_delta", text: "started" };
+        await Bun.sleep(25);
+        yield { type: "done", endTurn: true };
+      }
+      return turns.track(
+        async () => new Response(bridgeToResponsesSSE(
+          events(),
+          "chatgpt-web/test",
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          2_000,
+          { streamPlatform: "win32" },
+        ), {
+          headers: { "content-type": "text/event-stream" },
+        }),
+        request.signal,
+        "win32",
+      );
+    },
+  });
+
+  try {
+    for (let index = 0; index < 40; index += 1) {
+      const client = new AbortController();
+      const response = await fetch(`http://127.0.0.1:${server.port}/abort-${index}`, {
+        signal: client.signal,
+      });
+      const reader = response.body!.getReader();
+      expect((await reader.read()).done).toBe(false);
+      client.abort("test disconnect");
+      await reader.read().catch(() => undefined);
+    }
+    await waitForTurnCount(turns, 0);
+    Bun.gc(true);
+    await Bun.sleep(50);
+    expect(server.pendingRequests).toBe(0);
+  } finally {
+    await server.stop(true);
+  }
 });
 
 test("HTTP turn tracking releases a stream requested by an already disconnected client", async () => {

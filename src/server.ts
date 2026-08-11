@@ -3,7 +3,12 @@ import { closeChatGptBrowserWorkers } from "./adapters/chatgpt-web/browser-worke
 import { closeTurnBrokers, TurnBroker } from "./adapters/chatgpt-web/turn-broker";
 import { timingSafeEqual } from "node:crypto";
 import { chatGptTurnSessions } from "./adapters/chatgpt-web/turn-execution";
-import { bridgeToResponsesSSE, buildResponseJSON, formatErrorResponse } from "./bridge";
+import {
+  bridgeToResponsesSSE,
+  buildResponseJSON,
+  formatErrorResponse,
+  responseStreamCompletion,
+} from "./bridge";
 import type { AppConfig } from "./config";
 import { providerConfig } from "./config";
 import { AsyncEventQueue } from "./event-queue";
@@ -64,7 +69,9 @@ export class HttpTurnCounter {
         return response;
       }
       if (signal?.aborted) {
-        void response.body.cancel(signal.reason).catch(() => {});
+        if (platform !== "win32") {
+          void response.body.cancel(signal.reason).catch(() => {});
+        }
         release();
         return response;
       }
@@ -108,34 +115,22 @@ export class HttpTurnCounter {
         });
       }
 
-      // OpenCodex's Windows-safe Bun#32111 shape: the client gets a native tee branch,
-      // never a JS ReadableStream with async pull(). The second branch is consumed only
-      // to observe completion. The request signal releases lifecycle ownership immediately
-      // when the client disconnects and cancels the observer branch.
-      const [clientBody, lifecycleBody] = response.body.tee();
-      const reader = lifecycleBody.getReader();
-      abortListener = () => {
-        void reader.cancel(signal?.reason).catch(() => {});
-        void clientBody.cancel(signal?.reason).catch(() => {});
-        release();
-      };
+      /*
+       * Do not wrap, read, cancel, or tee a response body on Windows. Bun 1.3.x can crash in its
+       * native HTTP sink/ReadableStream finalizers after an external client disconnects from any
+       * of those shapes. Bridge-created SSE streams expose an out-of-band completion Promise, so
+       * the counter stays accurate while body ownership remains wholly inside Bun's HTTP server.
+       * Short/native responses without that marker are released after their factory returns.
+       */
+      abortListener = release;
       signal?.addEventListener("abort", abortListener, { once: true });
-      void (async () => {
-        try {
-          while (!(await reader.read()).done) {
-            // Consume eagerly so the lifecycle branch never backpressures the client branch.
-          }
-        } catch {
-          // Stream failure is delivered to the client branch; lifecycle cleanup stays best-effort.
-        } finally {
-          release();
-        }
-      })();
-      return new Response(clientBody, {
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers,
-      });
+      const completion = responseStreamCompletion(response.body);
+      if (completion) {
+        void completion.then(release);
+      } else {
+        release();
+      }
+      return response;
     } catch (error) {
       release();
       throw error;

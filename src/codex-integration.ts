@@ -234,7 +234,10 @@ export function getCodexModelsCachePath(): string {
 }
 
 export function getCodexJournalPath(): string {
-  return join(getConfigDir(), "codex", "integration-journal.json");
+  const configured = process.env.CODEX_CHATGPT_WEB_CODEX_JOURNAL?.trim();
+  return configured
+    ? resolve(expandUserPath(configured))
+    : join(getConfigDir(), "codex", "integration-journal.json");
 }
 
 function routeUrl(config: AppConfig): string {

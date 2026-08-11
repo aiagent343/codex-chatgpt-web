@@ -80,8 +80,9 @@ test("native relay prompts require strict JSON and atomic Windows inspection com
   expect(compiled.text).toContain("Use only ASCII U+0022 double quotes");
   expect(compiled.text).toContain("prefer one simple read-only command per tool call");
   expect(compiled.text).toContain("Preserve command syntax exactly, including $_ and underscores");
-  expect(compiled.text).toContain("A declined tool result is authoritative: never repeat the identical call");
-  expect(compiled.text).toContain("split the next attempt into one materially simpler direct operation");
+  expect(compiled.text).toContain("Every tool_result is authoritative");
+  expect(compiled.text).toContain("never repeat the identical tool name and arguments");
+  expect(compiled.text).toContain("Do not loop on a failed call");
 });
 
 test("compaction prompts are isolated summarization turns without local or native tool instructions", () => {

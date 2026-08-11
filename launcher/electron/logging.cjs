@@ -97,6 +97,45 @@ function createLogger({ filePath, publish }) {
   };
 }
 
+function appendDurableJsonLine(filePath, record) {
+  let descriptor;
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    descriptor = fs.openSync(filePath, "a", 0o600);
+    fs.writeSync(descriptor, `${JSON.stringify(record)}\n`, null, "utf8");
+    fs.fsyncSync(descriptor);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (descriptor !== undefined) {
+      try { fs.closeSync(descriptor); } catch {}
+    }
+  }
+}
+
+/**
+ * Small, synchronous, fsync-backed audit trail for process-lifecycle evidence. Keep high-volume
+ * runtime output in launcher.jsonl; this file is intentionally limited to events needed to prove
+ * why the launcher or one of its owned children stopped.
+ */
+function createLifecycleLogger({ filePath }) {
+  const append = (level, event, detail = {}) => appendDurableJsonLine(filePath, {
+    at: new Date().toISOString(),
+    level,
+    event,
+    pid: process.pid,
+    ppid: process.ppid,
+    detail: detail && typeof detail === "object" && !Array.isArray(detail) ? sanitize(detail) : {},
+  });
+  return {
+    info: (event, detail) => append("info", event, detail),
+    warn: (event, detail) => append("warning", event, detail),
+    error: (event, detail) => append("error", event, detail),
+    filePath,
+  };
+}
+
 function installProcessDiagnosticGuards({ filePath, streams = [process.stdout, process.stderr] }) {
   const guarded = new Set();
   for (const stream of streams) {
@@ -132,6 +171,7 @@ function registerLoggedIpc(ipcMain, logger, channel, handler) {
 }
 
 module.exports = {
+  createLifecycleLogger,
   createLogger,
   installProcessDiagnosticGuards,
   readRecent,

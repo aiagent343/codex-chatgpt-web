@@ -240,7 +240,8 @@ export function compileChatGptWebPrompt(
       "Use only ASCII U+0022 double quotes for every JSON key and string delimiter. Never substitute typographic quotes such as “ or ”.",
       "The relay object must be strict JSON before display. Never add Markdown punctuation escapes such as \\_; represent a literal backslash inside a JSON string with the required JSON escaping.",
       "For multi-step Windows inspection through a shell tool, prefer one simple read-only command per tool call. Do not pack unrelated reads, pipes, semicolons, variables, loops, conditionals, or synthetic success text into one command merely to reduce tool rounds.",
-      "Preserve command syntax exactly, including $_ and underscores. A declined tool result is authoritative: never repeat the identical call. Report the blocker or split the next attempt into one materially simpler direct operation instead of generating an equivalent compound command.",
+      "Preserve command syntax exactly, including $_ and underscores. Every tool_result is authoritative, including an error, invalid-arguments message, empty result, declined action, timeout, or unavailable capability.",
+      "After any tool_result, never repeat the identical tool name and arguments. Use a materially different valid tool or corrected argument set when the evidence supports one; otherwise return a truthful final answer that reports the exact blocker. Do not loop on a failed call.",
       "A tool call ends this browser response. Codex will execute it locally and the next browser request will contain the matching tool_result; continue from that real result instead of assuming success.",
       "Respect tool_choice and parallel_tool_calls from codex_context_json whenever present.",
     ]

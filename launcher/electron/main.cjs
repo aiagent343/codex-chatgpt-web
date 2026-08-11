@@ -18,8 +18,10 @@ const {
 } = require("electron");
 const { BrowserHost } = require("./browser-host.cjs");
 const { BrowserControlServer } = require("./control-server.cjs");
+const { isolatedCodexPaths } = require("./codex-cli-launcher.cjs");
 const { getAutostart, setAutostart } = require("./autostart.cjs");
 const {
+  createLifecycleLogger,
   createLogger,
   installProcessDiagnosticGuards,
   registerLoggedIpc,
@@ -53,6 +55,8 @@ function resolveUserPath(value) {
 const CORE_HOME = process.env.CODEX_CHATGPT_WEB_HOME?.trim()
   ? resolveUserPath(process.env.CODEX_CHATGPT_WEB_HOME.trim())
   : path.join(os.homedir(), ".codex-chatgpt-web");
+const DESKTOP_CODEX_HOME = path.join(os.homedir(), ".codex");
+const ISOLATED_CODEX = isolatedCodexPaths(CORE_HOME);
 const BROWSER_DESCRIPTOR_PATH = path.join(CORE_HOME, "runtime", "launcher-browser.json");
 const BROWSER_HELPER_PATH = app.isPackaged
   ? path.join(process.resourcesPath, "runtime", "app", "browser-helper.cjs")
@@ -78,6 +82,9 @@ app.setPath("userData", launcherUserData);
 installProcessDiagnosticGuards({
   filePath: path.join(launcherUserData, "logs", "process-stream-errors.log"),
 });
+const lifecycle = createLifecycleLogger({
+  filePath: path.join(launcherUserData, "logs", "lifecycle.jsonl"),
+});
 
 let mainWindow = null;
 let browserHost = null;
@@ -94,6 +101,48 @@ let lastOperation = null;
 let catalogVerificationTimer = null;
 let catalogVerificationInFlight = false;
 let updateController = null;
+
+function errorDetail(error) {
+  return error instanceof Error ? error.stack || error.message : String(error);
+}
+
+function commitAppQuit(reason) {
+  lifecycle.info("app.quit_called", { reason, exitCommitted, quitting });
+  app.quit();
+}
+
+function commitAppExit(code, reason) {
+  lifecycle.error("app.exit_called", { code, reason, exitCommitted, quitting });
+  app.exit(code);
+}
+
+lifecycle.info("process.started", {
+  platform: process.platform,
+  packaged: app.isPackaged,
+  hidden: process.argv.includes("--hidden"),
+  smokeTest: process.argv.includes("--launcher-smoke-test"),
+});
+process.once("exit", (code) => {
+  lifecycle.info("process.exit", { code, exitCommitted, quitting });
+});
+process.on("uncaughtExceptionMonitor", (error, origin) => {
+  lifecycle.error("process.uncaught_exception", { origin, message: errorDetail(error) });
+});
+process.on("unhandledRejection", (reason) => {
+  lifecycle.error("process.unhandled_rejection", { message: errorDetail(reason) });
+  throw reason instanceof Error ? reason : new Error(String(reason));
+});
+app.on("will-quit", () => {
+  lifecycle.info("app.will_quit", { exitCommitted, quitting });
+});
+app.on("quit", (_event, code) => {
+  lifecycle.info("app.quit", { code, exitCommitted, quitting });
+});
+// Registering this handler disables Electron's implicit non-macOS quit path. Every normal exit
+// must pass through requestQuit(), where owned runtime children are drained and stopped.
+app.on("window-all-closed", () => {
+  lifecycle.warn("app.window_all_closed", { exitCommitted, quitting, trayAvailable: Boolean(tray) });
+});
 
 function findFreePort() {
   return new Promise((resolve, reject) => {
@@ -201,7 +250,7 @@ function createTray(logger) {
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: "Open Codex Web GPT", click: () => showMainWindow() },
       { type: "separator" },
-      { label: "Quit", click: () => { void requestQuit(); } },
+      { label: "Quit", click: () => { void requestQuit("tray-quit"); } },
     ]));
     tray.on("click", () => showMainWindow());
     return true;
@@ -310,13 +359,24 @@ function createWindow({ logger, stateStore, windowStatePath, startHidden }) {
     return { action: "deny" };
   });
   window.on("close", (event) => {
+    lifecycle.info("window.close", {
+      quitting,
+      keepRunningOnClose: stateStore.read().keepRunningOnClose === true,
+      trayAvailable: Boolean(tray),
+    });
     if (quitting) return;
     event.preventDefault();
-    if (stateStore.read().keepRunningOnClose && tray) window.hide();
-    else void requestQuit();
+    if (stateStore.read().keepRunningOnClose && tray) {
+      lifecycle.info("window.hidden_on_close");
+      window.hide();
+    } else void requestQuit("window-close");
   });
   window.on("closed", () => {
+    lifecycle.info("window.closed", { quitting, exitCommitted });
     if (mainWindow === window) mainWindow = null;
+  });
+  window.webContents.on("render-process-gone", (_event, details) => {
+    lifecycle.error("window.renderer_gone", { reason: details.reason, exitCode: details.exitCode });
   });
   for (const event of ["enter-full-screen", "leave-full-screen", "maximize", "unmaximize"]) {
     window.on(event, () => send("launcher:window-state-changed", windowStateSnapshot(window)));
@@ -464,11 +524,13 @@ function registerIpc({ logger, stateStore }) {
 
   handle("launcher:doctor", () => runtimeHost.doctor());
   handle("launcher:cancel-turns", () => runtimeHost.cancelBrowserTurns());
+  handle("launcher:launch-codex-cli", () => runtimeHost.launchCodexCli());
   handle("launcher:bridge-enabled", async (_event, enabled) => {
     const result = await runtimeHost.setBridgeEnabled(enabled === true);
     const state = stateStore.update({
       bridgeEnabled: result.active,
-      codexRestartRequired: true,
+      codexCatalogVerified: result.active && result.catalogActive !== false,
+      codexRestartRequired: false,
     });
     send("launcher:state-changed", state);
     if (result.active) startCatalogVerificationMonitor({ logger, stateStore });
@@ -505,7 +567,7 @@ function registerIpc({ logger, stateStore }) {
       mcpSetupComplete: false,
       mcpRuntimeInstalled: false,
       mcpGuideStep: 0,
-      codexRestartRequired: true,
+      codexRestartRequired: false,
     });
     send("launcher:state-changed", state);
     stopCatalogVerificationMonitor();
@@ -521,8 +583,8 @@ function registerIpc({ logger, stateStore }) {
     stateStore.update({
       bridgeEnabled: true,
       coreSetupComplete: true,
-      codexCatalogVerified: false,
-      codexRestartRequired: true,
+      codexCatalogVerified: true,
+      codexRestartRequired: false,
       ...(result.mode === "browser-only" ? {
         mcpSetupComplete: false,
         mcpRuntimeInstalled: false,
@@ -534,8 +596,7 @@ function registerIpc({ logger, stateStore }) {
         message: error instanceof Error ? error.message : String(error),
       });
     });
-    startCatalogVerificationMonitor({ logger, stateStore });
-    return { ok: true, stdout: result.stdout, restartRequired: true };
+    return { ok: true, stdout: result.stdout, restartRequired: false };
   });
   handle("launcher:setup-mcp", async (_event, input) => {
     await browserHost.reveal();
@@ -576,7 +637,7 @@ function registerIpc({ logger, stateStore }) {
   handle("launcher:update-install", async () => {
     if (!updateController) throw new Error("Launcher updates are unavailable");
     const launch = await updateController.beginInstall();
-    const result = await requestQuit();
+    const result = await requestQuit("update-install");
     if (!result.ok) {
       updateController.cancelInstall(launch);
       throw new Error(result.message);
@@ -596,8 +657,10 @@ function registerIpc({ logger, stateStore }) {
   });
 }
 
-async function requestQuit() {
+async function requestQuit(reason = "unspecified") {
+  lifecycle.info("launcher.quit_requested", { reason, shutdownInProgress, exitCommitted });
   if (shutdownInProgress || exitCommitted) {
+    lifecycle.warn("launcher.quit_request_ignored", { reason, shutdownInProgress, exitCommitted });
     return { ok: false, message: "Launcher shutdown is already in progress" };
   }
   shutdownInProgress = true;
@@ -606,16 +669,18 @@ async function requestQuit() {
     if (activeOperation) {
       throw new Error(`Wait for ${activeOperation} to finish before quitting Codex Web GPT`);
     }
-    await runtimeSupervisor?.shutdown();
+    await runtimeSupervisor?.shutdown(`launcher:${reason}`);
     stopCatalogVerificationMonitor();
     quitting = true;
     browserHost?.destroy();
     await browserControl?.close();
     exitCommitted = true;
-    app.quit();
+    lifecycle.info("launcher.quit_committed", { reason });
+    commitAppQuit(reason);
     return { ok: true };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    lifecycle.error("launcher.quit_failed", { reason, message });
     quitting = false;
     showMainWindow();
     publishOperation({ name: "launcher-quit", status: "failed", message });
@@ -633,7 +698,7 @@ async function start() {
 
   const gotLock = app.requestSingleInstanceLock();
   if (!gotLock) {
-    app.quit();
+    commitAppQuit("single-instance-lock-denied");
     return;
   }
   app.on("second-instance", () => showMainWindow());
@@ -694,15 +759,19 @@ async function start() {
     control: browserControl.descriptor(),
     helper: { executable: process.execPath, script: BROWSER_HELPER_PATH },
     logger,
+    lifecycle,
     publishState: (state) => send("launcher:browser-state", state),
   });
   runtimeSupervisor = new RuntimeSupervisor({
     app,
     logger,
+    lifecycle,
     sourceRoot: SOURCE_ROOT,
     installedRuntimeRoot,
     runtimeRootProvider,
     coreHome: CORE_HOME,
+    codexHome: ISOLATED_CODEX.codexHome,
+    codexJournalPath: ISOLATED_CODEX.journalPath,
     browserDescriptorPath: BROWSER_DESCRIPTOR_PATH,
     publishOperation,
   });
@@ -713,6 +782,9 @@ async function start() {
     installedRuntimeRoot,
     runtimeRootProvider,
     browserDescriptorPath: BROWSER_DESCRIPTOR_PATH,
+    codexHome: ISOLATED_CODEX.codexHome,
+    codexJournalPath: ISOLATED_CODEX.journalPath,
+    desktopCodexHome: DESKTOP_CODEX_HOME,
     publishOperation,
     supervisor: runtimeSupervisor,
   });
@@ -778,17 +850,23 @@ async function start() {
     browserHost.destroy();
     await browserControl.close();
     mainWindow.destroy();
-    app.quit();
+    commitAppQuit("launcher-smoke-test-complete");
     return;
   }
   void (async () => {
+    const desktopMigration = await runtimeHost.ensureDesktopRouteIsOfficial();
+    if (desktopMigration.changed) {
+      logger.info("codex.desktop_route_restored_for_cli_isolation", {
+        isolatedCodexHome: ISOLATED_CODEX.codexHome,
+      });
+    }
     const upgrade = await runtimeHost.upgradeManagedRuntime();
     if (upgrade.updated) {
       const state = stateStore.update({
         bridgeEnabled: upgrade.bridgeEnabled,
         coreSetupComplete: true,
-        codexCatalogVerified: false,
-        codexRestartRequired: true,
+        codexCatalogVerified: upgrade.bridgeEnabled,
+        codexRestartRequired: false,
         ...(upgrade.mode === "browser-only" ? {
           mcpRuntimeInstalled: false,
           mcpSetupComplete: false,
@@ -916,14 +994,18 @@ async function start() {
     publishOperation({ name: "runtime-start", status: "failed", message });
   });
 
-  app.on("activate", () => showMainWindow());
+  app.on("activate", () => {
+    lifecycle.info("app.activate");
+    showMainWindow();
+  });
   app.on("before-quit", (event) => {
+    lifecycle.info("app.before_quit", { exitCommitted, quitting });
     if (exitCommitted) return;
     event.preventDefault();
-    void requestQuit();
+    void requestQuit("electron-before-quit");
   });
-  process.once("SIGINT", () => { void requestQuit(); });
-  process.once("SIGTERM", () => { void requestQuit(); });
+  process.once("SIGINT", () => { void requestQuit("signal:SIGINT"); });
+  process.once("SIGTERM", () => { void requestQuit("signal:SIGTERM"); });
 }
 
 void start().catch((error) => {
@@ -934,5 +1016,5 @@ void start().catch((error) => {
   try {
     dialog.showErrorBox("Codex Web GPT could not start", message);
   } catch {}
-  app.exit(1);
+  commitAppExit(1, "startup-fatal");
 });

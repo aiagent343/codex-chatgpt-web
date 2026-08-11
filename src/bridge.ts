@@ -80,6 +80,21 @@ interface OutputItem {
 
 export type ResponsesTerminalStatus = "completed" | "failed" | "incomplete";
 
+/*
+ * Bun owns response-body consumption once a Response is returned from Bun.serve. On Windows,
+ * observing that body with tee(), getReader(), or a wrapper ReadableStream can race Bun's native
+ * HTTP sink finalizer after a client disconnects. Keep lifecycle observation out-of-band instead:
+ * bridge-created push streams publish a resolve-only completion Promise that HttpTurnCounter can
+ * observe without ever touching the response body.
+ */
+const responseStreamCompletions = new WeakMap<ReadableStream<Uint8Array>, Promise<void>>();
+
+export function responseStreamCompletion(
+  stream: ReadableStream<Uint8Array>,
+): Promise<void> | undefined {
+  return responseStreamCompletions.get(stream);
+}
+
 export function bridgeToResponsesSSE(
   events: AsyncIterable<AdapterEvent>,
   modelId: string,
@@ -884,21 +899,41 @@ export function bridgeToResponsesSSE(
     // Returning a Promise from a ReadableStream pull() served by Bun on Windows hits Bun#32111's
     // native teardown crash. Keep only Windows push-driven and retain HWM backpressure by polling
     // desiredSize; Darwin/Linux use the native pull contract below.
-    return new ReadableStream<Uint8Array>({
+    let resolveCompletion!: () => void;
+    const completion = new Promise<void>(resolve => {
+      resolveCompletion = resolve;
+    });
+    let completionResolved = false;
+    const finishCompletion = () => {
+      if (completionResolved) return;
+      completionResolved = true;
+      resolveCompletion();
+    };
+    const stream = new ReadableStream<Uint8Array>({
       start(streamController) {
         controller = streamController;
         startStream();
-        void pump().catch(error => {
-          if (closed) return;
-          closed = true;
-          if (beat) clearInterval(beat);
-          onCancel?.();
-          returnIterator();
-          try { controller.error(error); } catch { /* already closed */ }
-        });
+        void pump()
+          .catch(error => {
+            if (closed) return;
+            closed = true;
+            if (beat) clearInterval(beat);
+            onCancel?.();
+            returnIterator();
+            try { controller.error(error); } catch { /* already closed */ }
+          })
+          .finally(finishCompletion);
       },
-      cancel: cancelStream,
+      cancel(reason) {
+        try {
+          cancelStream();
+        } finally {
+          finishCompletion();
+        }
+      },
     });
+    responseStreamCompletions.set(stream, completion);
+    return stream;
   }
 
   return new ReadableStream<Uint8Array>({

@@ -324,6 +324,47 @@ function hasLikelyRawWindowsPath(input: string): boolean {
   return /(?:[A-Za-z]:|(?:^|[\s"'=:(])\.{1,2})\\(?!\\)/m.test(input);
 }
 
+function repairSingleMissingRootObjectClose(input: string): string | undefined {
+  const candidate = input.trim();
+  if (!candidate.startsWith("{")) return undefined;
+
+  const stack: string[] = [];
+  let inString = false;
+  let escaped = false;
+
+  for (const char of candidate) {
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      }
+      else if (char === "\\") {
+        escaped = true;
+      }
+      else if (char === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (char === '"') {
+      inString = true;
+      continue;
+    }
+    if (char === "{" || char === "[") {
+      stack.push(char);
+      continue;
+    }
+    if (char === "}" || char === "]") {
+      const expected = char === "}" ? "{" : "[";
+      if (stack.pop() !== expected) return undefined;
+    }
+  }
+
+  if (inString || escaped || stack.length !== 1 || stack[0] !== "{") return undefined;
+  if (/[{[,:]$/.test(candidate)) return undefined;
+  return `${candidate}}`;
+}
+
 function buildJsonAttempts(text: string): string[] {
   let candidate = text.trim();
 
@@ -405,6 +446,17 @@ function buildJsonAttempts(text: string): string[] {
         pushUnique(attempts, variant);
       }
     }
+  }
+
+  /*
+   * A browser-rendered machine decision can occasionally lose only its final outer `}` while all
+   * strings and nested argument containers are complete. Recover that one deterministic case, and
+   * nothing broader. parseNativeToolDecision still performs the normal decision/schema validation
+   * after JSON.parse, so an object missing required semantic fields remains rejected.
+   */
+  for (const attempt of [...attempts]) {
+    const repaired = repairSingleMissingRootObjectClose(attempt);
+    if (repaired) pushUnique(attempts, repaired);
   }
 
   return attempts;

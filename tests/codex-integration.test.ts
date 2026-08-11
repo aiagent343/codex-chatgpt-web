@@ -39,10 +39,21 @@ function fixture(): { root: string; codexHome: string; appHome: string } {
 afterEach(() => {
   delete process.env.CODEX_HOME;
   delete process.env.CODEX_CHATGPT_WEB_HOME;
+  delete process.env.CODEX_CHATGPT_WEB_CODEX_JOURNAL;
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
 describe("reversible native Codex route integration", () => {
+  test("supports a dedicated integration journal for an isolated Codex CLI", () => {
+    const { root } = fixture();
+    const journalPath = join(root, "isolated", "route-journal.json");
+    process.env.CODEX_CHATGPT_WEB_CODEX_JOURNAL = journalPath;
+
+    expect(getCodexJournalPath()).toBe(journalPath);
+    installCodexIntegration(defaultConfig("browser-only"));
+    expect(readFileSync(journalPath, "utf8")).toContain('"version": 8');
+  });
+
   test("expands a configured tilde Codex home consistently with launcher paths", () => {
     process.env.CODEX_HOME = "~/custom-codex-home";
     expect(getCodexHome()).toBe(join(homedir(), "custom-codex-home"));

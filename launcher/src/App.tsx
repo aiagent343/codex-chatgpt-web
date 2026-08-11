@@ -562,6 +562,7 @@ function LauncherShell({
             {surface === "routing" ? (
               <RouteSurface
                 copy={copy}
+                setError={setError}
                 showSetup={() => setSurface("setup")}
                 snapshot={snapshot}
               />
@@ -810,16 +811,30 @@ function BrowserSurface({
 
 function RouteSurface({
   copy,
+  setError,
   showSetup,
   snapshot,
 }: {
   copy: Copy;
+  setError: (message: string | null) => void;
   showSetup: () => void;
   snapshot: LauncherSnapshot;
 }) {
+  const [launching, setLaunching] = useState(false);
   const configured = snapshot.state.coreSetupComplete === true
     && snapshot.state.codexCatalogVerified === true;
   const modelsAvailable = configured && snapshot.state.bridgeEnabled;
+  const launchCli = async () => {
+    setLaunching(true);
+    setError(null);
+    try {
+      await api!.launchCodexCli();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setLaunching(false);
+    }
+  };
 
   return (
     <ContentSurface narrow subtitle={copy.routeSubtitle} title={copy.routeTitle}>
@@ -827,19 +842,19 @@ function RouteSurface({
         <StateDot state={modelsAvailable ? "ready" : "error"} />
         <span>
           <small>{copy.currentRoute}</small>
-          <strong>{modelsAvailable ? `${copy.openAiRoute} + ${copy.programRoute}` : copy.notConfigured}</strong>
+          <strong>{modelsAvailable ? copy.routesIsolated : copy.notConfigured}</strong>
         </span>
       </div>
 
       <div className="route-choice-grid" aria-label={copy.routeTitle} role="list">
-        <div className={`route-choice-card${modelsAvailable ? " is-active" : ""}`} role="listitem">
+        <div className="route-choice-card is-active" role="listitem">
           <span className="route-choice-icon"><Icon name="globe" /></span>
           <span className="route-choice-copy">
             <strong>{copy.openAiRoute}</strong>
             <small>{copy.openAiRouteBody}</small>
           </span>
           <span className="route-choice-state">
-            {modelsAvailable ? <><Icon name="check" /> {copy.routeSelected}</> : copy.notConfigured}
+            <><Icon name="check" /> {copy.desktopOfficial}</>
           </span>
         </div>
 
@@ -859,6 +874,14 @@ function RouteSurface({
         <NoticeRow icon="alert" tone="warning">
           <span>{copy.setupRequiredForProgram}</span>
           <SecondaryButton onClick={showSetup}>{copy.openSetup}</SecondaryButton>
+        </NoticeRow>
+      ) : null}
+      {modelsAvailable ? (
+        <NoticeRow icon="check" tone="success">
+          <span>{copy.cliReady}</span>
+          <SecondaryButton disabled={launching} onClick={() => void launchCli()}>
+            {launching ? copy.running : copy.openCli}
+          </SecondaryButton>
         </NoticeRow>
       ) : null}
       <NoticeRow icon={modelsAvailable ? "check" : "alert"} tone={modelsAvailable ? "success" : "warning"}>

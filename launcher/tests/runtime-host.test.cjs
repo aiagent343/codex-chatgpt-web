@@ -20,14 +20,18 @@ sandboxRepairModule.repairCodexWindowsSandbox = (options) => {
 const { RuntimeHost } = require("../electron/runtime.cjs");
 
 function hostFor(existingConfig) {
+  const root = path.join(os.tmpdir(), "codex-web-gpt-runtime-host-test");
   const host = new RuntimeHost({
     app: {
-      getPath: () => path.join(os.tmpdir(), "codex-web-gpt-runtime-host-test"),
+      getPath: () => root,
       getVersion: () => "1.1.3",
     },
     logger: { info() {}, warn() {}, error() {} },
     sourceRoot: "/source",
     browserDescriptorPath: "/runtime/launcher-browser.json",
+    codexHome: path.join(root, "codex-cli"),
+    codexJournalPath: path.join(root, "codex-cli", "integration-journal.json"),
+    desktopCodexHome: path.join(root, "desktop-codex"),
     supervisor: {
       readConfig: () => existingConfig,
       readSetupConfig: () => existingConfig,
@@ -55,10 +59,10 @@ test("core setup starts in browser-only mode when no installation exists", async
   assert.deepEqual(fixture.invocation().args.slice(0, 2), ["setup", "--browser-only"]);
 });
 
-test("core setup explicitly authorizes reversible replacement of the previous Codex route", async () => {
+test("core setup never authorizes replacement outside its isolated Codex CLI home", async () => {
   const fixture = hostFor(null);
   await fixture.host.setupCore();
-  assert.equal(fixture.invocation().args.includes("--replace-codex-route"), true);
+  assert.equal(fixture.invocation().args.includes("--replace-codex-route"), false);
 });
 
 test("core setup remains fail-closed when Windows Codex sandbox repair fails", async () => {
@@ -73,12 +77,85 @@ test("core setup remains fail-closed when Windows Codex sandbox repair fails", a
     );
     assert.equal(fixture.invocation(), undefined);
     assert.equal(sandboxRepairCalls.length, 1);
-    assert.equal(sandboxRepairCalls[0].codexHome, fixture.host.codexHome);
+    assert.equal(sandboxRepairCalls[0].codexHome, fixture.host.desktopCodexHome);
     assert.equal(sandboxRepairCalls[0].smoke, true);
   } finally {
     sandboxRepairFailure = null;
     sandboxRepairCalls.length = 0;
   }
+});
+
+test("every managed runtime command receives the isolated Codex home and journal", async () => {
+  const fixture = hostFor(null);
+  fixture.host.command = () => ({
+    executable: process.execPath,
+    args: ["-e", "process.stdout.write(JSON.stringify({home:process.env.CODEX_HOME,journal:process.env.CODEX_CHATGPT_WEB_CODEX_JOURNAL}))"],
+    cwd: os.tmpdir(),
+  });
+
+  const result = await fixture.host.run("environment-probe", []);
+  assert.deepEqual(JSON.parse(result.stdout), {
+    home: fixture.host.codexHome,
+    journal: fixture.host.codexJournalPath,
+  });
+  assert.notEqual(fixture.host.codexHome, fixture.host.desktopCodexHome);
+});
+
+test("legacy Desktop routing is restored once before isolated CLI ownership begins", async () => {
+  const fixture = hostFor(null);
+  const calls = [];
+  fixture.host.supervisor.stopForSetup = async () => { calls.push("runtime:stop"); };
+  fixture.host.launcherControlEnvironment = () => ({ CODEX_WEB_GPT_LAUNCHER_CONTROL_TOKEN: "test-token" });
+  fixture.host.run = async (_name, args, options) => {
+    calls.push({ args, env: options.env });
+    if (args.join(" ") === "route status") {
+      return { stdout: JSON.stringify({
+        installed: true,
+        active: true,
+        catalogActive: true,
+        configPath: path.join(fixture.host.desktopCodexHome, "config.toml"),
+        errors: [],
+      }) };
+    }
+    return { stdout: "" };
+  };
+
+  const result = await fixture.host.ensureDesktopRouteIsOfficial();
+  assert.deepEqual(result, { changed: true, installed: true });
+  assert.equal(calls[0].env.CODEX_HOME, fixture.host.desktopCodexHome);
+  assert.equal(calls[0].env.CODEX_CHATGPT_WEB_CODEX_JOURNAL,
+    path.join(path.dirname(fixture.host.codexHome), "codex", "integration-journal.json"));
+  assert.equal(calls[1], "runtime:stop");
+  assert.deepEqual(calls[2].args, ["uninstall", "--yes", "--keep-data", "--launcher-control"]);
+  assert.equal(calls[2].env.CODEX_WEB_GPT_LAUNCHER_CONTROL_TOKEN, "test-token");
+});
+
+test("legacy Desktop migration never reuses the isolated CLI journal", async () => {
+  const fixture = hostFor(null);
+  fixture.host.run = async (_name, args, options) => {
+    assert.deepEqual(args, ["route", "status"]);
+    assert.equal(options.env.CODEX_HOME, fixture.host.desktopCodexHome);
+    assert.notEqual(options.env.CODEX_CHATGPT_WEB_CODEX_JOURNAL, fixture.host.codexJournalPath);
+    assert.equal(options.env.CODEX_CHATGPT_WEB_CODEX_JOURNAL,
+      path.join(path.dirname(fixture.host.codexHome), "codex", "integration-journal.json"));
+    return { stdout: JSON.stringify({ installed: false, active: false, catalogActive: false, errors: [] }) };
+  };
+  const result = await fixture.host.ensureDesktopRouteIsOfficial();
+  assert.deepEqual(result, { changed: false, installed: false });
+});
+
+test("legacy Desktop migration refuses a journal for any other config", async () => {
+  const fixture = hostFor(null);
+  fixture.host.run = async () => ({ stdout: JSON.stringify({
+    installed: true,
+    active: true,
+    configPath: path.join(os.tmpdir(), "someone-else", "config.toml"),
+    errors: [],
+  }) });
+  await assert.rejects(
+    fixture.host.ensureDesktopRouteIsOfficial(),
+    /does not target the expected Codex Desktop config/,
+  );
 });
 
 test("launcher update transaction upgrades its owned full runtime with saved configuration", async () => {

@@ -152,6 +152,8 @@ test("startup follows an installed route and starts the runtime only while it is
     patch: {
       bridgeEnabled: false,
       coreSetupComplete: true,
+      codexCatalogVerified: false,
+      codexRestartRequired: false,
     },
     shouldStartRuntime: false,
   });
@@ -162,8 +164,12 @@ test("startup follows an installed route and starts the runtime only while it is
   }, {
     installed: true,
     active: true,
+    catalogActive: true,
   }), {
-    patch: null,
+    patch: {
+      codexCatalogVerified: true,
+      codexRestartRequired: false,
+    },
     shouldStartRuntime: true,
   });
 });

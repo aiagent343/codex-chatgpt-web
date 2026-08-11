@@ -7,7 +7,8 @@ const { writePrivateFileAtomic } = require("./atomic-file.cjs");
 const { embeddedRuntimeInvocation, runtimeInvocation } = require("./runtime-command.cjs");
 const { redactText } = require("./logging.cjs");
 const { DETACH_OWNED_CHILD, terminateOwnedProcessTree } = require("./process-tree.cjs");
-const { repairCodexWindowsSandbox } = require("./codex-sandbox-repair.cjs");
+const { locateCodexExecutable, repairCodexWindowsSandbox } = require("./codex-sandbox-repair.cjs");
+const { launchIsolatedCodexCli } = require("./codex-cli-launcher.cjs");
 
 const MAX_CAPTURE_BYTES = 8 * 1024 * 1024;
 const MAX_RUNTIME_LOG_LINE_CHARS = 64 * 1024;
@@ -126,6 +127,8 @@ class RuntimeHost {
     runtimeRootProvider,
     browserDescriptorPath,
     codexHome,
+    codexJournalPath,
+    desktopCodexHome,
     launchAgentsDir,
     platform = process.platform,
     publishOperation,
@@ -143,6 +146,10 @@ class RuntimeHost {
       : process.env.CODEX_HOME?.trim()
         ? resolveUserPath(process.env.CODEX_HOME.trim())
         : path.join(os.homedir(), ".codex");
+    this.codexJournalPath = codexJournalPath ? resolveUserPath(codexJournalPath) : null;
+    this.desktopCodexHome = desktopCodexHome
+      ? resolveUserPath(desktopCodexHome)
+      : path.join(os.homedir(), ".codex");
     this.launchAgentsDir = launchAgentsDir
       ? resolveUserPath(launchAgentsDir)
       : path.join(os.homedir(), "Library", "LaunchAgents");
@@ -247,7 +254,7 @@ class RuntimeHost {
       || path.dirname(this.supervisor.configPath);
     const paths = new Set([
       this.supervisor.configPath,
-      path.join(coreHome, "codex", "integration-journal.json"),
+      this.codexJournalPath || path.join(coreHome, "codex", "integration-journal.json"),
       path.join(this.codexHome, "config.toml"),
       path.join(this.codexHome, "models_cache.json"),
       path.join(coreHome, "secrets", "tunnel-runtime.key"),
@@ -338,7 +345,7 @@ class RuntimeHost {
     const changed = this.setupCheckpointChanged(checkpoint);
     let stopError;
     try {
-      await this.supervisor.stopForSetup();
+      await this.supervisor.stopForSetup("rollback-first-setup");
     } catch (error) {
       stopError = error;
     }
@@ -383,6 +390,10 @@ class RuntimeHost {
           detached: DETACH_OWNED_CHILD,
           env: {
             ...process.env,
+            CODEX_HOME: this.codexHome,
+            ...(this.codexJournalPath
+              ? { CODEX_CHATGPT_WEB_CODEX_JOURNAL: this.codexJournalPath }
+              : {}),
             CODEX_CHATGPT_WEB_BROWSER_HOST_DESCRIPTOR: this.browserDescriptorPath,
             ...(options.env || {}),
           },
@@ -530,6 +541,65 @@ class RuntimeHost {
     return parseBridgeRouteResult(result.stdout, { requireInstalled: true });
   }
 
+  async ensureDesktopRouteIsOfficial() {
+    if (!this.codexJournalPath) return { changed: false, installed: false };
+    const pathIdentity = (value) => {
+      const resolved = path.resolve(value);
+      return this.platform === "win32" ? resolved.toLowerCase() : resolved;
+    };
+    if (pathIdentity(this.codexHome) === pathIdentity(this.desktopCodexHome)) {
+      throw new Error("The isolated Codex CLI home must differ from the Codex Desktop home");
+    }
+    const legacyDesktopJournalPath = path.join(
+      path.dirname(this.codexHome), "codex", "integration-journal.json",
+    );
+    const desktopEnvironment = {
+      CODEX_HOME: this.desktopCodexHome,
+      CODEX_CHATGPT_WEB_CODEX_JOURNAL: legacyDesktopJournalPath,
+    };
+    const statusResult = await this.run("desktop-route-migration", ["route", "status"], {
+      embedded: true,
+      env: desktopEnvironment,
+      message: "Checking the legacy Codex Desktop route",
+      successMessage: "Legacy Codex Desktop route checked",
+      timeoutMs: 15_000,
+    });
+    const status = parseBridgeRouteResult(statusResult.stdout, { requireInstalled: true });
+    if (!status.installed) return { changed: false, installed: false };
+    const expectedConfigPath = path.join(this.desktopCodexHome, "config.toml");
+    if (typeof status.configPath !== "string"
+      || pathIdentity(status.configPath) !== pathIdentity(expectedConfigPath)) {
+      throw new Error("The legacy integration journal does not target the expected Codex Desktop config");
+    }
+    await this.supervisor.stopForSetup("desktop-route-migration");
+    await this.run("desktop-route-migration", ["uninstall", "--yes", "--keep-data", "--launcher-control"], {
+      embedded: true,
+      env: { ...desktopEnvironment, ...this.launcherControlEnvironment() },
+      message: "Restoring Codex Desktop to the official OpenAI route",
+      successMessage: "Codex Desktop now uses its official OpenAI route",
+      timeoutMs: UNINSTALL_TIMEOUT_MS,
+    });
+    return { changed: true, installed: true };
+  }
+
+  async launchCodexCli() {
+    if (this.currentOperation()) throw new Error(`Another launcher operation is active: ${this.currentOperation()}`);
+    const route = await this.bridgeStatus("codex-cli-launch");
+    if (!route.installed || !route.active || route.catalogActive === false) {
+      throw new Error("Install and enable the isolated WebGPT CLI before opening it");
+    }
+    const runtime = await this.supervisor.startIfConfigured();
+    if (runtime.status !== "ready") {
+      throw new Error(`Local runtime is ${runtime.status}${runtime.detail ? `: ${runtime.detail}` : ""}`);
+    }
+    return launchIsolatedCodexCli({
+      codexExe: locateCodexExecutable(),
+      codexHome: this.codexHome,
+      cwd: os.homedir(),
+      platform: this.platform,
+    });
+  }
+
   async restoreBridgeRouteWithinOperation(operationName) {
     const current = await this.bridgeStatus(operationName);
     if (!current.installed || !current.active) return current;
@@ -579,7 +649,7 @@ class RuntimeHost {
           return parseBridgeRouteResult(connected.stdout, { expectedActive: true });
         } catch (error) {
           let cleanupError;
-          try { await this.supervisor.stopForSetup(); } catch (caught) { cleanupError = caught; }
+          try { await this.supervisor.stopForSetup("bridge-connect-failure-cleanup"); } catch (caught) { cleanupError = caught; }
           if (!cleanupError) throw error;
           throw new Error(
             `${error instanceof Error ? error.message : String(error)}; stopping the unused runtime also failed:`
@@ -588,7 +658,7 @@ class RuntimeHost {
         }
       }
 
-      await this.supervisor.stopForSetup();
+      await this.supervisor.stopForSetup("bridge-disconnect");
       if (!current.active) return current;
       try {
         const disconnected = await this.run(name, ["route", "disconnect"], {
@@ -646,7 +716,7 @@ class RuntimeHost {
     try {
       try {
         if (previousRuntime.owner === "external") this.supervisor.prepareExternalMigration();
-        else await this.supervisor.stopForSetup();
+        else await this.supervisor.stopForSetup("uninstall-integration");
       } catch (error) {
         try {
           await this.restoreBridgeRouteWithinOperation(name);
@@ -689,7 +759,7 @@ class RuntimeHost {
     if (this.currentOperation()) throw new Error(`Another launcher operation is active: ${this.currentOperation()}`);
     if (this.platform === "win32") {
       const sandboxRepair = repairCodexWindowsSandbox({
-        codexHome: this.codexHome,
+        codexHome: this.desktopCodexHome,
         smoke: true,
       });
       this.logger.info("codex.windows_sandbox_ready", {
@@ -708,7 +778,6 @@ class RuntimeHost {
       "--browser-host-descriptor",
       this.browserDescriptorPath,
       "--acknowledge-unofficial",
-      "--replace-codex-route",
       "--restart-service",
     ];
     const result = await this.runSetup("core-setup", args, {
@@ -724,7 +793,7 @@ class RuntimeHost {
     if (this.platform === "win32") {
       try {
         const sandboxRepair = repairCodexWindowsSandbox({
-          codexHome: this.codexHome,
+          codexHome: this.desktopCodexHome,
           smoke: false,
         });
         this.logger.info("codex.windows_sandbox_startup_check", {
@@ -759,11 +828,12 @@ class RuntimeHost {
       successMessage: `Launcher runtime upgraded to ${currentVersion}`,
       timeoutMs: existing.mode === "full" ? MCP_SETUP_TIMEOUT_MS : CORE_SETUP_TIMEOUT_MS,
     });
-    if (!route.active) await this.setBridgeEnabled(false);
+    if (route.installed && !route.active) await this.setBridgeEnabled(false);
+    const bridgeEnabled = route.installed ? route.active : true;
     return {
       updated: true,
       mode: existing.mode,
-      bridgeEnabled: route.active,
+      bridgeEnabled,
       fromVersion: existing.config.releaseVersion,
       toVersion: currentVersion,
       stdout: result.stdout,
@@ -821,7 +891,7 @@ class RuntimeHost {
     let setupCommandStarted = false;
     try {
       if (previousRuntime.owner === "external") this.supervisor.prepareExternalMigration();
-      else await this.supervisor.stopForSetup();
+      else await this.supervisor.stopForSetup(`setup:${name}`);
       setupCommandStarted = true;
       const result = await this.run(name, args, options);
       const runtime = await this.supervisor.startIfConfigured();

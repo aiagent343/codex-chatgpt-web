@@ -256,23 +256,31 @@ class RuntimeSupervisor {
   constructor({
     app,
     logger,
+    lifecycle,
     sourceRoot,
     installedRuntimeRoot,
     runtimeRootProvider,
     coreHome,
+    codexHome,
+    codexJournalPath,
     browserDescriptorPath,
     publishOperation,
     runtimeInvocationFactory = runtimeInvocation,
+    spawnProcess = spawn,
   }) {
     this.app = app;
     this.logger = logger;
+    this.lifecycle = lifecycle || null;
     this.sourceRoot = sourceRoot;
     this.installedRuntimeRoot = installedRuntimeRoot;
     this.runtimeRootProvider = runtimeRootProvider;
     this.coreHome = coreHome;
+    this.codexHome = codexHome || null;
+    this.codexJournalPath = codexJournalPath || null;
     this.browserDescriptorPath = browserDescriptorPath;
     this.publishOperation = publishOperation;
     this.runtimeInvocationFactory = runtimeInvocationFactory;
+    this.spawnProcess = spawnProcess;
     this.configPath = path.join(coreHome, "config.json");
     this.statePath = path.join(coreHome, "runtime", "launcher-supervisor.json");
     this.daemon = null;
@@ -402,17 +410,29 @@ class RuntimeSupervisor {
   }
 
   spawnChild(name, invocation) {
-    const child = spawn(invocation.executable, invocation.args, {
+    const child = this.spawnProcess(invocation.executable, invocation.args, {
       cwd: invocation.cwd,
       detached: DETACH_OWNED_CHILD,
       env: {
         ...process.env,
+        ...(this.codexHome ? { CODEX_HOME: this.codexHome } : {}),
+        ...(this.codexJournalPath
+          ? { CODEX_CHATGPT_WEB_CODEX_JOURNAL: this.codexJournalPath }
+          : {}),
         CODEX_CHATGPT_WEB_BROWSER_HOST_DESCRIPTOR: this.browserDescriptorPath,
       },
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });
     this[name] = child;
+    this.lifecycle?.info("runtime.child_spawned", {
+      name,
+      pid: child.pid,
+      parentPid: process.pid,
+      executable: invocation.executable,
+      cwd: invocation.cwd,
+      detached: DETACH_OWNED_CHILD,
+    });
     this.lastChildFailure[name] = null;
     this.lastChildOutput[name] = null;
     collectLines(child.stdout, (line) => {
@@ -420,12 +440,14 @@ class RuntimeSupervisor {
       this.logger.info(`runtime.${name}_stdout`, { line });
     }, (error) => {
       this.logger.warn(`runtime.${name}_stdout_unavailable`, { message: errorMessage(error) });
+      this.lifecycle?.warn("runtime.child_stdout_unavailable", { name, pid: child.pid, message: errorMessage(error) });
     });
     collectLines(child.stderr, (line) => {
       this.lastChildOutput[name] = redactText(line).slice(0, 1_000);
       this.logger.warn(`runtime.${name}_stderr`, { line });
     }, (error) => {
       this.logger.warn(`runtime.${name}_stderr_unavailable`, { message: errorMessage(error) });
+      this.lifecycle?.warn("runtime.child_stderr_unavailable", { name, pid: child.pid, message: errorMessage(error) });
     });
     let terminalHandled = false;
     const handleTerminal = ({ code = null, signal = null, error = null }) => {
@@ -446,6 +468,15 @@ class RuntimeSupervisor {
         error ? `runtime.${name}_spawn_failed` : `runtime.${name}_exited`,
         error ? { message: error.message } : { code, signal },
       );
+      this.lifecycle?.[expected ? "info" : "error"]("runtime.child_exit", {
+        name,
+        pid: child.pid,
+        code,
+        signal,
+        expected,
+        restartable,
+        error: error?.message || null,
+      });
       if (!expected && restartable && statePersisted) this.scheduleRecovery(name);
     };
     child.once("error", (error) => {
@@ -454,8 +485,12 @@ class RuntimeSupervisor {
         return;
       }
       this.logger.error(`runtime.${name}_process_error`, { message: error.message, pid: child.pid });
+      this.lifecycle?.error("runtime.child_error", { name, pid: child.pid, message: error.message });
     });
     child.once("exit", (code, signal) => handleTerminal({ code, signal }));
+    child.once("close", (code, signal) => {
+      this.lifecycle?.info("runtime.child_close", { name, pid: child.pid, code, signal });
+    });
     this.logger.info(`runtime.${name}_started`, { pid: child.pid });
     this.writeState("starting");
     return child;
@@ -1612,11 +1647,22 @@ class RuntimeSupervisor {
     this[name] = null;
   }
 
-  async stopForSetup() {
+  async stopForSetup(reason = "setup-operation") {
+    this.lifecycle?.info("runtime.supervisor_stop_requested", {
+      reason,
+      coalesced: Boolean(this.stopPromise),
+      daemonPid: this.daemon?.pid || null,
+      tunnelPid: this.tunnel?.pid || null,
+    });
     if (this.stopPromise) return this.stopPromise;
     this.stopPromise = this.performStopForSetup();
     try {
-      return await this.stopPromise;
+      const result = await this.stopPromise;
+      this.lifecycle?.info("runtime.supervisor_stop_completed", { reason, status: result?.status || null });
+      return result;
+    } catch (error) {
+      this.lifecycle?.error("runtime.supervisor_stop_failed", { reason, message: errorMessage(error) });
+      throw error;
     } finally {
       this.stopPromise = null;
     }
@@ -1727,12 +1773,12 @@ class RuntimeSupervisor {
   }
 
   async restart() {
-    await this.stopForSetup();
+    await this.stopForSetup("runtime-restart");
     return this.startIfConfigured();
   }
 
-  async shutdown() {
-    return this.stopForSetup();
+  async shutdown(reason = "launcher-shutdown") {
+    return this.stopForSetup(reason);
   }
 }
 

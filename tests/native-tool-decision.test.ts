@@ -60,6 +60,33 @@ test("parses ordinary JSON", () => {
   ).toBe("OK");
 });
 
+test("repairs exactly one missing outer object close", () => {
+  expect(
+    finalContent(
+      '{"decision":"final","content":"RECOVERED"',
+    ),
+  ).toBe("RECOVERED");
+});
+
+test("repairs a tool call whose nested arguments are complete but outer close is missing", () => {
+  const result = parseNativeToolDecision(
+    '{"decision":"tool_call","name":"shell_command","arguments":{"command":"Write-Output SAFE"}',
+    parsedWithShellCommand,
+  );
+
+  expect(result.type).toBe("tool_calls");
+  if (result.type !== "tool_calls") throw new Error("Expected tool calls");
+  expect(result.requests[0]?.arguments).toEqual({ command: "Write-Output SAFE" });
+});
+
+test("does not guess an unterminated JSON string or nested object", () => {
+  expect(() => finalContent('{"decision":"final","content":"BROKEN')).toThrow("invalid JSON");
+  expect(() => parseNativeToolDecision(
+    '{"decision":"tool_call","name":"shell_command","arguments":{"command":"BROKEN"',
+    parsedWithShellCommand,
+  )).toThrow("invalid JSON");
+});
+
 test("repairs Markdown underscore escape", () => {
   expect(
     finalContent(

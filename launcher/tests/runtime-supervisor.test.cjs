@@ -6,6 +6,8 @@ const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
+const { EventEmitter } = require("node:events");
+const { PassThrough } = require("node:stream");
 const { packagedRuntimePaths } = require("../electron/runtime-command.cjs");
 const { linuxDesktopEntry, requireAutostartState } = require("../electron/autostart.cjs");
 const {
@@ -80,6 +82,78 @@ test("packaged runtime paths are native on Windows and Unix", () => {
   const linux = packagedRuntimePaths("/opt/codex/resources", "linux");
   assert.equal(path.basename(linux.executable), "bun");
   assert.equal(path.basename(linux.entrypoint), "cli.js");
+});
+
+test("Provider children inherit the isolated Codex home and route journal", () => {
+  const root = path.join(os.tmpdir(), `codex-web-gpt-supervisor-env-${process.pid}`);
+  let invocation;
+  const lifecycleEvents = [];
+  const child = new EventEmitter();
+  child.pid = 123;
+  child.exitCode = null;
+  child.signalCode = null;
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  const supervisor = new RuntimeSupervisor({
+    app: {},
+    logger: { info() {}, warn() {}, error() {} },
+    lifecycle: {
+      info(event, detail) { lifecycleEvents.push({ level: "info", event, detail }); },
+      warn(event, detail) { lifecycleEvents.push({ level: "warning", event, detail }); },
+      error(event, detail) { lifecycleEvents.push({ level: "error", event, detail }); },
+    },
+    sourceRoot: root,
+    coreHome: root,
+    codexHome: path.join(root, "codex-cli"),
+    codexJournalPath: path.join(root, "codex-cli", "integration-journal.json"),
+    browserDescriptorPath: path.join(root, "launcher.json"),
+    spawnProcess(executable, args, options) {
+      invocation = { executable, args, options };
+      return child;
+    },
+  });
+
+  supervisor.spawnChild("daemon", { executable: process.execPath, args: [], cwd: root });
+  assert.equal(invocation.options.env.CODEX_HOME, path.join(root, "codex-cli"));
+  assert.equal(
+    invocation.options.env.CODEX_CHATGPT_WEB_CODEX_JOURNAL,
+    path.join(root, "codex-cli", "integration-journal.json"),
+  );
+  assert.notEqual(invocation.options.env.CODEX_HOME, path.join(os.homedir(), ".codex"));
+  child.stdout.end();
+  child.stderr.end();
+  child.emit("exit", 0, null);
+  child.emit("close", 0, null);
+  assert.deepEqual(lifecycleEvents.map(({ event }) => event), [
+    "runtime.child_spawned",
+    "runtime.child_exit",
+    "runtime.child_close",
+  ]);
+  assert.equal(lifecycleEvents[0].detail.parentPid, process.pid);
+  assert.equal(lifecycleEvents[1].detail.code, 0);
+});
+
+test("supervisor persists the reason and result of an idle stop request", async () => {
+  const root = path.join(os.tmpdir(), `codex-web-gpt-supervisor-stop-reason-${process.pid}`);
+  const lifecycleEvents = [];
+  const supervisor = new RuntimeSupervisor({
+    app: {},
+    logger: { info() {}, warn() {}, error() {} },
+    lifecycle: {
+      info(event, detail) { lifecycleEvents.push({ level: "info", event, detail }); },
+      warn(event, detail) { lifecycleEvents.push({ level: "warning", event, detail }); },
+      error(event, detail) { lifecycleEvents.push({ level: "error", event, detail }); },
+    },
+    sourceRoot: root,
+    coreHome: root,
+    browserDescriptorPath: path.join(root, "launcher.json"),
+  });
+
+  assert.deepEqual(await supervisor.stopForSetup("regression-test"), { status: "stopped" });
+  assert.deepEqual(lifecycleEvents.map(({ event, detail }) => ({ event, reason: detail.reason })), [
+    { event: "runtime.supervisor_stop_requested", reason: "regression-test" },
+    { event: "runtime.supervisor_stop_completed", reason: "regression-test" },
+  ]);
 });
 
 test("Linux autostart launches the durable AppImage invisibly", () => {
