@@ -1,5 +1,9 @@
 # Provider v7 Productization Task
 
+> Historical task: completed and later superseded by journal v8. The current route keeps
+> `model_provider="openai"` and manages `openai_base_url` so Codex retains its built-in identity and
+> existing Desktop tasks. See section 49 of `docs/DEVELOPMENT_HANDOFF.md`.
+
 You are modifying the CURRENT WORKING COPY ONLY.
 
 Do not modify files outside this repository.
@@ -27,7 +31,7 @@ model_provider = "chatgpt_web_http"
 name = "ChatGPT Web HTTP"
 base_url = "<routeUrl(config)>"
 wire_api = "responses"
-requires_openai_auth = false
+requires_openai_auth = true
 supports_websockets = false
 supports_standalone_web_search = false
 stream_idle_timeout_ms = 300000
@@ -198,7 +202,7 @@ The managed table must contain:
 name = "ChatGPT Web HTTP"
 base_url = "<route URL>"
 wire_api = "responses"
-requires_openai_auth = false
+requires_openai_auth = true
 supports_websockets = false
 supports_standalone_web_search = false
 stream_idle_timeout_ms = 300000

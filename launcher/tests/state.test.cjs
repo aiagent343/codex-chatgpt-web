@@ -5,6 +5,7 @@ const os = require("node:os");
 const path = require("node:path");
 const {
   SESSION_REFRESH_REMINDER_INTERVAL_MS,
+  bridgeRouteStartupPlan,
   createStateStore,
   nextSessionRefreshReminderAt,
   validateSidebarState,
@@ -117,4 +118,58 @@ test("session refresh reminders are deferred by exactly 48 hours", () => {
   assert.equal(SESSION_REFRESH_REMINDER_INTERVAL_MS, 48 * 60 * 60 * 1000);
   assert.equal(nextSessionRefreshReminderAt(now), "2026-08-07T12:00:00.000Z");
   assert.throws(() => nextSessionRefreshReminderAt(Number.NaN), /must be finite/);
+});
+
+test("startup clears stale setup state when the Codex route is no longer installed", () => {
+  const current = {
+    bridgeEnabled: true,
+    coreSetupComplete: true,
+    codexCatalogVerified: false,
+    codexRestartRequired: true,
+  };
+  const plan = bridgeRouteStartupPlan(current, {
+    installed: false,
+    active: false,
+  });
+
+  assert.deepEqual({ ...current, ...plan.patch }, {
+    bridgeEnabled: false,
+    coreSetupComplete: false,
+    codexCatalogVerified: false,
+    codexRestartRequired: false,
+  });
+  assert.equal(plan.shouldStartRuntime, false);
+});
+
+test("startup follows an installed route and starts the runtime only while it is active", () => {
+  assert.deepEqual(bridgeRouteStartupPlan({
+    bridgeEnabled: true,
+    coreSetupComplete: false,
+  }, {
+    installed: true,
+    active: false,
+  }), {
+    patch: {
+      bridgeEnabled: false,
+      coreSetupComplete: true,
+      codexCatalogVerified: false,
+      codexRestartRequired: false,
+    },
+    shouldStartRuntime: false,
+  });
+
+  assert.deepEqual(bridgeRouteStartupPlan({
+    bridgeEnabled: true,
+    coreSetupComplete: true,
+  }, {
+    installed: true,
+    active: true,
+    catalogActive: true,
+  }), {
+    patch: {
+      codexCatalogVerified: true,
+      codexRestartRequired: false,
+    },
+    shouldStartRuntime: true,
+  });
 });

@@ -2,6 +2,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
+const { getPath7za } = require("app-builder-lib/out/toolsets/7zip");
 
 const launcherRoot = path.resolve(__dirname, "..");
 const artifactsDirectory = path.join(launcherRoot, "artifacts");
@@ -49,6 +50,7 @@ function smokeEnvironment() {
   };
 }
 
+async function main() {
 try {
   let executable;
   let command;
@@ -71,13 +73,11 @@ try {
     env.APPIMAGE_EXTRACT_AND_RUN = "1";
   } else if (process.platform === "win32") {
     const installer = artifact(/-win-x64\.exe$/, "Windows installer");
-    run(installer, ["/S"], { timeout: 120_000 });
-    executable = path.join(
-      process.env.LOCALAPPDATA || "",
-      "Programs",
-      launcherManifest.name,
-      `${launcherManifest.build.productName}.exe`,
-    );
+    const stage = path.join(scratch, "win-unpacked");
+    fs.mkdirSync(stage);
+    const sevenZip = await getPath7za();
+    run(sevenZip, ["x", "-bd", installer, `-o${stage}`, "-y"], { timeout: 120_000 });
+    executable = path.join(stage, `${launcherManifest.build.productName}.exe`);
     command = executable;
     args = ["--launcher-smoke-test"];
   } else {
@@ -113,3 +113,9 @@ try {
 } finally {
   fs.rmSync(scratch, { recursive: true, force: true });
 }
+}
+
+void main().catch((error) => {
+  process.stderr.write(`${error instanceof Error ? error.stack || error.message : String(error)}\n`);
+  process.exitCode = 1;
+});

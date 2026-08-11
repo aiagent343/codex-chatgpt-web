@@ -20,6 +20,16 @@ export type NativeToolDecision =
   | { type: "final"; content: string }
   | { type: "tool_calls"; requests: NativeToolRelayRequest[] };
 
+export class NativeToolRelayInvalidJsonError extends Error {
+  readonly parsePosition?: number;
+
+  constructor(message: string, parsePosition?: number) {
+    super(`ChatGPT native tool relay returned invalid JSON: ${message}`);
+    this.name = "NativeToolRelayInvalidJsonError";
+    if (parsePosition !== undefined) this.parsePosition = parsePosition;
+  }
+}
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -71,6 +81,17 @@ function repairMarkdownUnderscoreEscapes(input: string): string {
 
     return "\\".repeat(slashCount - 1) + "_";
   });
+}
+
+/**
+ * ChatGPT sometimes renders an unfenced JSON object as prose and its
+ * typography layer replaces every structural ASCII quote with a curly quote.
+ * Keep this as a fallback candidate only: valid JSON is always attempted
+ * before this repair, so legitimate curly punctuation inside valid JSON is
+ * never changed.
+ */
+function repairTypographicJsonQuotes(input: string): string {
+  return input.replace(/[\u201c\u201d]/g, '"');
 }
 
 function repairInvalidJsonStringEscapes(input: string): string {
@@ -313,6 +334,47 @@ function hasLikelyRawWindowsPath(input: string): boolean {
   return /(?:[A-Za-z]:|(?:^|[\s"'=:(])\.{1,2})\\(?!\\)/m.test(input);
 }
 
+function repairSingleMissingRootObjectClose(input: string): string | undefined {
+  const candidate = input.trim();
+  if (!candidate.startsWith("{")) return undefined;
+
+  const stack: string[] = [];
+  let inString = false;
+  let escaped = false;
+
+  for (const char of candidate) {
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      }
+      else if (char === "\\") {
+        escaped = true;
+      }
+      else if (char === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (char === '"') {
+      inString = true;
+      continue;
+    }
+    if (char === "{" || char === "[") {
+      stack.push(char);
+      continue;
+    }
+    if (char === "}" || char === "]") {
+      const expected = char === "}" ? "{" : "[";
+      if (stack.pop() !== expected) return undefined;
+    }
+  }
+
+  if (inString || escaped || stack.length !== 1 || stack[0] !== "{") return undefined;
+  if (/[{[,:]$/.test(candidate)) return undefined;
+  return `${candidate}}`;
+}
+
 function buildJsonAttempts(text: string): string[] {
   let candidate = text.trim();
 
@@ -353,6 +415,8 @@ function buildJsonAttempts(text: string): string[] {
 
     pushUnique(variants, base);
     pushUnique(variants, structural);
+    pushUnique(variants, repairTypographicJsonQuotes(base));
+    pushUnique(variants, repairTypographicJsonQuotes(structural));
 
     for (const variant of variants) {
       /*
@@ -392,6 +456,17 @@ function buildJsonAttempts(text: string): string[] {
         pushUnique(attempts, variant);
       }
     }
+  }
+
+  /*
+   * A browser-rendered machine decision can occasionally lose only its final outer `}` while all
+   * strings and nested argument containers are complete. Recover that one deterministic case, and
+   * nothing broader. parseNativeToolDecision still performs the normal decision/schema validation
+   * after JSON.parse, so an object missing required semantic fields remains rejected.
+   */
+  for (const attempt of [...attempts]) {
+    const repaired = repairSingleMissingRootObjectClose(attempt);
+    if (repaired) pushUnique(attempts, repaired);
   }
 
   return attempts;
@@ -444,12 +519,12 @@ function parseJsonObjectInternal(
     }
   }
 
-  throw new Error(
-    `ChatGPT native tool relay returned invalid JSON: ${
-      lastError instanceof Error
-        ? lastError.message
-        : String(lastError)
-    }`,
+  const message = lastError instanceof Error
+    ? lastError.message
+    : String(lastError);
+  throw new NativeToolRelayInvalidJsonError(
+    message,
+    jsonParseErrorPosition(message),
   );
 }
 
@@ -460,6 +535,41 @@ function parseJsonObject(
     text,
     0,
   );
+}
+
+function jsonParseErrorPosition(message: string): number | undefined {
+  const match = message.match(/(?:at position|position|offset)\s+(\d+)/i);
+  if (!match) return undefined;
+  const position = Number(match[1]);
+  return Number.isSafeInteger(position) && position >= 0 ? position : undefined;
+}
+
+/**
+ * The production native relay contract is strict JSON. Compatibility repairs
+ * remain available through parseNativeToolDecision for old direct callers, but
+ * the browser relay must regenerate a malformed decision instead of guessing at
+ * the model's intended string boundaries.
+ */
+export function parseStrictNativeToolDecision(
+  text: string,
+  parsed: CodexParsedRequest,
+): NativeToolDecision {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new NativeToolRelayInvalidJsonError(
+      message,
+      jsonParseErrorPosition(message),
+    );
+  }
+  if (!isObject(value)) {
+    throw new NativeToolRelayInvalidJsonError(
+      "relay decision must be a JSON object",
+    );
+  }
+  return normalizeNativeToolDecision(value, parsed);
 }
 
 function relayToolMap(
@@ -639,6 +749,14 @@ export function parseNativeToolDecision(
 ): NativeToolDecision {
   const value =
     parseJsonObject(text);
+
+  return normalizeNativeToolDecision(value, parsed);
+}
+
+export function normalizeNativeToolDecision(
+  value: Record<string, unknown>,
+  parsed: CodexParsedRequest,
+): NativeToolDecision {
 
   const rawDecision =
     value.decision;

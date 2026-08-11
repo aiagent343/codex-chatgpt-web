@@ -20,6 +20,12 @@ export const CHATGPT_EFFORT_SLIDER_SELECTOR = [
 ].join(", ");
 export const CHATGPT_EFFORT_SLIDER_MAX_OPTIONS = 5;
 export type ChatGptEffortSliderState = { min: number; max: number; value: number };
+export type ChatGptEffortSliderKey = "ArrowLeft" | "ArrowRight";
+export interface ChatGptEffortSliderSelection {
+  changed: boolean;
+  state: ChatGptEffortSliderState;
+  observedValues: number[];
+}
 
 export function parseChatGptEffortSliderState(
   rawMin: string | null,
@@ -41,6 +47,75 @@ export function parseChatGptEffortSliderState(
   }
   if (value < min || value > max) return null;
   return { min, max, value };
+}
+
+export async function selectChatGptEffortSliderIndex(options: {
+  targetIndex: number;
+  readState: () => Promise<ChatGptEffortSliderState | null>;
+  press: (key: ChatGptEffortSliderKey) => Promise<void>;
+  settle?: () => Promise<void>;
+  timeoutMs?: number;
+  pollMs?: number;
+  maxKeyPresses?: number;
+}): Promise<ChatGptEffortSliderSelection> {
+  const timeoutMs = options.timeoutMs ?? 12_000;
+  const pollMs = options.pollMs ?? 100;
+  const maxKeyPresses = options.maxKeyPresses ?? 8;
+  const deadline = Date.now() + timeoutMs;
+  const observedValues: number[] = [];
+
+  const readReadyState = async (): Promise<ChatGptEffortSliderState | null> => {
+    do {
+      const state = await options.readState();
+      if (state) return state;
+      await options.settle?.();
+      await new Promise(resolveSleep => setTimeout(resolveSleep, pollMs));
+    } while (Date.now() < deadline);
+    return null;
+  };
+
+  const initialState = await readReadyState();
+  if (!initialState) throw new Error("ChatGPT effort slider did not expose a stable accessible state");
+  let state: ChatGptEffortSliderState = initialState;
+  const target = state.min + options.targetIndex;
+  if (!Number.isSafeInteger(options.targetIndex) || options.targetIndex < 0 || target > state.max) {
+    throw new Error(
+      `ChatGPT effort slider cannot represent requested index ${options.targetIndex}`
+      + ` (min=${state.min}; max=${state.max}; value=${state.value})`,
+    );
+  }
+  observedValues.push(state.value);
+  if (state.value === target) return { changed: false, state, observedValues };
+
+  let keyPresses = 0;
+  while (Date.now() < deadline && keyPresses < maxKeyPresses) {
+    const before: ChatGptEffortSliderState = state;
+    const key: ChatGptEffortSliderKey = before.value < target ? "ArrowRight" : "ArrowLeft";
+    await options.press(key);
+    keyPresses += 1;
+
+    const changeDeadline = Math.min(deadline, Date.now() + 2_000);
+    let observed: ChatGptEffortSliderState = before;
+    do {
+      const candidate = await options.readState();
+      if (candidate && candidate.min === before.min && candidate.max === before.max) {
+        observed = candidate;
+        if (candidate.value !== before.value) break;
+      }
+      await options.settle?.();
+      await new Promise(resolveSleep => setTimeout(resolveSleep, pollMs));
+    } while (Date.now() < changeDeadline);
+
+    state = observed;
+    observedValues.push(state.value);
+    if (state.value === target) return { changed: true, state, observedValues };
+    await options.settle?.();
+  }
+
+  throw new Error(
+    `ChatGPT effort slider did not converge to requested index ${options.targetIndex}`
+    + ` (target=${target}; observed=${observedValues.join(" -> ")}; keyPresses=${keyPresses})`,
+  );
 }
 export const CHATGPT_STOP_BUTTON_SELECTOR = '[data-testid="stop-button"]';
 export const CHATGPT_COMPLETION_ACTION_SELECTOR = 'button[data-testid="copy-turn-action-button"]';

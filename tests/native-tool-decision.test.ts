@@ -1,10 +1,32 @@
 import { expect, test } from "bun:test";
-import { parseNativeToolDecision } from "../src/adapters/chatgpt-web/native-tool-decision";
+import { parseNativeToolDecision, parseStrictNativeToolDecision } from "../src/adapters/chatgpt-web/native-tool-decision";
 import type { CodexParsedRequest } from "../src/types";
 
 const parsed = {
   context: {
     tools: [],
+  },
+  options: {
+    toolChoice: "auto",
+    parallelToolCalls: true,
+  },
+} as unknown as CodexParsedRequest;
+
+const parsedWithShellCommand = {
+  context: {
+    tools: [{
+      type: "function",
+      name: "shell_command",
+      description: "Run a safe shell command",
+      parameters: {
+        type: "object",
+        properties: {
+          command: { type: "string" },
+          timeout_ms: { type: "number" },
+        },
+        required: ["command"],
+      },
+    }],
   },
   options: {
     toolChoice: "auto",
@@ -36,6 +58,64 @@ test("parses ordinary JSON", () => {
       '{"decision":"final","content":"OK"}',
     ),
   ).toBe("OK");
+});
+
+test("strict native relay parses valid JSON once without compatibility repair", () => {
+  const command = `Get-Date -Format "yyyy-MM-dd HH:mm:ss zzz"; Format-Table; Where-Object { $_.Name -eq 'Codex' }; Select-Object Name,Path; Write-Output "中文 { } [ ] : $ _ \\ CRLF\r\n"`;
+  const result = parseStrictNativeToolDecision(
+    JSON.stringify({
+      decision: "tool_call",
+      name: "shell_command",
+      arguments: { command, timeout_ms: 10_000 },
+    }),
+    parsedWithShellCommand,
+  );
+
+  expect(result.type).toBe("tool_calls");
+  if (result.type !== "tool_calls") throw new Error("Expected tool calls");
+  expect(result.requests[0]?.arguments).toEqual({ command, timeout_ms: 10_000 });
+});
+
+test("strict native relay rejects unescaped inner quotes, fences, and explanatory prose", () => {
+  expect(() => parseStrictNativeToolDecision(
+    '{"decision":"tool_call","name":"shell_command","arguments":{"command":"Get-Date -Format "yyyy-MM-dd HH:mm:ss zzz""}}',
+    parsedWithShellCommand,
+  )).toThrow("invalid JSON");
+  expect(() => parseStrictNativeToolDecision(
+    '```json\n{"decision":"final","content":"FENCED"}\n```',
+    parsed,
+  )).toThrow("invalid JSON");
+  expect(() => parseStrictNativeToolDecision(
+    'Here is the decision: {"decision":"final","content":"PROSE"}',
+    parsed,
+  )).toThrow("invalid JSON");
+});
+
+test("repairs exactly one missing outer object close", () => {
+  expect(
+    finalContent(
+      '{"decision":"final","content":"RECOVERED"',
+    ),
+  ).toBe("RECOVERED");
+});
+
+test("repairs a tool call whose nested arguments are complete but outer close is missing", () => {
+  const result = parseNativeToolDecision(
+    '{"decision":"tool_call","name":"shell_command","arguments":{"command":"Write-Output SAFE"}',
+    parsedWithShellCommand,
+  );
+
+  expect(result.type).toBe("tool_calls");
+  if (result.type !== "tool_calls") throw new Error("Expected tool calls");
+  expect(result.requests[0]?.arguments).toEqual({ command: "Write-Output SAFE" });
+});
+
+test("does not guess an unterminated JSON string or nested object", () => {
+  expect(() => finalContent('{"decision":"final","content":"BROKEN')).toThrow("invalid JSON");
+  expect(() => parseNativeToolDecision(
+    '{"decision":"tool_call","name":"shell_command","arguments":{"command":"BROKEN"',
+    parsedWithShellCommand,
+  )).toThrow("invalid JSON");
 });
 
 test("repairs Markdown underscore escape", () => {
@@ -185,4 +265,22 @@ test("parses fenced JSON", () => {
       '```json\n{"decision":"final","content":"FENCED"}\n```',
     ),
   ).toBe("FENCED");
+});
+
+test("repairs typographic quotes from an unfenced ChatGPT machine decision", () => {
+  const result = parseNativeToolDecision(
+    "{“decision”:“tool_call”,“name”:“shell_command”,“arguments”:{“command”:“Write-Output SAFE”,“timeout_ms”:10000}}",
+    parsedWithShellCommand,
+  );
+
+  expect(result.type).toBe("tool_calls");
+  if (result.type !== "tool_calls") throw new Error("Expected tool calls");
+  expect(result.requests).toHaveLength(1);
+  expect(result.requests[0]).toMatchObject({
+    wireName: "shell_command",
+    arguments: {
+      command: "Write-Output SAFE",
+      timeout_ms: 10000,
+    },
+  });
 });

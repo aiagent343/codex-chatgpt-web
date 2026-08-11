@@ -1,6 +1,7 @@
 import { namespacedToolName, type CodexAssistantContentPart, type CodexContentPart, type CodexMessage, type CodexParsedRequest } from "../../types";
 import { isOnePixelPngDataUrl, isReadableCompactionSummaryText } from "../../responses/compaction";
 import { resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
+import { nativeRelayFrameMarkers } from "./native-relay-frame";
 
 export interface ChatGptWebPromptImage {
   ref: string;
@@ -165,12 +166,19 @@ export function compileChatGptWebPrompt(
   capabilities: ChatGptWebCapabilities,
   turnToken?: string,
   nativeToolRelay = false,
+  nativeRelayNonce?: string,
 ): CompiledChatGptWebPrompt {
   const mode = resolveChatGptWebModelMode(parsed.modelId, parsed.options.reasoning, capabilities);
   const relayEnabled = nativeToolRelay
     && !parsed._compactionRequest
     && !mode.localTools
     && (parsed.context.tools?.length ?? 0) > 0;
+  const relayMarkers = relayEnabled && nativeRelayNonce
+    ? nativeRelayFrameMarkers(nativeRelayNonce)
+    : undefined;
+  if (relayEnabled && !relayMarkers) {
+    throw new Error("Native Responses relay requires a unique framing nonce");
+  }
   if (nativeToolRelay && mode.localTools) {
     throw new Error("Native Responses tool relay must not be combined with the Codex Native MCP bridge");
   }
@@ -231,12 +239,23 @@ export function compileChatGptWebPrompt(
     ? [
       "Local Codex tools are executed by the outer Codex harness through the native Responses function_call protocol. They are NOT attached as ChatGPT plugins or MCP connectors.",
       "The complete list of tools available in this exact Codex round is in codex_context_json.tools. Never invent, rename, or call a tool that is not listed there.",
-      "If the task needs fresh local inspection, a command, a file mutation, image inspection, user interaction, or another listed Codex tool, return a tool relay decision instead of claiming the action happened.",
-      'For one tool call return exactly: {"decision":"tool_call","name":"EXACT_TOOL_NAME","arguments":{...}}',
-      'For parallel calls return exactly: {"decision":"tool_calls","calls":[{"name":"EXACT_TOOL_NAME","arguments":{...}}]}',
-      'For a freeform tool whose tool entry has "freeform":true, put its raw payload in arguments.input as a string.',
-      'When no Codex tool is needed, return exactly: {"decision":"final","content":"THE COMPLETE USER-FACING ANSWER"}',
-      "Do not wrap the relay JSON in Markdown fences. Do not emit commentary before or after it.",
+      "If the task needs fresh local inspection, a command, a file mutation, image inspection, user interaction, or another listed Codex tool, return the nonce-framed semantic decision below instead of claiming the action happened.",
+      "This internal relay is NOT JSON. Never JSON-escape a STRING or FINAL body. The Provider, not you, serializes the extracted semantic values into Codex Responses JSON.",
+      `Copy this exact per-response nonce in every nonce-bearing delimiter: ${nativeRelayNonce}`,
+      `Begin exactly with ${relayMarkers!.begin} and end exactly with ${relayMarkers!.end}. Emit exactly one envelope and no text outside it.`,
+      "For one call use [[[DECISION_TOOL_CALL]]]; for multiple parallel calls use [[[DECISION_TOOL_CALLS]]]. Then wrap all calls in [[[CALLS_BEGIN]]] ... [[[CALLS_END]]].",
+      `Each call is [[[CALL_BEGIN]]][[[TOOL_BEGIN:${nativeRelayNonce}]]]EXACT_TOOL_NAME[[[TOOL_END:${nativeRelayNonce}]]][[[ARGUMENTS_BEGIN]]]OBJECT_VALUE[[[ARGUMENTS_END]]][[[CALL_END]]].`,
+      `An object is [[[OBJECT_BEGIN]]] followed by zero or more fields. Each field starts with [[[FIELD_BEGIN:${nativeRelayNonce}]]]FIELD_NAME[[[FIELD_END:${nativeRelayNonce}]]] followed immediately by one framed value, then the object ends with [[[OBJECT_END]]].`,
+      "An array is [[[ARRAY_BEGIN]]] followed by [[[ITEM]]]VALUE for each item, then [[[ARRAY_END]]].",
+      `A string value is ${relayMarkers!.stringBegin}RAW_STRING${relayMarkers!.stringEnd}. RAW_STRING is copied verbatim and may contain quotes, backslashes, newlines, PowerShell syntax, braces, or Markdown without escaping.`,
+      `A number is [[[NUMBER_BEGIN:${nativeRelayNonce}]]]123[[[NUMBER_END:${nativeRelayNonce}]]]. Booleans are [[[BOOLEAN_TRUE]]] or [[[BOOLEAN_FALSE]]]. Null is [[[NULL]]].`,
+      `For a freeform tool, use an OBJECT with field input whose value is a raw STRING block.`,
+      `One-call example: ${relayMarkers!.begin}[[[DECISION_TOOL_CALL]]][[[CALLS_BEGIN]]][[[CALL_BEGIN]]][[[TOOL_BEGIN:${nativeRelayNonce}]]]shell_command[[[TOOL_END:${nativeRelayNonce}]]][[[ARGUMENTS_BEGIN]]][[[OBJECT_BEGIN]]][[[FIELD_BEGIN:${nativeRelayNonce}]]]command[[[FIELD_END:${nativeRelayNonce}]]]${relayMarkers!.stringBegin}Get-Date | ForEach-Object { $_.ToString("yyyy-MM-dd HH:mm:ss") }${relayMarkers!.stringEnd}[[[OBJECT_END]]][[[ARGUMENTS_END]]][[[CALL_END]]][[[CALLS_END]]]${relayMarkers!.end}`,
+      `When no Codex tool is needed, use ${relayMarkers!.begin}[[[DECISION_FINAL]]]${relayMarkers!.finalBegin}THE COMPLETE USER-FACING ANSWER${relayMarkers!.finalEnd}${relayMarkers!.end}`,
+      "Do not use Markdown fences. Do not add commentary, explanations, indentation, or line breaks outside raw STRING/FINAL bodies.",
+      "For multi-step Windows inspection through a shell tool, prefer one simple read-only command per tool call. Do not pack unrelated reads, pipes, semicolons, variables, loops, conditionals, or synthetic success text into one command merely to reduce tool rounds.",
+      "Preserve command syntax exactly, including $_ and underscores. Every tool_result is authoritative, including an error, invalid-arguments message, empty result, declined action, timeout, or unavailable capability.",
+      "After any tool_result, never repeat the identical tool name and arguments. Use a materially different valid tool or corrected argument set when the evidence supports one; otherwise return a truthful final answer that reports the exact blocker. Do not loop on a failed call.",
       "A tool call ends this browser response. Codex will execute it locally and the next browser request will contain the matching tool_result; continue from that real result instead of assuming success.",
       "Respect tool_choice and parallel_tool_calls from codex_context_json whenever present.",
     ]
@@ -269,7 +288,7 @@ export function compileChatGptWebPrompt(
     ? [
       "<codex_transport_resume>",
       "The task context is complete. Decide whether the latest active request needs one of codex_context_json.tools.",
-      "Return exactly one relay JSON object now. If a prior tool_result is present, use its real result to decide the next tool call or the final answer.",
+      `Return exactly one nonce-framed relay envelope using nonce ${nativeRelayNonce} now. If a prior tool_result is present, use its real result to decide the next tool call or the final answer.`,
       "</codex_transport_resume>",
     ]
     : mode.localTools
@@ -293,10 +312,42 @@ export function compileChatGptWebPrompt(
     ...sharedContract,
     ...transportContract,
     relayEnabled
-      ? "Return only the native Responses relay JSON object described above."
+      ? "Return only the nonce-framed native Responses semantic envelope described above."
       : "Return only the answer that the outer Codex task should receive.",
     ...contextTransport,
     ...transportResume,
   ].join("\n");
   return { text, images };
+}
+
+export function compileNativeRelayRegenerationPrompt(
+  parsed: CodexParsedRequest,
+  capabilities: ChatGptWebCapabilities,
+  nativeRelayNonce: string,
+  retryAttempt: number,
+): CompiledChatGptWebPrompt {
+  if (!Number.isInteger(retryAttempt) || retryAttempt < 1) {
+    throw new Error("Native relay regeneration attempt must be a positive integer");
+  }
+  const compiled = compileChatGptWebPrompt(
+    parsed,
+    capabilities,
+    undefined,
+    true,
+    nativeRelayNonce,
+  );
+  const instruction = [
+    "<native_relay_regeneration>",
+    `Regeneration attempt ${retryAttempt}. The preceding native tool decision completed but did not satisfy the nonce-framed relay grammar.`,
+    "Use the same complete Codex task context and the same tool_result above to regenerate the entire native tool decision from scratch.",
+    `Use only the new nonce ${nativeRelayNonce} printed in this prompt and return exactly one complete framed envelope.`,
+    "Do not return JSON, Markdown, a code fence, commentary, or explanatory prose.",
+    "Copy raw STRING and FINAL bodies verbatim without JSON escaping. Reproduce every required framing delimiter exactly.",
+    "Include every semantic field required by the selected tool schema; do not patch, quote, or repeat the malformed prior text.",
+    "</native_relay_regeneration>",
+  ].join("\n");
+  return {
+    ...compiled,
+    text: `${compiled.text}\n${instruction}`,
+  };
 }

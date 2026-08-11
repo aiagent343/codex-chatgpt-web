@@ -162,13 +162,14 @@ function isChatGptCloudflareChallengeResponse(details) {
 }
 
 class BrowserHost {
-  constructor({ window, descriptorPath, cdpPort, control, helper, logger, publishState }) {
+  constructor({ window, descriptorPath, cdpPort, control, helper, logger, lifecycle, publishState }) {
     this.window = window;
     this.descriptorPath = descriptorPath;
     this.cdpPort = cdpPort;
     this.control = control;
     this.helper = helper;
     this.logger = logger;
+    this.lifecycle = lifecycle || null;
     this.publishState = publishState;
     this.dispatchTrustedClick = dispatchTrustedClick;
     this.dispatchTrustedKey = dispatchTrustedKey;
@@ -358,6 +359,11 @@ class BrowserHost {
       this.publishState?.(this.snapshot());
     });
     contents.on("render-process-gone", (_event, details) => {
+      this.lifecycle?.error("browser.turn_renderer_gone", {
+        reason: details.reason,
+        exitCode: details.exitCode,
+        traceId: tab.traceId,
+      });
       tab.status = "error";
       tab.loading = false;
       tab.message = `Browser renderer stopped: ${details.reason}`;
@@ -416,6 +422,7 @@ class BrowserHost {
     });
     contents.on("render-process-gone", (_event, details) => {
       this.logger.error("browser.renderer_gone", { reason: details.reason, exitCode: details.exitCode });
+      this.lifecycle?.error("browser.renderer_gone", { reason: details.reason, exitCode: details.exitCode });
       this.setState({ status: "error", message: `Browser renderer stopped: ${details.reason}` });
     });
   }
@@ -647,6 +654,7 @@ class BrowserHost {
     });
     contents.on("render-process-gone", (_event, details) => {
       this.logger.error("browser.auth_renderer_gone", { reason: details.reason, exitCode: details.exitCode });
+      this.lifecycle?.error("browser.auth_renderer_gone", { reason: details.reason, exitCode: details.exitCode });
       this.closeAuthView(authView, false);
     });
     contents.setWindowOpenHandler(({ url }) => {
@@ -1388,7 +1396,11 @@ class BrowserHost {
     })()`);
   }
 
-  async chooseEffortSlider(targetIndex, knownMenu) {
+  async chooseEffortSlider(targetIndex, knownMenu, {
+    timeoutMs = 12_000,
+    pollMs = 100,
+    maxKeyPresses = 8,
+  } = {}) {
     const menu = knownMenu?.slider ? knownMenu : await this.readEffortMenu(targetIndex);
     const slider = menu.slider;
     const optionCount = slider ? slider.max - slider.min + 1 : 0;
@@ -1408,14 +1420,33 @@ class BrowserHost {
       );
     }
     if (slider.value === targetValue) return false;
-    if (!await this.focusEffortSlider()) {
-      throw new Error("ChatGPT effort slider could not receive focus");
-    }
-    const key = targetValue > slider.value ? "ArrowRight" : "ArrowLeft";
-    for (let value = slider.value; value !== targetValue; value += key === "ArrowRight" ? 1 : -1) {
+    const deadline = Date.now() + timeoutMs;
+    const observed = [slider.value];
+    let current = menu;
+    let keyPresses = 0;
+    while (Date.now() < deadline && keyPresses < maxKeyPresses) {
+      if (!current.slider) break;
+      if (!await this.focusEffortSlider()) {
+        throw new Error("ChatGPT effort slider could not receive focus");
+      }
+      const before = current.slider.value;
+      const key = targetValue > before ? "ArrowRight" : "ArrowLeft";
       await this.pressTrustedBrowserKey(key);
+      keyPresses += 1;
+      const changeDeadline = Math.min(deadline, Date.now() + 2_000);
+      do {
+        current = await this.readEffortMenu(targetIndex);
+        if (current.slider?.value !== before) break;
+        await sleep(pollMs);
+      } while (Date.now() < changeDeadline);
+      if (!current.slider) break;
+      observed.push(current.slider.value);
+      if (current.slider.value === targetValue) return true;
     }
-    return true;
+    throw new Error(
+      `ChatGPT effort slider did not converge to requested index ${targetIndex}`
+      + ` (target=${targetValue}; observed=${observed.join(" -> ")}; keyPresses=${keyPresses})`,
+    );
   }
 
   async waitForEffortMenu(targetIndex, timeoutMs, pollMs) {
@@ -1427,8 +1458,8 @@ class BrowserHost {
       await sleep(pollMs);
     } while (Date.now() < deadline);
     throw new Error(
-      `ChatGPT effort menu did not expose item index ${targetIndex}`
-      + ` (open=${menu?.open === true}; itemCount=${menu?.count || 0})`,
+      `ChatGPT reasoning-effort selector did not expose the requested option ${targetIndex}`
+      + ` (open=${menu?.open === true}; radioItems=${menu?.count || 0}; accessibleSlider=${Boolean(menu?.slider)})`,
     );
   }
 

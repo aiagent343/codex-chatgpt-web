@@ -74,6 +74,12 @@ bounded local continuation cache is private, expires, and exists only to impleme
 `previous_response_id` replay. ChatGPT Web context compaction remains inside the active browser
 response; the bridge does not fabricate or install a Codex history checkpoint.
 
+Native Responses browser-round replay uses a separate process-local registry. HTTP disconnect does
+not revoke the browser round because a reconnect must attach to the same work. Explicit authenticated
+cancel/shutdown does revoke it. Settled entries expire 10 minutes after their most recent replay and
+the registry is capped at 256 entries; active entries are never evicted to admit another request.
+The registry is not persisted, so a process crash/restart is not an exactly-once replay boundary.
+
 ## Network exposure
 
 - Responses and health listeners bind to `127.0.0.1` only.

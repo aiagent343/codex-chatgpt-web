@@ -57,6 +57,36 @@ test("read-only prompts resume without exposing a bind capability", () => {
   expect(compiled.text).not.toContain("CODEX_INTERNAL_CONTEXT_COMPACT");
 });
 
+test("native relay prompts require nonce framing, raw strings, and atomic Windows inspection commands", () => {
+  const relay = request("high");
+  relay.context.tools = [{
+    name: "shell_command",
+    description: "Run a local PowerShell command",
+    parameters: {
+      type: "object",
+      properties: { command: { type: "string" } },
+      required: ["command"],
+    },
+  }];
+  const compiled = compileChatGptWebPrompt(
+    relay,
+    { localToolsEnabled: false, proAvailable: true },
+    undefined,
+    true,
+    "0123456789abcdef0123456789abcdef",
+  );
+
+  expect(compiled.text).toContain("This internal relay is NOT JSON");
+  expect(compiled.text).toContain("JDCLOUD_NATIVE_RELAY_V1_BEGIN:0123456789abcdef0123456789abcdef");
+  expect(compiled.text).toContain("RAW_STRING is copied verbatim");
+  expect(compiled.text).toContain('Get-Date | ForEach-Object { $_.ToString("yyyy-MM-dd HH:mm:ss") }');
+  expect(compiled.text).toContain("prefer one simple read-only command per tool call");
+  expect(compiled.text).toContain("Preserve command syntax exactly, including $_ and underscores");
+  expect(compiled.text).toContain("Every tool_result is authoritative");
+  expect(compiled.text).toContain("never repeat the identical tool name and arguments");
+  expect(compiled.text).toContain("Do not loop on a failed call");
+});
+
 test("compaction prompts are isolated summarization turns without local or native tool instructions", () => {
   const compact = request("high");
   compact._compactionRequest = true;

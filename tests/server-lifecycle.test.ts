@@ -2,10 +2,13 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { chatGptNativeRelayRuns } from "../src/adapters/chatgpt-web";
 import { ChatGptTextFeed, ChatGptTraceFeed, chatGptTurnSessions } from "../src/adapters/chatgpt-web/turn-execution";
 import { callTurnBroker, closeTurnBrokers } from "../src/adapters/chatgpt-web/turn-broker";
 import { defaultBrokerEndpoint, defaultConfig } from "../src/config";
+import { bridgeToResponsesSSE } from "../src/bridge";
 import { HttpTurnCounter, startServer } from "../src/server";
+import type { AdapterEvent } from "../src/types";
 
 async function waitForTurnCount(turns: HttpTurnCounter, expected: number): Promise<void> {
   const deadline = Date.now() + 1_000;
@@ -20,7 +23,7 @@ test("HTTP turn tracking follows the response stream instead of Bun's global req
     start(controller) {
       source = controller;
     },
-  })));
+  })), undefined, "darwin");
   const reader = response.body!.getReader();
 
   expect(turns.count()).toBe(1);
@@ -36,8 +39,10 @@ test("HTTP turn tracking releases a cancelled response stream", async () => {
   const turns = new HttpTurnCounter();
   const request = new AbortController();
   const response = await turns.track(
-    async () => new Response(new ReadableStream<Uint8Array>()),
+    async () => new Response(new ReadableStream<Uint8Array>({
+    })),
     request.signal,
+    "darwin",
   );
 
   expect(turns.count()).toBe(1);
@@ -47,19 +52,54 @@ test("HTTP turn tracking releases a cancelled response stream", async () => {
   await waitForTurnCount(turns, 0);
 });
 
-test("HTTP turn tracking uses a tee branch on Windows", async () => {
+test("HTTP turn tracking returns the original body without teeing on Windows", async () => {
   const turns = new HttpTurnCounter();
   let source!: ReadableStreamDefaultController<Uint8Array>;
   const original = new ReadableStream<Uint8Array>({
     start(controller) { source = controller; },
   });
   const response = await turns.track(async () => new Response(original), undefined, "win32");
+  expect(turns.count()).toBe(0);
+  expect(response.body === original).toBe(true);
   const reader = response.body!.getReader();
 
   source.enqueue(new TextEncoder().encode("safe"));
   expect(new TextDecoder().decode((await reader.read()).value)).toBe("safe");
   source.close();
   expect((await reader.read()).done).toBe(true);
+  await waitForTurnCount(turns, 0);
+});
+
+test("Windows HTTP turn tracking follows bridge SSE completion without observing the body", async () => {
+  const turns = new HttpTurnCounter();
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  async function* events(): AsyncGenerator<AdapterEvent> {
+    yield { type: "text_delta", text: "working" };
+    await gate;
+    yield { type: "done", endTurn: true };
+  }
+  const original = bridgeToResponsesSSE(
+    events(),
+    "chatgpt-web/test",
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    2_000,
+    { streamPlatform: "win32" },
+  );
+  const response = await turns.track(async () => new Response(original), undefined, "win32");
+  const reader = response.body!.getReader();
+
+  expect(response.body === original).toBe(true);
+  expect(turns.count()).toBe(1);
+  expect((await reader.read()).done).toBe(false);
+  expect(turns.count()).toBe(1);
+  finish();
+  while (!(await reader.read()).done) {
+    // Drain the client branch exactly as Bun's HTTP sink would.
+  }
   await waitForTurnCount(turns, 0);
 });
 
@@ -81,25 +121,82 @@ test("HTTP turn tracking uses direct pull and cancellation outside Windows", asy
   expect(sourceCancelled).toBe(true);
 });
 
-test("HTTP turn tracking releases a stream whose client disconnected without cancelling", async () => {
+test("Windows HTTP turn tracking releases immediately without cancelling the native body", async () => {
   const turns = new HttpTurnCounter();
   const client = new AbortController();
   let cancelled = false;
+  let source!: ReadableStreamDefaultController<Uint8Array>;
   const response = await turns.track(
     async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        source = controller;
+      },
       cancel() {
         cancelled = true;
       },
     })),
     client.signal,
+    "win32",
   );
 
-  expect(turns.count()).toBe(1);
+  expect(turns.count()).toBe(0);
   client.abort();
   await Bun.sleep(0);
   expect(turns.count()).toBe(0);
-  expect(cancelled).toBe(true);
+  expect(cancelled).toBe(false);
   expect(response.body).not.toBeNull();
+  source.close();
+  await response.body!.cancel("HTTP server released its client branch");
+  expect(cancelled).toBe(false);
+});
+
+test("Windows Bun HTTP streaming survives repeated external client disconnects", async () => {
+  const turns = new HttpTurnCounter();
+  const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+      async function* events(): AsyncGenerator<AdapterEvent> {
+        yield { type: "text_delta", text: "started" };
+        await Bun.sleep(25);
+        yield { type: "done", endTurn: true };
+      }
+      return turns.track(
+        async () => new Response(bridgeToResponsesSSE(
+          events(),
+          "chatgpt-web/test",
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          2_000,
+          { streamPlatform: "win32" },
+        ), {
+          headers: { "content-type": "text/event-stream" },
+        }),
+        request.signal,
+        "win32",
+      );
+    },
+  });
+
+  try {
+    for (let index = 0; index < 40; index += 1) {
+      const client = new AbortController();
+      const response = await fetch(`http://127.0.0.1:${server.port}/abort-${index}`, {
+        signal: client.signal,
+      });
+      const reader = response.body!.getReader();
+      expect((await reader.read()).done).toBe(false);
+      client.abort("test disconnect");
+      await reader.read().catch(() => undefined);
+    }
+    await waitForTurnCount(turns, 0);
+    Bun.gc(true);
+    await Bun.sleep(50);
+    expect(server.pendingRequests).toBe(0);
+  } finally {
+    await server.stop(true);
+  }
 });
 
 test("HTTP turn tracking releases a stream requested by an already disconnected client", async () => {
@@ -116,6 +213,7 @@ test("authenticated lifecycle control cancels orphaned browser turns", async () 
   const server = startServer(config);
   let cancelled = 0;
   chatGptTurnSessions.clear();
+  chatGptNativeRelayRuns.clear();
   chatGptTurnSessions.getOrCreate("orphan", () => ({
     mode: "read-only",
     browser: new Promise<string>(() => {}),
@@ -147,6 +245,65 @@ test("authenticated lifecycle control cancels orphaned browser turns", async () 
     expect(chatGptTurnSessions.activeCount()).toBe(0);
   } finally {
     chatGptTurnSessions.clear();
+    chatGptNativeRelayRuns.clear();
+    await server.stop(true);
+  }
+});
+
+test("health and lifecycle control include active Native relay browser turns", async () => {
+  const config = { ...defaultConfig("browser-only"), port: 0 };
+  const server = startServer(config);
+  let aborted = false;
+  chatGptNativeRelayRuns.clear();
+  const active = chatGptNativeRelayRuns.getOrCreate("server-native-orphan", signal => (
+    new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => {
+        aborted = true;
+        reject(new DOMException("cancelled", "AbortError"));
+      }, { once: true });
+    })
+  ));
+
+  try {
+    expect(await (await fetch(`http://127.0.0.1:${server.port}/healthz`)).json()).toMatchObject({
+      active_http_turns: 0,
+      active_browser_turns: 1,
+      active_native_relay_turns: 1,
+      cached_native_relay_runs: 1,
+    });
+
+    const authorization = { authorization: `Bearer ${config.controlToken}` };
+    expect((await fetch(`http://127.0.0.1:${server.port}/admin/drain`, {
+      method: "POST",
+      headers: authorization,
+    })).status).toBe(200);
+    const refusedShutdown = await fetch(`http://127.0.0.1:${server.port}/admin/shutdown`, {
+      method: "POST",
+      headers: authorization,
+    });
+    expect(refusedShutdown.status).toBe(409);
+    expect(await refusedShutdown.json()).toMatchObject({
+      status: "refused",
+      active_browser_turns: 1,
+      active_native_relay_turns: 1,
+    });
+
+    const response = await fetch(`http://127.0.0.1:${server.port}/admin/cancel-browser-turns`, {
+      method: "POST",
+      headers: authorization,
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      status: "ok",
+      cancelled_browser_turns: 1,
+      active_browser_turns: 0,
+      active_native_relay_turns: 0,
+      cached_native_relay_runs: 0,
+    });
+    expect(aborted).toBe(true);
+    await expect(active.entry.promise).rejects.toMatchObject({ name: "AbortError" });
+  } finally {
+    chatGptNativeRelayRuns.clear();
     await server.stop(true);
   }
 });

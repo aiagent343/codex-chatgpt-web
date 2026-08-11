@@ -43,6 +43,8 @@ test("release installers resolve checksummed native launcher assets", () => {
   assert.match(packager, /-linux-x86_64\(\?=\\\.\).*?-linux-x64/);
   assert.match(packager, /process\.execPath/);
   assert.match(packager, /electron-builder\/out\/cli\/cli\.js/);
+  assert.match(packager, /--config\.electronDist=/);
+  assert.match(packager, /installedElectronVersion !== electronPackage\.version/);
   assert.match(packager, /target === "--mac" && !env\.CSC_LINK && !env\.CSC_NAME/);
   assert.match(packager, /--config\.mac\.identity=-/);
   assert.doesNotMatch(packager, /electron-builder\.cmd/);
@@ -99,7 +101,9 @@ test("packaged smoke executes the relocated runtime instead of only checking cop
   assert.match(main, /runtimeCommand\(\["--version"\]\)/);
   assert.match(main, /runtimeVerified:\s*true/);
   assert.match(smoke, /marker\.runtimeVerified\s*!==\s*true/);
-  assert.match(smoke, /launcherManifest\.name/);
   assert.match(smoke, /launcherManifest\.build\.productName/);
+  assert.match(smoke, /getPath7za/);
+  assert.match(smoke, /\["x", "-bd", installer, `-o\$\{stage\}`, "-y"\]/);
+  assert.doesNotMatch(smoke, /run\(installer, \["\/S"\]/);
   assert.doesNotMatch(smoke, /"Programs",\s*"Codex Web GPT"/);
 });

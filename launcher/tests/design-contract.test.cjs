@@ -87,21 +87,77 @@ test("Windows chrome uses the available left edge and the branded application ic
 test("closing the launcher follows the persisted background-runtime preference", () => {
   assert.match(
     electronMain,
-    /if \(stateStore\.read\(\)\.keepRunningOnClose && tray\) window\.hide\(\);\s*else void requestQuit\(\);/,
+    /if \(stateStore\.read\(\)\.keepRunningOnClose && tray\)[\s\S]*?window\.hide\(\);[\s\S]*?else void requestQuit\("window-close"\);/,
   );
   assert.match(appSource, /setPreference\("keepRunningOnClose", checked\)/);
   assert.match(i18nSource, /keepRunningOnClose: "Keep server running when window closes"/);
 });
 
-test("settings expose a persistent fail-closed Codex bridge switch and status indicator", () => {
-  assert.match(appSource, /api!\.setBridgeEnabled\(enabled\)/);
+test("launcher lifecycle exits are explicit and durably audited", () => {
+  assert.match(electronMain, /createLifecycleLogger/);
+  assert.match(electronMain, /process\.once\("exit"/);
+  assert.match(electronMain, /process\.on\("uncaughtExceptionMonitor"/);
+  assert.match(electronMain, /process\.on\("unhandledRejection"/);
+  assert.match(electronMain, /app\.on\("window-all-closed"/);
+  assert.match(electronMain, /app\.on\("before-quit"/);
+  assert.match(electronMain, /app\.on\("will-quit"/);
+  assert.match(electronMain, /app\.on\("quit"/);
+  assert.match(electronMain, /runtimeSupervisor\?\.shutdown\(`launcher:\$\{reason\}`\)/);
+  assert.match(electronMain, /commitAppQuit\(reason\)/);
+  assert.match(electronMain, /commitAppExit\(1, "startup-fatal"\)/);
+  assert.equal((electronMain.match(/\bapp\.quit\(\)/g) || []).length, 1);
+  assert.equal((electronMain.match(/\bapp\.exit\(/g) || []).length, 1);
+});
+
+test("settings keep the isolated CLI provider available instead of routing Desktop through it", () => {
+  assert.doesNotMatch(appSource, /api!\.setBridgeEnabled\(enabled\)/);
   assert.match(appSource, /snapshot\.state\.bridgeEnabled \? "success" : "error"/);
-  assert.match(appSource, /body=\{copy\.bridgeRouteBody\} label=\{copy\.bridgeRoute\}/);
+  assert.doesNotMatch(appSource, /body=\{copy\.bridgeRouteBody\} label=\{copy\.bridgeRoute\}/);
   assert.match(styles, /\.action-dot\.is-success\s*\{[^}]*background:\s*var\(--green-300\)/s);
   assert.match(styles, /\.action-dot\.is-error\s*\{[^}]*background:\s*var\(--red-300\)/s);
   assert.match(electronMain, /runtimeHost\.setBridgeEnabled\(enabled === true\)/);
-  assert.match(electronMain, /codexRestartRequired:\s*true/);
-  assert.match(i18nSource, /Turning it off restores your previous model route without deleting setup or saved credentials/);
+  assert.match(electronMain, /codexRestartRequired:\s*false/);
+  assert.doesNotMatch(i18nSource, /Turning it off restores your previous model route/);
+});
+
+test("launcher presents and opens the isolated WebGPT CLI", () => {
+  const typesSource = fs.readFileSync(path.join(launcherRoot, "src", "types.ts"), "utf8");
+  assert.match(typesSource, /Surface = "routing" \| "browser"/);
+  assert.match(appSource, /const \[surface, setSurface\] = useState<Surface>\("routing"\)/);
+  assert.match(appSource, /function RouteSurface\(/);
+  assert.match(appSource, /className=\{`route-choice-card/);
+  assert.match(appSource, /copy\.openAiRoute/);
+  assert.match(appSource, /copy\.programRoute/);
+  assert.match(appSource, /api!\.launchCodexCli\(\)/);
+  assert.doesNotMatch(appSource, /aria-pressed=/);
+  assert.doesNotMatch(appSource, /chooseRoute/);
+  assert.match(appSource, /copy\.restartCodexAfterRouteChange/);
+  assert.match(styles, /\.route-choice-grid\s*\{/);
+  assert.match(styles, /\.route-choice-card\.is-active\s*\{/);
+  assert.match(i18nSource, /routeTitle: "Two isolated Codex runtimes"/);
+  assert.match(i18nSource, /routeTitle: "两套相互隔离的 Codex"/);
+  assert.match(i18nSource, /Desktop stays on official OpenAI/);
+  assert.match(i18nSource, /桌面版始终连接官方 OpenAI/);
+  assert.match(i18nSource, /Keep Codex Web GPT running in the system tray/);
+  assert.match(i18nSource, /请让 Codex Web GPT 在系统托盘中运行/);
+});
+
+test("launcher gives Provider processes an isolated Codex home and journal", () => {
+  assert.match(electronMain, /const ISOLATED_CODEX = isolatedCodexPaths\(CORE_HOME\)/);
+  assert.match(electronMain, /codexHome: ISOLATED_CODEX\.codexHome/);
+  assert.match(electronMain, /codexJournalPath: ISOLATED_CODEX\.journalPath/);
+  assert.match(electronMain, /runtimeHost\.ensureDesktopRouteIsOfficial\(\)/);
+  assert.match(electronMain, /launcher:launch-codex-cli/);
+});
+
+test("launcher startup reconciles persisted setup state with the owned Codex route", () => {
+  assert.match(electronMain, /bridgeRouteStartupPlan\(stateStore\.read\(\), route\)/);
+  assert.match(electronMain, /route\.catalogActive === false/);
+  assert.match(electronMain, /runtimeHost\.setBridgeEnabled\(true\)/);
+  assert.match(electronMain, /bridge\.combined_catalog_repaired/);
+  assert.match(electronMain, /stateStore\.update\(plan\.patch\)/);
+  assert.match(electronMain, /bridge\.route_state_reconciled/);
+  assert.match(electronMain, /if \(!plan\.shouldStartRuntime\) return \{ status: "bridge-disabled" \}/);
 });
 
 test("doctor summary never hides failed checks behind trailing healthy checks", () => {

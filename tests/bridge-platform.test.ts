@@ -9,6 +9,18 @@ async function* completedEvents(chunks = 1): AsyncGenerator<AdapterEvent> {
   yield { type: "done", endTurn: true };
 }
 
+async function* failedEvents(): AsyncGenerator<AdapterEvent> {
+  yield { type: "heartbeat" };
+  yield {
+    type: "error",
+    message: "ChatGPT ended the turn with 'Something went wrong'. Retry the turn.",
+    status: 502,
+    errorType: "server_error",
+    code: "upstream_server_error",
+    retryable: true,
+  };
+}
+
 function responseStream(platform: NodeJS.Platform, chunks = 1): ReadableStream<Uint8Array> {
   return bridgeToResponsesSSE(
     completedEvents(chunks),
@@ -26,6 +38,26 @@ test("Responses SSE completes through the Windows push stream", async () => {
   const body = await new Response(responseStream("win32")).text();
 
   expect(body).toContain("event: response.completed");
+  expect(body).toEndWith("data: [DONE]\n\n");
+});
+
+test("Responses SSE emits one structured failed terminal frame through the Windows push stream", async () => {
+  const body = await new Response(bridgeToResponsesSSE(
+    failedEvents(),
+    "chatgpt-web/test",
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    2_000,
+    { streamPlatform: "win32" },
+  )).text();
+
+  expect(body.match(/event: response\.failed/g)).toHaveLength(1);
+  expect(body).toContain('"status":"failed"');
+  expect(body).toContain('"type":"server_error"');
+  expect(body).toContain('"code":"upstream_server_error"');
+  expect(body).toContain('"retryable":true');
   expect(body).toEndWith("data: [DONE]\n\n");
 });
 

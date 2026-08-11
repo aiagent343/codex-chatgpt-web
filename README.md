@@ -92,6 +92,16 @@ Then complete the three checks in the app:
 2. Run the browser smoke test.
 3. Press **Install models**, restart Codex once, and select a **ChatGPT Web — …** model.
 
+After setup, every normal launcher opening starts on **Model route** with two explicit buttons:
+
+- **Connect Codex to OpenAI** stops the local Provider and restores the model route that was active
+  before installation (the official OpenAI provider in the standard setup).
+- **Connect Codex to this program** starts and health-checks the local Provider before routing
+  Codex through ChatGPT Web.
+
+Wait until the selected route is shown, then completely close and reopen Codex so it reloads the
+model connection. The existing integration and saved ChatGPT session are retained while switching.
+
 Pro appears only when the signed-in account exposes it. The separate **MCP** page is optional and
 guides the full-harness setup without terminal commands.
 
@@ -144,7 +154,8 @@ that option clicks **Allow once**, never a permanent grant.
 
 ## Operations
 
-Use **Activity** for structured local logs and **Settings → Run doctor** for end-to-end health
+Use **Model route** for the two-button OpenAI/local Provider switch. Use **Activity** for structured
+local logs and **Settings → Run doctor** for end-to-end health
 checks. Use **Settings → Cancel retained browser turn** if a stopped task leaves ChatGPT working,
 and **Settings → Remove Codex integration** before deleting the launcher so the previous Codex
 route is restored.

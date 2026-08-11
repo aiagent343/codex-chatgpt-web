@@ -125,8 +125,139 @@ export type ChatGptTurnRuntime =
   | (ChatGptTurnRuntimeBase & { mode: "tools"; token: Promise<string> })
   | (ChatGptTurnRuntimeBase & { mode: "read-only" });
 
+export interface ChatGptNativeRelayRunEntry<T> {
+  readonly promise: Promise<T>;
+  readonly signal: AbortSignal;
+  settledAt?: number;
+}
+
+interface StoredNativeRelayRunEntry<T> extends ChatGptNativeRelayRunEntry<T> {
+  readonly abort: () => void;
+  lastTouchedAt: number;
+}
+
+/**
+ * Bounded lifecycle registry for Native Responses browser rounds.
+ *
+ * HTTP disconnects do not cancel these entries: a reconnect must attach to the
+ * same browser work. Explicit runtime lifecycle control does cancel them, and
+ * settled replay state is oldest-first bounded so a long-lived Provider cannot
+ * accumulate one Promise/decision per request without limit.
+ */
+export class ChatGptNativeRelayRuns<T> {
+  private readonly entries = new Map<string, StoredNativeRelayRunEntry<T>>();
+
+  constructor(
+    private readonly ttlMs = 10 * 60_000,
+    private readonly maxEntries = 256,
+    private readonly now: () => number = Date.now,
+  ) {
+    if (!Number.isFinite(ttlMs) || ttlMs < 0) throw new Error("Native relay replay TTL must be non-negative");
+    if (!Number.isInteger(maxEntries) || maxEntries < 1) throw new Error("Native relay replay capacity must be positive");
+  }
+
+  getOrCreate(
+    key: string,
+    start: (signal: AbortSignal) => Promise<T>,
+  ): { entry: ChatGptNativeRelayRunEntry<T>; created: boolean } {
+    this.prune();
+    const existing = this.entries.get(key);
+    if (existing) {
+      existing.lastTouchedAt = this.now();
+      return { entry: existing, created: false };
+    }
+
+    this.makeRoom();
+    const controller = new AbortController();
+    const promise = Promise.resolve().then(() => start(controller.signal));
+    const entry: StoredNativeRelayRunEntry<T> = {
+      promise,
+      signal: controller.signal,
+      abort: () => controller.abort(),
+      lastTouchedAt: this.now(),
+    };
+    this.entries.set(key, entry);
+
+    const settle = () => {
+      if (this.entries.get(key) === entry) {
+        entry.settledAt = this.now();
+        entry.lastTouchedAt = entry.settledAt;
+      }
+    };
+    void promise.then(settle, settle);
+    return { entry, created: true };
+  }
+
+  activeCount(): number {
+    this.prune();
+    let active = 0;
+    for (const entry of this.entries.values()) if (entry.settledAt === undefined) active += 1;
+    return active;
+  }
+
+  cachedCount(): number {
+    this.prune();
+    return this.entries.size;
+  }
+
+  /** Abort active browser work, remove all replay state, and return active cancellations. */
+  clear(): number {
+    let active = 0;
+    for (const entry of this.entries.values()) {
+      if (entry.settledAt === undefined) active += 1;
+      entry.abort();
+    }
+    this.entries.clear();
+    return active;
+  }
+
+  private prune(): void {
+    const cutoff = this.now() - this.ttlMs;
+    for (const [key, entry] of this.entries) {
+      if (entry.settledAt === undefined || entry.lastTouchedAt > cutoff) continue;
+      this.entries.delete(key);
+    }
+  }
+
+  private makeRoom(): void {
+    while (this.entries.size >= this.maxEntries) {
+      let oldestKey: string | undefined;
+      let oldestUse = Number.POSITIVE_INFINITY;
+      for (const [key, entry] of this.entries) {
+        if (entry.settledAt === undefined || entry.lastTouchedAt >= oldestUse) continue;
+        oldestKey = key;
+        oldestUse = entry.lastTouchedAt;
+      }
+      if (!oldestKey) {
+        throw new Error(`ChatGPT native relay registry is full (${this.maxEntries} active entries)`);
+      }
+      this.entries.delete(oldestKey);
+    }
+  }
+}
+
+function sortJsonObjectMembers(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortJsonObjectMembers);
+  if (value === null || typeof value !== "object") return value;
+  const record = value as Record<string, unknown>;
+  return Object.fromEntries(
+    Object.keys(record)
+      .sort()
+      .map(key => [key, sortJsonObjectMembers(record[key])]),
+  );
+}
+
+function canonicalJson(value: unknown): string {
+  // Normalize through the native JSON encoder first so undefined/toJSON/non-finite
+  // values keep JSON.stringify semantics. Native request bodies are already JSON,
+  // but the surrounding execution-key payload also carries derived identity fields.
+  const encoded = JSON.stringify(value);
+  if (encoded === undefined) throw new TypeError("ChatGPT execution identity must be JSON-serializable");
+  return JSON.stringify(sortJsonObjectMembers(JSON.parse(encoded)));
+}
+
 function executionKey(parsed: CodexParsedRequest, payload: unknown): string {
-  return createHash("sha256").update(JSON.stringify({
+  return createHash("sha256").update(canonicalJson({
     modelId: parsed.modelId,
     reasoning: parsed.options.reasoning,
     payload,
@@ -155,6 +286,32 @@ export function chatGptTurnExecutionKey(parsed: CodexParsedRequest): string {
     revision: parsed._compactionRequest
       ? compactionInputRevision(parsed)
       : extractChatGptTurnUserRevision(parsed),
+  });
+}
+
+/**
+ * Identify one exact Native Responses relay round.
+ *
+ * The ordinary ChatGPT turn key intentionally stays stable while Codex executes
+ * MCP-brokered tools inside one browser response. Native Responses is different:
+ * each function_call_output is a new model request and must start a new browser
+ * reasoning round, while an HTTP/SSE retry of that same request must replay the
+ * existing round. The complete native JSON value is the lossless boundary between
+ * those two cases. Object member order is canonicalized because JSON objects are
+ * unordered; array order and every value remain identity-bearing.
+ */
+export function chatGptNativeRelayExecutionKey(parsed: CodexParsedRequest): string {
+  const identity = extractChatGptTurnIdentity(parsed);
+  if (!identity.turnId) throw new Error("ChatGPT web requires native Codex turn_id metadata for browser-session replay");
+  const body = parsed._rawBody;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new Error("ChatGPT native Responses relay requires the complete native Codex request body");
+  }
+  return executionKey(parsed, {
+    threadId: identity.threadId,
+    turnId: identity.turnId,
+    purpose: "native-response-round",
+    request: body,
   });
 }
 

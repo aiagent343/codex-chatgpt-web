@@ -1,17 +1,27 @@
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
+import {
+  logMalformedNativeRelayDiagnostic,
+  logNativeResponsesDiagnostic,
+  summarizeMalformedNativeRelay,
+  summarizeNativeDecisionError,
+  summarizeNativeResponsesRequest,
+  summarizeNativeVisibleText,
+} from "../../diagnostics/native-responses";
 import { defaultBrokerEndpoint, expandUserPath, resolveBrokerEndpoint } from "../../config";
 import { namespacedToolName, type AdapterEvent, type CodexContentPart, type CodexParsedRequest, type CodexProviderConfig, type CodexToolResultMessage, type CodexUsage } from "../../types";
 import type { ProviderAdapter } from "../base";
 import { parseDataUrl } from "../image";
 import { ChatGptWebAdapterError } from "./adapter-error";
 import { ChatGptBrowserWorker } from "./browser-worker";
-import { parseNativeToolDecision, type NativeToolDecision } from "./native-tool-decision";
+import { createNativeRelayNonce, NativeToolRelayFrameError, parseNativeToolRelayFrame } from "./native-relay-frame";
+import { countNativeToolOutputs, NativeRelayStateMachine, type NativeRelayStateEvent } from "./native-relay-state";
+import type { NativeToolDecision } from "./native-tool-decision";
 import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity } from "./environment";
 import { resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
-import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt } from "./prompt";
+import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt, compileNativeRelayRegenerationPrompt } from "./prompt";
 import { TurnBroker, type BrokerToolRequest, type BrokerToolResult } from "./turn-broker";
-import { ChatGptTextFeed, ChatGptTraceFeed, chatGptCompactionSourceExecutionKey, chatGptTurnExecutionKey, chatGptTurnSessions, type ChatGptBrowserOutcome, type ChatGptTraceEvent, type ChatGptTurnRuntime, type ChatGptTurnSession } from "./turn-execution";
+import { ChatGptNativeRelayRuns, ChatGptTextFeed, ChatGptTraceFeed, chatGptCompactionSourceExecutionKey, chatGptNativeRelayExecutionKey, chatGptTurnExecutionKey, chatGptTurnSessions, type ChatGptBrowserOutcome, type ChatGptTraceEvent, type ChatGptTurnRuntime, type ChatGptTurnSession } from "./turn-execution";
 import { estimateChatGptWebUsage } from "./usage";
 import { ChatGptThreadEnvironmentStore } from "./thread-environment";
 
@@ -154,26 +164,26 @@ function validateBatchTools(parsed: CodexParsedRequest, requests: BrokerToolRequ
   }
 }
 
-interface NativeRelayRunEntry {
-  promise: Promise<NativeToolDecision>;
-  settledAt?: number;
+interface NativeRelayRunResult {
+  decision: NativeToolDecision;
+  state: NativeRelayStateMachine;
 }
 
-const NATIVE_RELAY_REPLAY_TTL_MS =
-  10 * 60_000;
+export const chatGptNativeRelayRuns = new ChatGptNativeRelayRuns<NativeRelayRunResult>();
+export const NATIVE_TOOL_RELAY_MAX_REGENERATIONS = 2;
+export const NATIVE_RELAY_TRANSIENT_MAX_RECOVERIES = 2;
 
-const nativeRelayRuns =
-  new Map<string, NativeRelayRunEntry>();
+export function isChatGptTransientGenerationError(error: unknown): error is ChatGptWebAdapterError {
+  return error instanceof ChatGptWebAdapterError
+    && error.status === 502
+    && error.errorType === "server_error"
+    && error.code === "chatgpt_transient_generation_error"
+    && error.retryable;
+}
 
-function pruneNativeRelayRuns(now = Date.now()): void {
-  for (const [key, entry] of nativeRelayRuns) {
-    if (
-      entry.settledAt !== undefined &&
-      now - entry.settledAt >= NATIVE_RELAY_REPLAY_TTL_MS
-    ) {
-      nativeRelayRuns.delete(key);
-    }
-  }
+function logNativeRelayState(event: NativeRelayStateEvent): void {
+  console.info(`[chatgpt-web] native relay state ${JSON.stringify(event)}`);
+  logNativeResponsesDiagnostic("state", { ...event } as Record<string, unknown>);
 }
 
 export function createChatGptWebAdapter(provider: CodexProviderConfig): ProviderAdapter {
@@ -298,13 +308,12 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
          * A Codex/SSE reconnect is a retry of the SAME logical Responses
          * request, not permission to submit the prompt to ChatGPT again.
          *
-         * Use the same stable execution identity already used by the normal
-         * ChatGPT turn-session path.
+         * Native tool output starts a new Responses model round inside the
+         * same Codex turn. Its exact native request body distinguishes that
+         * continuation from a transport retry of the preceding round.
          */
-        pruneNativeRelayRuns();
-
         const executionKey =
-          `${executionNamespace}:native:${chatGptTurnExecutionKey(parsed)}`;
+          `${executionNamespace}:native:${chatGptNativeRelayExecutionKey(parsed)}`;
 
         const executionDigest =
           createHash("sha256")
@@ -315,99 +324,187 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
         const traceId =
           `nr-${executionDigest}`;
 
-        let entry =
-          nativeRelayRuns.get(executionKey);
+        logNativeResponsesDiagnostic(
+          "request",
+          {
+            traceId,
+            request: summarizeNativeResponsesRequest(parsed._rawBody),
+          },
+        );
 
-        if (!entry) {
+        /*
+         * The registry owns the browser lifetime. The incoming HTTP abort is
+         * applied only by withAbort below, so reconnecting Codex clients can
+         * attach to this same Promise without opening another Temporary Chat.
+         */
+        const run = chatGptNativeRelayRuns.getOrCreate(
+          executionKey,
+          browserAbortSignal => (async () => {
+            const identity = extractChatGptTurnIdentity(parsed);
+            const completedToolOutputs = countNativeToolOutputs(parsed._rawBody, identity.turnId);
+            const relayState = new NativeRelayStateMachine({
+              traceId,
+              ...(incoming.requestId ? { requestId: incoming.requestId } : {}),
+              ...(incoming.responseId ? { responseId: incoming.responseId } : {}),
+              ...(identity.threadId ? { threadId: identity.threadId } : {}),
+              ...(identity.turnId ? { turnId: identity.turnId } : {}),
+              continuation: completedToolOutputs > 0,
+              completedToolOutputs,
+            }, logNativeRelayState);
+            const maxAttempts = NATIVE_TOOL_RELAY_MAX_REGENERATIONS + 1;
+            for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+              const retryAttempt = attempt - 1;
+              const baseBrowserTurnId = retryAttempt === 0
+                ? traceId
+                : `${traceId}-frame-r${retryAttempt}`;
+              const relayNonce = createNativeRelayNonce();
+              const compiledPrompt = retryAttempt === 0
+                ? compileChatGptWebPrompt(parsed, turnCapabilities, undefined, true, relayNonce)
+                : compileNativeRelayRegenerationPrompt(parsed, turnCapabilities, relayNonce, retryAttempt);
+              let rawAnswer: string | undefined;
+              let browserTurnId = baseBrowserTurnId;
+              const maxTransientAttempts = NATIVE_RELAY_TRANSIENT_MAX_RECOVERIES + 1;
+              for (let transientAttempt = 1; transientAttempt <= maxTransientAttempts; transientAttempt += 1) {
+                browserTurnId = transientAttempt === 1
+                  ? baseBrowserTurnId
+                  : `${baseBrowserTurnId}-transient-r${transientAttempt - 1}`;
+                relayState.begin(browserTurnId, attempt, transientAttempt);
+                try {
+                  rawAnswer = await worker.run({
+                    traceId: browserTurnId,
+                    modelId: parsed.modelId,
+                    reasoning: parsed.options.reasoning,
+                    capabilities: turnCapabilities,
+                    responseTextMode: "visible-text",
+                    prepare: async () => ({ ...compiledPrompt, release: () => {} }),
+                    abortSignal: browserAbortSignal,
+                    onStateChange: state => relayState.browser(state),
+                    onTextDelta: () => {},
+                  });
+                  break;
+                } catch (error) {
+                  if (!isChatGptTransientGenerationError(error)) {
+                    relayState.fatal(error instanceof Error ? error.name : "unknown_error");
+                    throw error;
+                  }
+                  relayState.transient(error.code);
+                  console.warn(
+                    `[chatgpt-web] native relay transient recovery ${JSON.stringify({
+                      traceId,
+                      browserTurnId,
+                      requestId: incoming.requestId,
+                      responseId: incoming.responseId,
+                      threadId: identity.threadId,
+                      turnId: identity.turnId,
+                      continuation: completedToolOutputs > 0,
+                      completedToolOutputs,
+                      frameAttempt: attempt,
+                      transientAttempt,
+                      maxTransientAttempts,
+                      reason: error.code,
+                    })}`,
+                  );
+                  if (transientAttempt < maxTransientAttempts) continue;
+                  relayState.fatal("chatgpt_transient_generation_exhausted");
+                  throw new ChatGptWebAdapterError(
+                    `ChatGPT transient generation failure persisted after ${transientAttempt} completed BrowserTurns`
+                    + ` (trace=${traceId}, phase=${completedToolOutputs > 0 ? "continuation" : "pre-tool"}, attempts=${transientAttempt})`,
+                    {
+                      status: 502,
+                      errorType: "server_error",
+                      code: "chatgpt_transient_generation_exhausted",
+                      retryable: false,
+                    },
+                  );
+                }
+              }
+              if (rawAnswer === undefined) throw new Error("Native relay transient retry loop exited unexpectedly");
+              logNativeResponsesDiagnostic(
+                "visible_text",
+                {
+                  traceId,
+                  browserTurnId,
+                  attempt,
+                  retryAttempt,
+                  generationComplete: true,
+                  wireFormat: "nonce-frame-v1",
+                  visibleText: summarizeNativeVisibleText(rawAnswer),
+                },
+              );
+              try {
+                const decision = parseNativeToolRelayFrame(
+                  rawAnswer,
+                  relayNonce,
+                  parsed,
+                );
+                logNativeResponsesDiagnostic(
+                  "decision",
+                  {
+                    traceId,
+                    browserTurnId,
+                    attempt,
+                    retryAttempt,
+                    outcome: decision.type,
+                    toolCalls: decision.type === "tool_calls"
+                      ? decision.requests.length
+                      : 0,
+                  },
+                );
+                relayState.decision(decision.type);
+                return { decision, state: relayState };
+              } catch (error) {
+                logNativeResponsesDiagnostic(
+                  "decision_error",
+                  {
+                    traceId,
+                    browserTurnId,
+                    attempt,
+                    retryAttempt,
+                    ...summarizeNativeDecisionError(error),
+                  },
+                );
+                if (!(error instanceof NativeToolRelayFrameError)) {
+                  relayState.fatal(error instanceof Error ? error.name : "native_relay_parse_error");
+                  throw error;
+                }
+
+                const malformed = summarizeMalformedNativeRelay(rawAnswer, error);
+                const malformedDiagnostic = {
+                  traceId,
+                  browserTurnId,
+                  generationComplete: true,
+                  attempt,
+                  retryAttempt,
+                  maxAttempts,
+                  ...malformed,
+                };
+                logNativeResponsesDiagnostic("malformed_envelope", malformedDiagnostic);
+                logMalformedNativeRelayDiagnostic(malformedDiagnostic);
+
+                if (attempt < maxAttempts) continue;
+                relayState.fatal("native_tool_relay_invalid_envelope");
+                throw new ChatGptWebAdapterError(
+                  `ChatGPT native tool relay remained malformed after ${attempt} completed attempts`
+                  + ` (trace=${traceId}, rawChars=${String(malformed.rawChars)}, parseError=${String(malformed.parseError)})`,
+                  {
+                    status: 502,
+                    errorType: "server_error",
+                    code: "native_tool_relay_invalid_envelope",
+                    retryable: false,
+                  },
+                );
+              }
+            }
+            throw new Error("Native tool relay retry loop exited unexpectedly");
+          })(),
+        );
+        const entry = run.entry;
+
+        if (run.created) {
           console.info(
             `[chatgpt-web] native Responses tool relay start`
             + ` trace=${traceId}`
             + ` tools=${parsed.context.tools?.length ?? 0}`,
-          );
-
-          /*
-           * IMPORTANT:
-           *
-           * Do NOT bind the underlying browser turn to this HTTP/SSE
-           * connection's abort signal.
-           *
-           * If Codex disconnects and reconnects, the logical browser turn
-           * must continue running so the retry can attach to the same
-           * Promise instead of creating another Temporary Chat.
-           */
-          const promise =
-            worker.run({
-              traceId,
-              modelId: parsed.modelId,
-              reasoning: parsed.options.reasoning,
-              capabilities: turnCapabilities,
-              responseTextMode: "visible-text",
-              prepare: async () => ({
-                ...compileChatGptWebPrompt(
-                  parsed,
-                  turnCapabilities,
-                  undefined,
-                  true,
-                ),
-                release: () => {},
-              }),
-              onTextDelta: () => {},
-            })
-              .then(rawAnswer =>
-                parseNativeToolDecision(
-                  rawAnswer,
-                  parsed,
-                ));
-
-          entry = {
-            promise,
-          };
-
-          nativeRelayRuns.set(
-            executionKey,
-            entry,
-          );
-
-          const createdEntry =
-            entry;
-
-          void promise.then(
-            () => {
-              if (
-                nativeRelayRuns.get(executionKey) === createdEntry
-              ) {
-                createdEntry.settledAt =
-                  Date.now();
-              }
-            },
-            error => {
-              if (
-                nativeRelayRuns.get(executionKey) !== createdEntry
-              ) {
-                return;
-              }
-
-              /*
-               * A retryable upstream browser failure is allowed to create a
-               * genuinely fresh Temporary Chat on the next Codex attempt.
-               *
-               * Parser/protocol errors are intentionally retained briefly:
-               * retries must replay the same failure rather than sending the
-               * same huge prompt to ChatGPT five more times.
-               */
-              if (
-                error instanceof ChatGptWebAdapterError &&
-                error.retryable
-              ) {
-                nativeRelayRuns.delete(
-                  executionKey,
-                );
-              }
-              else {
-                createdEntry.settledAt =
-                  Date.now();
-              }
-            },
           );
         }
         else {
@@ -432,14 +529,28 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
             10_000,
           );
 
-        let decision: NativeToolDecision;
+        let relayResult: NativeRelayRunResult;
 
         try {
-          decision =
+          relayResult =
             await withAbort(
               entry.promise,
               incoming.abortSignal,
             );
+        }
+        catch (error) {
+          if (error instanceof ChatGptWebAdapterError) {
+            emit({
+              type: "error",
+              message: error.message,
+              status: error.status,
+              errorType: error.errorType,
+              code: error.code,
+              retryable: error.retryable,
+            });
+            return;
+          }
+          throw error;
         }
         finally {
           clearInterval(
@@ -447,6 +558,7 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
           );
         }
 
+        const decision = relayResult.decision;
         if (decision.type === "final") {
           if (decision.content) {
             emit({
@@ -477,6 +589,8 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
           parsed,
           decision.requests,
         );
+
+        relayResult.state.dispatched();
 
         emitToolBatch(
           decision.requests,

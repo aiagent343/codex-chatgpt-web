@@ -1,5 +1,5 @@
 export type Language = "en" | "zh-CN";
-export type Surface = "browser" | "setup" | "mcp" | "activity" | "settings";
+export type Surface = "routing" | "browser" | "setup" | "mcp" | "activity" | "settings";
 
 export interface LauncherState {
   version: 1;
@@ -121,6 +121,7 @@ export interface LauncherApi {
   verifyMcp(): Promise<DoctorReport>;
   doctor(): Promise<DoctorReport>;
   cancelTurns(): Promise<{ stdout: string }>;
+  launchCodexCli(): Promise<{ pid: number | null; model: string; codexHome: string }>;
   setBridgeEnabled(enabled: boolean): Promise<LauncherState>;
   uninstallIntegration(): Promise<{ cancelled: true } | { cancelled: false; state: LauncherState }>;
   setupCore(): Promise<{ ok: boolean; stdout: string; restartRequired: boolean }>;

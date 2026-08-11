@@ -1,15 +1,19 @@
-import { createChatGptWebAdapter } from "./adapters/chatgpt-web";
+import { chatGptNativeRelayRuns, createChatGptWebAdapter } from "./adapters/chatgpt-web";
 import { closeChatGptBrowserWorkers } from "./adapters/chatgpt-web/browser-worker";
 import { closeTurnBrokers, TurnBroker } from "./adapters/chatgpt-web/turn-broker";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { chatGptTurnSessions } from "./adapters/chatgpt-web/turn-execution";
-import { bridgeToResponsesSSE, buildResponseJSON, formatErrorResponse } from "./bridge";
+import {
+  bridgeToResponsesSSE,
+  buildResponseJSON,
+  formatErrorResponse,
+  responseStreamCompletion,
+} from "./bridge";
 import type { AppConfig } from "./config";
 import { providerConfig } from "./config";
 import { AsyncEventQueue } from "./event-queue";
 import { readJsonRequestBody } from "./http-body";
 import { httpStatusFromTerminalError } from "./lib/errors";
-import { createHash } from "node:crypto";
 import { augmentNativeModelCatalog } from "./model-catalog";
 import { readCodexModelContextOverride, type CodexModelContextOverride } from "./codex-integration";
 import {
@@ -64,7 +68,9 @@ export class HttpTurnCounter {
         return response;
       }
       if (signal?.aborted) {
-        void response.body.cancel(signal.reason).catch(() => {});
+        if (platform !== "win32") {
+          void response.body.cancel(signal.reason).catch(() => {});
+        }
         release();
         return response;
       }
@@ -108,34 +114,22 @@ export class HttpTurnCounter {
         });
       }
 
-      // OpenCodex's Windows-safe Bun#32111 shape: the client gets a native tee branch,
-      // never a JS ReadableStream with async pull(). The second branch is consumed only
-      // to observe completion. The request signal releases lifecycle ownership immediately
-      // when the client disconnects and cancels the observer branch.
-      const [clientBody, lifecycleBody] = response.body.tee();
-      const reader = lifecycleBody.getReader();
-      abortListener = () => {
-        void reader.cancel(signal?.reason).catch(() => {});
-        void clientBody.cancel(signal?.reason).catch(() => {});
-        release();
-      };
+      /*
+       * Do not wrap, read, cancel, or tee a response body on Windows. Bun 1.3.x can crash in its
+       * native HTTP sink/ReadableStream finalizers after an external client disconnects from any
+       * of those shapes. Bridge-created SSE streams expose an out-of-band completion Promise, so
+       * the counter stays accurate while body ownership remains wholly inside Bun's HTTP server.
+       * Short/native responses without that marker are released after their factory returns.
+       */
+      abortListener = release;
       signal?.addEventListener("abort", abortListener, { once: true });
-      void (async () => {
-        try {
-          while (!(await reader.read()).done) {
-            // Consume eagerly so the lifecycle branch never backpressures the client branch.
-          }
-        } catch {
-          // Stream failure is delivered to the client branch; lifecycle cleanup stays best-effort.
-        } finally {
-          release();
-        }
-      })();
-      return new Response(clientBody, {
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers,
-      });
+      const completion = responseStreamCompletion(response.body);
+      if (completion) {
+        void completion.then(release);
+      } else {
+        release();
+      }
+      return response;
     } catch (error) {
       release();
       throw error;
@@ -265,13 +259,20 @@ export async function responseRequest(
   }
 
   const adapter = adapterFactory(providerConfig(config));
+  const requestId = `req_${randomUUID().replaceAll("-", "")}`;
+  const responseId = `resp_${randomUUID().replaceAll("-", "")}`;
   const queue = new AsyncEventQueue<AdapterEvent>();
   const abort = new AbortController();
   if (req.signal.aborted) abort.abort();
   else req.signal.addEventListener("abort", () => abort.abort(), { once: true });
   const run = async () => {
     try {
-      await adapter.runTurn!(parsed, { headers: req.headers, abortSignal: abort.signal }, event => queue.push(event));
+      await adapter.runTurn!(parsed, {
+        headers: req.headers,
+        abortSignal: abort.signal,
+        requestId,
+        responseId,
+      }, event => queue.push(event));
     } catch (error) {
       queue.push({ type: "error", message: error instanceof Error ? error.message : String(error) });
     } finally {
@@ -292,6 +293,7 @@ export async function responseRequest(
       () => abort.abort(),
       2_000,
       {
+        responseId,
         hideThinkingSummary: parsed.options.hideThinkingSummary,
         ...(compaction ? { compaction: true } : {
           onCompletedResponse: (response: Record<string, unknown>) => rememberResponseState(parsed._rawBody, response, { force: true }),
@@ -311,6 +313,7 @@ export async function responseRequest(
   await run();
   const events = await queue.collect();
   const json = buildResponseJSON(events, responseModel, {
+    responseId,
     hideThinkingSummary: parsed.options.hideThinkingSummary,
     toolNsMap: maps.toolNsMap,
     freeformToolNames: maps.freeformToolNames,
@@ -438,10 +441,16 @@ export function startServer(
   let successfulModelCatalogRequests = 0;
   let lastSuccessfulModelCatalogRequestAt: string | null = null;
   const httpTurns = new HttpTurnCounter();
-  const activity = () => ({
-    active_http_turns: httpTurns.count(),
-    active_browser_turns: chatGptTurnSessions.activeCount(),
-  });
+  const activity = () => {
+    const activeSessionTurns = chatGptTurnSessions.activeCount();
+    const activeNativeRelayTurns = chatGptNativeRelayRuns.activeCount();
+    return {
+      active_http_turns: httpTurns.count(),
+      active_browser_turns: activeSessionTurns + activeNativeRelayTurns,
+      active_native_relay_turns: activeNativeRelayTurns,
+      cached_native_relay_runs: chatGptNativeRelayRuns.cachedCount(),
+    };
+  };
   const controlAuthorized = (req: Request): boolean => {
     const header = req.headers.get("authorization") ?? "";
     const expected = Buffer.from(`Bearer ${config.controlToken}`);
@@ -476,7 +485,7 @@ export function startServer(
       }
       if (req.method === "POST" && url.pathname === "/admin/cancel-browser-turns") {
         if (!controlAuthorized(req)) return new Response("Unauthorized", { status: 401 });
-        const cancelled = chatGptTurnSessions.clear();
+        const cancelled = chatGptTurnSessions.clear() + chatGptNativeRelayRuns.clear();
         return Response.json({ status: "ok", cancelled_browser_turns: cancelled, ...activity() });
       }
       if (req.method === "POST" && url.pathname === "/admin/shutdown") {
@@ -542,6 +551,7 @@ export function startServer(
     if (shutdownPromise) return;
     draining = true;
     chatGptTurnSessions.clear();
+    chatGptNativeRelayRuns.clear();
     flushResponseState();
     shutdownPromise = (async () => {
       const results = await Promise.allSettled([

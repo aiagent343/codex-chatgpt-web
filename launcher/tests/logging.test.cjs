@@ -5,11 +5,37 @@ const os = require("node:os");
 const path = require("node:path");
 const { PassThrough } = require("node:stream");
 const {
+  createLifecycleLogger,
   createLogger,
   installProcessDiagnosticGuards,
   registerLoggedIpc,
   sanitize,
 } = require("../electron/logging.cjs");
+
+test("lifecycle records are synchronous JSON lines with redacted sensitive fields", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-web-gpt-lifecycle-"));
+  const filePath = path.join(root, "lifecycle.jsonl");
+  try {
+    const lifecycle = createLifecycleLogger({ filePath });
+    assert.equal(lifecycle.info("runtime.child_spawned", {
+      pid: 123,
+      authorization: "Bearer this-must-never-be-recorded",
+      controlToken: "also-secret",
+    }), true);
+    const records = fs.readFileSync(filePath, "utf8").trim().split(/\r?\n/).map(JSON.parse);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].event, "runtime.child_spawned");
+    assert.equal(records[0].pid, process.pid);
+    assert.equal(records[0].ppid, process.ppid);
+    assert.deepEqual(records[0].detail, {
+      pid: 123,
+      authorization: "[redacted]",
+      controlToken: "[redacted]",
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("launcher logs redact tunnel ids, runtime keys, and bearer credentials", () => {
   assert.deepEqual(sanitize({

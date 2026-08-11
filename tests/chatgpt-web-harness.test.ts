@@ -11,6 +11,7 @@ import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity } from "../sr
 import { createChatGptWebAdapter } from "../src/adapters/chatgpt-web/index";
 import { chatGptHtmlToMarkdown, ChatGptMarkdownBuffer } from "../src/adapters/chatgpt-web/markdown";
 import { CHATGPT_WEB_MODEL_ID, resolveChatGptWebModelMode } from "../src/adapters/chatgpt-web/model";
+import { encodeNativeToolRelayFrame } from "../src/adapters/chatgpt-web/native-relay-frame";
 import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt, withoutSupersededModelSwitchContracts } from "../src/adapters/chatgpt-web/prompt";
 import { ChatGptTextFeed, ChatGptTraceFeed, ChatGptTurnSessions, chatGptCompactionSourceExecutionKey, chatGptTurnExecutionKey } from "../src/adapters/chatgpt-web/turn-execution";
 import { callTurnBroker, TurnBroker, type BrokerToolResult } from "../src/adapters/chatgpt-web/turn-broker";
@@ -23,6 +24,12 @@ import type { AdapterEvent, CodexParsedRequest, CodexProviderConfig, CodexTool }
 const tempRoot = join(tmpdir(), `codex-chatgpt-web-harness-${process.pid}-${Date.now()}`);
 mkdirSync(tempRoot, { recursive: true });
 afterAll(() => rmSync(tempRoot, { recursive: true, force: true }));
+
+function nativeRelayNonce(prompt: string): string {
+  const match = prompt.match(/\[\[\[JDCLOUD_NATIVE_RELAY_V1_BEGIN:([a-f0-9]{32})\]\]\]/);
+  if (!match) throw new Error("Native relay nonce missing from prompt");
+  return match[1]!;
+}
 
 const tools: CodexTool[] = [
   { name: "exec", description: "Run nested Codex tools", parameters: {}, freeform: true },
@@ -662,11 +669,11 @@ describe("ChatGPT outer-native harness v3", () => {
 
     const missingEffort = buildResponseJSON([{
       type: "error",
-      message: "ChatGPT effort menu did not expose item index 1; item count: 0",
+      message: "ChatGPT reasoning-effort selector did not expose radio items or an accessible slider after 2 attempts (requested=medium; control=[\"Instant\"]; radioItems=0; sliders=0; lastError=\"timeout\")",
       status: 502,
       errorType: "server_error",
-      code: "upstream_server_error",
-      retryable: false,
+      code: "chatgpt_effort_control_unavailable",
+      retryable: true,
     }], CHATGPT_WEB_MODEL_ID) as {
       status: string;
       retryable: boolean;
@@ -674,8 +681,8 @@ describe("ChatGPT outer-native harness v3", () => {
     };
     expect(missingEffort).toMatchObject({
       status: "failed",
-      retryable: false,
-      error: { type: "server_error", code: "upstream_server_error" },
+      retryable: true,
+      error: { type: "server_error", code: "chatgpt_effort_control_unavailable" },
     });
     expect(missingEffort.error.code).not.toBe("server_is_overloaded");
 
@@ -1158,7 +1165,7 @@ describe("ChatGPT outer-native harness v3", () => {
     }
   });
 
-  test("runs Pro as one context-complete read-only browser turn with native warning, tracing, and exact replay", async () => {
+  test("runs Pro through one visible-text Native Responses relay turn with exact replay", async () => {
     const socketPath = brokerTestEndpoint(`cgw-h3-pro-${process.pid}-${Date.now()}`);
     const provider: CodexProviderConfig = {
       adapter: "chatgpt-web",
@@ -1172,19 +1179,20 @@ describe("ChatGPT outer-native harness v3", () => {
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
       browserStarts += 1;
       expect(turn.modelId).toBe(CHATGPT_WEB_MODEL_ID);
+      expect(turn.responseTextMode).toBe("visible-text");
       const prepared = await turn.prepare();
       try {
-        expect(prepared.text).toContain("ChatGPT Web Pro with no Codex Native bridge to the user's local computer");
-        expect(prepared.text).toContain("web search, browsing, research");
+        expect(prepared.text).toContain(
+          "Local Codex tools are executed by the outer Codex harness through the native Responses function_call protocol.",
+        );
+        expect(prepared.text).toContain("Return only the nonce-framed native Responses semantic envelope described above.");
+        expect(prepared.text).toContain('"tools":[');
         expect(prepared.text).not.toContain("turn_token");
         expect(prepared.text).not.toContain("codex_bind_turn");
-        turn.onReasoningSummary?.("Reviewed the accumulated");
-        turn.onReasoningSummary?.(" task evidence", true);
-        turn.onCommentary?.("The prepared context contains enough evidence to continue the analysis.");
-        turn.onReasoningSummary?.("Synthesized the read-only conclusion");
-        turn.onTextDelta("## Pro result");
-        turn.onTextDelta("\n\nPrepared context synthesized.");
-        return "## Pro result\n\nPrepared context synthesized.";
+        return encodeNativeToolRelayFrame({
+          decision: "final",
+          content: "## Pro result\n\nPrepared context synthesized.",
+        }, nativeRelayNonce(prepared.text));
       } finally {
         prepared.release();
       }
@@ -1220,39 +1228,23 @@ describe("ChatGPT outer-native harness v3", () => {
       await adapter.runTurn!(request, { headers: new Headers() }, event => events.push(event));
       expect(browserStarts).toBe(1);
       expect(events.some(event => event.type === "tool_call_start")).toBe(false);
-      const commentary = events.filter(
+      expect(events.filter(event => event.type === "thinking_delta")).toEqual([]);
+      expect(events.filter(
         (event): event is Extract<AdapterEvent, { type: "text_delta" }> => event.type === "text_delta" && event.phase === "commentary",
-      );
-      expect(commentary).toEqual([
-        expect.objectContaining({
-          text: expect.stringContaining("cannot access the local Codex computer"),
-          phase: "commentary",
-        }),
-        {
-          type: "text_delta",
-          text: "The prepared context contains enough evidence to continue the analysis.",
-          phase: "commentary",
-        },
-      ]);
-      expect(events.filter(event => event.type === "thinking_delta")).toEqual([
-        { type: "thinking_delta", thinking: "Reviewed the accumulated" },
-        { type: "thinking_delta", thinking: " task evidence" },
-        { type: "thinking_delta", thinking: "Synthesized the read-only conclusion" },
-      ]);
-      expect(events.filter((event): event is Extract<AdapterEvent, { type: "text_delta" }> => event.type === "text_delta" && event.phase === "final_answer")
-        .map(event => event.text).join(""))
+      )).toEqual([]);
+      expect(events.filter(
+        (event): event is Extract<AdapterEvent, { type: "text_delta" }> => event.type === "text_delta" && event.phase === "final_answer",
+      ).map(event => event.text).join(""))
         .toBe("## Pro result\n\nPrepared context synthesized.");
       expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "stop", endTurn: true });
 
       const response = buildResponseJSON(events, CHATGPT_WEB_MODEL_ID) as {
         output: Array<{ type: string; phase?: string; content?: Array<{ text?: string }> }>;
       };
-      const warning = response.output.find(item => item.type === "message" && item.phase === "commentary");
-      expect(warning?.content?.[0]?.text).toContain("cannot access the local Codex computer");
-      expect(warning?.content?.[0]?.text).toContain("web search remain available");
-      expect(warning?.content?.[0]?.text).not.toContain("tools/MCP");
-      expect(response.output.filter(item => item.type === "message" && item.phase === "commentary")).toHaveLength(2);
-      expect(response.output.filter(item => item.type === "reasoning")).toHaveLength(2);
+      expect(response.output.filter(item => item.type === "message" && item.phase === "commentary")).toHaveLength(0);
+      expect(response.output.filter(item => item.type === "reasoning")).toHaveLength(0);
+      const answer = response.output.find(item => item.type === "message" && item.phase !== "commentary");
+      expect(answer?.content?.[0]?.text).toBe("## Pro result\n\nPrepared context synthesized.");
 
       const replay: AdapterEvent[] = [];
       await adapter.runTurn!(request, { headers: new Headers() }, event => replay.push(event));

@@ -33,6 +33,19 @@ const builderArgs = [
   "--publish",
   "never",
 ];
+const electronPackagePath = require.resolve("electron/package.json", { paths: [root] });
+const electronPackage = JSON.parse(fs.readFileSync(electronPackagePath, "utf8"));
+const installedElectronDist = path.join(path.dirname(electronPackagePath), "dist");
+const installedElectronVersionFile = path.join(installedElectronDist, "version");
+if (fs.existsSync(installedElectronVersionFile)) {
+  const installedElectronVersion = fs.readFileSync(installedElectronVersionFile, "utf8").trim();
+  if (installedElectronVersion !== electronPackage.version) {
+    throw new Error(
+      `Installed Electron distribution version ${installedElectronVersion} does not match package ${electronPackage.version}`,
+    );
+  }
+  builderArgs.push(`--config.electronDist=${installedElectronDist}`);
+}
 if (target === "--mac" && !env.CSC_LINK && !env.CSC_NAME) {
   builderArgs.push("--config.mac.identity=-");
 }

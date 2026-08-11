@@ -4,6 +4,10 @@ import { encodeCompactionSummary } from "./responses/compaction";
 import { encodeReasoningEnvelope, type ReasoningEnvelope } from "./responses/reasoning-envelope";
 import { resolveStallTimeoutSec } from "./stall-timeout";
 import { usageDisplayTotalTokens } from "./usage/totals";
+import {
+  logNativeResponsesDiagnostic,
+  summarizeNativeResponsesWireTerminal,
+} from "./diagnostics/native-responses";
 
 function uuid(): string {
   return crypto.randomUUID().replace(/-/g, "");
@@ -75,6 +79,21 @@ interface OutputItem {
 }
 
 export type ResponsesTerminalStatus = "completed" | "failed" | "incomplete";
+
+/*
+ * Bun owns response-body consumption once a Response is returned from Bun.serve. On Windows,
+ * observing that body with tee(), getReader(), or a wrapper ReadableStream can race Bun's native
+ * HTTP sink finalizer after a client disconnects. Keep lifecycle observation out-of-band instead:
+ * bridge-created push streams publish a resolve-only completion Promise that HttpTurnCounter can
+ * observe without ever touching the response body.
+ */
+const responseStreamCompletions = new WeakMap<ReadableStream<Uint8Array>, Promise<void>>();
+
+export function responseStreamCompletion(
+  stream: ReadableStream<Uint8Array>,
+): Promise<void> | undefined {
+  return responseStreamCompletions.get(stream);
+}
 
 export function bridgeToResponsesSSE(
   events: AsyncIterable<AdapterEvent>,
@@ -168,8 +187,24 @@ export function bridgeToResponsesSSE(
         if (closed) return;
         activity = true;
         try {
-          controller.enqueue(encoder.encode(sseEvent(name, { type: name, sequence_number: seq++, ...data })));
+          const eventData = { type: name, sequence_number: seq++, ...data };
+          const frame = sseEvent(name, eventData);
+          controller.enqueue(encoder.encode(frame));
           emittedFrames++;
+          if (
+            name === "response.completed" ||
+            name === "response.incomplete" ||
+            name === "response.failed"
+          ) {
+            logNativeResponsesDiagnostic(
+              "sse_terminal",
+              summarizeNativeResponsesWireTerminal(
+                name,
+                frame,
+                eventData,
+              ),
+            );
+          }
         } catch {
           closed = true;
         }
@@ -864,21 +899,41 @@ export function bridgeToResponsesSSE(
     // Returning a Promise from a ReadableStream pull() served by Bun on Windows hits Bun#32111's
     // native teardown crash. Keep only Windows push-driven and retain HWM backpressure by polling
     // desiredSize; Darwin/Linux use the native pull contract below.
-    return new ReadableStream<Uint8Array>({
+    let resolveCompletion!: () => void;
+    const completion = new Promise<void>(resolve => {
+      resolveCompletion = resolve;
+    });
+    let completionResolved = false;
+    const finishCompletion = () => {
+      if (completionResolved) return;
+      completionResolved = true;
+      resolveCompletion();
+    };
+    const stream = new ReadableStream<Uint8Array>({
       start(streamController) {
         controller = streamController;
         startStream();
-        void pump().catch(error => {
-          if (closed) return;
-          closed = true;
-          if (beat) clearInterval(beat);
-          onCancel?.();
-          returnIterator();
-          try { controller.error(error); } catch { /* already closed */ }
-        });
+        void pump()
+          .catch(error => {
+            if (closed) return;
+            closed = true;
+            if (beat) clearInterval(beat);
+            onCancel?.();
+            returnIterator();
+            try { controller.error(error); } catch { /* already closed */ }
+          })
+          .finally(finishCompletion);
       },
-      cancel: cancelStream,
+      cancel(reason) {
+        try {
+          cancelStream();
+        } finally {
+          finishCompletion();
+        }
+      },
     });
+    responseStreamCompletions.set(stream, completion);
+    return stream;
   }
 
   return new ReadableStream<Uint8Array>({
@@ -897,6 +952,7 @@ export function buildResponseJSON(
   events: AdapterEvent[],
   modelId: string,
   options?: {
+    responseId?: string;
     hideThinkingSummary?: boolean;
     toolNsMap?: Map<string, { namespace: string; name: string }>;
     freeformToolNames?: Set<string>;
@@ -906,7 +962,7 @@ export function buildResponseJSON(
     onProviderState?: (state: CodexProviderContinuationState) => void;
   },
 ): Record<string, unknown> {
-  const responseId = `resp_${uuid()}`;
+  const responseId = options?.responseId ?? `resp_${uuid()}`;
   const output: OutputItem[] = [];
   let usage: CodexUsage | undefined;
   let errorEvent: Extract<AdapterEvent, { type: "error" }> | undefined;

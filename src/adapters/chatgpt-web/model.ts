@@ -13,6 +13,42 @@ export interface ChatGptWebModelMode {
   localTools: boolean;
 }
 
+const CHATGPT_EFFORT_SEMANTIC_LABELS: Record<ChatGptWebModelMode["effort"], readonly string[]> = {
+  low: ["instant", "fast", "极速", "快速"],
+  medium: ["medium", "中"],
+  high: ["high", "高"],
+  xhigh: ["extra high", "xhigh", "超高"],
+  max: ["pro", "专业"],
+};
+
+function normalizeEffortSemanticLabel(value: string): string {
+  return value.normalize("NFKC").trim().toLocaleLowerCase("en-US").replace(/\s+/g, " ");
+}
+
+/**
+ * ChatGPT localizes the visible effort label, while the accessible control remains the most stable
+ * pre-menu evidence that a fresh Temporary Chat already has the requested mode. Keep this matcher
+ * deliberately exact so `High` cannot accidentally satisfy `Extra High`.
+ */
+export function chatGptEffortLabelsMatch(
+  effort: ChatGptWebModelMode["effort"],
+  candidates: readonly (string | null | undefined)[],
+): boolean {
+  const labels = CHATGPT_EFFORT_SEMANTIC_LABELS[effort];
+  return candidates.some(candidate => {
+    if (typeof candidate !== "string") return false;
+    const normalized = normalizeEffortSemanticLabel(candidate);
+    return labels.some(label => {
+      const expected = normalizeEffortSemanticLabel(label);
+      return normalized === expected
+        || normalized === `reasoning effort ${expected}`
+        || normalized === `reasoning effort: ${expected}`
+        || normalized === `思考强度 ${expected}`
+        || normalized === `思考强度: ${expected}`;
+    });
+  });
+}
+
 export function resolveChatGptWebModelMode(
   modelId: string,
   reasoning: string | undefined,
