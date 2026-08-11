@@ -274,13 +274,13 @@ async function init() {
     byId("effort").value = "high";
     const healthy = state.bootstrap.health.status === "ok";
     byId("health-dot").className = `status-dot ${healthy ? "ok" : "error"}`;
-    byId("health-label").textContent = healthy ? "Workbench ready" : "CLI unavailable";
+    byId("health-label").textContent = healthy ? "AI 服务：已连接" : "AI 服务：CLI 不可用";
     byId("health-detail").textContent = `127.0.0.1:${state.bootstrap.port} · v${state.bootstrap.version}`;
     await loadConversations(true);
     renderCurrent();
   } catch (error) {
     byId("health-dot").className = "status-dot error";
-    byId("health-label").textContent = "Workbench unavailable";
+    byId("health-label").textContent = "AI 服务：不可用";
     showToast(error.message, true);
   }
 }
@@ -321,7 +321,7 @@ byId("archive-conversation").addEventListener("click", async () => {
   } catch (error) { showToast(error.message, true); }
 });
 byId("delete-conversation").addEventListener("click", async () => {
-  if (!state.current || !window.confirm(`Delete “${state.current.title}”? This removes the Workbench copy, not the Codex rollout.`)) return;
+  if (!state.current || !window.confirm(`Delete “${state.current.title}”? This removes the local history copy, not the Codex rollout.`)) return;
   try {
     await api(`/api/conversations/${state.current.id}`, { method: "DELETE", body: "{}" });
     closeStream(); state.current = null; state.messages = []; renderCurrent(); await loadConversations(true);

@@ -15,6 +15,9 @@ test("the public launcher command uses the Electron bootstrap", () => {
 
 test("launcher publishes native packages for all supported desktop operating systems", () => {
   assert.equal(manifest.build.appId, "dev.codexwebgpt.launcher");
+  assert.equal(manifest.build.productName, "智罗盘AI");
+  assert.equal(manifest.build.executableName, "Codex Web GPT");
+  assert.equal(manifest.description, "智罗盘AI");
   assert.equal(manifest.build.artifactName, "codex-web-gpt-${version}-${os}-${arch}.${ext}");
   assert.deepEqual(manifest.build.mac.target, ["dmg", "zip"]);
   assert.deepEqual(manifest.build.win.target, ["nsis"]);
@@ -24,6 +27,7 @@ test("launcher publishes native packages for all supported desktop operating sys
   assert.ok(fs.existsSync(path.join(launcherRoot, "assets", "icon.ico")));
   assert.equal(manifest.build.nsis.perMachine, false);
   assert.equal(manifest.build.nsis.allowElevation, false);
+  assert.equal(manifest.build.nsis.uninstallDisplayName, "智罗盘AI");
   assert.equal(manifest.build.nsis.runAfterFinish, false);
 });
 
@@ -58,7 +62,7 @@ test("release installers resolve checksummed native launcher assets", () => {
   assert.match(windowsInstaller, /codex-web-gpt-\$Version-win-\$Arch\.exe/);
   assert.match(windowsInstaller, /\[Environment\]::Is64BitOperatingSystem/);
   assert.doesNotMatch(windowsInstaller, /RuntimeInformation/);
-  const expectedWindowsExecutable = `Programs\\${manifest.name}\\${manifest.build.productName}.exe`;
+  const expectedWindowsExecutable = `Programs\\${manifest.name}\\${manifest.build.executableName}.exe`;
   assert.ok(
     windowsInstaller.includes(expectedWindowsExecutable),
     `the PowerShell installer must launch the NSIS executable at ${expectedWindowsExecutable}`,
@@ -101,7 +105,7 @@ test("packaged smoke executes the relocated runtime instead of only checking cop
   assert.match(main, /runtimeCommand\(\["--version"\]\)/);
   assert.match(main, /runtimeVerified:\s*true/);
   assert.match(smoke, /marker\.runtimeVerified\s*!==\s*true/);
-  assert.match(smoke, /launcherManifest\.build\.productName/);
+  assert.match(smoke, /launcherManifest\.build\.executableName/);
   assert.match(smoke, /getPath7za/);
   assert.match(smoke, /\["x", "-bd", installer, `-o\$\{stage\}`, "-y"\]/);
   assert.doesNotMatch(smoke, /run\(installer, \["\/S"\]/);
@@ -114,7 +118,7 @@ test("the bundled runtime carries the loopback Workbench application", () => {
   assert.match(builder, /src", "workbench", "web/);
   assert.match(builder, /app\/workbench\/index\.html/);
   assert.match(smoke, /codex-web-workbench/);
-  assert.match(smoke, /Codex Web Workbench/);
+  assert.match(smoke, /智罗盘AI/);
   for (const asset of ["index.html", "styles.css", "app.js"]) {
     assert.ok(fs.existsSync(path.join(repositoryRoot, "src", "workbench", "web", asset)));
   }

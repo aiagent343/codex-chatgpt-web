@@ -313,7 +313,7 @@ async function uninstallCommand(args: string[]): Promise<void> {
   const config = existsSync(getConfigPath()) ? loadConfig() : undefined;
   if (config?.browserHost === "launcher" && !launcherControl) {
     throw new Error(
-      "Launcher-owned integration must be removed from Codex Web GPT Settings so the active runtime can be drained safely.",
+      "Launcher-owned integration must be removed from 智罗盘AI Settings so the active runtime can be drained safely.",
     );
   }
   if (!config && process.platform === "darwin" && getServiceStatus().installed) {
@@ -350,7 +350,7 @@ async function main(): Promise<void> {
     assertNoArgs(args);
     const config = loadConfig();
     if (config.browserHost === "launcher") {
-      throw new Error("ChatGPT login is owned by the launcher; open Codex Web GPT and use its Sign in step");
+      throw new Error("ChatGPT login is owned by the launcher; open 智罗盘AI and use its Sign in step");
     }
     const result = await loginToChatGpt(config);
     stdout.write(`ChatGPT login stored at ${result.storageStatePath}\n`);
@@ -382,7 +382,7 @@ async function main(): Promise<void> {
       throw error;
     }
     stdout.write(`codex-chatgpt-web ${VERSION} listening on http://${config.host}:${server.port}/v1 (${config.mode})\n`);
-    stdout.write(`Codex Web Workbench listening on ${workbench.url}\n`);
+    stdout.write(`智罗盘AI AI 工作台 listening on ${workbench.url}\n`);
     await new Promise<void>(() => {});
   } else if (command === "workbench") {
     const portRaw = takeOption(args, "--port");
@@ -395,7 +395,7 @@ async function main(): Promise<void> {
     const shutdown = () => { void workbench.stop(); };
     process.once("SIGINT", shutdown);
     process.once("SIGTERM", shutdown);
-    stdout.write(`Codex Web Workbench listening on ${workbench.url}\n`);
+    stdout.write(`智罗盘AI AI 工作台 listening on ${workbench.url}\n`);
     await new Promise<void>(() => {});
   } else if (command === "mcp") await runChatGptMcpMain(args);
   else if (command === "service") await serviceCommand(args);

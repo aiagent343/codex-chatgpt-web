@@ -1,4 +1,4 @@
-<h1 align="center">ChatGPT Web for Codex</h1>
+<h1 align="center">智罗盘AI</h1>
 
 <p align="center">
   <strong>Use ChatGPT Web (including Pro) as native Codex models.</strong><br>
@@ -37,9 +37,9 @@ Codex keeps the native task, context lifecycle, UI, and tool harness. The local 
 routes only the selected model turn through a fresh ChatGPT Temporary Chat; in full mode, MCP
 connects ChatGPT back to the tools of that same Codex task.
 
-## Codex Web Workbench
+## 智罗盘AI AI 工作台
 
-The custom 2.0.3 runtime includes a loopback-only Workbench at `http://127.0.0.1:17842`. It stores conversation projections in SQLite WAL and continues the authoritative Codex CLI thread with `codex exec resume`; it does not reconstruct context or talk to ChatGPT DOM directly. See [docs/WORKBENCH_ARCHITECTURE.md](docs/WORKBENCH_ARCHITECTURE.md).
+智罗盘AI 2.0.3 includes a loopback-only Workbench at `http://127.0.0.1:17842`. It stores conversation projections in SQLite WAL and continues the authoritative Codex CLI thread with `codex exec resume`; it does not reconstruct context or talk to ChatGPT DOM directly. Built on the Codex Web GPT compatibility/runtime layer. See [docs/WORKBENCH_ARCHITECTURE.md](docs/WORKBENCH_ARCHITECTURE.md).
 
 ## Highlights
 

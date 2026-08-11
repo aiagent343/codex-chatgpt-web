@@ -77,7 +77,7 @@ try {
     fs.mkdirSync(stage);
     const sevenZip = await getPath7za();
     run(sevenZip, ["x", "-bd", installer, `-o${stage}`, "-y"], { timeout: 120_000 });
-    executable = path.join(stage, `${launcherManifest.build.productName}.exe`);
+    executable = path.join(stage, `${launcherManifest.build.executableName}.exe`);
     command = executable;
     args = ["--launcher-smoke-test"];
   } else {

@@ -69,13 +69,15 @@ const KEYS_URL = "https://platform.openai.com/settings/organization/api-keys";
 const ALLOWED_EXTERNAL_URLS = new Set([GITHUB_URL, X_URL, CONNECTORS_URL, TUNNELS_URL, KEYS_URL]);
 const PACKAGED_RENDERER_URL = pathToFileURL(path.join(__dirname, "..", "dist", "index.html")).href;
 const APP_ICON_PATH = path.join(__dirname, "..", "assets", "icon.png");
+const PRODUCT_DISPLAY_NAME = "智罗盘AI";
+const LEGACY_USER_DATA_NAME = "Codex Web GPT";
 
-app.setName("Codex Web GPT");
+app.setName(PRODUCT_DISPLAY_NAME);
 if (process.platform === "win32") app.setAppUserModelId("dev.codexwebgpt.launcher");
 const configuredUserData = process.env.CODEX_WEB_GPT_LAUNCHER_DATA_DIR?.trim();
 const launcherUserData = configuredUserData
   ? resolveUserPath(configuredUserData)
-  : path.join(app.getPath("appData"), "Codex Web GPT");
+  : path.join(app.getPath("appData"), LEGACY_USER_DATA_NAME);
 fs.mkdirSync(launcherUserData, { recursive: true, mode: 0o700 });
 if (process.platform !== "win32") fs.chmodSync(launcherUserData, 0o700);
 app.setPath("userData", launcherUserData);
@@ -246,9 +248,9 @@ function trayImage() {
 function createTray(logger) {
   try {
     tray = new Tray(trayImage());
-    tray.setToolTip("Codex Web GPT");
+    tray.setToolTip(PRODUCT_DISPLAY_NAME);
     tray.setContextMenu(Menu.buildFromTemplate([
-      { label: "Open Codex Web GPT", click: () => showMainWindow() },
+      { label: `Open ${PRODUCT_DISPLAY_NAME}`, click: () => showMainWindow() },
       { type: "separator" },
       { label: "Quit", click: () => { void requestQuit("tray-quit"); } },
     ]));
@@ -314,7 +316,7 @@ function createWindow({ logger, stateStore, windowStatePath, startHidden }) {
       : {}),
     minWidth: MIN_WINDOW_BOUNDS.width,
     minHeight: MIN_WINDOW_BOUNDS.height,
-    title: "Codex Web GPT",
+    title: PRODUCT_DISPLAY_NAME,
     icon: APP_ICON_PATH,
     show: false,
     backgroundColor: isMac ? "#00000000" : "#181818",
@@ -545,7 +547,7 @@ function registerIpc({ logger, stateStore }) {
       buttons: chinese ? ["取消", "移除"] : ["Cancel", "Remove"],
       defaultId: 0,
       cancelId: 0,
-      title: chinese ? "移除 Codex Web GPT" : "Remove Codex Web GPT",
+      title: chinese ? `移除 ${PRODUCT_DISPLAY_NAME}` : `Remove ${PRODUCT_DISPLAY_NAME}`,
       message: chinese
         ? "从 Codex 中移除 ChatGPT Web 模型并恢复此前的模型路由？"
         : "Remove the ChatGPT Web models from Codex and restore the previous model route?",
@@ -667,7 +669,7 @@ async function requestQuit(reason = "unspecified") {
   try {
     const activeOperation = runtimeHost?.currentOperation();
     if (activeOperation) {
-      throw new Error(`Wait for ${activeOperation} to finish before quitting Codex Web GPT`);
+      throw new Error(`Wait for ${activeOperation} to finish before quitting ${PRODUCT_DISPLAY_NAME}`);
     }
     await runtimeSupervisor?.shutdown(`launcher:${reason}`);
     stopCatalogVerificationMonitor();
@@ -967,7 +969,7 @@ async function start() {
     if (runtime.status === "external" || runtime.status === "needs-setup") {
       const detail = runtime.detail || (
         runtime.status === "external"
-          ? "Another process owns the configured Codex Web GPT runtime"
+          ? `Another process owns the configured ${PRODUCT_DISPLAY_NAME} runtime`
           : "The installed runtime configuration must be repaired from Setup"
       );
       publishOperation({
@@ -1014,7 +1016,7 @@ void start().catch((error) => {
     fs.appendFileSync(path.join(app.getPath("logs"), "launcher-fatal.log"), `${new Date().toISOString()} ${error?.stack || error}\n`);
   } catch {}
   try {
-    dialog.showErrorBox("Codex Web GPT could not start", message);
+    dialog.showErrorBox(`${PRODUCT_DISPLAY_NAME} could not start`, message);
   } catch {}
   commitAppExit(1, "startup-fatal");
 });

@@ -736,7 +736,7 @@ class RuntimeHost {
           embedded: true,
           env: this.launcherControlEnvironment(),
           message: "Restoring the previous Codex route",
-          successMessage: "Codex Web GPT integration removed",
+          successMessage: "智罗盘AI integration removed",
           timeoutMs: UNINSTALL_TIMEOUT_MS,
         });
       } catch (error) {

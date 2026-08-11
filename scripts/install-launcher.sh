@@ -40,7 +40,7 @@ if [ -z "$VERSION" ]; then
 fi
 VERSION="${VERSION#v}"
 if [ -z "$VERSION" ]; then
-  echo "Could not resolve the latest Codex Web GPT release" >&2
+  echo "Could not resolve the latest 智罗盘AI release" >&2
   exit 1
 fi
 case "$VERSION" in
@@ -87,7 +87,7 @@ if [ "$OS" = "Darwin" ]; then
   fi
   TARGET_APP="$INSTALL_DIR/Codex Web GPT.app"
   if pgrep -x "Codex Web GPT" >/dev/null 2>&1; then
-    echo "Quit Codex Web GPT before updating it" >&2
+    echo "Quit 智罗盘AI before updating it" >&2
     exit 1
   fi
   BACKUP_APP="$TEMP_DIR/Codex Web GPT.previous.app"
@@ -115,7 +115,7 @@ if [ -f "$DESCRIPTOR" ]; then
 fi
 if { [ -n "$RUNNING_PID" ] && kill -0 "$RUNNING_PID" 2>/dev/null; } \
   || pgrep -f "Codex Web GPT\\.AppImage" >/dev/null 2>&1; then
-  echo "Quit Codex Web GPT before updating it" >&2
+  echo "Quit 智罗盘AI before updating it" >&2
   exit 1
 fi
 EXTRACT_DIR="$TEMP_DIR/appimage"
@@ -172,7 +172,7 @@ cat > "$APPLICATIONS_DIR/codex-web-gpt.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=Codex Web GPT
+Name=智罗盘AI
 Comment=ChatGPT Web models inside the native Codex harness
 Exec="$DESKTOP_WRAPPER"
 Icon=codex-web-gpt

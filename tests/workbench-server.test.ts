@@ -57,7 +57,7 @@ function authenticatedHeaders(cookie: string, extra: Record<string, string> = {}
 describe("Workbench HTTP server", () => {
   test("serves a local-only CSP page and authenticated bootstrap without exposing the session secret", async () => {
     const { handle, cookie, html } = await startHarness();
-    expect(html).toContain("Codex Web Workbench");
+    expect(html).toContain("智罗盘AI");
     expect(html).not.toContain(cookie.split("=")[1]!);
     const root = await fetch(handle.url);
     expect(root.headers.get("content-security-policy")).toContain("default-src 'self'");

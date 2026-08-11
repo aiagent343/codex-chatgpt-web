@@ -257,7 +257,7 @@ export async function setup(options: SetupOptions): Promise<SetupResult> {
   if (!launcherOwned && process.platform !== "darwin") {
     throw new Error(
       "Terminal-only managed Chrome setup currently requires macOS. "
-      + "Use the Codex Web GPT launcher on Windows or Linux.",
+      + "Use the 智罗盘AI launcher on Windows or Linux.",
     );
   }
   preflightCodexIntegration(config, {

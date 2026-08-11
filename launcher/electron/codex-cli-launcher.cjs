@@ -6,7 +6,7 @@ const WEBGPT_MODEL = "chatgpt-web/medium";
 
 function isolatedCodexPaths(coreHome) {
   if (typeof coreHome !== "string" || !path.isAbsolute(coreHome)) {
-    throw new Error("Codex Web GPT home must be an absolute path");
+    throw new Error("智罗盘AI home must be an absolute path");
   }
   const codexHome = path.join(coreHome, "codex-cli");
   return {

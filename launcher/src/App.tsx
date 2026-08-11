@@ -1874,7 +1874,7 @@ function FatalMessage({ message }: { message: string }) {
   return (
     <main className="fatal-message">
       <BrandMark />
-      <h1>Codex Web GPT</h1>
+      <h1>智罗盘AI</h1>
       <p>{message}</p>
     </main>
   );

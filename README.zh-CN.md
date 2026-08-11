@@ -1,4 +1,4 @@
-<h1 align="center">ChatGPT Web for Codex</h1>
+<h1 align="center">智罗盘AI</h1>
 
 <p align="center">
   <strong>将 ChatGPT Web（包括 Pro）作为 Codex 原生模型使用。</strong><br>
@@ -37,9 +37,9 @@ Codex 会保留原生任务、上下文生命周期、界面和工具 harness。
 所选模型的轮次转发到全新的 ChatGPT 临时聊天；在完整模式下，MCP 会把 ChatGPT 连接回同一个
 Codex 任务的工具。
 
-## Codex Web Workbench
+## 智罗盘AI AI 工作台
 
-自定义 2.0.3 运行时包含仅监听本机回环地址的 Workbench：`http://127.0.0.1:17842`。它使用 SQLite WAL 保存会话投影，并通过 `codex exec resume` 续接真实 Codex CLI thread；不会自行重建上下文，也不会直接操作 ChatGPT DOM。架构与安全边界见 [docs/WORKBENCH_ARCHITECTURE.md](docs/WORKBENCH_ARCHITECTURE.md)。
+智罗盘AI 2.0.3 包含仅监听本机回环地址的 AI 工作台：`http://127.0.0.1:17842`。它使用 SQLite WAL 保存会话投影，并通过 `codex exec resume` 续接真实 Codex CLI thread；不会自行重建上下文，也不会直接操作 ChatGPT DOM。技术底层基于 Codex Web GPT compatibility/runtime layer，架构与安全边界见 [docs/WORKBENCH_ARCHITECTURE.md](docs/WORKBENCH_ARCHITECTURE.md)。
 
 ## 亮点
 

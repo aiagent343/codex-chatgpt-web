@@ -2,7 +2,7 @@
   "name": "codex-web-gpt-launcher",
   "version": "2.0.3",
   "private": true,
-  "description": "Desktop control center for Codex ChatGPT Web",
+  "description": "智罗盘AI",
   "author": "miuuyy",
   "type": "module",
   "main": "electron/main.cjs",
@@ -37,7 +37,8 @@
   },
   "build": {
     "appId": "dev.codexwebgpt.launcher",
-    "productName": "Codex Web GPT",
+    "productName": "智罗盘AI",
+    "executableName": "Codex Web GPT",
     "artifactName": "codex-web-gpt-${version}-${os}-${arch}.${ext}",
     "asar": true,
     "directories": {
@@ -75,9 +76,10 @@
       "oneClick": true,
       "perMachine": false,
       "allowElevation": false,
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true,
-      "runAfterFinish": false
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "uninstallDisplayName": "智罗盘AI",
+    "runAfterFinish": false
     }
   }
 }

@@ -10,6 +10,26 @@ const electronMain = fs.readFileSync(path.join(launcherRoot, "electron", "main.c
 const browserHostSource = fs.readFileSync(path.join(launcherRoot, "electron", "browser-host.cjs"), "utf8");
 const preloadSource = fs.readFileSync(path.join(launcherRoot, "electron", "preload.cjs"), "utf8");
 const i18nSource = fs.readFileSync(path.join(launcherRoot, "src", "i18n.ts"), "utf8");
+const launcherIndex = fs.readFileSync(path.join(launcherRoot, "index.html"), "utf8");
+const workbenchIndex = fs.readFileSync(path.join(launcherRoot, "..", "src", "workbench", "web", "index.html"), "utf8");
+const launcherManifest = JSON.parse(fs.readFileSync(path.join(launcherRoot, "package.json"), "utf8"));
+
+test("user-facing surfaces use the 智罗盘AI brand while durable identifiers remain compatible", () => {
+  assert.equal(launcherManifest.build.productName, "智罗盘AI");
+  assert.equal(launcherManifest.build.executableName, "Codex Web GPT");
+  assert.equal(launcherManifest.name, "codex-web-gpt-launcher");
+  assert.match(electronMain, /const PRODUCT_DISPLAY_NAME = "智罗盘AI"/);
+  assert.match(electronMain, /const LEGACY_USER_DATA_NAME = "Codex Web GPT"/);
+  assert.match(electronMain, /app\.setName\(PRODUCT_DISPLAY_NAME\)/);
+  assert.match(electronMain, /title: PRODUCT_DISPLAY_NAME/);
+  assert.match(launcherIndex, /<title>智罗盘AI<\/title>/);
+  assert.match(appSource, /<h1>智罗盘AI<\/h1>/);
+  assert.match(i18nSource, /product: "智罗盘AI"/);
+  assert.match(workbenchIndex, /<title>智罗盘AI<\/title>/);
+  assert.match(workbenchIndex, /class="brand-name">智罗盘AI<\/div>/);
+  assert.match(workbenchIndex, /class="brand-subtitle">AI 工作台<\/div>/);
+  assert.match(workbenchIndex, /智罗盘AI · Codex/);
+});
 
 test("launcher uses native macOS chrome and controlled window translucency", () => {
   assert.match(electronMain, /backgroundColor:\s*isMac\s*\?\s*"#00000000"\s*:\s*"#181818"/);
@@ -140,8 +160,8 @@ test("launcher presents and opens the isolated WebGPT CLI", () => {
   assert.match(i18nSource, /routeTitle: "两套相互隔离的 Codex"/);
   assert.match(i18nSource, /Desktop stays on official OpenAI/);
   assert.match(i18nSource, /桌面版始终连接官方 OpenAI/);
-  assert.match(i18nSource, /Keep Codex Web GPT running in the system tray/);
-  assert.match(i18nSource, /请让 Codex Web GPT 在系统托盘中运行/);
+  assert.match(i18nSource, /Keep 智罗盘AI running in the system tray/);
+  assert.match(i18nSource, /请让智罗盘AI在系统托盘中运行/);
 });
 
 test("launcher gives Provider processes an isolated Codex home and journal", () => {

@@ -104,7 +104,7 @@ try {
     throw new Error(`unexpected Workbench health payload: ${JSON.stringify(workbenchPayload)}`);
   }
   const workbenchPage = await fetch(`http://127.0.0.1:${workbenchPort}/`);
-  if (!workbenchPage.ok || !(await workbenchPage.text()).includes("Codex Web Workbench")) {
+  if (!workbenchPage.ok || !(await workbenchPage.text()).includes("智罗盘AI")) {
     throw new Error("relocated Workbench page did not load from the bundled runtime");
   }
 
