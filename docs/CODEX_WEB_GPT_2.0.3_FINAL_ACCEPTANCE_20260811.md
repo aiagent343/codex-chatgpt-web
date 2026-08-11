@@ -203,9 +203,119 @@ Focused regression names:
 - `absolute response timeout starts only after ChatGPT accepts submission`;
 - `failed browser diagnostics persist response DOM and accessibility evidence`.
 
-Final interactive TUI acceptance remains pending. It must be performed by a user in one ordinary
-interactive CLI session after the new package is installed; an automated `codex exec` run cannot
-close this acceptance item.
+The final interactive TUI acceptance that closes this item is recorded below. It was performed by
+a user in an ordinary `codex -m chatgpt-web/medium` session, not by `codex exec`.
+
+## Native relay semantic framing and bounded malformed-envelope recovery
+
+The original native relay required ChatGPT free text to serialize an entire JSON decision. Real
+PowerShell commands containing unescaped quotes repeatedly produced invalid JSON before any local
+tool could run. The internal relay now uses a unique nonce-framed semantic envelope: ChatGPT chooses
+the decision type, tool name, and raw arguments, while the Provider validates the frame and performs
+the deterministic Responses/JSON serialization. Strict framing, exactly-one-envelope validation,
+length bounds, and bounded whole-decision regeneration remain fail-closed; JSON5, quote repair,
+regular-expression guessing, and unbounded retry are not used.
+
+This path is covered by valid, malformed, partial, fenced/prose, special-character round-trip,
+property-style, failed-tool, multi-tool, and same-session tests. The real acceptance below confirms
+that a PowerShell `ParameterBindingException` can cross the nonce-framed relay as normal tool output,
+lead to a corrected second call, and finish normally.
+
+## ChatGPT `Something went wrong` transient recovery
+
+### Real incident and repair boundary
+
+The pre-fix interactive incident was session `019fefda-298b-7ae2-a107-d1083b05da62`, Codex turn
+`019fefdf-7152-7203-9cb8-b7c55b0c7feb`, and native trace `nr-8ba7e5b79c39`. The Temporary Chat page
+accepted the prompt with `generation_running`, then rendered the response-scoped ChatGPT error card
+`Something went wrong`. No local tool had been emitted. Codex HTTP reconnects only replayed the
+already-settled failed relay promise, while manually submitting the same task in the same CLI
+session succeeded.
+
+The repair at `424c1f8519c53158c4ddd9fcc32ddb99ec0502ab` adds an explicit native relay state machine:
+`CREATED`, `SUBMITTED`, `GENERATING`, `TOOL_DECISION`, `TOOL_DISPATCHED`, `TOOL_COMPLETED`,
+`CONTINUING`, `FINAL`, `TRANSIENT_ERROR`, and `FATAL_ERROR`. Only the exact response-scoped
+`chatgpt_transient_generation_error` is recoverable. Login/subscription failures, authentication,
+Cloudflare, selector failures, protocol corruption, malformed envelopes, timeouts, aborts, and
+other program errors are not reclassified as transient.
+
+Recovery is bounded to two fresh BrowserTurns after the initial failed BrowserTurn. A pre-tool
+failure replays the current semantic request. A post-tool failure replays only the current
+continuation containing the already-recorded tool output; it never dispatches the completed call
+again. Exhaustion returns `chatgpt_transient_generation_exhausted` with trace, phase, and attempt
+count and is cached as a terminal result, preventing transport reconnect loops. Provider-owned
+request and response IDs now join trace, BrowserTurn, thread, turn, attempt, and continuation state
+in redacted persistent diagnostics.
+
+### Automated regression and soak
+
+Focused coverage includes:
+
+- pre-tool `Something went wrong` followed by tool call and final answer;
+- two consecutive transient BrowserTurns followed by success on the third;
+- bounded exhaustion with one cached structured error;
+- post-tool continuation recovery with no repeat dispatch;
+- a write-like mock tool whose effect count remains exactly one;
+- failed PowerShell stderr, continuation transient, corrected call, success, and final answer;
+- non-transient subscription/authentication/protocol failures with zero automatic retries;
+- one interactive-shaped session with ten tasks, twenty logical BrowserTurns, and injected
+  continuation transients.
+
+The complete repository result was `524 pass`, `1 Windows-inapplicable Linux AppImage skip`, and
+`0 fail` across 52 files. Root and Launcher typechecks, runtime build, NSIS packaging, relocatable
+runtime smoke, and packaged Launcher smoke passed. A 30-minute controlled soak completed 2,106
+ten-task cycles: 42,120 logical BrowserTurns, 46,332 physical BrowserTurns, and 4,212 injected
+transient recoveries. Final active BrowserTurns, Provider relay turns, cached relay entries, pending
+browser promises, and listener growth were all zero.
+
+Final package:
+
+```text
+path: launcher\artifacts\codex-web-gpt-2.0.3-win-x64.exe
+SHA-256: D68595804280558D0F1191A00DC1E4CE46439A3B8C9BEEFAC8E18FDCCED9496F
+version: 2.0.3
+```
+
+## Final ordinary interactive CLI acceptance
+
+The user completed the four required tasks in one ordinary TUI session:
+
+```text
+session: 019ff025-58fb-70c2-9784-d933902b8c7b
+originator/source: codex-tui / cli
+Codex CLI: 0.146.1
+model: chatgpt-web/medium
+effort: high
+cwd: C:\Users\PC
+```
+
+The four Codex turn IDs were, in order:
+
+1. `019ff025-77d6-7a81-ae85-1070e4589bf6` — three distinct read-only shell calls, three matching
+   exit-code-0 outputs, then a 2,716-character architecture final answer;
+2. `019ff029-d2f9-7dc2-804b-83bb4af2579e` — six distinct PowerShell calls; both CIM attempts
+   returned access denied/exit code 1, the model continued with `Get-Process`, `Get-ComputerInfo`,
+   and `Measure-Object`, then returned a final answer. Missing complete physical-memory totals are
+   an operating-system permission limitation, not a relay failure;
+3. `019ff031-228c-74c0-960a-0caf7e5fa1b2` — `Get-Date`, process inspection, two matching
+   exit-code-0 outputs, then final answer;
+4. `019ff034-122d-7402-99ed-d050a6cff5e1` — call
+   `call_web_10e597fa60334b019f75a65d9d76af7b` ran `Get-Date -NonexistentParameter` and returned
+   exit code 1 with `ParameterBindingException`; the next continuation emitted the distinct call
+   `call_web_62228932d1d5417ca1461925db6baf77`, ran `Get-Date`, returned exit code 0, and produced
+   the final answer.
+
+Across the four tasks the CLI journal contains 13 unique calls and 13 matching unique outputs. The
+Provider state log contains 17 logical relay traces, 13 unique `TOOL_DISPATCHED` traces, no duplicate
+dispatch trace, and four `FINAL` traces. Task 4's final-answer relay initially omitted its nonce
+`FINAL_END` marker; the existing bounded semantic-frame regeneration produced a complete frame on
+attempt 2 and reached `FINAL`. It did not produce JSON parse failure or a terminal
+`native_tool_relay_invalid_envelope` error.
+
+The acceptance interval contained zero `Something went wrong`, transient exhaustion,
+`stream disconnected`, BrowserTurn timeout, JSON parse error, terminal invalid-envelope error,
+10061, 502, or reconnect-loop records. The final health and stale-state check is recorded in the
+private stable-backup manifest created from this acceptance HEAD.
 
 ## Real full-chain E2E
 
