@@ -24,9 +24,12 @@
   ],
   "scripts": {
     "start": "bun run src/cli.ts serve",
+    "workbench": "bun run src/cli.ts workbench",
+    "workbench:e2e": "bun run scripts/workbench-real-e2e.ts",
+    "workbench:soak": "bun run scripts/workbench-soak.ts",
     "setup": "bun run src/cli.ts setup",
     "doctor": "bun run src/cli.ts doctor",
-    "test": "bun test tests/*.test.ts",
+    "test": "bun run scripts/run-tests.ts",
     "audit": "bun audit",
     "check-version": "bun run scripts/check-version.ts",
     "typecheck": "bunx tsc --noEmit",

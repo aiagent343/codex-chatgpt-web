@@ -37,6 +37,7 @@ const build = await Bun.build({
 if (!build.success) {
   throw new Error(`Runtime bundle failed: ${build.logs.map(log => log.message).join("; ")}`);
 }
+cpSync(join(root, "src", "workbench", "web"), join(appDir, "workbench"), { recursive: true });
 
 const browserHelperBuild = await Bun.build({
   entrypoints: [join(root, "src", "adapters", "chatgpt-web", "browser-helper-main.ts")],
@@ -98,7 +99,15 @@ if (process.platform !== "win32") chmodSync(join(binDir, launcherName), 0o755);
 
 const playwrightPackage = join(appDir, "node_modules", "playwright-core", "package.json");
 const bundleId = createHash("sha256");
-for (const relativePath of ["app/cli.js", "app/browser-helper.cjs", "app/package.json", "app/bun.lock"]) {
+for (const relativePath of [
+  "app/cli.js",
+  "app/browser-helper.cjs",
+  "app/package.json",
+  "app/bun.lock",
+  "app/workbench/index.html",
+  "app/workbench/styles.css",
+  "app/workbench/app.js",
+]) {
   bundleId.update(relativePath);
   bundleId.update("\0");
   bundleId.update(readFileSync(join(output, relativePath)));

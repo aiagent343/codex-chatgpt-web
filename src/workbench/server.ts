@@ -1,0 +1,338 @@
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { WorkbenchDatabase } from "./database";
+import { importCodexHistory } from "./importer";
+import { ProcessCodexRunner } from "./codex-runner";
+import { redactWorkbenchText, WorkbenchLogger } from "./logging";
+import { ConversationManager, WORKBENCH_LIMITS, WorkbenchError } from "./manager";
+import { isolatedCodexHome, WORKBENCH_HOST, WORKBENCH_PORT, workbenchDataDir } from "./paths";
+import type { CodexRunner, MessageRecord, WorkbenchHealth } from "./types";
+import { VERSION } from "../version";
+import { CHATGPT_WEB_MODEL_ROUTES } from "../chatgpt-web-models";
+
+const MAX_JSON_BODY_BYTES = 128 * 1024;
+const SESSION_COOKIE = "cww_session";
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export interface WorkbenchServerOptions {
+  host?: string;
+  port?: number;
+  dataDir?: string;
+  databasePath?: string;
+  codexHome?: string;
+  assetDir?: string;
+  manager?: ConversationManager;
+  database?: WorkbenchDatabase;
+  logger?: WorkbenchLogger;
+  runner?: CodexRunner;
+}
+
+export interface WorkbenchServerHandle {
+  readonly host: string;
+  readonly port: number;
+  readonly url: string;
+  readonly database: WorkbenchDatabase;
+  readonly manager: ConversationManager;
+  health(): WorkbenchHealth;
+  stop(): Promise<void>;
+}
+
+function equalSecret(left: string, right: string): boolean {
+  const a = Buffer.from(left);
+  const b = Buffer.from(right);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function parseCookies(req: Request): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const part of (req.headers.get("cookie") ?? "").split(";")) {
+    const index = part.indexOf("=");
+    if (index < 0) continue;
+    result[part.slice(0, index).trim()] = decodeURIComponent(part.slice(index + 1).trim());
+  }
+  return result;
+}
+
+function securityHeaders(contentType?: string): Headers {
+  const headers = new Headers({
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+    "referrer-policy": "no-referrer",
+    "cross-origin-resource-policy": "same-origin",
+    "cross-origin-opener-policy": "same-origin",
+  });
+  if (contentType) headers.set("content-type", contentType);
+  return headers;
+}
+
+function json(value: unknown, status = 200): Response {
+  return new Response(JSON.stringify(value), {
+    status,
+    headers: securityHeaders("application/json; charset=utf-8"),
+  });
+}
+
+async function readJsonBody(req: Request): Promise<Record<string, unknown>> {
+  const declared = Number(req.headers.get("content-length") ?? "0");
+  if (Number.isFinite(declared) && declared > MAX_JSON_BODY_BYTES) {
+    throw new WorkbenchError("Request body is too large", 413, "body_too_large");
+  }
+  const bytes = new Uint8Array(await req.arrayBuffer());
+  if (bytes.byteLength > MAX_JSON_BODY_BYTES) {
+    throw new WorkbenchError("Request body is too large", 413, "body_too_large");
+  }
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(bytes));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
+    return parsed as Record<string, unknown>;
+  } catch {
+    throw new WorkbenchError("Request body must be a JSON object", 400, "invalid_json");
+  }
+}
+
+function assetDirectory(explicit?: string): string {
+  if (explicit) return explicit;
+  const source = join(import.meta.dir, "web");
+  if (existsSync(join(source, "index.html"))) return source;
+  const bundled = join(import.meta.dir, "workbench");
+  if (existsSync(join(bundled, "index.html"))) return bundled;
+  throw new Error("Workbench web assets are missing from this runtime");
+}
+
+function publicMessage(message: MessageRecord): MessageRecord {
+  const metadata = Object.fromEntries(Object.entries(message.metadata).filter(([key]) =>
+    !/authorization|cookie|token|secret|api.?key/i.test(key)));
+  return { ...message, content: redactWorkbenchText(message.content, 2 * 1024 * 1024), metadata };
+}
+
+function requestConversationId(pathname: string, suffix = ""): string | null {
+  const pattern = suffix
+    ? new RegExp(`^/api/conversations/([^/]+)/${suffix}$`)
+    : /^\/api\/conversations\/([^/]+)$/;
+  const match = pattern.exec(pathname);
+  const id = match?.[1] ?? null;
+  return id && UUID_PATTERN.test(id) ? id : null;
+}
+
+export function launchWorkbench(options: WorkbenchServerOptions = {}): WorkbenchServerHandle {
+  const host = options.host ?? WORKBENCH_HOST;
+  if (host !== WORKBENCH_HOST) throw new Error("Workbench must bind to 127.0.0.1");
+  const requestedPort = options.port ?? WORKBENCH_PORT;
+  const dataDir = options.dataDir ?? workbenchDataDir();
+  const databasePath = options.databasePath ?? join(dataDir, "workbench.sqlite");
+  const database = options.database ?? new WorkbenchDatabase(databasePath);
+  const logger = options.logger ?? new WorkbenchLogger(join(dataDir, "workbench.log"));
+  const runner = options.runner ?? new ProcessCodexRunner({ codexHome: options.codexHome ?? isolatedCodexHome() });
+  const manager = options.manager ?? new ConversationManager(database, runner, logger);
+  const assets = assetDirectory(options.assetDir);
+  const startedAt = Date.now();
+  const csrfSecret = randomBytes(32).toString("base64url");
+  const sessionSecret = randomBytes(32).toString("base64url");
+  let cliError: string | null = null;
+  let stopped = false;
+  let actualPort = requestedPort;
+
+  if (runner instanceof ProcessCodexRunner) {
+    void runner.verifyVersion().catch(error => {
+      cliError = error instanceof Error ? error.message : String(error);
+      logger.write("error", "codex.version_check_failed", { message: cliError });
+    });
+  }
+
+  const server = Bun.serve({
+    hostname: host,
+    port: requestedPort,
+    idleTimeout: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      const expectedHost = `${host}:${actualPort}`;
+      if (req.headers.get("host") !== expectedHost) return new Response("Invalid Host", { status: 400 });
+      const expectedOrigin = `http://${expectedHost}`;
+      const cookies = parseCookies(req);
+      const authenticated = typeof cookies[SESSION_COOKIE] === "string"
+        && equalSecret(cookies[SESSION_COOKIE]!, sessionSecret);
+      const isMutation = !["GET", "HEAD", "OPTIONS"].includes(req.method);
+      const apiRequest = url.pathname.startsWith("/api/");
+      if (apiRequest && !authenticated) return json({ error: { code: "local_session_required", message: "Open Workbench from its local URL." } }, 401);
+      if (isMutation) {
+        if (req.headers.get("origin") !== expectedOrigin) {
+          return json({ error: { code: "invalid_origin", message: "Cross-origin Workbench requests are not allowed." } }, 403);
+        }
+        if (!equalSecret(req.headers.get("x-workbench-csrf") ?? "", csrfSecret)) {
+          return json({ error: { code: "invalid_csrf", message: "Workbench request validation failed." } }, 403);
+        }
+      }
+
+      try {
+        if (req.method === "GET" && url.pathname === "/healthz") return json(health());
+        if (req.method === "GET" && url.pathname === "/") {
+          const html = readFileSync(join(assets, "index.html"), "utf8")
+            .replaceAll("__WORKBENCH_CSRF__", csrfSecret);
+          const headers = securityHeaders("text/html; charset=utf-8");
+          headers.set("content-security-policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+          headers.append("set-cookie", `${SESSION_COOKIE}=${encodeURIComponent(sessionSecret)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400`);
+          return new Response(html, { headers });
+        }
+        if (req.method === "GET" && url.pathname === "/assets/app.js") {
+          return new Response(readFileSync(join(assets, "app.js")), { headers: securityHeaders("text/javascript; charset=utf-8") });
+        }
+        if (req.method === "GET" && url.pathname === "/assets/styles.css") {
+          return new Response(readFileSync(join(assets, "styles.css")), { headers: securityHeaders("text/css; charset=utf-8") });
+        }
+        if (req.method === "GET" && url.pathname === "/api/bootstrap") {
+          return json({
+            version: VERSION,
+            host,
+            port: actualPort,
+            defaultCwd: homedir(),
+            models: CHATGPT_WEB_MODEL_ROUTES.map(route => ({
+              slug: route.slug,
+              displayName: route.displayName,
+              defaultEffort: route.codexEffort,
+              requiresPro: route.requiresPro,
+            })),
+            efforts: ["low", "medium", "high", "xhigh", "ultra"],
+            limits: WORKBENCH_LIMITS,
+            activeConversationId: manager.activeConversationId(),
+            health: health(),
+          });
+        }
+        if (req.method === "GET" && url.pathname === "/api/conversations") {
+          const archived = url.searchParams.get("archived") === "true";
+          const search = url.searchParams.get("q") ?? undefined;
+          return json({ conversations: database.listConversations({ archived, search }) });
+        }
+        if (req.method === "POST" && url.pathname === "/api/conversations") {
+          const body = await readJsonBody(req);
+          const conversation = manager.createConversation({
+            cwd: typeof body.cwd === "string" ? body.cwd : "",
+            model: typeof body.model === "string" ? body.model : undefined,
+            effort: typeof body.effort === "string" ? body.effort : undefined,
+            title: typeof body.title === "string" ? body.title : undefined,
+          });
+          return json({ conversation }, 201);
+        }
+        const conversationId = requestConversationId(url.pathname);
+        if (conversationId && req.method === "GET") {
+          const conversation = database.getConversation(conversationId);
+          if (!conversation) throw new WorkbenchError("Conversation not found", 404, "not_found");
+          return json({ conversation, messages: database.listMessages(conversationId) });
+        }
+        if (conversationId && req.method === "PATCH") {
+          const body = await readJsonBody(req);
+          const conversation = manager.updateConversation(conversationId, {
+            ...(typeof body.title === "string" ? { title: body.title } : {}),
+            ...(typeof body.cwd === "string" ? { cwd: body.cwd } : {}),
+            ...(typeof body.model === "string" ? { model: body.model } : {}),
+            ...(typeof body.effort === "string" ? { effort: body.effort } : {}),
+            ...(typeof body.archived === "boolean" ? { archived: body.archived } : {}),
+          });
+          return json({ conversation });
+        }
+        if (conversationId && req.method === "DELETE") {
+          manager.deleteConversation(conversationId);
+          return new Response(null, { status: 204, headers: securityHeaders() });
+        }
+        const turnConversationId = requestConversationId(url.pathname, "turns");
+        if (turnConversationId && req.method === "POST") {
+          const body = await readJsonBody(req);
+          const result = await manager.submitTurn(turnConversationId, typeof body.prompt === "string" ? body.prompt : "");
+          return json({ runId: result.runId, userMessage: publicMessage(result.userMessage) }, 202);
+        }
+        const stopConversationId = requestConversationId(url.pathname, "stop");
+        if (stopConversationId && req.method === "POST") {
+          const stoppedTurn = manager.stopTurn(stopConversationId);
+          if (!stoppedTurn) throw new WorkbenchError("This conversation has no active turn", 409, "no_active_turn");
+          return json({ status: "stopping" }, 202);
+        }
+        const eventsConversationId = requestConversationId(url.pathname, "events");
+        if (eventsConversationId && req.method === "GET") {
+          const after = Math.max(0, Number(url.searchParams.get("after") ?? "0") || 0);
+          const encoder = new TextEncoder();
+          let unsubscribe = () => {};
+          let heartbeat: ReturnType<typeof setInterval> | undefined;
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              const send = (event: string, value: unknown, id?: number) => {
+                const prefix = id ? `id: ${id}\n` : "";
+                controller.enqueue(encoder.encode(`${prefix}event: ${event}\ndata: ${JSON.stringify(value)}\n\n`));
+              };
+              for (const message of database.listMessages(eventsConversationId, after)) {
+                send("message", publicMessage(message), message.seq);
+              }
+              unsubscribe = manager.subscribe(eventsConversationId, message => send("message", publicMessage(message), message.seq));
+              heartbeat = setInterval(() => send("heartbeat", { at: new Date().toISOString() }), 15_000);
+              send("ready", { conversationId: eventsConversationId });
+            },
+            cancel() {
+              unsubscribe();
+              if (heartbeat) clearInterval(heartbeat);
+            },
+          });
+          const headers = securityHeaders("text/event-stream; charset=utf-8");
+          headers.set("connection", "keep-alive");
+          return new Response(stream, { headers });
+        }
+        if (req.method === "POST" && url.pathname === "/api/import") {
+          if (manager.activeTurnCount() > 0) throw new WorkbenchError("Stop the active turn before importing history", 409, "turn_active");
+          const result = importCodexHistory(database, options.codexHome ?? isolatedCodexHome());
+          logger.write("info", "history.imported", result);
+          return json(result);
+        }
+        return new Response("Not found", { status: 404, headers: securityHeaders("text/plain; charset=utf-8") });
+      } catch (error) {
+        const status = error instanceof WorkbenchError ? error.status : 500;
+        const code = error instanceof WorkbenchError ? error.code : "internal_error";
+        const message = error instanceof Error ? error.message : String(error);
+        logger.write(status >= 500 ? "error" : "warn", "http.request_failed", {
+          method: req.method,
+          path: url.pathname,
+          status,
+          code,
+          message,
+        });
+        return json({ error: { code, message: status >= 500 ? "Workbench encountered an internal error." : message } }, status);
+      }
+    },
+  });
+  actualPort = server.port ?? requestedPort;
+
+  function health(): WorkbenchHealth {
+    const counts = database.counts();
+    return {
+      status: cliError ? "degraded" : "ok",
+      service: "codex-web-workbench",
+      version: VERSION,
+      pid: process.pid,
+      port: actualPort,
+      uptime: (Date.now() - startedAt) / 1_000,
+      activeTurns: manager.activeTurnCount(),
+      conversations: counts.conversations,
+      messages: counts.messages,
+      databasePath: createHash("sha256").update(databasePath).digest("hex").slice(0, 16),
+      codexCliVersion: runner.cliVersion,
+    };
+  }
+
+  logger.write("info", "workbench.started", { host, port: actualPort, databaseId: health().databasePath });
+  return {
+    host,
+    port: actualPort,
+    url: `http://${host}:${actualPort}`,
+    database,
+    manager,
+    health,
+    async stop() {
+      if (stopped) return;
+      stopped = true;
+      const active = manager.activeConversationId();
+      if (active) manager.stopTurn(active);
+      await server.stop(true);
+      database.close();
+      logger.write("info", "workbench.stopped", { port: actualPort });
+    },
+  };
+}

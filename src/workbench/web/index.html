@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="workbench-csrf" content="__WORKBENCH_CSRF__" />
+    <title>Codex Web Workbench</title>
+    <link rel="stylesheet" href="/assets/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <aside class="sidebar">
+        <header class="brand-row">
+          <div class="brand-mark" aria-hidden="true">CW</div>
+          <div>
+            <div class="brand-name">Codex Web</div>
+            <div class="brand-subtitle">Workbench</div>
+          </div>
+          <button id="sidebar-toggle" class="icon-button mobile-only" aria-label="Close sidebar">×</button>
+        </header>
+
+        <button id="new-conversation" class="new-button">
+          <span aria-hidden="true">＋</span>
+          New task
+        </button>
+
+        <label class="search-box">
+          <span aria-hidden="true">⌕</span>
+          <input id="search" type="search" placeholder="Search conversations" autocomplete="off" />
+        </label>
+
+        <div class="list-heading">
+          <span id="list-label">Recent</span>
+          <button id="archive-toggle" class="text-button">Archived</button>
+        </div>
+        <nav id="conversation-list" class="conversation-list" aria-label="Conversations"></nav>
+
+        <footer class="sidebar-footer">
+          <button id="import-history" class="footer-action">
+            <span aria-hidden="true">⇣</span>
+            Import CLI history
+          </button>
+          <div class="runtime-status">
+            <span id="health-dot" class="status-dot"></span>
+            <div>
+              <div id="health-label">Connecting</div>
+              <div id="health-detail" class="muted">127.0.0.1</div>
+            </div>
+          </div>
+        </footer>
+      </aside>
+
+      <main class="workspace">
+        <header class="topbar">
+          <button id="open-sidebar" class="icon-button mobile-only" aria-label="Open sidebar">☰</button>
+          <div class="title-block">
+            <div class="eyebrow">LOCAL AGENT SESSION</div>
+            <h1 id="conversation-title">New task</h1>
+          </div>
+          <div class="topbar-actions">
+            <span id="conversation-status" class="status-pill">Idle</span>
+            <button id="rename-conversation" class="icon-button" aria-label="Rename conversation" title="Rename">✎</button>
+            <button id="archive-conversation" class="icon-button" aria-label="Archive conversation" title="Archive">⌁</button>
+            <button id="delete-conversation" class="icon-button danger" aria-label="Delete conversation" title="Delete">⌫</button>
+          </div>
+        </header>
+
+        <section class="session-bar" aria-label="Conversation configuration">
+          <label class="field cwd-field">
+            <span>Working directory</span>
+            <input id="cwd" type="text" spellcheck="false" placeholder="F:\path\to\project" />
+          </label>
+          <label class="field compact-field">
+            <span>Model</span>
+            <select id="model"></select>
+          </label>
+          <label class="field compact-field">
+            <span>Effort</span>
+            <select id="effort"></select>
+          </label>
+          <button id="save-settings" class="secondary-button">Apply</button>
+        </section>
+
+        <section id="timeline" class="timeline" aria-live="polite">
+          <div id="empty-state" class="empty-state">
+            <div class="empty-glyph" aria-hidden="true">›_</div>
+            <h2>Start a local Codex task</h2>
+            <p>Choose a working directory, then ask Codex to inspect, explain, or work with your project.</p>
+            <div class="suggestion-grid">
+              <button class="suggestion" data-prompt="Analyze this project structure and summarize its architecture. Use shell tools to inspect files, but do not modify anything.">Analyze this project</button>
+              <button class="suggestion" data-prompt="Inspect the current git status and recent commits, then summarize the repository state without changing files.">Review repository state</button>
+              <button class="suggestion" data-prompt="Use shell tools to identify the main entry points and test commands, then give me a concise development guide.">Map entry points</button>
+            </div>
+          </div>
+        </section>
+
+        <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+        <section class="composer-wrap">
+          <form id="composer" class="composer">
+            <textarea id="prompt" rows="1" maxlength="65536" placeholder="Ask Codex to work on this directory…"></textarea>
+            <div class="composer-footer">
+              <span class="composer-hint">Enter to send · Shift+Enter for a new line</span>
+              <div class="composer-actions">
+                <button id="stop-turn" class="stop-button hidden" type="button">■ Stop</button>
+                <button id="send-turn" class="send-button" type="submit" aria-label="Send message">↑</button>
+              </div>
+            </div>
+          </form>
+          <p class="local-note">Local agent tools can access your computer. Review the selected working directory before sending.</p>
+        </section>
+      </main>
+    </div>
+    <script type="module" src="/assets/app.js"></script>
+  </body>
+</html>

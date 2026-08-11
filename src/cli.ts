@@ -23,6 +23,7 @@ import { applySystemProxyEnvironment } from "./system-proxy";
 import { installRuntimeKeyBytes, managedRuntimeKeyPath, stopTunnel, tunnelStatus, waitForTunnelReady } from "./tunnel";
 import { getTunnelServiceStatus, restartTunnelService, startTunnelService, stopTunnelService, uninstallTunnelService } from "./tunnel-service";
 import { VERSION } from "./version";
+import { launchWorkbench, type WorkbenchServerHandle } from "./workbench";
 
 const HELP = `codex-chatgpt-web ${VERSION}
 
@@ -36,6 +37,7 @@ Usage:
   codex-chatgpt-web route <status|connect|disconnect>
   codex-chatgpt-web browser check
   codex-chatgpt-web serve
+  codex-chatgpt-web workbench [--port NUMBER]
   codex-chatgpt-web mcp [--broker-socket PATH]
   codex-chatgpt-web service <status|install|start|restart|stop|cancel-turns>
   codex-chatgpt-web tunnel <status|start|restart|stop|key-import>
@@ -112,6 +114,16 @@ async function secretPrompt(question: string): Promise<string> {
 
 function assertNoArgs(args: string[]): void {
   if (args.length > 0) throw new Error(`Unknown arguments: ${args.join(" ")}`);
+}
+
+function workbenchPortFromEnvironment(): number | undefined {
+  const raw = process.env.CODEX_WEB_GPT_WORKBENCH_PORT?.trim();
+  if (!raw) return undefined;
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+    throw new Error("CODEX_WEB_GPT_WORKBENCH_PORT must be an integer between 1 and 65535");
+  }
+  return port;
 }
 
 async function setupCommand(args: string[]): Promise<void> {
@@ -360,8 +372,30 @@ async function main(): Promise<void> {
     assertNoArgs(args);
     applySystemProxyEnvironment();
     const config = loadConfig();
-    const server = startServer(config);
+    let workbench: WorkbenchServerHandle | undefined;
+    const server = startServer(config, { onShutdown: () => workbench?.stop() });
+    try {
+      const workbenchPort = workbenchPortFromEnvironment();
+      workbench = launchWorkbench({ ...(workbenchPort !== undefined ? { port: workbenchPort } : {}) });
+    } catch (error) {
+      await server.stop(true);
+      throw error;
+    }
     stdout.write(`codex-chatgpt-web ${VERSION} listening on http://${config.host}:${server.port}/v1 (${config.mode})\n`);
+    stdout.write(`Codex Web Workbench listening on ${workbench.url}\n`);
+    await new Promise<void>(() => {});
+  } else if (command === "workbench") {
+    const portRaw = takeOption(args, "--port");
+    assertNoArgs(args);
+    const port = portRaw ? Number(portRaw) : undefined;
+    if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65_535)) {
+      throw new Error("--port must be an integer between 1 and 65535");
+    }
+    const workbench = launchWorkbench({ ...(port !== undefined ? { port } : {}) });
+    const shutdown = () => { void workbench.stop(); };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
+    stdout.write(`Codex Web Workbench listening on ${workbench.url}\n`);
     await new Promise<void>(() => {});
   } else if (command === "mcp") await runChatGptMcpMain(args);
   else if (command === "service") await serviceCommand(args);

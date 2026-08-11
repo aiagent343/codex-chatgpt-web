@@ -426,7 +426,7 @@ export async function compactRequest(
 
 export function startServer(
   config: AppConfig,
-  dependencies: { fetchUpstream?: NativeFetch } = {},
+  dependencies: { fetchUpstream?: NativeFetch; onShutdown?: () => void | Promise<void> } = {},
 ): ReturnType<typeof Bun.serve> {
   const startedAt = Date.now();
   if (config.mode === "full") {
@@ -557,6 +557,7 @@ export function startServer(
       const results = await Promise.allSettled([
         closeChatGptBrowserWorkers(),
         closeTurnBrokers(),
+        dependencies.onShutdown?.(),
       ]);
       const failures = results
         .filter((result): result is PromiseRejectedResult => result.status === "rejected")

@@ -37,6 +37,10 @@ Codex keeps the native task, context lifecycle, UI, and tool harness. The local 
 routes only the selected model turn through a fresh ChatGPT Temporary Chat; in full mode, MCP
 connects ChatGPT back to the tools of that same Codex task.
 
+## Codex Web Workbench
+
+The custom 2.0.3 runtime includes a loopback-only Workbench at `http://127.0.0.1:17842`. It stores conversation projections in SQLite WAL and continues the authoritative Codex CLI thread with `codex exec resume`; it does not reconstruct context or talk to ChatGPT DOM directly. See [docs/WORKBENCH_ARCHITECTURE.md](docs/WORKBENCH_ARCHITECTURE.md).
+
 ## Highlights
 
 - **A polished cross-platform launcher.** One command installs the native macOS, Windows, or Linux

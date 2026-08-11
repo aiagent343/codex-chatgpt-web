@@ -1,0 +1,323 @@
+import { randomUUID } from "node:crypto";
+import { isAbsolute, resolve } from "node:path";
+import { statSync } from "node:fs";
+import { deterministicTitle, WorkbenchDatabase } from "./database";
+import { redactWorkbenchText, WorkbenchLogger } from "./logging";
+import type { CodexJsonEvent, CodexRunner, ConversationRecord, MessageRecord } from "./types";
+import { CHATGPT_WEB_MODEL_ROUTES } from "../chatgpt-web-models";
+
+const MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
+const EFFORTS = new Set(["minimal", "low", "medium", "high", "xhigh", "ultra"]);
+const MAX_PROMPT_CHARS = 64 * 1024;
+const MAX_TITLE_CHARS = 120;
+const MAX_PATH_CHARS = 2_048;
+const MAX_EVENT_CONTENT_CHARS = 2 * 1024 * 1024;
+
+type Subscriber = (message: MessageRecord) => void;
+
+export class WorkbenchError extends Error {
+  constructor(message: string, readonly status = 400, readonly code = "workbench_error") {
+    super(message);
+  }
+}
+
+function requireDirectory(pathname: string): string {
+  const trimmed = pathname.trim();
+  if (!trimmed || trimmed.length > MAX_PATH_CHARS || !isAbsolute(trimmed)) {
+    throw new WorkbenchError("CWD must be an existing absolute directory", 400, "invalid_cwd");
+  }
+  const resolved = resolve(trimmed);
+  try {
+    if (!statSync(resolved).isDirectory()) throw new Error("not a directory");
+  } catch {
+    throw new WorkbenchError("CWD must be an existing absolute directory", 400, "invalid_cwd");
+  }
+  return resolved;
+}
+
+function requireModel(model: string): string {
+  if (!MODELS.has(model)) throw new WorkbenchError("Unsupported Workbench model", 400, "invalid_model");
+  return model;
+}
+
+function requireEffort(effort: string): string {
+  if (!EFFORTS.has(effort)) throw new WorkbenchError("Unsupported reasoning effort", 400, "invalid_effort");
+  return effort;
+}
+
+function boundedContent(value: string): string {
+  if (value.length <= MAX_EVENT_CONTENT_CHARS) return value;
+  return `${value.slice(0, MAX_EVENT_CONTENT_CHARS)}\n[Workbench display truncated at ${MAX_EVENT_CONTENT_CHARS} characters]`;
+}
+
+export class ConversationManager {
+  private active: { conversationId: string; controller: AbortController; runId: string } | null = null;
+  private readonly subscribers = new Map<string, Set<Subscriber>>();
+
+  constructor(
+    readonly database: WorkbenchDatabase,
+    readonly runner: CodexRunner,
+    readonly logger: WorkbenchLogger,
+  ) {}
+
+  activeTurnCount(): number {
+    return this.active ? 1 : 0;
+  }
+
+  activeConversationId(): string | null {
+    return this.active?.conversationId ?? null;
+  }
+
+  subscriberCount(): number {
+    let count = 0;
+    for (const listeners of this.subscribers.values()) count += listeners.size;
+    return count;
+  }
+
+  createConversation(input: { cwd: string; model?: string; effort?: string; title?: string }): ConversationRecord {
+    const cwd = requireDirectory(input.cwd);
+    const model = requireModel(input.model ?? "chatgpt-web/medium");
+    const effort = requireEffort(input.effort ?? "high");
+    const title = input.title?.trim();
+    if (title && title.length > MAX_TITLE_CHARS) throw new WorkbenchError("Title is too long", 400, "invalid_title");
+    const conversation = this.database.createConversation({ cwd, model, effort, title: title || undefined });
+    this.logger.write("info", "conversation.created", { conversationId: conversation.id, model, effort });
+    return conversation;
+  }
+
+  updateConversation(
+    id: string,
+    fields: { title?: string; cwd?: string; model?: string; effort?: string; archived?: boolean },
+  ): ConversationRecord {
+    const conversation = this.requireConversation(id);
+    if (this.active?.conversationId === id && (fields.cwd || fields.model || fields.effort || fields.archived)) {
+      throw new WorkbenchError("This conversation cannot be reconfigured while its turn is active", 409, "turn_active");
+    }
+    const title = fields.title?.trim();
+    if (fields.title !== undefined && (!title || title.length > MAX_TITLE_CHARS)) {
+      throw new WorkbenchError("Title must contain 1 to 120 characters", 400, "invalid_title");
+    }
+    const updated = this.database.updateConversation(id, {
+      ...(title ? { title } : {}),
+      ...(fields.cwd !== undefined ? { cwd: requireDirectory(fields.cwd) } : {}),
+      ...(fields.model !== undefined ? { model: requireModel(fields.model) } : {}),
+      ...(fields.effort !== undefined ? { effort: requireEffort(fields.effort) } : {}),
+      ...(fields.archived !== undefined ? { archived: fields.archived } : {}),
+    });
+    if (!updated) throw new WorkbenchError("Conversation not found", 404, "not_found");
+    this.logger.write("info", "conversation.updated", { conversationId: id, archived: updated.archived });
+    return updated;
+  }
+
+  deleteConversation(id: string): void {
+    this.requireConversation(id);
+    if (this.active?.conversationId === id) {
+      throw new WorkbenchError("Stop the active turn before deleting this conversation", 409, "turn_active");
+    }
+    this.database.deleteConversation(id);
+    this.logger.write("info", "conversation.deleted", { conversationId: id });
+  }
+
+  subscribe(conversationId: string, subscriber: Subscriber): () => void {
+    this.requireConversation(conversationId);
+    let listeners = this.subscribers.get(conversationId);
+    if (!listeners) {
+      listeners = new Set();
+      this.subscribers.set(conversationId, listeners);
+    }
+    listeners.add(subscriber);
+    return () => {
+      listeners!.delete(subscriber);
+      if (listeners!.size === 0) this.subscribers.delete(conversationId);
+    };
+  }
+
+  async submitTurn(conversationId: string, rawPrompt: string): Promise<{ runId: string; userMessage: MessageRecord }> {
+    const conversation = this.requireConversation(conversationId);
+    if (conversation.status === "read_only" || (conversation.imported && !conversation.resumable)) {
+      throw new WorkbenchError("This imported transcript cannot be resumed by Codex CLI", 409, "transcript_read_only");
+    }
+    if (this.active) {
+      throw new WorkbenchError("Workbench currently allows one active Codex turn", 409, "another_turn_active");
+    }
+    const prompt = rawPrompt.trim();
+    if (!prompt || prompt.length > MAX_PROMPT_CHARS) {
+      throw new WorkbenchError(`Prompt must contain 1 to ${MAX_PROMPT_CHARS} characters`, 400, "invalid_prompt");
+    }
+    if (conversation.archived) throw new WorkbenchError("Unarchive this conversation before continuing", 409, "archived");
+
+    const userMessage = this.database.appendMessage(conversationId, "USER", prompt, { role: "user" });
+    this.publish(userMessage);
+    if (conversation.title === "New conversation") {
+      this.database.updateConversation(conversationId, { title: deterministicTitle(prompt) });
+    }
+    const runId = randomUUID();
+    const controller = new AbortController();
+    this.active = { conversationId, controller, runId };
+    this.database.updateConversation(conversationId, { status: "running", lastTurnAt: new Date().toISOString() });
+    this.logger.write("info", "turn.started", { conversationId, runId, resumed: Boolean(conversation.codexThreadId) });
+    void this.executeTurn(this.database.getConversation(conversationId)!, prompt, runId, controller);
+    return { runId, userMessage };
+  }
+
+  stopTurn(conversationId: string): boolean {
+    if (!this.active || this.active.conversationId !== conversationId) return false;
+    this.database.updateConversation(conversationId, { status: "stopping" });
+    this.logger.write("info", "turn.stop_requested", { conversationId, runId: this.active.runId });
+    this.active.controller.abort();
+    return true;
+  }
+
+  private async executeTurn(
+    conversation: ConversationRecord,
+    prompt: string,
+    runId: string,
+    controller: AbortController,
+  ): Promise<void> {
+    let sawFinal = false;
+    let terminalEventError: string | null = null;
+    try {
+      const result = await this.runner.runTurn({
+        conversationId: conversation.id,
+        prompt,
+        cwd: conversation.cwd,
+        model: conversation.model,
+        effort: conversation.effort,
+        ...(conversation.codexThreadId ? { threadId: conversation.codexThreadId } : {}),
+      }, async event => {
+        if (event.type === "thread.started" && typeof event.thread_id === "string") {
+          this.database.upsertSessionLink({
+            conversationId: conversation.id,
+            codexThreadId: event.thread_id,
+            resumable: true,
+            imported: conversation.imported,
+            cliVersion: this.runner.cliVersion,
+            source: "workbench",
+            verifiedAt: new Date().toISOString(),
+          });
+          return;
+        }
+        if ((event.type === "item.started" || event.type === "item.completed")
+          && event.item?.type === "command_execution") {
+          const rawItemId = typeof event.item.id === "string" ? event.item.id : randomUUID();
+          const itemId = `${runId}:${rawItemId}`;
+          const command = typeof event.item.command === "string" ? event.item.command : "[command unavailable]";
+          if (event.type === "item.started") {
+            const call = this.database.startToolCall({
+              conversationId: conversation.id,
+              codexItemId: itemId,
+              name: "shell_command",
+              command,
+            });
+            const message = this.database.getMessage(call.messageId);
+            if (message) this.publish(message);
+          } else {
+            const output = redactWorkbenchText(
+              boundedContent(typeof event.item.aggregated_output === "string" ? event.item.aggregated_output : ""),
+              MAX_EVENT_CONTENT_CHARS,
+            );
+            this.database.completeToolCall({
+              conversationId: conversation.id,
+              codexItemId: itemId,
+              name: "shell_command",
+              command,
+              output,
+              status: typeof event.item.status === "string" ? event.item.status : "completed",
+              exitCode: typeof event.item.exit_code === "number" ? event.item.exit_code : null,
+            });
+            const messages = this.database.listMessages(conversation.id);
+            const toolOutput = [...messages].reverse().find(message => message.eventType === "TOOL_OUTPUT" && message.itemId === itemId);
+            if (toolOutput) this.publish(toolOutput);
+          }
+          return;
+        }
+        if (event.type === "item.completed" && event.item?.type === "agent_message"
+          && typeof event.item.text === "string") {
+          const message = this.database.appendMessage(conversation.id, "ASSISTANT", boundedContent(event.item.text), {
+            role: "assistant",
+            itemId: typeof event.item.id === "string" ? event.item.id : null,
+          });
+          sawFinal = true;
+          this.publish(message);
+          return;
+        }
+        if (event.type === "error") {
+          terminalEventError = typeof event.message === "string"
+            ? event.message
+            : typeof event.error === "string"
+              ? event.error
+              : event.error?.message ?? "Codex CLI reported an error";
+        }
+        if (event.type === "workbench.invalid_jsonl") {
+          throw new Error("Codex CLI emitted malformed JSONL");
+        }
+      }, controller.signal);
+
+      if (result.threadId && !this.database.getSessionLink(conversation.id)) {
+        this.database.upsertSessionLink({
+          conversationId: conversation.id,
+          codexThreadId: result.threadId,
+          resumable: true,
+          imported: conversation.imported,
+          cliVersion: this.runner.cliVersion,
+          source: "workbench",
+          verifiedAt: new Date().toISOString(),
+        });
+      }
+      if (result.cancelled) {
+        this.database.updateConversation(conversation.id, { status: "idle" });
+        const message = this.database.appendMessage(conversation.id, "SYSTEM_STATUS", "Turn stopped by user.", {
+          role: "system",
+          metadata: { code: "turn_stopped" },
+        });
+        this.publish(message);
+      } else if (result.exitCode !== 0 || terminalEventError) {
+        throw new Error(terminalEventError || redactWorkbenchText(result.stderr || `Codex CLI exited with code ${result.exitCode}`));
+      } else if (!sawFinal) {
+        throw new Error("Codex CLI completed without a final assistant message");
+      } else {
+        this.database.updateConversation(conversation.id, { status: "idle" });
+        const message = this.database.appendMessage(conversation.id, "SYSTEM_STATUS", "Turn completed.", {
+          role: "system",
+          metadata: { code: "turn_completed", runId },
+        });
+        this.publish(message);
+      }
+      this.logger.write("info", "turn.completed", {
+        conversationId: conversation.id,
+        runId,
+        cancelled: result.cancelled,
+        exitCode: result.exitCode,
+      });
+    } catch (error) {
+      const content = redactWorkbenchText(error instanceof Error ? error.message : String(error));
+      this.database.updateConversation(conversation.id, { status: "error" });
+      const message = this.database.appendMessage(conversation.id, "ERROR", content, {
+        role: "system",
+        metadata: { code: "codex_turn_failed", runId },
+      });
+      this.publish(message);
+      this.logger.write("error", "turn.failed", { conversationId: conversation.id, runId, message: content });
+    } finally {
+      if (this.active?.runId === runId) this.active = null;
+    }
+  }
+
+  private publish(message: MessageRecord): void {
+    for (const subscriber of this.subscribers.get(message.conversationId) ?? []) {
+      try { subscriber(message); } catch {}
+    }
+  }
+
+  private requireConversation(id: string): ConversationRecord {
+    const conversation = this.database.getConversation(id);
+    if (!conversation) throw new WorkbenchError("Conversation not found", 404, "not_found");
+    return conversation;
+  }
+}
+
+export const WORKBENCH_LIMITS = {
+  maxPromptChars: MAX_PROMPT_CHARS,
+  maxTitleChars: MAX_TITLE_CHARS,
+  maxPathChars: MAX_PATH_CHARS,
+};

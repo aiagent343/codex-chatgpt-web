@@ -1,0 +1,514 @@
+import { Database as BunDatabase } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import type {
+  ConversationRecord,
+  ConversationStatus,
+  MessageRecord,
+  SessionLinkRecord,
+  ToolCallRecord,
+  WorkbenchEventType,
+} from "./types";
+import { ensureParentDirectory } from "./paths";
+
+interface ConversationRow {
+  id: string;
+  title: string;
+  cwd: string;
+  model: string;
+  effort: string;
+  status: ConversationStatus;
+  created_at: string;
+  updated_at: string;
+  last_turn_at: string | null;
+  last_response: string | null;
+  archived: number;
+  imported: number;
+  resumable: number | null;
+  codex_thread_id: string | null;
+}
+
+interface MessageRow {
+  id: string;
+  conversation_id: string;
+  seq: number;
+  event_type: WorkbenchEventType;
+  role: string | null;
+  content: string;
+  item_id: string | null;
+  created_at: string;
+  metadata_json: string;
+}
+
+interface SessionLinkRow {
+  conversation_id: string;
+  codex_thread_id: string;
+  rollout_path: string | null;
+  resumable: number;
+  imported: number;
+  cli_version: string | null;
+  source: string | null;
+  verified_at: string | null;
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS workbench_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS conversations (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  cwd TEXT NOT NULL,
+  model TEXT NOT NULL,
+  effort TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('idle','running','stopping','error','read_only')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  last_turn_at TEXT,
+  last_response TEXT,
+  archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0,1)),
+  imported INTEGER NOT NULL DEFAULT 0 CHECK (imported IN (0,1))
+);
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  event_type TEXT NOT NULL CHECK (event_type IN ('USER','ASSISTANT','TOOL_CALL','TOOL_OUTPUT','ERROR','SYSTEM_STATUS')),
+  role TEXT,
+  content TEXT NOT NULL,
+  item_id TEXT,
+  created_at TEXT NOT NULL,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  UNIQUE(conversation_id, seq)
+);
+CREATE TABLE IF NOT EXISTS tool_calls (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  codex_item_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  command TEXT NOT NULL,
+  status TEXT NOT NULL,
+  exit_code INTEGER,
+  started_at TEXT NOT NULL,
+  completed_at TEXT,
+  UNIQUE(conversation_id, codex_item_id)
+);
+CREATE TABLE IF NOT EXISTS tool_outputs (
+  id TEXT PRIMARY KEY,
+  tool_call_id TEXT NOT NULL REFERENCES tool_calls(id) ON DELETE CASCADE,
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  content TEXT NOT NULL,
+  exit_code INTEGER,
+  created_at TEXT NOT NULL,
+  UNIQUE(tool_call_id)
+);
+CREATE TABLE IF NOT EXISTS session_links (
+  conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+  codex_thread_id TEXT NOT NULL UNIQUE,
+  rollout_path TEXT,
+  resumable INTEGER NOT NULL CHECK (resumable IN (0,1)),
+  imported INTEGER NOT NULL CHECK (imported IN (0,1)),
+  cli_version TEXT,
+  source TEXT,
+  verified_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_conversations_updated ON conversations(archived, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_conversations_status ON conversations(status);
+CREATE INDEX IF NOT EXISTS idx_messages_conversation_seq ON messages(conversation_id, seq);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_conversation ON tool_calls(conversation_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_session_links_thread ON session_links(codex_thread_id);
+`;
+
+function now(): string {
+  return new Date().toISOString();
+}
+
+function conversationFromRow(row: ConversationRow): ConversationRecord {
+  return {
+    id: row.id,
+    title: row.title,
+    cwd: row.cwd,
+    model: row.model,
+    effort: row.effort,
+    status: row.status,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    lastTurnAt: row.last_turn_at,
+    lastResponse: row.last_response,
+    archived: row.archived === 1,
+    imported: row.imported === 1,
+    resumable: row.resumable === 1,
+    codexThreadId: row.codex_thread_id,
+  };
+}
+
+function messageFromRow(row: MessageRow): MessageRecord {
+  let metadata: Record<string, unknown> = {};
+  try { metadata = JSON.parse(row.metadata_json) as Record<string, unknown>; } catch {}
+  return {
+    id: row.id,
+    conversationId: row.conversation_id,
+    seq: row.seq,
+    eventType: row.event_type,
+    role: row.role,
+    content: row.content,
+    itemId: row.item_id,
+    createdAt: row.created_at,
+    metadata,
+  };
+}
+
+export function deterministicTitle(prompt: string, maxLength = 72): string {
+  const compact = prompt.replace(/\s+/g, " ").trim();
+  if (!compact) return "New conversation";
+  return compact.length <= maxLength ? compact : `${compact.slice(0, maxLength - 1).trimEnd()}…`;
+}
+
+export class WorkbenchDatabase {
+  readonly sqlite: BunDatabase;
+
+  constructor(readonly path: string) {
+    if (path !== ":memory:") ensureParentDirectory(path);
+    this.sqlite = new BunDatabase(path, { create: true, strict: true });
+    this.sqlite.exec("PRAGMA foreign_keys = ON");
+    this.sqlite.exec("PRAGMA busy_timeout = 5000");
+    if (path !== ":memory:") {
+      this.sqlite.exec("PRAGMA journal_mode = WAL");
+      this.sqlite.exec("PRAGMA synchronous = NORMAL");
+    }
+    this.sqlite.exec(SCHEMA);
+    this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('schema_version', '1')").run();
+    this.recoverInterruptedConversations();
+    this.sqlite.exec("PRAGMA optimize");
+  }
+
+  close(): void {
+    this.sqlite.close(false);
+  }
+
+  recoverInterruptedConversations(): number {
+    const interrupted = this.sqlite.query(
+      "SELECT id FROM conversations WHERE status IN ('running','stopping')",
+    ).all() as Array<{ id: string }>;
+    const timestamp = now();
+    const transaction = this.sqlite.transaction(() => {
+      for (const row of interrupted) {
+        this.sqlite.query("UPDATE conversations SET status = 'error', updated_at = ? WHERE id = ?")
+          .run(timestamp, row.id);
+        this.appendMessage(row.id, "ERROR", "A previous Workbench process ended before this turn completed.", {
+          role: "system",
+          metadata: { code: "workbench_interrupted" },
+          createdAt: timestamp,
+        });
+      }
+    });
+    transaction();
+    return interrupted.length;
+  }
+
+  createConversation(input: {
+    id?: string;
+    title?: string;
+    cwd: string;
+    model: string;
+    effort: string;
+    status?: ConversationStatus;
+    imported?: boolean;
+    createdAt?: string;
+    updatedAt?: string;
+  }): ConversationRecord {
+    const id = input.id ?? randomUUID();
+    const createdAt = input.createdAt ?? now();
+    const updatedAt = input.updatedAt ?? createdAt;
+    this.sqlite.query(`
+      INSERT INTO conversations(id, title, cwd, model, effort, status, created_at, updated_at, archived, imported)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+    `).run(
+      id,
+      input.title?.trim() || "New conversation",
+      input.cwd,
+      input.model,
+      input.effort,
+      input.status ?? "idle",
+      createdAt,
+      updatedAt,
+      input.imported ? 1 : 0,
+    );
+    return this.getConversation(id)!;
+  }
+
+  getConversation(id: string): ConversationRecord | null {
+    const row = this.sqlite.query(`
+      SELECT c.*, sl.resumable, sl.codex_thread_id
+      FROM conversations c LEFT JOIN session_links sl ON sl.conversation_id = c.id
+      WHERE c.id = ?
+    `).get(id) as ConversationRow | null;
+    return row ? conversationFromRow(row) : null;
+  }
+
+  listConversations(options: { search?: string; archived?: boolean; limit?: number } = {}): ConversationRecord[] {
+    const archived = options.archived ? 1 : 0;
+    const limit = Math.max(1, Math.min(options.limit ?? 200, 500));
+    const search = options.search?.trim();
+    const rows = search
+      ? this.sqlite.query(`
+          SELECT c.*, sl.resumable, sl.codex_thread_id
+          FROM conversations c LEFT JOIN session_links sl ON sl.conversation_id = c.id
+          WHERE c.archived = ? AND (c.title LIKE ? ESCAPE '\\' OR COALESCE(c.last_response, '') LIKE ? ESCAPE '\\')
+          ORDER BY c.updated_at DESC LIMIT ?
+        `).all(archived, `%${search.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_")}%`, `%${search.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_")}%`, limit)
+      : this.sqlite.query(`
+          SELECT c.*, sl.resumable, sl.codex_thread_id
+          FROM conversations c LEFT JOIN session_links sl ON sl.conversation_id = c.id
+          WHERE c.archived = ? ORDER BY c.updated_at DESC LIMIT ?
+        `).all(archived, limit);
+    return (rows as ConversationRow[]).map(conversationFromRow);
+  }
+
+  updateConversation(id: string, fields: {
+    title?: string;
+    cwd?: string;
+    model?: string;
+    effort?: string;
+    status?: ConversationStatus;
+    archived?: boolean;
+    lastTurnAt?: string | null;
+    lastResponse?: string | null;
+  }): ConversationRecord | null {
+    const entries: Array<[string, string | number | null]> = [];
+    if (fields.title !== undefined) entries.push(["title", fields.title]);
+    if (fields.cwd !== undefined) entries.push(["cwd", fields.cwd]);
+    if (fields.model !== undefined) entries.push(["model", fields.model]);
+    if (fields.effort !== undefined) entries.push(["effort", fields.effort]);
+    if (fields.status !== undefined) entries.push(["status", fields.status]);
+    if (fields.archived !== undefined) entries.push(["archived", fields.archived ? 1 : 0]);
+    if (fields.lastTurnAt !== undefined) entries.push(["last_turn_at", fields.lastTurnAt]);
+    if (fields.lastResponse !== undefined) entries.push(["last_response", fields.lastResponse]);
+    if (entries.length === 0) return this.getConversation(id);
+    entries.push(["updated_at", now()]);
+    this.sqlite.query(`UPDATE conversations SET ${entries.map(([key]) => `${key} = ?`).join(", ")} WHERE id = ?`)
+      .run(...entries.map(([, value]) => value), id);
+    return this.getConversation(id);
+  }
+
+  deleteConversation(id: string): boolean {
+    return this.sqlite.query("DELETE FROM conversations WHERE id = ?").run(id).changes > 0;
+  }
+
+  appendMessage(
+    conversationId: string,
+    eventType: WorkbenchEventType,
+    content: string,
+    options: {
+      role?: string | null;
+      itemId?: string | null;
+      metadata?: Record<string, unknown>;
+      createdAt?: string;
+      id?: string;
+    } = {},
+  ): MessageRecord {
+    const id = options.id ?? randomUUID();
+    const createdAt = options.createdAt ?? now();
+    const row = this.sqlite.query("SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM messages WHERE conversation_id = ?")
+      .get(conversationId) as { seq: number };
+    this.sqlite.query(`
+      INSERT INTO messages(id, conversation_id, seq, event_type, role, content, item_id, created_at, metadata_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      conversationId,
+      row.seq,
+      eventType,
+      options.role ?? null,
+      content,
+      options.itemId ?? null,
+      createdAt,
+      JSON.stringify(options.metadata ?? {}),
+    );
+    if (eventType === "ASSISTANT") {
+      this.sqlite.query("UPDATE conversations SET last_response = ?, updated_at = ? WHERE id = ?")
+        .run(content, createdAt, conversationId);
+    } else {
+      this.sqlite.query("UPDATE conversations SET updated_at = ? WHERE id = ?").run(createdAt, conversationId);
+    }
+    return this.getMessage(id)!;
+  }
+
+  getMessage(id: string): MessageRecord | null {
+    const row = this.sqlite.query("SELECT * FROM messages WHERE id = ?").get(id) as MessageRow | null;
+    return row ? messageFromRow(row) : null;
+  }
+
+  listMessages(conversationId: string, afterSeq = 0, limit = 2_000): MessageRecord[] {
+    const rows = this.sqlite.query(`
+      SELECT * FROM messages WHERE conversation_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?
+    `).all(conversationId, Math.max(0, afterSeq), Math.max(1, Math.min(limit, 10_000))) as MessageRow[];
+    return rows.map(messageFromRow);
+  }
+
+  upsertSessionLink(input: {
+    conversationId: string;
+    codexThreadId: string;
+    rolloutPath?: string | null;
+    resumable: boolean;
+    imported: boolean;
+    cliVersion?: string | null;
+    source?: string | null;
+    verifiedAt?: string | null;
+  }): SessionLinkRecord {
+    const timestamp = now();
+    this.sqlite.query(`
+      INSERT INTO session_links(
+        conversation_id, codex_thread_id, rollout_path, resumable, imported, cli_version, source,
+        verified_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(conversation_id) DO UPDATE SET
+        codex_thread_id = excluded.codex_thread_id,
+        rollout_path = COALESCE(excluded.rollout_path, session_links.rollout_path),
+        resumable = excluded.resumable,
+        imported = excluded.imported,
+        cli_version = COALESCE(excluded.cli_version, session_links.cli_version),
+        source = COALESCE(excluded.source, session_links.source),
+        verified_at = COALESCE(excluded.verified_at, session_links.verified_at),
+        updated_at = excluded.updated_at
+    `).run(
+      input.conversationId,
+      input.codexThreadId,
+      input.rolloutPath ?? null,
+      input.resumable ? 1 : 0,
+      input.imported ? 1 : 0,
+      input.cliVersion ?? null,
+      input.source ?? null,
+      input.verifiedAt ?? null,
+      timestamp,
+      timestamp,
+    );
+    return this.getSessionLink(input.conversationId)!;
+  }
+
+  getSessionLink(conversationId: string): SessionLinkRecord | null {
+    const row = this.sqlite.query("SELECT * FROM session_links WHERE conversation_id = ?")
+      .get(conversationId) as SessionLinkRow | null;
+    return row ? {
+      conversationId: row.conversation_id,
+      codexThreadId: row.codex_thread_id,
+      rolloutPath: row.rollout_path,
+      resumable: row.resumable === 1,
+      imported: row.imported === 1,
+      cliVersion: row.cli_version,
+      source: row.source,
+      verifiedAt: row.verified_at,
+    } : null;
+  }
+
+  getConversationIdForThread(threadId: string): string | null {
+    const row = this.sqlite.query("SELECT conversation_id FROM session_links WHERE codex_thread_id = ?")
+      .get(threadId) as { conversation_id: string } | null;
+    return row?.conversation_id ?? null;
+  }
+
+  startToolCall(input: {
+    conversationId: string;
+    codexItemId: string;
+    name: string;
+    command: string;
+    createdAt?: string;
+  }): ToolCallRecord {
+    const existing = this.getToolCall(input.conversationId, input.codexItemId);
+    if (existing) return existing;
+    const startedAt = input.createdAt ?? now();
+    const message = this.appendMessage(input.conversationId, "TOOL_CALL", input.command, {
+      role: "tool",
+      itemId: input.codexItemId,
+      metadata: { name: input.name, status: "in_progress" },
+      createdAt: startedAt,
+    });
+    const id = randomUUID();
+    this.sqlite.query(`
+      INSERT INTO tool_calls(id, conversation_id, message_id, codex_item_id, name, command, status, started_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'in_progress', ?)
+    `).run(id, input.conversationId, message.id, input.codexItemId, input.name, input.command, startedAt);
+    return this.getToolCall(input.conversationId, input.codexItemId)!;
+  }
+
+  completeToolCall(input: {
+    conversationId: string;
+    codexItemId: string;
+    name?: string;
+    command: string;
+    output: string;
+    status: string;
+    exitCode: number | null;
+    completedAt?: string;
+  }): ToolCallRecord {
+    const call = this.getToolCall(input.conversationId, input.codexItemId)
+      ?? this.startToolCall({
+        conversationId: input.conversationId,
+        codexItemId: input.codexItemId,
+        name: input.name ?? "shell_command",
+        command: input.command,
+      });
+    const completedAt = input.completedAt ?? now();
+    this.sqlite.query(`
+      UPDATE tool_calls SET status = ?, exit_code = ?, completed_at = ? WHERE id = ?
+    `).run(input.status, input.exitCode, completedAt, call.id);
+    this.sqlite.query(`
+      INSERT INTO tool_outputs(id, tool_call_id, conversation_id, content, exit_code, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(tool_call_id) DO UPDATE SET
+        content = excluded.content, exit_code = excluded.exit_code, created_at = excluded.created_at
+    `).run(randomUUID(), call.id, input.conversationId, input.output, input.exitCode, completedAt);
+    const existingOutput = this.sqlite.query(`
+      SELECT id FROM messages WHERE conversation_id = ? AND event_type = 'TOOL_OUTPUT' AND item_id = ?
+    `).get(input.conversationId, input.codexItemId) as { id: string } | null;
+    if (!existingOutput) {
+      this.appendMessage(input.conversationId, "TOOL_OUTPUT", input.output, {
+        role: "tool",
+        itemId: input.codexItemId,
+        metadata: { status: input.status, exitCode: input.exitCode },
+        createdAt: completedAt,
+      });
+    }
+    return this.getToolCall(input.conversationId, input.codexItemId)!;
+  }
+
+  getToolCall(conversationId: string, codexItemId: string): ToolCallRecord | null {
+    const row = this.sqlite.query(`
+      SELECT id, conversation_id, message_id, codex_item_id, name, command, status, exit_code, started_at, completed_at
+      FROM tool_calls WHERE conversation_id = ? AND codex_item_id = ?
+    `).get(conversationId, codexItemId) as {
+      id: string; conversation_id: string; message_id: string; codex_item_id: string; name: string;
+      command: string; status: string; exit_code: number | null; started_at: string; completed_at: string | null;
+    } | null;
+    return row ? {
+      id: row.id,
+      conversationId: row.conversation_id,
+      messageId: row.message_id,
+      codexItemId: row.codex_item_id,
+      name: row.name,
+      command: row.command,
+      status: row.status,
+      exitCode: row.exit_code,
+      startedAt: row.started_at,
+      completedAt: row.completed_at,
+    } : null;
+  }
+
+  counts(): { conversations: number; messages: number } {
+    const conversations = this.sqlite.query("SELECT COUNT(*) AS count FROM conversations").get() as { count: number };
+    const messages = this.sqlite.query("SELECT COUNT(*) AS count FROM messages").get() as { count: number };
+    return { conversations: conversations.count, messages: messages.count };
+  }
+
+  integrityCheck(): string {
+    return (this.sqlite.query("PRAGMA integrity_check").get() as { integrity_check: string }).integrity_check;
+  }
+
+  databaseExists(): boolean {
+    return this.path === ":memory:" || existsSync(this.path);
+  }
+}

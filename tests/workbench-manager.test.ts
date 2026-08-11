@@ -1,0 +1,190 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { WorkbenchDatabase } from "../src/workbench/database";
+import { WorkbenchLogger } from "../src/workbench/logging";
+import { ConversationManager } from "../src/workbench/manager";
+import type { CodexJsonEvent, CodexRunResult, CodexRunner, RunTurnOptions } from "../src/workbench/types";
+
+type Script = (options: RunTurnOptions, emit: (event: CodexJsonEvent) => Promise<void>, signal: AbortSignal) => Promise<CodexRunResult>;
+
+class ScriptedRunner implements CodexRunner {
+  cliVersion = "0.146.1";
+  calls: RunTurnOptions[] = [];
+  constructor(private readonly scripts: Script[]) {}
+  async runTurn(options: RunTurnOptions, onEvent: (event: CodexJsonEvent) => void | Promise<void>, signal: AbortSignal) {
+    this.calls.push(options);
+    const script = this.scripts.shift();
+    if (!script) throw new Error("No scripted turn remains");
+    return script(options, async event => { await onEvent(event); }, signal);
+  }
+}
+
+const temporaryDirectories: string[] = [];
+afterEach(() => {
+  for (const path of temporaryDirectories.splice(0)) rmSync(path, { recursive: true, force: true });
+});
+
+function harness(runner: CodexRunner) {
+  const path = mkdtempSync(join(tmpdir(), "cww-manager-"));
+  temporaryDirectories.push(path);
+  const database = new WorkbenchDatabase(join(path, "workbench.sqlite"));
+  const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(path, "workbench.log")));
+  return { database, manager };
+}
+
+async function waitFor(predicate: () => boolean, timeout = 2_000): Promise<void> {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeout) throw new Error("Timed out waiting for Workbench state");
+    await Bun.sleep(10);
+  }
+}
+
+function completed(threadId: string, answer: string): Script {
+  return async (_options, emit) => {
+    await emit({ type: "thread.started", thread_id: threadId });
+    await emit({ type: "turn.started" });
+    await emit({ type: "item.completed", item: { id: "answer", type: "agent_message", text: answer } });
+    await emit({ type: "turn.completed" });
+    return { exitCode: 0, threadId, stderr: "", cancelled: false };
+  };
+}
+
+describe("ConversationManager", () => {
+  test("resumes the true Codex thread and preserves a continuity marker", async () => {
+    const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b09082e";
+    const marker = "JDCLOUD_CONTINUITY_82731";
+    const runner = new ScriptedRunner([
+      completed(threadId, `I will remember ${marker}.`),
+      async (options, emit) => {
+        expect(options.threadId).toBe(threadId);
+        await emit({ type: "thread.started", thread_id: threadId });
+        await emit({ type: "item.completed", item: { id: "answer-2", type: "agent_message", text: marker } });
+        await emit({ type: "turn.completed" });
+        return { exitCode: 0, threadId, stderr: "", cancelled: false };
+      },
+    ]);
+    const { database, manager } = harness(runner);
+    const conversation = manager.createConversation({ cwd: process.cwd() });
+    await manager.submitTurn(conversation.id, `Remember ${marker}`);
+    await waitFor(() => manager.activeTurnCount() === 0);
+    await manager.submitTurn(conversation.id, "What marker did I give you?");
+    await waitFor(() => manager.activeTurnCount() === 0);
+    expect(runner.calls[1]?.threadId).toBe(threadId);
+    expect(database.listMessages(conversation.id).filter(message => message.eventType === "ASSISTANT").at(-1)?.content).toBe(marker);
+    database.close();
+  });
+
+  test("keeps two conversations isolated by distinct thread ids", async () => {
+    const firstId = "019ff0ab-30ef-7220-af3d-2d5c0b09082e";
+    const secondId = "019ff0ab-30ef-7220-af3d-2d5c0b09082f";
+    const runner = new ScriptedRunner([completed(firstId, "AAA111"), completed(secondId, "BBB222")]);
+    const { database, manager } = harness(runner);
+    const a = manager.createConversation({ cwd: process.cwd() });
+    const b = manager.createConversation({ cwd: process.cwd() });
+    await manager.submitTurn(a.id, "AAA111");
+    await waitFor(() => manager.activeTurnCount() === 0);
+    await manager.submitTurn(b.id, "BBB222");
+    await waitFor(() => manager.activeTurnCount() === 0);
+    expect(database.getConversation(a.id)?.codexThreadId).toBe(firstId);
+    expect(database.getConversation(b.id)?.codexThreadId).toBe(secondId);
+    expect(database.listMessages(a.id).map(message => message.content).join(" ")).not.toContain("BBB222");
+    database.close();
+  });
+
+  test("records failed tool output, corrected call, success, and final in order", async () => {
+    const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b09082e";
+    const runner = new ScriptedRunner([async (_options, emit) => {
+      await emit({ type: "thread.started", thread_id: threadId });
+      await emit({ type: "item.started", item: { id: "tool-1", type: "command_execution", command: "Get-Dat", status: "in_progress" } });
+      await emit({ type: "item.completed", item: { id: "tool-1", type: "command_execution", command: "Get-Dat", aggregated_output: "CommandNotFoundException", exit_code: 1, status: "failed" } });
+      await emit({ type: "item.started", item: { id: "tool-2", type: "command_execution", command: "Get-Date", status: "in_progress" } });
+      await emit({ type: "item.completed", item: { id: "tool-2", type: "command_execution", command: "Get-Date", aggregated_output: "Tuesday", exit_code: 0, status: "completed" } });
+      await emit({ type: "item.completed", item: { id: "answer", type: "agent_message", text: "Corrected successfully." } });
+      await emit({ type: "turn.completed" });
+      return { exitCode: 0, threadId, stderr: "", cancelled: false };
+    }]);
+    const { database, manager } = harness(runner);
+    const conversation = manager.createConversation({ cwd: process.cwd() });
+    await manager.submitTurn(conversation.id, "Fail safely then correct it");
+    await waitFor(() => manager.activeTurnCount() === 0);
+    const events = database.listMessages(conversation.id);
+    expect(events.map(event => event.eventType)).toEqual([
+      "USER", "TOOL_CALL", "TOOL_OUTPUT", "TOOL_CALL", "TOOL_OUTPUT", "ASSISTANT", "SYSTEM_STATUS",
+    ]);
+    expect(events[2]?.metadata.exitCode).toBe(1);
+    expect(events[4]?.metadata.exitCode).toBe(0);
+    database.close();
+  });
+
+  test("namespaces reset CLI item ids across multiple resumed turns", async () => {
+    const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b09082e";
+    const toolTurn = (output: string): Script => async (_options, emit) => {
+      await emit({ type: "thread.started", thread_id: threadId });
+      await emit({ type: "item.started", item: { id: "item_0", type: "command_execution", command: "Get-Date", status: "in_progress" } });
+      await emit({ type: "item.completed", item: { id: "item_0", type: "command_execution", command: "Get-Date", aggregated_output: output, exit_code: 0, status: "completed" } });
+      await emit({ type: "item.completed", item: { id: "item_1", type: "agent_message", text: output } });
+      await emit({ type: "turn.completed" });
+      return { exitCode: 0, threadId, stderr: "", cancelled: false };
+    };
+    const runner = new ScriptedRunner([toolTurn("first"), toolTurn("second")]);
+    const { database, manager } = harness(runner);
+    const conversation = manager.createConversation({ cwd: process.cwd() });
+    await manager.submitTurn(conversation.id, "first turn");
+    await waitFor(() => manager.activeTurnCount() === 0);
+    await manager.submitTurn(conversation.id, "second turn");
+    await waitFor(() => manager.activeTurnCount() === 0);
+    const calls = database.listMessages(conversation.id).filter(message => message.eventType === "TOOL_CALL");
+    const outputs = database.listMessages(conversation.id).filter(message => message.eventType === "TOOL_OUTPUT");
+    expect(calls).toHaveLength(2);
+    expect(outputs.map(message => message.content)).toEqual(["first", "second"]);
+    expect(calls[0]?.itemId).not.toBe(calls[1]?.itemId);
+    database.close();
+  });
+
+  test("stopping after a write-like tool does not dispatch that tool twice", async () => {
+    let writes = 0;
+    const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b09082e";
+    const runner = new ScriptedRunner([
+      async (_options, emit, signal) => {
+        await emit({ type: "thread.started", thread_id: threadId });
+        writes += 1;
+        await emit({ type: "item.started", item: { id: "write-1", type: "command_execution", command: "mock-write", status: "in_progress" } });
+        await emit({ type: "item.completed", item: { id: "write-1", type: "command_execution", command: "mock-write", aggregated_output: "written", exit_code: 0, status: "completed" } });
+        while (!signal.aborted) await Bun.sleep(5);
+        return { exitCode: 1, threadId, stderr: "", cancelled: true };
+      },
+      completed(threadId, "continued without repeating write"),
+    ]);
+    const { database, manager } = harness(runner);
+    const conversation = manager.createConversation({ cwd: process.cwd() });
+    await manager.submitTurn(conversation.id, "write once");
+    await waitFor(() => database.listMessages(conversation.id).some(message => message.eventType === "TOOL_OUTPUT"));
+    expect(manager.stopTurn(conversation.id)).toBe(true);
+    await waitFor(() => manager.activeTurnCount() === 0);
+    await manager.submitTurn(conversation.id, "continue");
+    await waitFor(() => manager.activeTurnCount() === 0);
+    expect(writes).toBe(1);
+    expect(runner.calls[1]?.threadId).toBe(threadId);
+    database.close();
+  });
+
+  test("rejects parallel turns and transcript-only continuation", async () => {
+    const runner = new ScriptedRunner([async (_options, _emit, signal) => {
+      while (!signal.aborted) await Bun.sleep(5);
+      return { exitCode: 1, threadId: null, stderr: "", cancelled: true };
+    }]);
+    const { database, manager } = harness(runner);
+    const first = manager.createConversation({ cwd: process.cwd() });
+    const second = manager.createConversation({ cwd: process.cwd() });
+    await manager.submitTurn(first.id, "hold");
+    expect(manager.submitTurn(second.id, "parallel")).rejects.toMatchObject({ code: "another_turn_active" });
+    manager.stopTurn(first.id);
+    await waitFor(() => manager.activeTurnCount() === 0);
+    const transcript = database.createConversation({ cwd: process.cwd(), model: "chatgpt-web/medium", effort: "high", status: "read_only", imported: true });
+    expect(manager.submitTurn(transcript.id, "continue")).rejects.toMatchObject({ code: "transcript_read_only" });
+    database.close();
+  });
+});

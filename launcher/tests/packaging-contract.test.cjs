@@ -107,3 +107,15 @@ test("packaged smoke executes the relocated runtime instead of only checking cop
   assert.doesNotMatch(smoke, /run\(installer, \["\/S"\]/);
   assert.doesNotMatch(smoke, /"Programs",\s*"Codex Web GPT"/);
 });
+
+test("the bundled runtime carries the loopback Workbench application", () => {
+  const builder = fs.readFileSync(path.join(repositoryRoot, "scripts", "build-runtime-bundle.ts"), "utf8");
+  const smoke = fs.readFileSync(path.join(repositoryRoot, "scripts", "smoke-release.ts"), "utf8");
+  assert.match(builder, /src", "workbench", "web/);
+  assert.match(builder, /app\/workbench\/index\.html/);
+  assert.match(smoke, /codex-web-workbench/);
+  assert.match(smoke, /Codex Web Workbench/);
+  for (const asset of ["index.html", "styles.css", "app.js"]) {
+    assert.ok(fs.existsSync(path.join(repositoryRoot, "src", "workbench", "web", asset)));
+  }
+});

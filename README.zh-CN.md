@@ -37,6 +37,10 @@ Codex 会保留原生任务、上下文生命周期、界面和工具 harness。
 所选模型的轮次转发到全新的 ChatGPT 临时聊天；在完整模式下，MCP 会把 ChatGPT 连接回同一个
 Codex 任务的工具。
 
+## Codex Web Workbench
+
+自定义 2.0.3 运行时包含仅监听本机回环地址的 Workbench：`http://127.0.0.1:17842`。它使用 SQLite WAL 保存会话投影，并通过 `codex exec resume` 续接真实 Codex CLI thread；不会自行重建上下文，也不会直接操作 ChatGPT DOM。架构与安全边界见 [docs/WORKBENCH_ARCHITECTURE.md](docs/WORKBENCH_ARCHITECTURE.md)。
+
 ## 亮点
 
 - **精致的跨平台启动器。** 一条命令即可安装原生 macOS、Windows 或 Linux 应用。登录、设置、

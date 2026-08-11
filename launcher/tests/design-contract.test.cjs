@@ -129,6 +129,8 @@ test("launcher presents and opens the isolated WebGPT CLI", () => {
   assert.match(appSource, /copy\.openAiRoute/);
   assert.match(appSource, /copy\.programRoute/);
   assert.match(appSource, /api!\.launchCodexCli\(\)/);
+  assert.match(appSource, /api!\.openExternal\("http:\/\/127\.0\.0\.1:17842"\)/);
+  assert.match(appSource, /copy\.openWorkbench/);
   assert.doesNotMatch(appSource, /aria-pressed=/);
   assert.doesNotMatch(appSource, /chooseRoute/);
   assert.match(appSource, /copy\.restartCodexAfterRouteChange/);

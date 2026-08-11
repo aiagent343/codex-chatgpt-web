@@ -1,0 +1,145 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { WorkbenchDatabase } from "../src/workbench/database";
+import { WorkbenchLogger } from "../src/workbench/logging";
+import { ConversationManager } from "../src/workbench/manager";
+import { launchWorkbench, type WorkbenchServerHandle } from "../src/workbench/server";
+import type { CodexRunner } from "../src/workbench/types";
+
+const handles: WorkbenchServerHandle[] = [];
+const paths: string[] = [];
+
+afterEach(async () => {
+  for (const handle of handles.splice(0)) await handle.stop();
+  for (const path of paths.splice(0)) rmSync(path, { recursive: true, force: true });
+});
+
+async function startHarness() {
+  const root = mkdtempSync(join(tmpdir(), "cww-http-"));
+  paths.push(root);
+  const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+  const runner: CodexRunner = {
+    cliVersion: "0.146.1",
+    async runTurn(options, emit) {
+      const threadId = options.threadId ?? "019ff0ab-30ef-7220-af3d-2d5c0b09082e";
+      await emit({ type: "thread.started", thread_id: threadId });
+      await emit({ type: "item.completed", item: { id: "answer", type: "agent_message", text: "server test final" } });
+      await emit({ type: "turn.completed" });
+      return { exitCode: 0, threadId, stderr: "", cancelled: false };
+    },
+  };
+  const logger = new WorkbenchLogger(join(root, "workbench.log"));
+  const manager = new ConversationManager(database, runner, logger);
+  const handle = launchWorkbench({
+    port: 0,
+    dataDir: root,
+    databasePath: join(root, "workbench.sqlite"),
+    database,
+    runner,
+    manager,
+    logger,
+    assetDir: join(import.meta.dir, "..", "src", "workbench", "web"),
+  });
+  handles.push(handle);
+  const rootResponse = await fetch(handle.url);
+  const html = await rootResponse.text();
+  const cookie = rootResponse.headers.get("set-cookie")!.split(";", 1)[0]!;
+  const csrf = /name="workbench-csrf" content="([^"]+)"/.exec(html)![1]!;
+  return { handle, database, cookie, csrf, html };
+}
+
+function authenticatedHeaders(cookie: string, extra: Record<string, string> = {}): Headers {
+  return new Headers({ cookie, ...extra });
+}
+
+describe("Workbench HTTP server", () => {
+  test("serves a local-only CSP page and authenticated bootstrap without exposing the session secret", async () => {
+    const { handle, cookie, html } = await startHarness();
+    expect(html).toContain("Codex Web Workbench");
+    expect(html).not.toContain(cookie.split("=")[1]!);
+    const root = await fetch(handle.url);
+    expect(root.headers.get("content-security-policy")).toContain("default-src 'self'");
+    const response = await fetch(`${handle.url}/api/bootstrap`, { headers: authenticatedHeaders(cookie) });
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(payload.models.map((model: { slug: string }) => model.slug)).toContain("chatgpt-web/medium");
+    expect(payload.health.codexCliVersion).toBe("0.146.1");
+    expect(JSON.stringify(payload)).not.toContain(cookie.split("=")[1]!);
+  });
+
+  test("rejects unauthenticated, cross-origin, and missing-CSRF mutations", async () => {
+    const { handle, cookie, csrf } = await startHarness();
+    const body = JSON.stringify({ cwd: process.cwd() });
+    expect((await fetch(`${handle.url}/api/conversations`)).status).toBe(401);
+    expect((await fetch(`${handle.url}/api/conversations`, {
+      method: "POST", headers: authenticatedHeaders(cookie, { origin: "http://evil.invalid", "x-workbench-csrf": csrf, "content-type": "application/json" }), body,
+    })).status).toBe(403);
+    expect((await fetch(`${handle.url}/api/conversations`, {
+      method: "POST", headers: authenticatedHeaders(cookie, { origin: handle.url, "content-type": "application/json" }), body,
+    })).status).toBe(403);
+  });
+
+  test("creates, updates, streams, completes, archives, and deletes a conversation", async () => {
+    const { handle, cookie, csrf } = await startHarness();
+    const mutation = authenticatedHeaders(cookie, {
+      origin: handle.url,
+      "x-workbench-csrf": csrf,
+      "content-type": "application/json",
+    });
+    const createdResponse = await fetch(`${handle.url}/api/conversations`, {
+      method: "POST", headers: mutation, body: JSON.stringify({ cwd: process.cwd(), model: "chatgpt-web/medium", effort: "high" }),
+    });
+    expect(createdResponse.status).toBe(201);
+    const created = (await createdResponse.json()).conversation;
+    const streamAbort = new AbortController();
+    const streamResponse = await fetch(`${handle.url}/api/conversations/${created.id}/events`, {
+      headers: authenticatedHeaders(cookie), signal: streamAbort.signal,
+    });
+    expect(streamResponse.headers.get("content-type")).toContain("text/event-stream");
+    const reader = streamResponse.body!.getReader();
+    const firstChunk = await reader.read();
+    expect(new TextDecoder().decode(firstChunk.value)).toContain("event: ready");
+    streamAbort.abort();
+
+    const turn = await fetch(`${handle.url}/api/conversations/${created.id}/turns`, {
+      method: "POST", headers: mutation, body: JSON.stringify({ prompt: "hello" }),
+    });
+    expect(turn.status).toBe(202);
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const current = await fetch(`${handle.url}/api/conversations/${created.id}`, { headers: authenticatedHeaders(cookie) });
+      const payload = await current.json();
+      if (payload.conversation.status === "idle" && payload.messages.some((message: { eventType: string }) => message.eventType === "ASSISTANT")) break;
+      await Bun.sleep(10);
+    }
+    const completed = await fetch(`${handle.url}/api/conversations/${created.id}`, { headers: authenticatedHeaders(cookie) });
+    const payload = await completed.json();
+    expect(payload.conversation.codexThreadId).toBe("019ff0ab-30ef-7220-af3d-2d5c0b09082e");
+    expect(payload.messages.map((message: { eventType: string }) => message.eventType)).toEqual([
+      "USER", "ASSISTANT", "SYSTEM_STATUS",
+    ]);
+
+    const archived = await fetch(`${handle.url}/api/conversations/${created.id}`, {
+      method: "PATCH", headers: mutation, body: JSON.stringify({ title: "Renamed", archived: true }),
+    });
+    expect((await archived.json()).conversation.archived).toBe(true);
+    const deleted = await fetch(`${handle.url}/api/conversations/${created.id}`, {
+      method: "DELETE", headers: mutation, body: "{}",
+    });
+    expect(deleted.status).toBe(204);
+  });
+
+  test("enforces request and path validation limits", async () => {
+    const { handle, cookie, csrf } = await startHarness();
+    const headers = authenticatedHeaders(cookie, { origin: handle.url, "x-workbench-csrf": csrf, "content-type": "application/json" });
+    const oversized = await fetch(`${handle.url}/api/conversations`, {
+      method: "POST", headers, body: JSON.stringify({ cwd: "x".repeat(140_000) }),
+    });
+    expect(oversized.status).toBe(413);
+    const relative = await fetch(`${handle.url}/api/conversations`, {
+      method: "POST", headers, body: JSON.stringify({ cwd: "relative/path" }),
+    });
+    expect(relative.status).toBe(400);
+  });
+});

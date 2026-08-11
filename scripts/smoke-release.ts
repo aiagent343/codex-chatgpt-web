@@ -46,6 +46,9 @@ mkdirSync(codexHome, { recursive: true });
 const portServer = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
 const port = portServer.port;
 portServer.stop();
+const workbenchPortServer = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+const workbenchPort = workbenchPortServer.port;
+workbenchPortServer.stop();
 const config = {
   version: 3,
   releaseVersion: VERSION,
@@ -68,7 +71,13 @@ const config = {
 writeFileSync(join(appHome, "config.json"), `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
 writeFileSync(config.storageStatePath, "{}\n", { mode: 0o600 });
 
-const env = { ...process.env, CODEX_CHATGPT_WEB_HOME: appHome, CODEX_HOME: codexHome };
+const env = {
+  ...process.env,
+  CODEX_CHATGPT_WEB_HOME: appHome,
+  CODEX_HOME: codexHome,
+  CODEX_WEB_GPT_WORKBENCH_HOME: join(root, "workbench"),
+  CODEX_WEB_GPT_WORKBENCH_PORT: String(workbenchPort),
+};
 const child = Bun.spawn([...runtimeCommand, "serve"], { env, stdout: "pipe", stderr: "pipe" });
 let stoppedGracefully = false;
 try {
@@ -85,6 +94,18 @@ try {
   const payload = await health.json() as Record<string, unknown>;
   if (payload.service !== "codex-chatgpt-web" || payload.mode !== "browser-only") {
     throw new Error(`unexpected health payload: ${JSON.stringify(payload)}`);
+  }
+  const workbenchHealth = await fetch(`http://127.0.0.1:${workbenchPort}/healthz`);
+  const workbenchPayload = await workbenchHealth.json() as Record<string, unknown>;
+  if (!workbenchHealth.ok
+    || workbenchPayload.service !== "codex-web-workbench"
+    || workbenchPayload.version !== VERSION
+    || workbenchPayload.port !== workbenchPort) {
+    throw new Error(`unexpected Workbench health payload: ${JSON.stringify(workbenchPayload)}`);
+  }
+  const workbenchPage = await fetch(`http://127.0.0.1:${workbenchPort}/`);
+  if (!workbenchPage.ok || !(await workbenchPage.text()).includes("Codex Web Workbench")) {
+    throw new Error("relocated Workbench page did not load from the bundled runtime");
   }
 
   const unauthenticatedModels = await fetch(`http://127.0.0.1:${port}/v1/models`);

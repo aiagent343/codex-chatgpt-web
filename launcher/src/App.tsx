@@ -835,6 +835,14 @@ function RouteSurface({
       setLaunching(false);
     }
   };
+  const openWorkbench = async () => {
+    setError(null);
+    try {
+      await api!.openExternal("http://127.0.0.1:17842");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    }
+  };
 
   return (
     <ContentSurface narrow subtitle={copy.routeSubtitle} title={copy.routeTitle}>
@@ -882,6 +890,12 @@ function RouteSurface({
           <SecondaryButton disabled={launching} onClick={() => void launchCli()}>
             {launching ? copy.running : copy.openCli}
           </SecondaryButton>
+        </NoticeRow>
+      ) : null}
+      {modelsAvailable ? (
+        <NoticeRow icon="check" tone="success">
+          <span>{copy.workbenchReady}</span>
+          <SecondaryButton onClick={() => void openWorkbench()}>{copy.openWorkbench}</SecondaryButton>
         </NoticeRow>
       ) : null}
       <NoticeRow icon={modelsAvailable ? "check" : "alert"} tone={modelsAvailable ? "success" : "warning"}>
