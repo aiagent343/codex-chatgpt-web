@@ -11,6 +11,7 @@ import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity } from "../sr
 import { createChatGptWebAdapter } from "../src/adapters/chatgpt-web/index";
 import { chatGptHtmlToMarkdown, ChatGptMarkdownBuffer } from "../src/adapters/chatgpt-web/markdown";
 import { CHATGPT_WEB_MODEL_ID, resolveChatGptWebModelMode } from "../src/adapters/chatgpt-web/model";
+import { encodeNativeToolRelayFrame } from "../src/adapters/chatgpt-web/native-relay-frame";
 import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt, withoutSupersededModelSwitchContracts } from "../src/adapters/chatgpt-web/prompt";
 import { ChatGptTextFeed, ChatGptTraceFeed, ChatGptTurnSessions, chatGptCompactionSourceExecutionKey, chatGptTurnExecutionKey } from "../src/adapters/chatgpt-web/turn-execution";
 import { callTurnBroker, TurnBroker, type BrokerToolResult } from "../src/adapters/chatgpt-web/turn-broker";
@@ -23,6 +24,12 @@ import type { AdapterEvent, CodexParsedRequest, CodexProviderConfig, CodexTool }
 const tempRoot = join(tmpdir(), `codex-chatgpt-web-harness-${process.pid}-${Date.now()}`);
 mkdirSync(tempRoot, { recursive: true });
 afterAll(() => rmSync(tempRoot, { recursive: true, force: true }));
+
+function nativeRelayNonce(prompt: string): string {
+  const match = prompt.match(/\[\[\[JDCLOUD_NATIVE_RELAY_V1_BEGIN:([a-f0-9]{32})\]\]\]/);
+  if (!match) throw new Error("Native relay nonce missing from prompt");
+  return match[1]!;
+}
 
 const tools: CodexTool[] = [
   { name: "exec", description: "Run nested Codex tools", parameters: {}, freeform: true },
@@ -1178,14 +1185,14 @@ describe("ChatGPT outer-native harness v3", () => {
         expect(prepared.text).toContain(
           "Local Codex tools are executed by the outer Codex harness through the native Responses function_call protocol.",
         );
-        expect(prepared.text).toContain("Return only the native Responses relay JSON object described above.");
+        expect(prepared.text).toContain("Return only the nonce-framed native Responses semantic envelope described above.");
         expect(prepared.text).toContain('"tools":[');
         expect(prepared.text).not.toContain("turn_token");
         expect(prepared.text).not.toContain("codex_bind_turn");
-        return JSON.stringify({
+        return encodeNativeToolRelayFrame({
           decision: "final",
           content: "## Pro result\n\nPrepared context synthesized.",
-        });
+        }, nativeRelayNonce(prepared.text));
       } finally {
         prepared.release();
       }

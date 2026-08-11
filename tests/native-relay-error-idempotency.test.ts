@@ -3,8 +3,19 @@ import { ChatGptWebAdapterError } from "../src/adapters/chatgpt-web/adapter-erro
 import { ChatGptBrowserWorker, type BrowserTurn } from "../src/adapters/chatgpt-web/browser-worker";
 import { chatGptNativeRelayRuns, createChatGptWebAdapter } from "../src/adapters/chatgpt-web/index";
 import { CHATGPT_WEB_MODEL_ID } from "../src/adapters/chatgpt-web/model";
+import { encodeNativeToolRelayFrame, type NativeRelayFrameSemantic } from "../src/adapters/chatgpt-web/native-relay-frame";
 import { parseRequest } from "../src/responses/parser";
 import type { AdapterEvent, CodexParsedRequest, CodexProviderConfig } from "../src/types";
+
+function relayNonceFromPrompt(prompt: string): string {
+  const match = prompt.match(/\[\[\[JDCLOUD_NATIVE_RELAY_V1_BEGIN:([a-f0-9]{32})\]\]\]/);
+  if (!match) throw new Error("Native relay nonce missing from prompt");
+  return match[1]!;
+}
+
+function frameForPrompt(prompt: string, semantic: NativeRelayFrameSemantic): string {
+  return encodeNativeToolRelayFrame(semantic, relayNonceFromPrompt(prompt));
+}
 
 function nativeRelayRequest(): CodexParsedRequest {
   const threadId = "thread_retryable_native_relay";
@@ -178,10 +189,14 @@ test("an HTTP disconnect detaches from Native relay work without cancelling its 
   let browserStarts = 0;
   let browserSignal: AbortSignal | undefined;
   let completeBrowser!: (answer: string) => void;
+  let browserPrompt = "";
 
   (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
     browserStarts += 1;
     browserSignal = turn.abortSignal;
+    const prepared = await turn.prepare();
+    browserPrompt = prepared.text;
+    prepared.release();
     return await new Promise<string>(resolve => {
       completeBrowser = resolve;
     });
@@ -209,7 +224,7 @@ test("an HTTP disconnect detaches from Native relay work without cancelling its 
       { headers: new Headers() },
       event => replayEvents.push(event),
     );
-    completeBrowser(JSON.stringify({
+    completeBrowser(frameForPrompt(browserPrompt, {
       decision: "final",
       content: "DETACHED_REPLAY_OK",
     }));
@@ -247,16 +262,15 @@ test("Native Responses tool output starts one new browser round while exact retr
     try {
       if (browserStarts === 1) {
         expect(prepared.text).not.toContain("NATIVE TOOL DECISION CURRENT SOURCE");
-        return JSON.stringify({
+        return frameForPrompt(prepared.text, {
           decision: "tool_call",
-          name: "exec_command",
-          arguments: {
+          calls: [{ name: "exec_command", arguments: {
             command: "Get-Content -LiteralPath 'F:\\Tools\\repos\\codex-chatgpt-web\\NATIVE_TOOL_DECISION_CURRENT_SOURCE.txt' -TotalCount 1",
-          },
+          } }],
         });
       }
       expect(prepared.text).toContain("NATIVE TOOL DECISION CURRENT SOURCE");
-      return JSON.stringify({
+      return frameForPrompt(prepared.text, {
         decision: "final",
         content: "E2E_NATIVE_OK:NATIVE TOOL DECISION CURRENT SOURCE",
       });
@@ -323,10 +337,10 @@ test("Native Responses tool output starts one new browser round while exact retr
   }
 });
 
-test("one Codex thread completes three sequential tasks across two tool continuations", async () => {
+test("one Codex thread completes four tasks including multiple calls and failed-tool correction", async () => {
   const provider: CodexProviderConfig = {
     adapter: "chatgpt-web",
-    baseUrl: `browser://native-relay-three-task-session-${process.pid}-${Date.now()}`,
+    baseUrl: `browser://native-relay-four-task-session-${process.pid}-${Date.now()}`,
     chatgptWeb: { localToolsEnabled: false, proAvailable: false },
   };
   const worker = ChatGptBrowserWorker.forProvider(provider);
@@ -339,21 +353,49 @@ test("one Codex thread completes three sequential tasks across two tool continua
     const prepared = await turn.prepare();
     try {
       if (prepared.text.includes("TASK_ONE_OUTPUT")) {
-        return JSON.stringify({ decision: "final", content: "TASK_ONE_FINAL" });
+        return frameForPrompt(prepared.text, { decision: "final", content: "TASK_ONE_FINAL" });
       }
       if (prepared.text.includes("TASK_TWO_OUTPUT")) {
-        return JSON.stringify({ decision: "final", content: "TASK_TWO_FINAL" });
+        return frameForPrompt(prepared.text, { decision: "final", content: "TASK_TWO_FINAL" });
       }
-      if (prepared.text.includes("TASK_THREE")) {
-        return JSON.stringify({ decision: "final", content: "TASK_THREE_FINAL" });
+      if (prepared.text.includes("TASK_THREE_SECOND_OUTPUT")) {
+        return frameForPrompt(prepared.text, { decision: "final", content: "TASK_THREE_FINAL" });
+      }
+      if (prepared.text.includes("TASK_THREE_FIRST_OUTPUT")) {
+        return frameForPrompt(prepared.text, {
+          decision: "tool_call",
+          calls: [{ name: "exec_command", arguments: { command: "TASK_THREE_SECOND" } }],
+        });
+      }
+      if (prepared.text.includes("TASK_FOUR_SUCCESS_OUTPUT")) {
+        return frameForPrompt(prepared.text, { decision: "final", content: "TASK_FOUR_FINAL" });
+      }
+      if (prepared.text.includes("TASK_FOUR_FAILURE_STDERR")) {
+        expect(prepared.text).toContain("exit code: 1");
+        return frameForPrompt(prepared.text, {
+          decision: "tool_call",
+          calls: [{ name: "exec_command", arguments: { command: "TASK_FOUR_CORRECTED" } }],
+        });
       }
       if (prepared.text.includes("TASK_ONE")) {
-        return JSON.stringify({ decision: "tool_call", name: "exec_command", arguments: { command: "TASK_ONE" } });
+        return frameForPrompt(prepared.text, { decision: "tool_call", calls: [{ name: "exec_command", arguments: { command: "TASK_ONE" } }] });
       }
       if (prepared.text.includes("TASK_TWO")) {
-        return JSON.stringify({ decision: "tool_call", name: "exec_command", arguments: { command: "TASK_TWO" } });
+        return frameForPrompt(prepared.text, { decision: "tool_call", calls: [{ name: "exec_command", arguments: { command: "TASK_TWO" } }] });
       }
-      throw new Error("unexpected three-task browser prompt");
+      if (prepared.text.includes("TASK_THREE")) {
+        return frameForPrompt(prepared.text, {
+          decision: "tool_call",
+          calls: [{ name: "exec_command", arguments: { command: "TASK_THREE_FIRST" } }],
+        });
+      }
+      if (prepared.text.includes("TASK_FOUR")) {
+        return frameForPrompt(prepared.text, {
+          decision: "tool_call",
+          calls: [{ name: "exec_command", arguments: { command: "TASK_FOUR_FAIL" } }],
+        });
+      }
+      throw new Error("unexpected four-task browser prompt");
     } finally {
       prepared.release();
     }
@@ -369,7 +411,7 @@ test("one Codex thread completes three sequential tasks across two tool continua
       input: Array<Record<string, unknown>>;
     };
     raw.client_metadata["x-codex-turn-metadata"] = JSON.stringify({
-      thread_id: "thread_same_session_three_tasks",
+      thread_id: "thread_same_session_four_tasks",
       turn_id: turnId,
     });
     raw.input = [{
@@ -389,6 +431,7 @@ test("one Codex thread completes three sequential tasks across two tool continua
     request: CodexParsedRequest,
     call: Extract<AdapterEvent, { type: "tool_call_start" }>,
     output: string,
+    isError = false,
   ): CodexParsedRequest => {
     const continued = structuredClone(request);
     continued.context.messages.push({
@@ -396,7 +439,7 @@ test("one Codex thread completes three sequential tasks across two tool continua
       toolCallId: call.id,
       toolName: call.name,
       content: output,
-      isError: false,
+      isError,
       timestamp: 2,
     });
     ((continued._rawBody as { input: unknown[] }).input).push(
@@ -425,23 +468,64 @@ test("one Codex thread completes three sequential tasks across two tool continua
     )!;
     const taskTwoFinal = await run(continueWithToolOutput(taskTwo, callTwo, "TASK_TWO_OUTPUT"));
 
-    const taskThreeFinal = await run(requestForTask("TASK_THREE", "turn_same_session_3"));
+    const taskThree = requestForTask("TASK_THREE", "turn_same_session_3");
+    const taskThreeInitial = await run(taskThree);
+    const callThreeFirst = taskThreeInitial.find(
+      (event): event is Extract<AdapterEvent, { type: "tool_call_start" }> => event.type === "tool_call_start",
+    )!;
+    const taskThreeSecond = continueWithToolOutput(taskThree, callThreeFirst, "TASK_THREE_FIRST_OUTPUT");
+    const taskThreeContinued = await run(taskThreeSecond);
+    const callThreeSecond = taskThreeContinued.find(
+      (event): event is Extract<AdapterEvent, { type: "tool_call_start" }> => event.type === "tool_call_start",
+    )!;
+    const taskThreeFinal = await run(continueWithToolOutput(
+      taskThreeSecond,
+      callThreeSecond,
+      "TASK_THREE_SECOND_OUTPUT",
+    ));
+
+    const taskFour = requestForTask("TASK_FOUR", "turn_same_session_4");
+    const taskFourInitial = await run(taskFour);
+    const callFourFailed = taskFourInitial.find(
+      (event): event is Extract<AdapterEvent, { type: "tool_call_start" }> => event.type === "tool_call_start",
+    )!;
+    const taskFourCorrection = continueWithToolOutput(
+      taskFour,
+      callFourFailed,
+      "exit code: 1\r\nTASK_FOUR_FAILURE_STDERR",
+      true,
+    );
+    const taskFourCorrected = await run(taskFourCorrection);
+    const callFourCorrected = taskFourCorrected.find(
+      (event): event is Extract<AdapterEvent, { type: "tool_call_start" }> => event.type === "tool_call_start",
+    )!;
+    const taskFourFinal = await run(continueWithToolOutput(
+      taskFourCorrection,
+      callFourCorrected,
+      "TASK_FOUR_SUCCESS_OUTPUT",
+    ));
 
     expect(callOne.name).toBe("exec_command");
     expect(finalText(taskOneFinal)).toBe("TASK_ONE_FINAL");
     expect(callTwo.name).toBe("exec_command");
     expect(finalText(taskTwoFinal)).toBe("TASK_TWO_FINAL");
+    expect(callThreeFirst).toMatchObject({ name: "exec_command" });
+    expect(callThreeSecond).toMatchObject({ name: "exec_command" });
     expect(finalText(taskThreeFinal)).toBe("TASK_THREE_FINAL");
+    expect(callFourFailed).toMatchObject({ name: "exec_command" });
+    expect(callFourCorrected).toMatchObject({ name: "exec_command" });
+    expect(finalText(taskFourFinal)).toBe("TASK_FOUR_FINAL");
     expect(taskOneFinal.at(-1)).toMatchObject({ type: "done", stopReason: "stop", endTurn: true });
     expect(taskTwoFinal.at(-1)).toMatchObject({ type: "done", stopReason: "stop", endTurn: true });
     expect(taskThreeFinal.at(-1)).toMatchObject({ type: "done", stopReason: "stop", endTurn: true });
-    expect(browserStarts).toBe(5);
+    expect(taskFourFinal.at(-1)).toMatchObject({ type: "done", stopReason: "stop", endTurn: true });
+    expect(browserStarts).toBe(10);
   } finally {
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
   }
 });
 
-test("valid strict Native relay JSON completes without semantic regeneration", async () => {
+test("valid nonce-framed Native relay completes without semantic regeneration", async () => {
   const provider: CodexProviderConfig = {
     adapter: "chatgpt-web",
     baseUrl: `browser://native-relay-valid-no-retry-${process.pid}-${Date.now()}`,
@@ -450,9 +534,14 @@ test("valid strict Native relay JSON completes without semantic regeneration", a
   const worker = ChatGptBrowserWorker.forProvider(provider);
   const originalRun = worker.run.bind(worker);
   let browserStarts = 0;
-  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async () => {
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
     browserStarts += 1;
-    return JSON.stringify({ decision: "final", content: "STRICT_OK" });
+    const prepared = await turn.prepare();
+    try {
+      return frameForPrompt(prepared.text, { decision: "final", content: "STRICT_OK" });
+    } finally {
+      prepared.release();
+    }
   };
   const adapter = createChatGptWebAdapter(provider);
   const events: AdapterEvent[] = [];
@@ -484,10 +573,12 @@ test("completed malformed Native relay regenerates the entire decision and then 
     prompts.push(prepared.text);
     prepared.release();
     if (prompts.length === 1) return malformed;
-    return JSON.stringify({
+    return frameForPrompt(prepared.text, {
       decision: "tool_call",
-      name: "exec_command",
-      arguments: { command: "Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'", timeout_ms: 10_000 },
+      calls: [{
+        name: "exec_command",
+        arguments: { command: "Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'", timeout_ms: 10_000 },
+      }],
     });
   };
 
@@ -496,7 +587,7 @@ test("completed malformed Native relay regenerates the entire decision and then 
   try {
     await adapter.runTurn!(nativeRelayRequest(), { headers: new Headers() }, event => events.push(event));
     expect(prompts).toHaveLength(2);
-    expect(traceIds[1]).toBe(`${traceIds[0]}-json-r1`);
+    expect(traceIds[1]).toBe(`${traceIds[0]}-frame-r1`);
     expect(prompts[0]).not.toContain("native_relay_regeneration");
     expect(prompts[1]).toContain("regenerate the entire native tool decision from scratch");
     expect(prompts[1]).not.toContain(malformed);
@@ -540,7 +631,7 @@ test("malformed Native relay exhausts two semantic regenerations with one cached
       type: "error",
       status: 502,
       errorType: "server_error",
-      code: "native_tool_relay_invalid_json",
+      code: "native_tool_relay_invalid_envelope",
       retryable: false,
     });
     expect((first.at(-1) as Extract<AdapterEvent, { type: "error" }>).message).toContain("after 3 completed attempts");
@@ -558,19 +649,27 @@ test("fenced and explanatory Native relay responses trigger bounded regeneration
   };
   const worker = ChatGptBrowserWorker.forProvider(provider);
   const originalRun = worker.run.bind(worker);
-  const answers = [
+  const invalidAnswers = [
     '```json\n{"decision":"final","content":"FENCED"}\n```',
     'Decision: {"decision":"final","content":"PROSE"}',
-    JSON.stringify({ decision: "final", content: "PURE_JSON" }),
   ];
   let browserStarts = 0;
-  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async () => answers[browserStarts++]!;
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    const attempt = browserStarts++;
+    const prepared = await turn.prepare();
+    try {
+      return invalidAnswers[attempt]
+        ?? frameForPrompt(prepared.text, { decision: "final", content: "PURE_FRAME" });
+    } finally {
+      prepared.release();
+    }
+  };
   const adapter = createChatGptWebAdapter(provider);
   const events: AdapterEvent[] = [];
   try {
     await adapter.runTurn!(nativeRelayRequest(), { headers: new Headers() }, event => events.push(event));
     expect(browserStarts).toBe(3);
-    expect(events.find(event => event.type === "text_delta")).toMatchObject({ text: "PURE_JSON" });
+    expect(events.find(event => event.type === "text_delta")).toMatchObject({ text: "PURE_FRAME" });
   } finally {
     chatGptNativeRelayRuns.clear();
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
@@ -587,14 +686,20 @@ test("a partial BrowserTurn is never parsed before the worker reports generation
   const originalRun = worker.run.bind(worker);
   let browserStarts = 0;
   let finishFirst!: (answer: string) => void;
-  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async () => {
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
     browserStarts += 1;
+    const prepared = await turn.prepare();
     if (browserStarts === 1) {
+      prepared.release();
       return await new Promise<string>(resolve => {
         finishFirst = resolve;
       });
     }
-    return JSON.stringify({ decision: "final", content: "AFTER_COMPLETE_RETRY" });
+    try {
+      return frameForPrompt(prepared.text, { decision: "final", content: "AFTER_COMPLETE_RETRY" });
+    } finally {
+      prepared.release();
+    }
   };
   const adapter = createChatGptWebAdapter(provider);
   const events: AdapterEvent[] = [];
@@ -638,20 +743,18 @@ test("failed PowerShell output continues to a corrected call and final answer", 
     const prepared = await turn.prepare();
     try {
       if (prepared.text.includes("2026-08-11 14:00:00 +08:00")) {
-        return JSON.stringify({ decision: "final", content: "Recovered after the parser error; current time collected." });
+        return frameForPrompt(prepared.text, { decision: "final", content: "Recovered after the parser error; current time collected." });
       }
       if (prepared.text.includes("MissingEndParenthesisInMethodCall")) {
         expect(prepared.text).toContain("exit code: 1");
-        return JSON.stringify({
+        return frameForPrompt(prepared.text, {
           decision: "tool_call",
-          name: "shell_command",
-          arguments: { command: correctedCommand, timeout_ms: 10_000 },
+          calls: [{ name: "shell_command", arguments: { command: correctedCommand, timeout_ms: 10_000 } }],
         });
       }
-      return JSON.stringify({
+      return frameForPrompt(prepared.text, {
         decision: "tool_call",
-        name: "shell_command",
-        arguments: { command: failingCommand, timeout_ms: 10_000 },
+        calls: [{ name: "shell_command", arguments: { command: failingCommand, timeout_ms: 10_000 } }],
       });
     } finally {
       prepared.release();

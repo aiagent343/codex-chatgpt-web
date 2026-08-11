@@ -57,7 +57,7 @@ test("read-only prompts resume without exposing a bind capability", () => {
   expect(compiled.text).not.toContain("CODEX_INTERNAL_CONTEXT_COMPACT");
 });
 
-test("native relay prompts require strict JSON and atomic Windows inspection commands", () => {
+test("native relay prompts require nonce framing, raw strings, and atomic Windows inspection commands", () => {
   const relay = request("high");
   relay.context.tools = [{
     name: "shell_command",
@@ -73,11 +73,13 @@ test("native relay prompts require strict JSON and atomic Windows inspection com
     { localToolsEnabled: false, proAvailable: true },
     undefined,
     true,
+    "0123456789abcdef0123456789abcdef",
   );
 
-  expect(compiled.text).toContain("The relay object must be strict JSON before display");
-  expect(compiled.text).toContain("Never add Markdown punctuation escapes such as \\_");
-  expect(compiled.text).toContain("Use only ASCII U+0022 double quotes");
+  expect(compiled.text).toContain("This internal relay is NOT JSON");
+  expect(compiled.text).toContain("JDCLOUD_NATIVE_RELAY_V1_BEGIN:0123456789abcdef0123456789abcdef");
+  expect(compiled.text).toContain("RAW_STRING is copied verbatim");
+  expect(compiled.text).toContain('Get-Date | ForEach-Object { $_.ToString("yyyy-MM-dd HH:mm:ss") }');
   expect(compiled.text).toContain("prefer one simple read-only command per tool call");
   expect(compiled.text).toContain("Preserve command syntax exactly, including $_ and underscores");
   expect(compiled.text).toContain("Every tool_result is authoritative");

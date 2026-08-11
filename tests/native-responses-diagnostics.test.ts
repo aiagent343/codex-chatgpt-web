@@ -91,6 +91,24 @@ test("malformed relay diagnostics persist exact size and SHA-256 with content-sa
   expect(summary.tailSafeFragment).toBeString();
 });
 
+test("malformed relay diagnostics redact the per-attempt framing nonce", () => {
+  const nonce = "0123456789abcdef0123456789abcdef";
+  const raw = `[[[JDCLOUD_NATIVE_RELAY_V1_BEGIN:${nonce}]]]BROKEN`;
+  const summary = summarizeMalformedNativeRelay(
+    raw,
+    Object.assign(
+      new SyntaxError(`Malformed envelope: expected marker for nonce ${nonce}`),
+      { parsePosition: raw.length },
+    ),
+  );
+
+  expect(JSON.stringify(summary)).not.toContain(nonce);
+  expect(summary.parseError).toContain("[nonce]");
+  expect(summarizeNativeDecisionError(new Error("Malformed envelope"))).toMatchObject({
+    category: "malformed_envelope",
+  });
+});
+
 test("wire terminal diagnostics preserve protocol classification but not error prose", () => {
   const secret = "PRIVATE_UPSTREAM_MESSAGE";
   const data = {

@@ -569,7 +569,7 @@ export function parseStrictNativeToolDecision(
       "relay decision must be a JSON object",
     );
   }
-  return parseNativeToolDecisionObject(value, parsed);
+  return normalizeNativeToolDecision(value, parsed);
 }
 
 function relayToolMap(
@@ -750,10 +750,10 @@ export function parseNativeToolDecision(
   const value =
     parseJsonObject(text);
 
-  return parseNativeToolDecisionObject(value, parsed);
+  return normalizeNativeToolDecision(value, parsed);
 }
 
-function parseNativeToolDecisionObject(
+export function normalizeNativeToolDecision(
   value: Record<string, unknown>,
   parsed: CodexParsedRequest,
 ): NativeToolDecision {

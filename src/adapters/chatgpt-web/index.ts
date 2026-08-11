@@ -14,7 +14,8 @@ import type { ProviderAdapter } from "../base";
 import { parseDataUrl } from "../image";
 import { ChatGptWebAdapterError } from "./adapter-error";
 import { ChatGptBrowserWorker } from "./browser-worker";
-import { NativeToolRelayInvalidJsonError, parseStrictNativeToolDecision, type NativeToolDecision } from "./native-tool-decision";
+import { createNativeRelayNonce, NativeToolRelayFrameError, parseNativeToolRelayFrame } from "./native-relay-frame";
+import type { NativeToolDecision } from "./native-tool-decision";
 import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity } from "./environment";
 import { resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
 import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt, compileNativeRelayRegenerationPrompt } from "./prompt";
@@ -324,7 +325,8 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
               const retryAttempt = attempt - 1;
               const browserTurnId = retryAttempt === 0
                 ? traceId
-                : `${traceId}-json-r${retryAttempt}`;
+                : `${traceId}-frame-r${retryAttempt}`;
+              const relayNonce = createNativeRelayNonce();
               const rawAnswer = await worker.run({
                 traceId: browserTurnId,
                 modelId: parsed.modelId,
@@ -338,10 +340,12 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                         turnCapabilities,
                         undefined,
                         true,
+                        relayNonce,
                       )
                     : compileNativeRelayRegenerationPrompt(
                         parsed,
                         turnCapabilities,
+                        relayNonce,
                         retryAttempt,
                       )),
                   release: () => {},
@@ -357,12 +361,14 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                   attempt,
                   retryAttempt,
                   generationComplete: true,
+                  wireFormat: "nonce-frame-v1",
                   visibleText: summarizeNativeVisibleText(rawAnswer),
                 },
               );
               try {
-                const decision = parseStrictNativeToolDecision(
+                const decision = parseNativeToolRelayFrame(
                   rawAnswer,
+                  relayNonce,
                   parsed,
                 );
                 logNativeResponsesDiagnostic(
@@ -390,7 +396,7 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                     ...summarizeNativeDecisionError(error),
                   },
                 );
-                if (!(error instanceof NativeToolRelayInvalidJsonError)) throw error;
+                if (!(error instanceof NativeToolRelayFrameError)) throw error;
 
                 const malformed = summarizeMalformedNativeRelay(rawAnswer, error);
                 const malformedDiagnostic = {
@@ -402,17 +408,17 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                   maxAttempts,
                   ...malformed,
                 };
-                logNativeResponsesDiagnostic("malformed_json", malformedDiagnostic);
+                logNativeResponsesDiagnostic("malformed_envelope", malformedDiagnostic);
                 logMalformedNativeRelayDiagnostic(malformedDiagnostic);
 
                 if (attempt < maxAttempts) continue;
                 throw new ChatGptWebAdapterError(
-                  `ChatGPT native tool relay remained invalid after ${attempt} completed attempts`
+                  `ChatGPT native tool relay remained malformed after ${attempt} completed attempts`
                   + ` (trace=${traceId}, rawChars=${String(malformed.rawChars)}, parseError=${String(malformed.parseError)})`,
                   {
                     status: 502,
                     errorType: "server_error",
-                    code: "native_tool_relay_invalid_json",
+                    code: "native_tool_relay_invalid_envelope",
                     retryable: false,
                   },
                 );

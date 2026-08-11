@@ -270,17 +270,19 @@ export function summarizeNativeDecisionError(error: unknown): JsonRecord {
   const name = error instanceof Error ? error.name : typeof error;
   const message = error instanceof Error ? error.message : String(error);
   const lower = message.toLowerCase();
-  const category = lower.includes("invalid json")
-    ? "invalid_json"
-    : lower.includes("did not advertise")
-      ? "unadvertised_tool"
-      : lower.includes("tool_choice") || lower.includes("requires a tool call")
-        ? "tool_choice"
-        : lower.includes("parallel tool calls")
-          ? "parallel_tool_calls"
-          : lower.includes("unknown chatgpt native tool relay decision")
-            ? "unknown_decision"
-            : "decision_validation";
+  const category = lower.includes("malformed envelope")
+    ? "malformed_envelope"
+    : lower.includes("invalid json")
+      ? "invalid_json"
+      : lower.includes("did not advertise")
+        ? "unadvertised_tool"
+        : lower.includes("tool_choice") || lower.includes("requires a tool call")
+          ? "tool_choice"
+          : lower.includes("parallel tool calls")
+            ? "parallel_tool_calls"
+            : lower.includes("unknown chatgpt native tool relay decision")
+              ? "unknown_decision"
+              : "decision_validation";
   return {
     errorName: name,
     category,
@@ -306,6 +308,7 @@ function safeJsonParseMessage(error: unknown): string {
   return message
     .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
     .replace(/\b(?:sk|sess|token|cookie|authorization)[-_A-Za-z0-9]{8,}\b/gi, "[redacted]")
+    .replace(/\b[a-f0-9]{32}\b/gi, "[nonce]")
     .replace(/"[^"\r\n]{2,}"/g, '"[redacted]"')
     .replace(/'[^'\r\n]{2,}'/g, "'[redacted]'")
     .slice(0, 240);
