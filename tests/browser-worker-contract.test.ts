@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import type { Page } from "playwright-core";
-import { CHATGPT_PROMPT_INSERT_CHUNK_CHARS, ChatGptBrowserWorker, ChatGptTurnDomHealthTracker, ChatGptVisibleTraceTracker, MAX_CHATGPT_BROWSER_TABS, assertChatGptWebInputWithinContextWindow, browserDiagnosticCheckpoint, chatGptSubmissionEvidence, isChatGptTraceControl, redactChatGptUiDiagnostic, resolveBrowserConfig, resolveChatGptToolConfirmation, throwIfChatGptRateLimitDialog, throwIfChatGptSessionFailureAlert, throwIfChatGptTerminalErrorAlert } from "../src/adapters/chatgpt-web/browser-worker";
+import { CHATGPT_EMPTY_RESPONSE_ERROR, CHATGPT_PROMPT_INSERT_CHUNK_CHARS, ChatGptBrowserWorker, ChatGptTurnActivityTracker, ChatGptTurnDomHealthTracker, ChatGptVisibleTraceTracker, MAX_CHATGPT_BROWSER_TABS, assertChatGptWebInputWithinContextWindow, browserDiagnosticCheckpoint, chatGptSubmissionEvidence, isRetryableChatGptEmptyResponse, isChatGptTraceControl, redactChatGptUiDiagnostic, resolveBrowserConfig, resolveChatGptToolConfirmation, runChatGptBrowserTurnWithEmptyResponseRetry, throwIfChatGptRateLimitDialog, throwIfChatGptSessionFailureAlert, throwIfChatGptTerminalErrorAlert } from "../src/adapters/chatgpt-web/browser-worker";
 import { defaultChromeExecutable } from "../src/config";
 
 test("Codex context uses the owned CDP composer transport, never the operating-system clipboard", () => {
@@ -777,6 +777,14 @@ test("browser stage diagnostics preserve every critical local checkpoint", () =>
   expect(workerSource).toContain("CHATGPT_BROWSER_DIAGNOSTIC_TRACE_LIMIT = 10");
 });
 
+test("failed browser diagnostics persist response DOM and accessibility evidence", () => {
+  const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
+  expect(workerSource).toContain("captureFailureResponseDom(page)");
+  expect(workerSource).toContain('Accessibility.getFullAXTree');
+  expect(workerSource).toContain("{ responseDom, accessibilityTree }");
+  expect(workerSource).toContain("...(failure !== undefined ? { failure } : {})");
+});
+
 test("visible DOM trace interleaves statuses and explicit intermediate commentary", () => {
   const tracker = new ChatGptVisibleTraceTracker(100);
   const initialBlocks = [
@@ -962,7 +970,16 @@ test("browser DOM health fails closed on a vanished or empty ChatGPT response", 
     completionActionVisible: true,
   };
   expect(empty.update(terminal, 1_000)).toBeUndefined();
-  expect(empty.update(terminal, 1_500)).toContain("completed without a final answer");
+  expect(empty.update(terminal, 1_500)).toBe(CHATGPT_EMPTY_RESPONSE_ERROR);
+
+  const emptyWithoutCompletionAction = new ChatGptTurnDomHealthTracker(1_000, 500);
+  const stoppedAfterGenerating = {
+    ...terminal,
+    completionActionVisible: false,
+    generationWasObserved: true,
+  };
+  expect(emptyWithoutCompletionAction.update(stoppedAfterGenerating, 1_000)).toBeUndefined();
+  expect(emptyWithoutCompletionAction.update(stoppedAfterGenerating, 1_500)).toBe(CHATGPT_EMPTY_RESPONSE_ERROR);
 
   const missingCompletionAction = new ChatGptTurnDomHealthTracker(1_000, 500, 750);
   const completedWithoutMarker = {
@@ -973,6 +990,80 @@ test("browser DOM health fails closed on a vanished or empty ChatGPT response", 
   expect(missingCompletionAction.update(completedWithoutMarker, 1_000)).toBeUndefined();
   expect(missingCompletionAction.update(completedWithoutMarker, 1_749)).toBeUndefined();
   expect(missingCompletionAction.update(completedWithoutMarker, 1_750)).toContain("DOM may have changed");
+});
+
+test("browser response idle timeout refreshes only for explicit activity", () => {
+  const activity = new ChatGptTurnActivityTracker(1_000, 100);
+  activity.observe({
+    running: true,
+    responsePresent: true,
+    currentText: "",
+    currentHtml: "",
+    completionActionVisible: false,
+    traceText: "Thinking",
+  }, 1_050);
+  expect(activity.timedOut(1_149)).toBe(false);
+  expect(activity.timedOut(1_150)).toBe(true);
+
+  activity.observe({
+    running: false,
+    responsePresent: true,
+    currentText: "answer",
+    currentHtml: "<p>answer</p>",
+    completionActionVisible: false,
+    traceText: "",
+  }, 1_160);
+  expect(activity.timedOut(1_259)).toBe(false);
+  expect(activity.timedOut(1_260)).toBe(true);
+});
+
+test("empty-response retries are exact and bounded", async () => {
+  expect(isRetryableChatGptEmptyResponse(new Error(CHATGPT_EMPTY_RESPONSE_ERROR))).toBe(true);
+  expect(isRetryableChatGptEmptyResponse(new Error("ChatGPT web turn exceeded the hard timeout"))).toBe(false);
+
+  const attempts: string[] = [];
+  const retries: number[] = [];
+  const answer = await runChatGptBrowserTurnWithEmptyResponseRetry(
+    { traceId: "nr-empty" },
+    async turn => {
+      attempts.push(turn.traceId);
+      if (attempts.length === 1) throw new Error(CHATGPT_EMPTY_RESPONSE_ERROR);
+      return "recovered";
+    },
+    attempt => retries.push(attempt),
+  );
+  expect(answer).toBe("recovered");
+  expect(attempts).toEqual(["nr-empty", "nr-empty-empty-retry-1"]);
+  expect(retries).toEqual([1]);
+
+  let terminalAttempts = 0;
+  await expect(runChatGptBrowserTurnWithEmptyResponseRetry(
+    { traceId: "nr-still-empty" },
+    async () => {
+      terminalAttempts += 1;
+      throw new Error(CHATGPT_EMPTY_RESPONSE_ERROR);
+    },
+  )).rejects.toThrow(CHATGPT_EMPTY_RESPONSE_ERROR);
+  expect(terminalAttempts).toBe(2);
+});
+
+test("launcher-hosted empty-response retry is owned only by the browser helper", () => {
+  const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
+  const helperSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-helper-main.ts", import.meta.url), "utf8");
+  expect(workerSource).toContain('process.env.CODEX_CHATGPT_WEB_BROWSER_HELPER_PROCESS === "1"');
+  expect(workerSource).toContain("if (useHelper) return this.launcherHelper!.run(turn)");
+  expect(workerSource).toContain("if (isLauncherBrowserHelper) {");
+  expect(helperSource).toContain("ChatGptBrowserWorker.forProvider(provider).run(turn)");
+});
+
+test("absolute response timeout starts only after ChatGPT accepts submission", () => {
+  const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
+  const submissionIndex = workerSource.indexOf("submissionEvidence = evidence");
+  const sentAtIndex = workerSource.indexOf("const sentAt = Date.now()", submissionIndex);
+  const deadlineIndex = workerSource.indexOf("sentAt + this.config.turnTimeoutMs", sentAtIndex);
+  expect(submissionIndex).toBeGreaterThan(-1);
+  expect(sentAtIndex).toBeGreaterThan(submissionIndex);
+  expect(deadlineIndex).toBeGreaterThan(sentAtIndex);
 });
 
 test("stalled-turn diagnostics record DOM metrics without response or overlay content", () => {

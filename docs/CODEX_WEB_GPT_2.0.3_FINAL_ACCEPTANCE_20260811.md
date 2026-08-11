@@ -36,9 +36,12 @@ The 2.0.3 repair now:
 - retains fatal semantics for uncaught failures instead of converting them into false recovery;
 - does not add a watchdog, scheduled repair task, or PowerShell restart loop.
 
-## Regression and package evidence
+## Prior `b0e20e8` regression and package evidence
 
-Final working-tree regression:
+The following evidence predates the interactive blank-response finding documented below. It remains
+valid for the lifecycle and effort-selector fixes, but is not final interactive-product acceptance.
+
+Prior working-tree regression:
 
 ```text
 494 pass
@@ -116,10 +119,10 @@ The pre-fix failed diagnostics were captured under traces `nr-31e67f6ee5df` and
 real ARIA slider. One capture began at `Instant` and the failed capture ended at `High`, confirming
 that the old fixed-index/radio assumption and local counter had diverged from the live UI.
 
-### Installed same-session acceptance
+### Automated installed same-session evidence (not interactive acceptance)
 
 The repaired 2.0.3 package was installed and launched. An isolated installed Codex CLI using
-`chatgpt-web/medium` then completed three different tasks in the same persisted session
+`chatgpt-web/medium` then completed three different `codex exec` tasks in the same persisted session
 `019fef0c-1666-7463-9f0a-57057136794a`:
 
 1. repository architecture analysis: three read-only Shell calls, all exit code 0, then a complete
@@ -136,6 +139,73 @@ ten BrowserTurns; all ten started, ended, and reached `tab_completed`. Every liv
 at value 1 (`Medium`) before the turn continued. The acceptance-window log counts were zero for
 the old effort-menu error, `item count: 0`, `stream disconnected`, `10061`, `502`, and reconnect
 messages.
+
+This run used originator `Codex Desktop` and source `exec`; it did not use the ordinary interactive
+TUI. It proves that the real Provider, browser, native relay, shell, continuation, and final-answer
+path worked, but it is not sufficient for final user acceptance.
+
+## Interactive TUI blank-response / BrowserTurn timeout regression
+
+### Real reproduction and timeline
+
+The ordinary interactive command `codex -m chatgpt-web/medium` failed on its first task in session
+`019fef28-2819-7522-9e99-00df05de74f8`. The Codex turn id was
+`019fef28-78f1-7d93-ba5b-de45c0a66500`, the native-relay/BrowserTurn trace was
+`nr-d29e6e87e598`, and the Launcher browser tab was `FcQCFDPaYwDIQOkc`.
+
+The persisted timeline proves that the prompt was attached and submitted successfully. ChatGPT
+accepted submission with `generation_running`; the user bubble appeared, the Stop control was
+visible, and a response DOM was created. About 32 seconds after submission the Stop control
+disappeared, but the assistant turn contained no visible final text or tool decision and exposed no
+completed-turn action. The temporary-chat page remained authenticated, with no login, Cloudflare,
+error overlay, renderer crash, or lifecycle failure. The old detector waited until the generic
+five-minute BrowserTurn deadline and returned only `ChatGPT web turn timed out`.
+
+The automated run and this interactive run used the same Provider, native Responses relay, browser
+helper, temporary-chat navigation, model/effort selector, and BrowserTurn implementation. The
+automated run used source `exec`, repository cwd, `approval_policy=never`, and
+`danger-full-access`; the failed run used source `cli`/originator `codex-tui`, cwd `C:\Users\PC`,
+`approval_policy=on-request`, and `workspace-write`. Prompt size, effective Medium UI effort,
+14-second effort-selection duration, and send path were all within the successful run's observed
+range. The frontend/environment difference is real, but no evidence shows a distinct browser or
+relay code path.
+
+### Root cause and repair
+
+Two implementation defects converted the page's empty terminal generation into a vague timeout:
+
+- `ChatGptTurnDomHealthTracker` recognized an empty completion only when a completion action was
+  visible. The real terminal state had a response DOM and an observed generation transition from
+  running to stopped, but no completion action, so it could never match that branch.
+- the configured absolute BrowserTurn deadline began before page acquisition, model/effort
+  selection, prompt insertion, and submission. The failed turn consumed about 29 seconds of the
+  response budget before ChatGPT accepted the prompt.
+
+The repair in `src/adapters/chatgpt-web/browser-worker.ts` recognizes a response DOM that stops
+empty after generation was observed, waits a bounded 10-second terminal grace, and returns the
+explicit diagnosis `ChatGPT generation stopped after producing an empty response`. The browser
+helper retries that exact condition once in a fresh Temporary Chat; aborts, selector failures,
+timeouts, and all other errors remain non-retryable. The parent Provider does not wrap the helper
+again, so the retry is globally bounded to one. A 90-second activity-aware idle guard distinguishes
+stalls from active generation/DOM growth. The unchanged five-minute hard ceiling now starts only
+after ChatGPT accepts submission.
+
+Failure-only diagnostics now persist a bounded response-DOM description and accessibility tree in
+addition to the existing URL, screenshot, selector state, composer/send controls, and assistant
+snapshot. This does not change normal browser behavior.
+
+Focused regression names:
+
+- `browser DOM health fails closed on a vanished or empty ChatGPT response`;
+- `browser response idle timeout refreshes only for explicit activity`;
+- `empty-response retries are exact and bounded`;
+- `launcher-hosted empty-response retry is owned only by the browser helper`;
+- `absolute response timeout starts only after ChatGPT accepts submission`;
+- `failed browser diagnostics persist response DOM and accessibility evidence`.
+
+Final interactive TUI acceptance remains pending. It must be performed by a user in one ordinary
+interactive CLI session after the new package is installed; an automated `codex exec` run cannot
+close this acceptance item.
 
 ## Real full-chain E2E
 

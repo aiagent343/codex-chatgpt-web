@@ -57,6 +57,9 @@ export const CHATGPT_RESPONSE_DOM_GRACE_MS = 60_000;
 export const CHATGPT_EMPTY_RESPONSE_GRACE_MS = 10_000;
 export const CHATGPT_COMPLETION_ACTION_GRACE_MS = 60_000;
 export const CHATGPT_COMPLETION_SETTLE_MS = 2_000;
+export const CHATGPT_RESPONSE_IDLE_TIMEOUT_MS = 90_000;
+export const CHATGPT_EMPTY_RESPONSE_RETRY_LIMIT = 1;
+export const CHATGPT_EMPTY_RESPONSE_ERROR = "ChatGPT generation stopped after producing an empty response";
 export const CHATGPT_TOOL_CONFIRMATION_TIMEOUT_MS = 60_000;
 /**
  * ChatGPT applies composer state asynchronously, and a fast host can reach the next step before the
@@ -298,6 +301,7 @@ export class ChatGptTurnDomHealthTracker {
   update(state: {
     responsePresent: boolean;
     running: boolean;
+    generationWasObserved?: boolean;
     currentText: string;
     completionActionVisible: boolean;
   }, now = Date.now()): string | undefined {
@@ -316,13 +320,13 @@ export class ChatGptTurnDomHealthTracker {
     const emptyCompletion = state.responsePresent
       && !state.running
       && state.currentText.length === 0
-      && state.completionActionVisible;
+      && (state.completionActionVisible || state.generationWasObserved === true);
     if (!emptyCompletion) {
       this.emptyCompletionSince = undefined;
     } else {
       this.emptyCompletionSince ??= now;
       if (now - this.emptyCompletionSince >= this.emptyCompletionMs) {
-        return "ChatGPT browser turn completed without a final answer";
+        return CHATGPT_EMPTY_RESPONSE_ERROR;
       }
     }
 
@@ -338,6 +342,71 @@ export class ChatGptTurnDomHealthTracker {
       return "ChatGPT stopped generating but did not expose its completed-turn action; the ChatGPT DOM may have changed";
     }
     return undefined;
+  }
+}
+
+export class ChatGptTurnActivityTracker {
+  private lastActivityAt: number;
+  private previousSignature?: string;
+
+  constructor(startedAt: number, private readonly idleTimeoutMs = CHATGPT_RESPONSE_IDLE_TIMEOUT_MS) {
+    this.lastActivityAt = startedAt;
+  }
+
+  observe(state: {
+    running: boolean;
+    responsePresent: boolean;
+    currentText: string;
+    currentHtml: string;
+    completionActionVisible: boolean;
+    traceText: string;
+  }, now = Date.now()): void {
+    const signature = [
+      state.responsePresent ? "1" : "0",
+      state.currentText,
+      state.currentHtml,
+      state.completionActionVisible ? "1" : "0",
+      state.traceText,
+    ].join("\0");
+    if (state.running || signature !== this.previousSignature) this.lastActivityAt = now;
+    this.previousSignature = signature;
+  }
+
+  idleFor(now = Date.now()): number {
+    return Math.max(0, now - this.lastActivityAt);
+  }
+
+  timedOut(now = Date.now()): boolean {
+    return this.idleFor(now) >= this.idleTimeoutMs;
+  }
+}
+
+export function isRetryableChatGptEmptyResponse(error: unknown): boolean {
+  return error instanceof Error && error.message === CHATGPT_EMPTY_RESPONSE_ERROR;
+}
+
+export async function runChatGptBrowserTurnWithEmptyResponseRetry<T extends {
+  traceId: string;
+  abortSignal?: AbortSignal;
+}>(
+  turn: T,
+  runAttempt: (attemptTurn: T) => Promise<string>,
+  onRetry?: (attempt: number) => void,
+): Promise<string> {
+  for (let attempt = 0; ; attempt += 1) {
+    const attemptTurn = attempt === 0
+      ? turn
+      : { ...turn, traceId: `${turn.traceId}-empty-retry-${attempt}` };
+    try {
+      return await runAttempt(attemptTurn);
+    } catch (error) {
+      if (attempt >= CHATGPT_EMPTY_RESPONSE_RETRY_LIMIT
+        || turn.abortSignal?.aborted
+        || !isRetryableChatGptEmptyResponse(error)) {
+        throw error;
+      }
+      onRetry?.(attempt + 1);
+    }
   }
 }
 
@@ -463,6 +532,130 @@ function pruneBrowserDiagnostics(root: string): void {
   }
 }
 
+async function captureFailureAccessibilityTree(page: Page): Promise<unknown> {
+  const session = await page.context().newCDPSession(page);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const result = await Promise.race([
+      session.send("Accessibility.getFullAXTree"),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("Accessibility tree capture timed out after 3000ms")), 3_000);
+      }),
+    ]);
+    const relevantRoles = new Set([
+      "alert",
+      "article",
+      "button",
+      "group",
+      "heading",
+      "progressbar",
+      "status",
+      "textbox",
+    ]);
+    return result.nodes
+      .filter(node => node.ignored !== true)
+      .map(node => {
+        const role = typeof node.role?.value === "string" ? node.role.value : null;
+        const name = typeof node.name?.value === "string" ? node.name.value : "";
+        const properties = Object.fromEntries((node.properties ?? [])
+          .filter(property => ["busy", "disabled", "editable", "expanded", "live", "settable"].includes(property.name))
+          .map(property => [property.name, property.value?.value ?? null]));
+        return {
+          nodeId: node.nodeId,
+          parentId: node.parentId ?? null,
+          backendDOMNodeId: node.backendDOMNodeId ?? null,
+          role,
+          nameChars: name.length,
+          name: redactChatGptUiDiagnostic(name).slice(0, 300),
+          childCount: node.childIds?.length ?? 0,
+          properties,
+        };
+      })
+      .filter(node => relevantRoles.has(node.role ?? "") || node.nameChars > 0)
+      .slice(-400);
+  } finally {
+    if (timer) clearTimeout(timer);
+    await session.detach().catch(() => {});
+  }
+}
+
+async function captureFailureResponseDom(page: Page): Promise<unknown> {
+  return page.evaluate(({
+    assistantSelector,
+    completionActionSelector,
+    composerSelector,
+    stopButtonSelector,
+  }) => {
+    const visible = (element: Element): boolean => {
+      const candidate = element as HTMLElement;
+      const style = getComputedStyle(candidate);
+      const rect = candidate.getBoundingClientRect();
+      return style.display !== "none"
+        && style.visibility !== "hidden"
+        && style.opacity !== "0"
+        && rect.width > 0
+        && rect.height > 0;
+    };
+    const describe = (element: Element) => {
+      const candidate = element as HTMLElement;
+      const text = (candidate.innerText || candidate.textContent || "").trim();
+      return {
+        tag: candidate.tagName.toLowerCase(),
+        role: candidate.getAttribute("role"),
+        testId: candidate.getAttribute("data-testid"),
+        ariaLabel: candidate.getAttribute("aria-label"),
+        ariaBusy: candidate.getAttribute("aria-busy"),
+        dataState: candidate.getAttribute("data-state"),
+        dataTurn: candidate.getAttribute("data-turn"),
+        authorRole: candidate.getAttribute("data-message-author-role"),
+        streamingStatus: candidate.getAttribute("data-streaming-response-status"),
+        classNames: [...candidate.classList].slice(0, 16),
+        visible: visible(candidate),
+        textChars: text.length,
+        text: text.slice(0, 300),
+        htmlChars: candidate.innerHTML.length,
+        childCount: candidate.children.length,
+      };
+    };
+    const assistants = [...document.querySelectorAll(assistantSelector)].filter(visible);
+    const composers = [...document.querySelectorAll(composerSelector)].filter(visible);
+    const responseDescendantSelector = [
+      ".markdown",
+      "[data-streaming-response-status]",
+      "button",
+      "[role]",
+      "[aria-label]",
+      "[data-testid]",
+    ].join(", ");
+    return {
+      url: location.href,
+      title: document.title,
+      readyState: document.readyState,
+      visibilityState: document.visibilityState,
+      bodyTextChars: document.body?.innerText.length ?? 0,
+      composer: composers.map(element => ({
+        ...describe(element),
+        contentChars: element.textContent?.length ?? 0,
+      })),
+      stopButtons: [...document.querySelectorAll(stopButtonSelector)].map(describe),
+      sendButtons: [...document.querySelectorAll('[data-testid="send-button"]')].map(describe),
+      completionActions: [...document.querySelectorAll(completionActionSelector)].map(describe),
+      assistantCount: assistants.length,
+      assistants: assistants.slice(-4).map((root, index) => ({
+        index: assistants.length - Math.min(assistants.length, 4) + index,
+        root: describe(root),
+        directChildren: [...root.children].slice(0, 80).map(describe),
+        descendants: [...root.querySelectorAll(responseDescendantSelector)].slice(-160).map(describe),
+      })),
+    };
+  }, {
+    assistantSelector: CHATGPT_ASSISTANT_TURN_SELECTOR,
+    completionActionSelector: CHATGPT_COMPLETION_ACTION_SELECTOR,
+    composerSelector: CHATGPT_COMPOSER_SELECTOR,
+    stopButtonSelector: CHATGPT_STOP_BUTTON_SELECTOR,
+  });
+}
+
 class ChatGptBrowserDiagnostics {
   private readonly root = join(getConfigDir(), "diagnostics", "browser-turns");
   private readonly directory: string;
@@ -486,7 +679,17 @@ class ChatGptBrowserDiagnostics {
       }
       const sequence = String(++this.sequence).padStart(2, "0");
       const stem = `${sequence}-${browserDiagnosticCheckpoint(checkpoint)}`;
-      const [screenshot, state] = await Promise.all([
+      const deepFailureCapture = error === undefined
+        ? Promise.resolve(undefined)
+        : Promise.all([
+          captureFailureResponseDom(page).catch(captureError => ({
+            captureError: captureError instanceof Error ? captureError.message : String(captureError),
+          })),
+          captureFailureAccessibilityTree(page).catch(captureError => ({
+            captureError: captureError instanceof Error ? captureError.message : String(captureError),
+          })),
+        ]).then(([responseDom, accessibilityTree]) => ({ responseDom, accessibilityTree }));
+      const [screenshot, state, failure] = await Promise.all([
         page.screenshot({ animations: "disabled", caret: "hide", timeout: 5_000, type: "png" }),
         page.evaluate(({
           composerSelector,
@@ -563,6 +766,7 @@ class ChatGptBrowserDiagnostics {
           effortSliderSelector: CHATGPT_EFFORT_SLIDER_SELECTOR,
           assistantTurnSelector: CHATGPT_ASSISTANT_TURN_SELECTOR,
         }),
+        deepFailureCapture,
       ]);
       const capturedAt = new Date().toISOString();
       atomicWriteFile(join(this.directory, `${stem}.png`), screenshot);
@@ -574,6 +778,7 @@ class ChatGptBrowserDiagnostics {
         ...(error !== undefined ? {
           error: redactChatGptUiDiagnostic(error instanceof Error ? error.message : String(error)),
         } : {}),
+        ...(failure !== undefined ? { failure } : {}),
         state,
       }, null, 2)}\n`);
       console.info(`[chatgpt-web] browser diagnostic trace=${this.traceId} checkpoint=${stem} path=${this.directory}`);
@@ -677,11 +882,26 @@ export class ChatGptBrowserWorker {
         `ChatGPT Web supports at most ${MAX_CHATGPT_BROWSER_TABS} simultaneous browser turns; close or finish a browser tab before starting another`,
       ));
     }
-    const useHelper = this.config.browserHost === "launcher" && process.env.CODEX_CHATGPT_WEB_BROWSER_HELPER_PROCESS !== "1";
+    const isLauncherBrowserHelper = this.config.browserHost === "launcher"
+      && process.env.CODEX_CHATGPT_WEB_BROWSER_HELPER_PROCESS === "1";
+    const useHelper = this.config.browserHost === "launcher" && !isLauncherBrowserHelper;
     if (useHelper) {
       this.launcherHelper ??= new LauncherBrowserHelperClient(this.config);
     }
-    const run = Promise.resolve().then(() => useHelper ? this.launcherHelper!.run(turn) : this.runExclusive(turn));
+    const run = Promise.resolve().then(() => {
+      if (useHelper) return this.launcherHelper!.run(turn);
+      if (isLauncherBrowserHelper) {
+        return runChatGptBrowserTurnWithEmptyResponseRetry(
+          turn,
+          attemptTurn => this.runExclusive(attemptTurn),
+          attempt => console.warn(
+            `[chatgpt-web] browser turn ${turn.traceId} produced an empty response;`
+            + ` retrying in a fresh Temporary Chat attempt=${attempt}/${CHATGPT_EMPTY_RESPONSE_RETRY_LIMIT}`,
+          ),
+        );
+      }
+      return this.runExclusive(turn);
+    });
     this.activeRuns.set(turn.traceId, run);
     void run.finally(() => {
       if (this.activeRuns.get(turn.traceId) === run) this.activeRuns.delete(turn.traceId);
@@ -1535,9 +1755,6 @@ export class ChatGptBrowserWorker {
         estimatedInputTokens,
         requestedMode.effort,
       );
-      const deadline = this.config.turnTimeoutMs === undefined
-        ? undefined
-        : Date.now() + this.config.turnTimeoutMs;
       const page = await this.runStage(turn.traceId, "browser_page", browserStageTimeouts.browserPage, async (abortSignal) => {
         if (!launcherSurfaceId) {
           const managed = await this.pageForNewTurn();
@@ -1608,6 +1825,7 @@ export class ChatGptBrowserWorker {
       const responseTurn = responseTurns.nth(initialResponseTurnCount);
       const userTurns = page.locator(CHATGPT_USER_TURN_SELECTOR);
       const initialUserTurnCount = await userTurns.count();
+      let submissionEvidence: ChatGptSubmissionEvidence | undefined;
       await this.runStage(turn.traceId, "send", browserStageTimeouts.send, async (stageSignal) => {
         const composer = await this.activeComposer(page);
         const sendButton = composer
@@ -1630,20 +1848,25 @@ export class ChatGptBrowserWorker {
           initialResponseTurnCount,
           stageSignal,
         );
+        submissionEvidence = evidence;
         console.info(`[chatgpt-web] browser turn ${turn.traceId} submission accepted evidence=${evidence}`);
       });
+      const sentAt = Date.now();
+      const hardDeadline = this.config.turnTimeoutMs === undefined
+        ? undefined
+        : sentAt + this.config.turnTimeoutMs;
       await diagnostics.capture(page, "send-accepted");
 
       let lastHeartbeat = 0;
       let finalText = "";
-      let sawRunning = false;
+      let sawRunning = submissionEvidence === "generation_running";
       let loggedCompletionWait = false;
       let capturedResponse = false;
-      const sentAt = Date.now();
       const visibleTrace = new ChatGptVisibleTraceTracker();
       const markdownBuffer = new ChatGptMarkdownBuffer();
       const completionTracker = new ChatGptCompletionTracker();
       const domHealthTracker = new ChatGptTurnDomHealthTracker();
+      const activityTracker = new ChatGptTurnActivityTracker(sentAt);
       for (;;) {
         if (page.isClosed()) {
           throw new Error("ChatGPT browser tab was closed; the Codex turn was terminated");
@@ -1653,8 +1876,10 @@ export class ChatGptBrowserWorker {
           if (await stop.isVisible().catch(() => false)) await stop.press("Enter").catch(() => {});
           throw new DOMException("ChatGPT web turn aborted", "AbortError");
         }
-        if (deadline !== undefined && Date.now() >= deadline) {
-          throw new Error("ChatGPT web turn timed out");
+        if (hardDeadline !== undefined && Date.now() >= hardDeadline) {
+          throw new Error(
+            `ChatGPT web turn exceeded the ${this.config.turnTimeoutMs}ms absolute response timeout after submission`,
+          );
         }
         if (Date.now() - lastHeartbeat >= 10_000) {
           turn.onHeartbeat?.();
@@ -1680,6 +1905,14 @@ export class ChatGptBrowserWorker {
         const stop = page.locator(CHATGPT_STOP_BUTTON_SELECTOR).last();
         const running = await stop.isVisible().catch(() => false);
         if (running) sawRunning = true;
+        activityTracker.observe({
+          running,
+          responsePresent: snapshot.responsePresent,
+          currentText: snapshot.visibleText,
+          currentHtml: snapshot.fullHtml,
+          completionActionVisible: snapshot.completionActionVisible,
+          traceText: snapshot.traceBlocks.map(block => `${block.kind}:${block.text}`).join("\n"),
+        });
         if (snapshot.responsePresent) {
           if (!capturedResponse) {
             capturedResponse = true;
@@ -1697,6 +1930,7 @@ export class ChatGptBrowserWorker {
           const domError = domHealthTracker.update({
             responsePresent: snapshot.responsePresent,
             running,
+            generationWasObserved: sawRunning,
             currentText: snapshot.visibleText,
             completionActionVisible: snapshot.completionActionVisible,
           });
@@ -1737,10 +1971,16 @@ export class ChatGptBrowserWorker {
           const domError = domHealthTracker.update({
             responsePresent: false,
             running,
+            generationWasObserved: sawRunning,
             currentText: "",
             completionActionVisible: false,
           });
           if (domError) throw new Error(domError);
+        }
+        if (activityTracker.timedOut()) {
+          throw new Error(
+            `ChatGPT web turn became idle for ${activityTracker.idleFor()}ms while waiting for a completed response`,
+          );
         }
         await new Promise(resolveSleep => setTimeout(resolveSleep, 250));
       }
