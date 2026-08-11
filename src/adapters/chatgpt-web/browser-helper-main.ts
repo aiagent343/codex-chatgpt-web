@@ -123,6 +123,7 @@ async function run(message: RunMessage): Promise<void> {
     prepare: async () => ({ ...message.turn.prepared, release: () => {} }),
     abortSignal: abortController.signal,
     onHeartbeat: () => writeProtocol({ type: "event", id: message.id, event: "heartbeat" }),
+    onStateChange: state => writeProtocol({ type: "event", id: message.id, event: "state", state }),
     onReasoningSummary: (text, continuation) => writeProtocol({
       type: "event",
       id: message.id,

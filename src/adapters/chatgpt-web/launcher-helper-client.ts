@@ -15,7 +15,7 @@ interface PendingTurn {
 
 type HelperMessage =
   | { type: "ready" }
-  | { type: "event"; id: string; event: "heartbeat" | "reasoning" | "commentary" | "text"; text?: string; continuation?: boolean }
+  | { type: "event"; id: string; event: "heartbeat" | "reasoning" | "commentary" | "text" | "state"; text?: string; continuation?: boolean; state?: "SUBMITTED" | "GENERATING" }
   | { type: "result"; id: string; text: string }
   | {
       type: "error";
@@ -42,7 +42,8 @@ function parseHelperMessage(line: string): HelperMessage {
     const event = message.event;
     const text = message.text;
     const continuation = message.continuation;
-    if (!["heartbeat", "reasoning", "commentary", "text"].includes(String(event))) {
+    const state = message.state;
+    if (!["heartbeat", "reasoning", "commentary", "text", "state"].includes(String(event))) {
       throw new Error("Launcher browser helper emitted an unknown event");
     }
     if (text !== undefined && typeof text !== "string") {
@@ -51,12 +52,19 @@ function parseHelperMessage(line: string): HelperMessage {
     if (continuation !== undefined && typeof continuation !== "boolean") {
       throw new Error("Launcher browser helper continuation flag is invalid");
     }
+    if (event === "state" && state !== "SUBMITTED" && state !== "GENERATING") {
+      throw new Error("Launcher browser helper state event is invalid");
+    }
+    if (event !== "state" && state !== undefined) {
+      throw new Error("Launcher browser helper non-state event carried state data");
+    }
     return {
       type: "event",
       id: message.id,
-      event: event as "heartbeat" | "reasoning" | "commentary" | "text",
+      event: event as "heartbeat" | "reasoning" | "commentary" | "text" | "state",
       ...(text !== undefined ? { text: text as string } : {}),
       ...(continuation !== undefined ? { continuation: continuation as boolean } : {}),
+      ...(state !== undefined ? { state: state as "SUBMITTED" | "GENERATING" } : {}),
     };
   }
   if (message.type === "result") {
@@ -285,6 +293,7 @@ export class LauncherBrowserHelperClient {
     if (!pending) return;
     if (message.type === "event") {
       if (message.event === "heartbeat") pending.turn.onHeartbeat?.();
+      else if (message.event === "state" && message.state) pending.turn.onStateChange?.(message.state);
       else if (message.event === "reasoning" && message.text) {
         pending.turn.onReasoningSummary?.(message.text, message.continuation === true);
       }

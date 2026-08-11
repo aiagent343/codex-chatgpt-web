@@ -17,6 +17,18 @@ function frameForPrompt(prompt: string, semantic: NativeRelayFrameSemantic): str
   return encodeNativeToolRelayFrame(semantic, relayNonceFromPrompt(prompt));
 }
 
+function transientGenerationError(): ChatGptWebAdapterError {
+  return new ChatGptWebAdapterError(
+    "ChatGPT ended the turn with 'Something went wrong'. Retry the turn.",
+    {
+      status: 502,
+      errorType: "server_error",
+      code: "chatgpt_transient_generation_error",
+      retryable: true,
+    },
+  );
+}
+
 function nativeRelayRequest(): CodexParsedRequest {
   const threadId = "thread_retryable_native_relay";
   const turnId = "turn_retryable_native_relay";
@@ -47,7 +59,35 @@ function nativeRelayRequest(): CodexParsedRequest {
   };
 }
 
-test("retryable Native Responses browser failure replays one structured cached error without resubmitting ChatGPT", async () => {
+function continuationRequest(
+  request: CodexParsedRequest,
+  events: AdapterEvent[],
+  output: string,
+): CodexParsedRequest {
+  const start = events.find(
+    (event): event is Extract<AdapterEvent, { type: "tool_call_start" }> => event.type === "tool_call_start",
+  )!;
+  const delta = events.find(
+    (event): event is Extract<AdapterEvent, { type: "tool_call_delta" }> => event.type === "tool_call_delta",
+  )!;
+  const raw = structuredClone(request._rawBody) as { input: unknown[] } & Record<string, unknown>;
+  raw.model = CHATGPT_WEB_MODEL_ID;
+  raw.stream = true;
+  raw.reasoning = { effort: "high" };
+  raw.tools = [{
+    type: "function",
+    name: start.name,
+    description: "Native test tool",
+    parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+  }];
+  raw.input.push(
+    { type: "function_call", call_id: start.id, name: start.name, arguments: delta.arguments },
+    { type: "function_call_output", call_id: start.id, output },
+  );
+  return parseRequest(raw);
+}
+
+test("pre-tool Something went wrong opens one fresh BrowserTurn and then reaches a tool decision", async () => {
   const provider: CodexProviderConfig = {
     adapter: "chatgpt-web",
     baseUrl: `browser://native-relay-retry-idempotency-${Date.now()}`,
@@ -60,18 +100,23 @@ test("retryable Native Responses browser failure replays one structured cached e
   const originalRun = worker.run.bind(worker);
   let browserStarts = 0;
 
+  const prompts: string[] = [];
   (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
     browserStarts += 1;
     expect(turn.responseTextMode).toBe("visible-text");
-    throw new ChatGptWebAdapterError(
-      "ChatGPT ended the turn with 'Something went wrong'. Retry the turn.",
-      {
-        status: 502,
-        errorType: "server_error",
-        code: "upstream_server_error",
-        retryable: true,
-      },
-    );
+    const prepared = await turn.prepare();
+    try {
+      prompts.push(prepared.text);
+      turn.onStateChange?.("SUBMITTED");
+      turn.onStateChange?.("GENERATING");
+      if (browserStarts === 1) throw transientGenerationError();
+      return frameForPrompt(prepared.text, {
+        decision: "tool_call",
+        calls: [{ name: "exec_command", arguments: { command: "Get-Date" } }],
+      });
+    } finally {
+      prepared.release();
+    }
   };
 
   const adapter = createChatGptWebAdapter(provider);
@@ -85,19 +130,126 @@ test("retryable Native Responses browser failure replays one structured cached e
   try {
     const first = await run();
     const second = await run();
-    const expectedError = {
-      type: "error",
-      message: "ChatGPT ended the turn with 'Something went wrong'. Retry the turn.",
-      status: 502,
-      errorType: "server_error",
-      code: "upstream_server_error",
-      retryable: true,
-    } as const;
-
-    expect(first.at(-1)).toEqual(expectedError);
-    expect(second.at(-1)).toEqual(expectedError);
-    expect(browserStarts).toBe(1);
+    expect(first.at(-1)).toMatchObject({ type: "done", stopReason: "tool_use", endTurn: false });
+    expect(second).toEqual(first);
+    expect(browserStarts).toBe(2);
+    expect(prompts[1]).toBe(prompts[0]);
   } finally {
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+test("two completed transient BrowserTurns recover on the third attempt", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-two-transients-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let browserStarts = 0;
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    browserStarts += 1;
+    turn.onStateChange?.("SUBMITTED");
+    turn.onStateChange?.("GENERATING");
+    if (browserStarts <= 2) throw transientGenerationError();
+    const prepared = await turn.prepare();
+    try { return frameForPrompt(prepared.text, { decision: "final", content: "RECOVERED" }); }
+    finally { prepared.release(); }
+  };
+  const events: AdapterEvent[] = [];
+  try {
+    await createChatGptWebAdapter(provider).runTurn!(
+      nativeRelayRequest(),
+      { headers: new Headers(), requestId: "req_test", responseId: "resp_test" },
+      event => events.push(event),
+    );
+    expect(browserStarts).toBe(3);
+    expect(events.find(event => event.type === "text_delta")).toMatchObject({ text: "RECOVERED" });
+    expect(events.at(-1)).toMatchObject({ type: "done", endTurn: true });
+  } finally {
+    chatGptNativeRelayRuns.clear();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+test("subscription, authentication, and protocol failures are never classified as generation transients", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-non-transient-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let browserStarts = 0;
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async () => {
+    browserStarts += 1;
+    throw new ChatGptWebAdapterError("Subscription unavailable", {
+      status: 503,
+      errorType: "server_error",
+      code: "chatgpt_subscription_unavailable",
+      retryable: true,
+    });
+  };
+  const events: AdapterEvent[] = [];
+  try {
+    await createChatGptWebAdapter(provider).runTurn!(
+      nativeRelayRequest(),
+      { headers: new Headers() },
+      event => events.push(event),
+    );
+    expect(browserStarts).toBe(1);
+    expect(events.at(-1)).toMatchObject({ code: "chatgpt_subscription_unavailable" });
+  } finally {
+    chatGptNativeRelayRuns.clear();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+test("post-tool transient retries only the continuation and a write-like tool is dispatched once", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-post-tool-transient-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let browserStarts = 0;
+  let continuationStarts = 0;
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    browserStarts += 1;
+    const prepared = await turn.prepare();
+    try {
+      if (prepared.text.includes("WRITE_OK")) {
+        continuationStarts += 1;
+        if (continuationStarts === 1) throw transientGenerationError();
+        return frameForPrompt(prepared.text, { decision: "final", content: "WRITE_CONFIRMED" });
+      }
+      return frameForPrompt(prepared.text, {
+        decision: "tool_call",
+        calls: [{ name: "exec_command", arguments: { command: "Set-Content mock.txt once" } }],
+      });
+    } finally { prepared.release(); }
+  };
+  const adapter = createChatGptWebAdapter(provider);
+  let writeExecutions = 0;
+  try {
+    const firstEvents: AdapterEvent[] = [];
+    const initial = nativeRelayRequest();
+    await adapter.runTurn!(initial, { headers: new Headers() }, event => firstEvents.push(event));
+    expect(firstEvents.filter(event => event.type === "tool_call_start")).toHaveLength(1);
+    writeExecutions += 1; // the outer Codex tool runner executes the emitted call exactly once
+
+    const continuation = continuationRequest(initial, firstEvents, "WRITE_OK\r\nexit code: 0");
+    const finalEvents: AdapterEvent[] = [];
+    await adapter.runTurn!(continuation, { headers: new Headers() }, event => finalEvents.push(event));
+    expect(writeExecutions).toBe(1);
+    expect(continuationStarts).toBe(2);
+    expect(browserStarts).toBe(3);
+    expect(finalEvents.filter(event => event.type === "tool_call_start")).toHaveLength(0);
+    expect(finalEvents.find(event => event.type === "text_delta")).toMatchObject({ text: "WRITE_CONFIRMED" });
+  } finally {
+    chatGptNativeRelayRuns.clear();
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
   }
 });
@@ -115,17 +267,10 @@ test("semantically identical Native retry with reordered JSON members replays th
   const originalRun = worker.run.bind(worker);
   let browserStarts = 0;
 
-  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async () => {
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
     browserStarts += 1;
-    throw new ChatGptWebAdapterError(
-      "ChatGPT ended the turn with 'Something went wrong'. Retry the turn.",
-      {
-        status: 502,
-        errorType: "server_error",
-        code: "upstream_server_error",
-        retryable: true,
-      },
-    );
+    turn.onStateChange?.("SUBMITTED");
+    throw transientGenerationError();
   };
 
   const adapter = createChatGptWebAdapter(provider);
@@ -169,7 +314,12 @@ test("semantically identical Native retry with reordered JSON members replays th
     const first = await run(firstRequest);
     const replay = await run(reorderedRequest);
     expect(replay).toEqual(first);
-    expect(browserStarts).toBe(1);
+    expect(browserStarts).toBe(3);
+    expect(first.at(-1)).toMatchObject({
+      type: "error",
+      code: "chatgpt_transient_generation_exhausted",
+      retryable: false,
+    });
   } finally {
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
   }
@@ -525,6 +675,76 @@ test("one Codex thread completes four tasks including multiple calls and failed-
   }
 });
 
+test("one interactive session completes ten tasks across twenty logical BrowserTurns with injected transients", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-ten-task-session-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let physicalBrowserStarts = 0;
+  let completedBrowserTurns = 0;
+  const continuationAttempts = new Map<string, number>();
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    physicalBrowserStarts += 1;
+    const prepared = await turn.prepare();
+    try {
+      const output = prepared.text.match(/OUTPUT_TASK_(\d{2})/)?.[1];
+      if (output) {
+        const attempts = (continuationAttempts.get(output) ?? 0) + 1;
+        continuationAttempts.set(output, attempts);
+        if (["03", "07"].includes(output) && attempts === 1) throw transientGenerationError();
+        completedBrowserTurns += 1;
+        return frameForPrompt(prepared.text, { decision: "final", content: `FINAL_TASK_${output}` });
+      }
+      const task = prepared.text.match(/SESSION_TASK_(\d{2})/)?.[1];
+      if (!task) throw new Error("ten-task prompt identity missing");
+      completedBrowserTurns += 1;
+      return frameForPrompt(prepared.text, {
+        decision: "tool_call",
+        calls: [{ name: "exec_command", arguments: { command: `READ_TASK_${task}` } }],
+      });
+    } finally { prepared.release(); }
+  };
+  const adapter = createChatGptWebAdapter(provider);
+  try {
+    for (let index = 1; index <= 10; index += 1) {
+      const suffix = String(index).padStart(2, "0");
+      const request = nativeRelayRequest();
+      request.context.messages = [{ role: "user", content: `SESSION_TASK_${suffix}`, timestamp: index }];
+      const raw = request._rawBody as {
+        client_metadata: { "x-codex-turn-metadata": string };
+        input: Array<Record<string, unknown>>;
+      };
+      raw.client_metadata["x-codex-turn-metadata"] = JSON.stringify({
+        thread_id: "thread_same_interactive_session_ten_tasks",
+        turn_id: `turn_session_${suffix}`,
+      });
+      raw.input = [{
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: `SESSION_TASK_${suffix}` }],
+        internal_chat_message_metadata_passthrough: { turn_id: `turn_session_${suffix}` },
+      }];
+      const initialEvents: AdapterEvent[] = [];
+      await adapter.runTurn!(request, { headers: new Headers() }, event => initialEvents.push(event));
+      const continued = continuationRequest(request, initialEvents, `OUTPUT_TASK_${suffix}\r\nexit code: 0`);
+      const finalEvents: AdapterEvent[] = [];
+      await adapter.runTurn!(continued, { headers: new Headers() }, event => finalEvents.push(event));
+      expect(finalEvents.find(event => event.type === "text_delta")).toMatchObject({ text: `FINAL_TASK_${suffix}` });
+      expect(finalEvents.at(-1)).toMatchObject({ type: "done", endTurn: true });
+    }
+    expect(completedBrowserTurns).toBe(20);
+    expect(physicalBrowserStarts).toBe(22);
+    expect(continuationAttempts.get("03")).toBe(2);
+    expect(continuationAttempts.get("07")).toBe(2);
+  } finally {
+    chatGptNativeRelayRuns.clear();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
 test("valid nonce-framed Native relay completes without semantic regeneration", async () => {
   const provider: CodexProviderConfig = {
     adapter: "chatgpt-web",
@@ -728,6 +948,7 @@ test("failed PowerShell output continues to a corrected call and final answer", 
   const worker = ChatGptBrowserWorker.forProvider(provider);
   const originalRun = worker.run.bind(worker);
   let browserStarts = 0;
+  let failureContinuationStarts = 0;
   const failingCommand = "Get-Date -Format \"yyyy-MM-dd HH:mm:ss zzz\" BROKEN(";
   const correctedCommand = "Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'";
   const stderr = [
@@ -747,6 +968,8 @@ test("failed PowerShell output continues to a corrected call and final answer", 
       }
       if (prepared.text.includes("MissingEndParenthesisInMethodCall")) {
         expect(prepared.text).toContain("exit code: 1");
+        failureContinuationStarts += 1;
+        if (failureContinuationStarts === 1) throw transientGenerationError();
         return frameForPrompt(prepared.text, {
           decision: "tool_call",
           calls: [{ name: "shell_command", arguments: { command: correctedCommand, timeout_ms: 10_000 } }],
@@ -825,7 +1048,8 @@ test("failed PowerShell output continues to a corrected call and final answer", 
       "2026-08-11 14:00:00 +08:00\r\nexit code: 0",
     );
     const final = await run(afterSuccess);
-    expect(browserStarts).toBe(3);
+    expect(browserStarts).toBe(4);
+    expect(failureContinuationStarts).toBe(2);
     expect(final.find(event => event.type === "text_delta")).toMatchObject({
       text: "Recovered after the parser error; current time collected.",
     });

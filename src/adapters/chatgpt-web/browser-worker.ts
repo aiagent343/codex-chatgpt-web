@@ -135,7 +135,7 @@ export async function throwIfChatGptTerminalErrorAlert(scope: ChatGptTextScope):
   if (!await chatGptTerminalErrorAlert(scope).isVisible().catch(() => false)) return;
   throw new ChatGptWebAdapterError(
     "ChatGPT ended the turn with 'Something went wrong'. Retry the turn.",
-    { status: 502, errorType: "server_error", code: "upstream_server_error", retryable: true },
+    { status: 502, errorType: "server_error", code: "chatgpt_transient_generation_error", retryable: true },
   );
 }
 
@@ -220,6 +220,8 @@ export interface BrowserTurn {
   prepare: () => Promise<CompiledChatGptWebPrompt & { release: () => void }>;
   abortSignal?: AbortSignal;
   onHeartbeat?: () => void;
+  /** Browser lifecycle evidence used by state-aware native relay recovery. */
+  onStateChange?: (state: "SUBMITTED" | "GENERATING") => void;
   /** Visible ChatGPT reasoning-summary step titles only; never hidden chain-of-thought. */
   onReasoningSummary?: (text: string, continuation?: boolean) => void;
   /** Stable visible ChatGPT prose between status/tool rows. */
@@ -1851,6 +1853,8 @@ export class ChatGptBrowserWorker {
         submissionEvidence = evidence;
         console.info(`[chatgpt-web] browser turn ${turn.traceId} submission accepted evidence=${evidence}`);
       });
+      turn.onStateChange?.("SUBMITTED");
+      if (submissionEvidence === "generation_running") turn.onStateChange?.("GENERATING");
       const sentAt = Date.now();
       const hardDeadline = this.config.turnTimeoutMs === undefined
         ? undefined
@@ -1904,7 +1908,10 @@ export class ChatGptBrowserWorker {
         const snapshot = await this.responseDomSnapshot(responseTurn);
         const stop = page.locator(CHATGPT_STOP_BUTTON_SELECTOR).last();
         const running = await stop.isVisible().catch(() => false);
-        if (running) sawRunning = true;
+        if (running) {
+          if (!sawRunning) turn.onStateChange?.("GENERATING");
+          sawRunning = true;
+        }
         activityTracker.observe({
           running,
           responsePresent: snapshot.responsePresent,

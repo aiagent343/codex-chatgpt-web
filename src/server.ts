@@ -1,7 +1,7 @@
 import { chatGptNativeRelayRuns, createChatGptWebAdapter } from "./adapters/chatgpt-web";
 import { closeChatGptBrowserWorkers } from "./adapters/chatgpt-web/browser-worker";
 import { closeTurnBrokers, TurnBroker } from "./adapters/chatgpt-web/turn-broker";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { chatGptTurnSessions } from "./adapters/chatgpt-web/turn-execution";
 import {
   bridgeToResponsesSSE,
@@ -14,7 +14,6 @@ import { providerConfig } from "./config";
 import { AsyncEventQueue } from "./event-queue";
 import { readJsonRequestBody } from "./http-body";
 import { httpStatusFromTerminalError } from "./lib/errors";
-import { createHash } from "node:crypto";
 import { augmentNativeModelCatalog } from "./model-catalog";
 import { readCodexModelContextOverride, type CodexModelContextOverride } from "./codex-integration";
 import {
@@ -260,13 +259,20 @@ export async function responseRequest(
   }
 
   const adapter = adapterFactory(providerConfig(config));
+  const requestId = `req_${randomUUID().replaceAll("-", "")}`;
+  const responseId = `resp_${randomUUID().replaceAll("-", "")}`;
   const queue = new AsyncEventQueue<AdapterEvent>();
   const abort = new AbortController();
   if (req.signal.aborted) abort.abort();
   else req.signal.addEventListener("abort", () => abort.abort(), { once: true });
   const run = async () => {
     try {
-      await adapter.runTurn!(parsed, { headers: req.headers, abortSignal: abort.signal }, event => queue.push(event));
+      await adapter.runTurn!(parsed, {
+        headers: req.headers,
+        abortSignal: abort.signal,
+        requestId,
+        responseId,
+      }, event => queue.push(event));
     } catch (error) {
       queue.push({ type: "error", message: error instanceof Error ? error.message : String(error) });
     } finally {
@@ -287,6 +293,7 @@ export async function responseRequest(
       () => abort.abort(),
       2_000,
       {
+        responseId,
         hideThinkingSummary: parsed.options.hideThinkingSummary,
         ...(compaction ? { compaction: true } : {
           onCompletedResponse: (response: Record<string, unknown>) => rememberResponseState(parsed._rawBody, response, { force: true }),
@@ -306,6 +313,7 @@ export async function responseRequest(
   await run();
   const events = await queue.collect();
   const json = buildResponseJSON(events, responseModel, {
+    responseId,
     hideThinkingSummary: parsed.options.hideThinkingSummary,
     toolNsMap: maps.toolNsMap,
     freeformToolNames: maps.freeformToolNames,

@@ -581,7 +581,7 @@ test("the known terminal ChatGPT error alert returns a structured retryable fail
     name: "ChatGptWebAdapterError",
     status: 502,
     errorType: "server_error",
-    code: "upstream_server_error",
+    code: "chatgpt_transient_generation_error",
     retryable: true,
   });
   expect(fixture.pressed).toEqual([]);
