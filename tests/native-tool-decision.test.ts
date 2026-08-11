@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { parseNativeToolDecision } from "../src/adapters/chatgpt-web/native-tool-decision";
+import { parseNativeToolDecision, parseStrictNativeToolDecision } from "../src/adapters/chatgpt-web/native-tool-decision";
 import type { CodexParsedRequest } from "../src/types";
 
 const parsed = {
@@ -58,6 +58,37 @@ test("parses ordinary JSON", () => {
       '{"decision":"final","content":"OK"}',
     ),
   ).toBe("OK");
+});
+
+test("strict native relay parses valid JSON once without compatibility repair", () => {
+  const command = `Get-Date -Format "yyyy-MM-dd HH:mm:ss zzz"; Format-Table; Where-Object { $_.Name -eq 'Codex' }; Select-Object Name,Path; Write-Output "中文 { } [ ] : $ _ \\ CRLF\r\n"`;
+  const result = parseStrictNativeToolDecision(
+    JSON.stringify({
+      decision: "tool_call",
+      name: "shell_command",
+      arguments: { command, timeout_ms: 10_000 },
+    }),
+    parsedWithShellCommand,
+  );
+
+  expect(result.type).toBe("tool_calls");
+  if (result.type !== "tool_calls") throw new Error("Expected tool calls");
+  expect(result.requests[0]?.arguments).toEqual({ command, timeout_ms: 10_000 });
+});
+
+test("strict native relay rejects unescaped inner quotes, fences, and explanatory prose", () => {
+  expect(() => parseStrictNativeToolDecision(
+    '{"decision":"tool_call","name":"shell_command","arguments":{"command":"Get-Date -Format "yyyy-MM-dd HH:mm:ss zzz""}}',
+    parsedWithShellCommand,
+  )).toThrow("invalid JSON");
+  expect(() => parseStrictNativeToolDecision(
+    '```json\n{"decision":"final","content":"FENCED"}\n```',
+    parsed,
+  )).toThrow("invalid JSON");
+  expect(() => parseStrictNativeToolDecision(
+    'Here is the decision: {"decision":"final","content":"PROSE"}',
+    parsed,
+  )).toThrow("invalid JSON");
 });
 
 test("repairs exactly one missing outer object close", () => {

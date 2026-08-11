@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 
 const NATIVE_DIAGNOSTICS_ENV = "CODEX_CHATGPT_WEB_NATIVE_DIAGNOSTICS";
 const MAX_TOP_LEVEL_FIELDS = 64;
@@ -287,6 +287,55 @@ export function summarizeNativeDecisionError(error: unknown): JsonRecord {
     messageChars: message.length,
     messageFingerprint: fingerprint(message),
   };
+}
+
+function safeRelayFragmentShape(fragment: string): string {
+  let output = "";
+  for (const char of fragment) {
+    const codePoint = char.codePointAt(0)!;
+    if (/[A-Za-z]/.test(char)) output += "a";
+    else if (/[0-9]/.test(char)) output += "0";
+    else if (codePoint > 0x7f) output += "?";
+    else output += char;
+  }
+  return output;
+}
+
+function safeJsonParseMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message
+    .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
+    .replace(/\b(?:sk|sess|token|cookie|authorization)[-_A-Za-z0-9]{8,}\b/gi, "[redacted]")
+    .replace(/"[^"\r\n]{2,}"/g, '"[redacted]"')
+    .replace(/'[^'\r\n]{2,}'/g, "'[redacted]'")
+    .slice(0, 240);
+}
+
+export function summarizeMalformedNativeRelay(
+  text: string,
+  error: unknown,
+): JsonRecord {
+  const parsePosition = error !== null && typeof error === "object"
+    && "parsePosition" in error && typeof error.parsePosition === "number"
+    ? error.parsePosition
+    : undefined;
+  const fragmentChars = 96;
+  return {
+    rawChars: text.length,
+    rawBytes: Buffer.byteLength(text, "utf8"),
+    rawSha256: createHash("sha256").update(text).digest("hex"),
+    parseError: safeJsonParseMessage(error),
+    ...(parsePosition !== undefined ? { parsePosition } : {}),
+    headSafeFragment: safeRelayFragmentShape(text.slice(0, fragmentChars)),
+    tailSafeFragment: safeRelayFragmentShape(text.slice(-fragmentChars)),
+  };
+}
+
+/** Malformed relay summaries are content-redacted and safe for persistent launcher logs. */
+export function logMalformedNativeRelayDiagnostic(detail: JsonRecord): void {
+  console.warn(
+    `[chatgpt-web] native relay malformed ${JSON.stringify(detail)}`,
+  );
 }
 
 export function logNativeResponsesDiagnostic(

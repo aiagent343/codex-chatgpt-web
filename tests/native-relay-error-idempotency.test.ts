@@ -3,6 +3,7 @@ import { ChatGptWebAdapterError } from "../src/adapters/chatgpt-web/adapter-erro
 import { ChatGptBrowserWorker, type BrowserTurn } from "../src/adapters/chatgpt-web/browser-worker";
 import { chatGptNativeRelayRuns, createChatGptWebAdapter } from "../src/adapters/chatgpt-web/index";
 import { CHATGPT_WEB_MODEL_ID } from "../src/adapters/chatgpt-web/model";
+import { parseRequest } from "../src/responses/parser";
 import type { AdapterEvent, CodexParsedRequest, CodexProviderConfig } from "../src/types";
 
 function nativeRelayRequest(): CodexParsedRequest {
@@ -436,6 +437,298 @@ test("one Codex thread completes three sequential tasks across two tool continua
     expect(taskThreeFinal.at(-1)).toMatchObject({ type: "done", stopReason: "stop", endTurn: true });
     expect(browserStarts).toBe(5);
   } finally {
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+test("valid strict Native relay JSON completes without semantic regeneration", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-valid-no-retry-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let browserStarts = 0;
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async () => {
+    browserStarts += 1;
+    return JSON.stringify({ decision: "final", content: "STRICT_OK" });
+  };
+  const adapter = createChatGptWebAdapter(provider);
+  const events: AdapterEvent[] = [];
+  try {
+    await adapter.runTurn!(nativeRelayRequest(), { headers: new Headers() }, event => events.push(event));
+    expect(browserStarts).toBe(1);
+    expect(events.find(event => event.type === "text_delta")).toMatchObject({ text: "STRICT_OK" });
+  } finally {
+    chatGptNativeRelayRuns.clear();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+test("completed malformed Native relay regenerates the entire decision and then continues", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-malformed-recovery-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  const malformed = '{"decision":"tool_call","name":"exec_command","arguments":{"command":"Get-Date -Format "yyyy-MM-dd HH:mm:ss zzz"","timeout_ms":10000}}';
+  const prompts: string[] = [];
+  const traceIds: string[] = [];
+
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    traceIds.push(turn.traceId);
+    const prepared = await turn.prepare();
+    prompts.push(prepared.text);
+    prepared.release();
+    if (prompts.length === 1) return malformed;
+    return JSON.stringify({
+      decision: "tool_call",
+      name: "exec_command",
+      arguments: { command: "Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'", timeout_ms: 10_000 },
+    });
+  };
+
+  const adapter = createChatGptWebAdapter(provider);
+  const events: AdapterEvent[] = [];
+  try {
+    await adapter.runTurn!(nativeRelayRequest(), { headers: new Headers() }, event => events.push(event));
+    expect(prompts).toHaveLength(2);
+    expect(traceIds[1]).toBe(`${traceIds[0]}-json-r1`);
+    expect(prompts[0]).not.toContain("native_relay_regeneration");
+    expect(prompts[1]).toContain("regenerate the entire native tool decision from scratch");
+    expect(prompts[1]).not.toContain(malformed);
+    expect(events.find(event => event.type === "tool_call_start")).toMatchObject({ name: "exec_command" });
+    const argumentsDelta = events.find(event => event.type === "tool_call_delta");
+    expect(argumentsDelta).toMatchObject({
+      arguments: JSON.stringify({ command: "Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'", timeout_ms: 10_000 }),
+    });
+  } finally {
+    chatGptNativeRelayRuns.clear();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+test("malformed Native relay exhausts two semantic regenerations with one cached structured failure", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-malformed-exhausted-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let browserStarts = 0;
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async () => {
+    browserStarts += 1;
+    return '{"decision":"final","content":"still "broken""}';
+  };
+  const adapter = createChatGptWebAdapter(provider);
+  const request = nativeRelayRequest();
+  const run = async () => {
+    const events: AdapterEvent[] = [];
+    await adapter.runTurn!(request, { headers: new Headers() }, event => events.push(event));
+    return events;
+  };
+  try {
+    const first = await run();
+    const replay = await run();
+    expect(browserStarts).toBe(3);
+    expect(replay).toEqual(first);
+    expect(first.at(-1)).toMatchObject({
+      type: "error",
+      status: 502,
+      errorType: "server_error",
+      code: "native_tool_relay_invalid_json",
+      retryable: false,
+    });
+    expect((first.at(-1) as Extract<AdapterEvent, { type: "error" }>).message).toContain("after 3 completed attempts");
+  } finally {
+    chatGptNativeRelayRuns.clear();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+test("fenced and explanatory Native relay responses trigger bounded regeneration instead of compatibility parsing", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-fence-prose-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  const answers = [
+    '```json\n{"decision":"final","content":"FENCED"}\n```',
+    'Decision: {"decision":"final","content":"PROSE"}',
+    JSON.stringify({ decision: "final", content: "PURE_JSON" }),
+  ];
+  let browserStarts = 0;
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async () => answers[browserStarts++]!;
+  const adapter = createChatGptWebAdapter(provider);
+  const events: AdapterEvent[] = [];
+  try {
+    await adapter.runTurn!(nativeRelayRequest(), { headers: new Headers() }, event => events.push(event));
+    expect(browserStarts).toBe(3);
+    expect(events.find(event => event.type === "text_delta")).toMatchObject({ text: "PURE_JSON" });
+  } finally {
+    chatGptNativeRelayRuns.clear();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+test("a partial BrowserTurn is never parsed before the worker reports generation completion", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-partial-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let browserStarts = 0;
+  let finishFirst!: (answer: string) => void;
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async () => {
+    browserStarts += 1;
+    if (browserStarts === 1) {
+      return await new Promise<string>(resolve => {
+        finishFirst = resolve;
+      });
+    }
+    return JSON.stringify({ decision: "final", content: "AFTER_COMPLETE_RETRY" });
+  };
+  const adapter = createChatGptWebAdapter(provider);
+  const events: AdapterEvent[] = [];
+  const running = adapter.runTurn!(nativeRelayRequest(), { headers: new Headers() }, event => events.push(event));
+  try {
+    while (browserStarts === 0) await Bun.sleep(0);
+    await Bun.sleep(5);
+    expect(browserStarts).toBe(1);
+    expect(events.every(event => event.type === "heartbeat")).toBe(true);
+    finishFirst('{"decision":"final","content":"partial "quote""}');
+    await running;
+    expect(browserStarts).toBe(2);
+    expect(events.find(event => event.type === "text_delta")).toMatchObject({ text: "AFTER_COMPLETE_RETRY" });
+  } finally {
+    chatGptNativeRelayRuns.clear();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+test("failed PowerShell output continues to a corrected call and final answer", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-failed-tool-recovery-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let browserStarts = 0;
+  const failingCommand = "Get-Date -Format \"yyyy-MM-dd HH:mm:ss zzz\" BROKEN(";
+  const correctedCommand = "Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'";
+  const stderr = [
+    "ParserError:",
+    "Line | 1 | Get-Date BROKEN(",
+    "MissingEndParenthesisInMethodCall",
+    "CategoryInfo          : ParserError: (:) [], ParentContainsErrorRecordException",
+    "FullyQualifiedErrorId : MissingEndParenthesisInMethodCall",
+  ].join("\r\n");
+
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    browserStarts += 1;
+    const prepared = await turn.prepare();
+    try {
+      if (prepared.text.includes("2026-08-11 14:00:00 +08:00")) {
+        return JSON.stringify({ decision: "final", content: "Recovered after the parser error; current time collected." });
+      }
+      if (prepared.text.includes("MissingEndParenthesisInMethodCall")) {
+        expect(prepared.text).toContain("exit code: 1");
+        return JSON.stringify({
+          decision: "tool_call",
+          name: "shell_command",
+          arguments: { command: correctedCommand, timeout_ms: 10_000 },
+        });
+      }
+      return JSON.stringify({
+        decision: "tool_call",
+        name: "shell_command",
+        arguments: { command: failingCommand, timeout_ms: 10_000 },
+      });
+    } finally {
+      prepared.release();
+    }
+  };
+
+  const adapter = createChatGptWebAdapter(provider);
+  const initial = nativeRelayRequest();
+  initial.context.tools![0]!.name = "shell_command";
+  const run = async (request: CodexParsedRequest) => {
+    const events: AdapterEvent[] = [];
+    await adapter.runTurn!(request, { headers: new Headers() }, event => events.push(event));
+    return events;
+  };
+  const continueWithOutput = (
+    request: CodexParsedRequest,
+    events: AdapterEvent[],
+    output: string,
+  ): CodexParsedRequest => {
+    const start = events.find(
+      (event): event is Extract<AdapterEvent, { type: "tool_call_start" }> => event.type === "tool_call_start",
+    )!;
+    const delta = events.find(
+      (event): event is Extract<AdapterEvent, { type: "tool_call_delta" }> => event.type === "tool_call_delta",
+    )!;
+    const raw = structuredClone(request._rawBody) as { input: unknown[] } & Record<string, unknown>;
+    raw.model = CHATGPT_WEB_MODEL_ID;
+    raw.stream = true;
+    raw.reasoning = { effort: "high" };
+    raw.tools = [{
+      type: "function",
+      name: "shell_command",
+      description: "Run a PowerShell command",
+      parameters: {
+        type: "object",
+        properties: {
+          command: { type: "string" },
+          timeout_ms: { type: "number" },
+        },
+        required: ["command"],
+      },
+    }];
+    raw.input.push(
+      { type: "function_call", call_id: start.id, name: start.name, arguments: delta.arguments },
+      { type: "function_call_output", call_id: start.id, output },
+    );
+    return parseRequest(raw);
+  };
+
+  try {
+    const failedCall = await run(initial);
+    const failedOutput = `Command exited with code 1\r\n${stderr}\r\nexit code: 1`;
+    const afterFailure = continueWithOutput(initial, failedCall, failedOutput);
+    expect(afterFailure.context.messages.at(-1)).toMatchObject({
+      role: "toolResult",
+      content: failedOutput,
+      // Native Responses function_call_output carries the failure in its
+      // authoritative text payload rather than a separate wire status bit.
+      isError: false,
+    });
+    const correctedCall = await run(afterFailure);
+    const correctedDelta = correctedCall.find(event => event.type === "tool_call_delta") as Extract<AdapterEvent, { type: "tool_call_delta" }>;
+    expect(JSON.parse(correctedDelta.arguments)).toEqual({ command: correctedCommand, timeout_ms: 10_000 });
+
+    const afterSuccess = continueWithOutput(
+      afterFailure,
+      correctedCall,
+      "2026-08-11 14:00:00 +08:00\r\nexit code: 0",
+    );
+    const final = await run(afterSuccess);
+    expect(browserStarts).toBe(3);
+    expect(final.find(event => event.type === "text_delta")).toMatchObject({
+      text: "Recovered after the parser error; current time collected.",
+    });
+    expect(final.at(-1)).toMatchObject({ type: "done", stopReason: "stop", endTurn: true });
+  } finally {
+    chatGptNativeRelayRuns.clear();
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
   }
 });

@@ -3,6 +3,7 @@ import {
   summarizeNativeResponsesRequest,
   summarizeNativeResponsesWireTerminal,
   summarizeNativeDecisionError,
+  summarizeMalformedNativeRelay,
   summarizeNativeVisibleText,
 } from "../src/diagnostics/native-responses";
 
@@ -68,6 +69,26 @@ test("decision-error diagnostics classify and fingerprint without retaining pars
   expect(summary.category).toBe("unknown_decision");
   expect(JSON.stringify(summary)).not.toContain(secret);
   expect(summary.messageFingerprint).toBeString();
+});
+
+test("malformed relay diagnostics persist exact size and SHA-256 with content-safe fragments", () => {
+  const secret = "PRIVATE_COMMAND_AND_TOKEN";
+  const raw = `{"decision":"tool_call","arguments":{"command":"${secret} -Format "yyyy""}}`;
+  const summary = summarizeMalformedNativeRelay(
+    raw,
+    Object.assign(new SyntaxError("Expected '}' at position 77"), { parsePosition: 77 }),
+  );
+  const encoded = JSON.stringify(summary);
+
+  expect(summary).toMatchObject({
+    rawChars: raw.length,
+    rawBytes: Buffer.byteLength(raw),
+    rawSha256: "4d047e39891806d401f61116dbc425957ccded246280e30b9308f01bb7c91ee2",
+    parsePosition: 77,
+  });
+  expect(encoded).not.toContain(secret);
+  expect(summary.headSafeFragment).toBeString();
+  expect(summary.tailSafeFragment).toBeString();
 });
 
 test("wire terminal diagnostics preserve protocol classification but not error prose", () => {

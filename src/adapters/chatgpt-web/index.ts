@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import {
+  logMalformedNativeRelayDiagnostic,
   logNativeResponsesDiagnostic,
+  summarizeMalformedNativeRelay,
   summarizeNativeDecisionError,
   summarizeNativeResponsesRequest,
   summarizeNativeVisibleText,
@@ -12,10 +14,10 @@ import type { ProviderAdapter } from "../base";
 import { parseDataUrl } from "../image";
 import { ChatGptWebAdapterError } from "./adapter-error";
 import { ChatGptBrowserWorker } from "./browser-worker";
-import { parseNativeToolDecision, type NativeToolDecision } from "./native-tool-decision";
+import { NativeToolRelayInvalidJsonError, parseStrictNativeToolDecision, type NativeToolDecision } from "./native-tool-decision";
 import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity } from "./environment";
 import { resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
-import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt } from "./prompt";
+import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt, compileNativeRelayRegenerationPrompt } from "./prompt";
 import { TurnBroker, type BrokerToolRequest, type BrokerToolResult } from "./turn-broker";
 import { ChatGptNativeRelayRuns, ChatGptTextFeed, ChatGptTraceFeed, chatGptCompactionSourceExecutionKey, chatGptNativeRelayExecutionKey, chatGptTurnExecutionKey, chatGptTurnSessions, type ChatGptBrowserOutcome, type ChatGptTraceEvent, type ChatGptTurnRuntime, type ChatGptTurnSession } from "./turn-execution";
 import { estimateChatGptWebUsage } from "./usage";
@@ -161,6 +163,7 @@ function validateBatchTools(parsed: CodexParsedRequest, requests: BrokerToolRequ
 }
 
 export const chatGptNativeRelayRuns = new ChatGptNativeRelayRuns<NativeToolDecision>();
+export const NATIVE_TOOL_RELAY_MAX_REGENERATIONS = 2;
 
 export function createChatGptWebAdapter(provider: CodexProviderConfig): ProviderAdapter {
   const worker = ChatGptBrowserWorker.forProvider(provider);
@@ -315,58 +318,108 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
          */
         const run = chatGptNativeRelayRuns.getOrCreate(
           executionKey,
-          browserAbortSignal => worker.run({
-            traceId,
-            modelId: parsed.modelId,
-            reasoning: parsed.options.reasoning,
-            capabilities: turnCapabilities,
-            responseTextMode: "visible-text",
-            prepare: async () => ({
-              ...compileChatGptWebPrompt(
-                parsed,
-                turnCapabilities,
-                undefined,
-                true,
-              ),
-              release: () => {},
-            }),
-            abortSignal: browserAbortSignal,
-            onTextDelta: () => {},
-          }).then(rawAnswer => {
-            logNativeResponsesDiagnostic(
-              "visible_text",
-              {
-                traceId,
-                visibleText: summarizeNativeVisibleText(rawAnswer),
-              },
-            );
-            try {
-              const decision = parseNativeToolDecision(
-                rawAnswer,
-                parsed,
-              );
+          browserAbortSignal => (async () => {
+            const maxAttempts = NATIVE_TOOL_RELAY_MAX_REGENERATIONS + 1;
+            for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+              const retryAttempt = attempt - 1;
+              const browserTurnId = retryAttempt === 0
+                ? traceId
+                : `${traceId}-json-r${retryAttempt}`;
+              const rawAnswer = await worker.run({
+                traceId: browserTurnId,
+                modelId: parsed.modelId,
+                reasoning: parsed.options.reasoning,
+                capabilities: turnCapabilities,
+                responseTextMode: "visible-text",
+                prepare: async () => ({
+                  ...(retryAttempt === 0
+                    ? compileChatGptWebPrompt(
+                        parsed,
+                        turnCapabilities,
+                        undefined,
+                        true,
+                      )
+                    : compileNativeRelayRegenerationPrompt(
+                        parsed,
+                        turnCapabilities,
+                        retryAttempt,
+                      )),
+                  release: () => {},
+                }),
+                abortSignal: browserAbortSignal,
+                onTextDelta: () => {},
+              });
               logNativeResponsesDiagnostic(
-                "decision",
+                "visible_text",
                 {
                   traceId,
-                  outcome: decision.type,
-                  toolCalls: decision.type === "tool_calls"
-                    ? decision.requests.length
-                    : 0,
+                  browserTurnId,
+                  attempt,
+                  retryAttempt,
+                  generationComplete: true,
+                  visibleText: summarizeNativeVisibleText(rawAnswer),
                 },
               );
-              return decision;
-            } catch (error) {
-              logNativeResponsesDiagnostic(
-                "decision_error",
-                {
+              try {
+                const decision = parseStrictNativeToolDecision(
+                  rawAnswer,
+                  parsed,
+                );
+                logNativeResponsesDiagnostic(
+                  "decision",
+                  {
+                    traceId,
+                    browserTurnId,
+                    attempt,
+                    retryAttempt,
+                    outcome: decision.type,
+                    toolCalls: decision.type === "tool_calls"
+                      ? decision.requests.length
+                      : 0,
+                  },
+                );
+                return decision;
+              } catch (error) {
+                logNativeResponsesDiagnostic(
+                  "decision_error",
+                  {
+                    traceId,
+                    browserTurnId,
+                    attempt,
+                    retryAttempt,
+                    ...summarizeNativeDecisionError(error),
+                  },
+                );
+                if (!(error instanceof NativeToolRelayInvalidJsonError)) throw error;
+
+                const malformed = summarizeMalformedNativeRelay(rawAnswer, error);
+                const malformedDiagnostic = {
                   traceId,
-                  ...summarizeNativeDecisionError(error),
-                },
-              );
-              throw error;
+                  browserTurnId,
+                  generationComplete: true,
+                  attempt,
+                  retryAttempt,
+                  maxAttempts,
+                  ...malformed,
+                };
+                logNativeResponsesDiagnostic("malformed_json", malformedDiagnostic);
+                logMalformedNativeRelayDiagnostic(malformedDiagnostic);
+
+                if (attempt < maxAttempts) continue;
+                throw new ChatGptWebAdapterError(
+                  `ChatGPT native tool relay remained invalid after ${attempt} completed attempts`
+                  + ` (trace=${traceId}, rawChars=${String(malformed.rawChars)}, parseError=${String(malformed.parseError)})`,
+                  {
+                    status: 502,
+                    errorType: "server_error",
+                    code: "native_tool_relay_invalid_json",
+                    retryable: false,
+                  },
+                );
+              }
             }
-          }),
+            throw new Error("Native tool relay retry loop exited unexpectedly");
+          })(),
         );
         const entry = run.entry;
 

@@ -20,6 +20,16 @@ export type NativeToolDecision =
   | { type: "final"; content: string }
   | { type: "tool_calls"; requests: NativeToolRelayRequest[] };
 
+export class NativeToolRelayInvalidJsonError extends Error {
+  readonly parsePosition?: number;
+
+  constructor(message: string, parsePosition?: number) {
+    super(`ChatGPT native tool relay returned invalid JSON: ${message}`);
+    this.name = "NativeToolRelayInvalidJsonError";
+    if (parsePosition !== undefined) this.parsePosition = parsePosition;
+  }
+}
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -509,12 +519,12 @@ function parseJsonObjectInternal(
     }
   }
 
-  throw new Error(
-    `ChatGPT native tool relay returned invalid JSON: ${
-      lastError instanceof Error
-        ? lastError.message
-        : String(lastError)
-    }`,
+  const message = lastError instanceof Error
+    ? lastError.message
+    : String(lastError);
+  throw new NativeToolRelayInvalidJsonError(
+    message,
+    jsonParseErrorPosition(message),
   );
 }
 
@@ -525,6 +535,41 @@ function parseJsonObject(
     text,
     0,
   );
+}
+
+function jsonParseErrorPosition(message: string): number | undefined {
+  const match = message.match(/(?:at position|position|offset)\s+(\d+)/i);
+  if (!match) return undefined;
+  const position = Number(match[1]);
+  return Number.isSafeInteger(position) && position >= 0 ? position : undefined;
+}
+
+/**
+ * The production native relay contract is strict JSON. Compatibility repairs
+ * remain available through parseNativeToolDecision for old direct callers, but
+ * the browser relay must regenerate a malformed decision instead of guessing at
+ * the model's intended string boundaries.
+ */
+export function parseStrictNativeToolDecision(
+  text: string,
+  parsed: CodexParsedRequest,
+): NativeToolDecision {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new NativeToolRelayInvalidJsonError(
+      message,
+      jsonParseErrorPosition(message),
+    );
+  }
+  if (!isObject(value)) {
+    throw new NativeToolRelayInvalidJsonError(
+      "relay decision must be a JSON object",
+    );
+  }
+  return parseNativeToolDecisionObject(value, parsed);
 }
 
 function relayToolMap(
@@ -704,6 +749,14 @@ export function parseNativeToolDecision(
 ): NativeToolDecision {
   const value =
     parseJsonObject(text);
+
+  return parseNativeToolDecisionObject(value, parsed);
+}
+
+function parseNativeToolDecisionObject(
+  value: Record<string, unknown>,
+  parsed: CodexParsedRequest,
+): NativeToolDecision {
 
   const rawDecision =
     value.decision;

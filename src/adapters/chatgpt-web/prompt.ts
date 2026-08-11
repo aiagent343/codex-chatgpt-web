@@ -305,3 +305,33 @@ export function compileChatGptWebPrompt(
   ].join("\n");
   return { text, images };
 }
+
+export function compileNativeRelayRegenerationPrompt(
+  parsed: CodexParsedRequest,
+  capabilities: ChatGptWebCapabilities,
+  retryAttempt: number,
+): CompiledChatGptWebPrompt {
+  if (!Number.isInteger(retryAttempt) || retryAttempt < 1) {
+    throw new Error("Native relay regeneration attempt must be a positive integer");
+  }
+  const compiled = compileChatGptWebPrompt(
+    parsed,
+    capabilities,
+    undefined,
+    true,
+  );
+  const instruction = [
+    "<native_relay_regeneration>",
+    `Regeneration attempt ${retryAttempt}. The preceding native tool decision completed but could not be parsed as strict JSON.`,
+    "Use the same complete Codex task context and the same tool_result above to regenerate the entire native tool decision from scratch.",
+    "Return exactly one strictly valid JSON object and nothing else.",
+    "Do not return Markdown, a code fence, commentary, or explanatory prose.",
+    "Escape every double quote, backslash, carriage return, and newline inside strings according to JSON rules.",
+    "Include every field required by the native relay contract; do not patch, quote, or repeat the malformed prior text.",
+    "</native_relay_regeneration>",
+  ].join("\n");
+  return {
+    ...compiled,
+    text: `${compiled.text}\n${instruction}`,
+  };
+}
