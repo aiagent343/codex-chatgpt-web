@@ -107,6 +107,10 @@ try {
   if (!workbenchPage.ok || !(await workbenchPage.text()).includes("智罗盘AI")) {
     throw new Error("relocated Workbench page did not load from the bundled runtime");
   }
+  const workbenchToolView = await fetch(`http://127.0.0.1:${workbenchPort}/assets/tool-view.js`);
+  if (!workbenchToolView.ok || !(await workbenchToolView.text()).includes("pairToolMessages")) {
+    throw new Error("relocated Workbench tool output renderer did not load from the bundled runtime");
+  }
 
   const unauthenticatedModels = await fetch(`http://127.0.0.1:${port}/v1/models`);
   const unauthenticatedModelsBody = await unauthenticatedModels.json() as { error?: { message?: string } };

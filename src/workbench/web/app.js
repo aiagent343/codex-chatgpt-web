@@ -1,3 +1,5 @@
+import { pairToolMessages, toolView } from "./tool-view.js";
+
 const csrf = document.querySelector('meta[name="workbench-csrf"]').content;
 const byId = (id) => document.getElementById(id);
 const emptyTemplate = document.getElementById("empty-state").cloneNode(true);
@@ -38,10 +40,19 @@ function formatText(value) {
 
 function relativeTime(value) {
   const delta = Date.now() - new Date(value).getTime();
-  if (delta < 60_000) return "now";
-  if (delta < 3_600_000) return `${Math.floor(delta / 60_000)}m`;
-  if (delta < 86_400_000) return `${Math.floor(delta / 3_600_000)}h`;
-  return new Date(value).toLocaleDateString([], { month: "short", day: "numeric" });
+  if (delta < 60_000) return "刚刚";
+  if (delta < 3_600_000) return `${Math.floor(delta / 60_000)} 分钟前`;
+  if (delta < 86_400_000) return `${Math.floor(delta / 3_600_000)} 小时前`;
+  return new Date(value).toLocaleDateString("zh-CN", { month: "short", day: "numeric" });
+}
+
+const STATUS_LABELS = {
+  idle: "空闲", running: "运行中", stopping: "正在停止", error: "错误",
+  interrupted: "已中断", read_only: "只读",
+};
+
+function conversationTitle(title) {
+  return title === "New conversation" ? "新建对话" : title;
 }
 
 function showToast(message, error = false) {
@@ -58,7 +69,7 @@ function renderConversationList() {
   if (state.conversations.length === 0) {
     const empty = document.createElement("div");
     empty.className = "sidebar-empty";
-    empty.textContent = state.query ? "No matching conversations." : state.archived ? "No archived conversations." : "No conversations yet.";
+    empty.textContent = state.query ? "没有匹配的对话。" : state.archived ? "暂无已归档对话。" : "还没有对话。";
     list.append(empty);
     return;
   }
@@ -68,10 +79,10 @@ function renderConversationList() {
     button.dataset.id = conversation.id;
     const title = document.createElement("span");
     title.className = "conversation-item-title";
-    title.textContent = conversation.title;
+    title.textContent = conversationTitle(conversation.title);
     const meta = document.createElement("span");
     meta.className = "conversation-item-meta";
-    meta.textContent = `${relativeTime(conversation.updatedAt)} · ${conversation.model.replace("chatgpt-web/", "")}${conversation.resumable ? " · resumable" : conversation.imported ? " · transcript" : ""}`;
+    meta.textContent = `${relativeTime(conversation.updatedAt)} · ${conversation.model}${conversation.resumable ? " · 可继续" : conversation.imported ? " · 已导入" : ""}`;
     button.append(title, meta);
     button.addEventListener("click", () => openConversation(conversation.id));
     list.append(button);
@@ -86,24 +97,65 @@ function messageElement(message, toolOutputs) {
   article.dataset.seq = String(message.seq);
   const label = document.createElement("div");
   label.className = "message-label";
-  const labelName = message.eventType === "USER" ? "You" : message.eventType === "ASSISTANT" ? "Codex" : message.eventType.replaceAll("_", " ");
+  const labelName = message.eventType === "USER" ? "我" : message.eventType === "ASSISTANT" ? "智罗盘AI" : message.eventType === "TOOL_CALL" ? "工具调用" : message.eventType.replaceAll("_", " ");
   label.innerHTML = `<span>${escapeHtml(labelName)}</span><span class="time">${escapeHtml(new Date(message.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }))}</span>`;
   const body = document.createElement("div");
   body.className = "message-body";
   if (message.eventType === "TOOL_CALL") {
-    const output = toolOutputs.get(message.itemId);
-    const details = document.createElement("details");
-    details.className = "tool-card";
-    details.open = !output;
-    const status = output?.metadata?.status || message.metadata?.status || "running";
-    details.innerHTML = `<summary><span class="tool-icon">$_</span><span class="tool-title">${escapeHtml(message.content)}</span><span class="tool-state">${escapeHtml(status)}</span></summary>`;
+    const output = toolOutputs.get(message.id);
+    const view = toolView(message, output);
+    const card = document.createElement("section");
+    card.className = `tool-card${view.failed ? " failed" : ""}`;
+    card.dataset.itemId = message.itemId;
+    const header = document.createElement("div");
+    header.className = "tool-header";
+    header.innerHTML = `<span class="tool-icon">$_</span><span class="tool-name">${escapeHtml(view.name)}</span><span class="tool-state">${escapeHtml(view.status)}</span>`;
+    const command = document.createElement("pre");
+    command.className = "tool-command";
+    command.textContent = view.command;
+    command.title = view.rawCommand;
+    card.append(header, command);
     if (output) {
+      const outputHeader = document.createElement("div");
+      outputHeader.className = "tool-output-header";
+      const outputLabel = document.createElement("span");
+      outputLabel.textContent = `${view.outputLabel}${view.exitCode === null ? "" : ` · 退出代码 ${view.exitCode}`}`;
+      const actions = document.createElement("span");
+      actions.className = "tool-actions";
       const pre = document.createElement("pre");
       pre.className = "tool-output";
-      pre.textContent = output.content || "[no output]";
-      details.append(pre);
+      pre.textContent = view.preview || "（无输出）";
+      if (view.truncated) {
+        const expand = document.createElement("button");
+        expand.type = "button";
+        expand.className = "tool-action";
+        expand.textContent = "展开全部";
+        expand.addEventListener("click", () => {
+          const expanded = expand.dataset.expanded === "true";
+          expand.dataset.expanded = String(!expanded);
+          expand.textContent = expanded ? "展开全部" : "收起";
+          pre.textContent = expanded ? view.preview : view.full;
+        });
+        actions.append(expand);
+      }
+      const copy = document.createElement("button");
+      copy.type = "button";
+      copy.className = "tool-action";
+      copy.textContent = "复制";
+      copy.addEventListener("click", async () => {
+        try { await navigator.clipboard.writeText(view.full); showToast("工具输出已复制。"); }
+        catch { showToast("无法复制工具输出。", true); }
+      });
+      actions.append(copy);
+      outputHeader.append(outputLabel, actions);
+      card.append(outputHeader, pre);
+    } else {
+      const pending = document.createElement("div");
+      pending.className = "tool-pending";
+      pending.textContent = "等待工具输出…";
+      card.append(pending);
     }
-    body.append(details);
+    body.append(card);
   } else if (message.eventType === "TOOL_OUTPUT") {
     return null;
   } else {
@@ -123,7 +175,7 @@ function renderTimeline() {
     bindSuggestions();
     return;
   }
-  const outputs = new Map(state.messages.filter((message) => message.eventType === "TOOL_OUTPUT").map((message) => [message.itemId, message]));
+  const outputs = pairToolMessages(state.messages);
   for (const message of state.messages) {
     const element = messageElement(message, outputs);
     if (element) timeline.append(element);
@@ -133,19 +185,19 @@ function renderTimeline() {
 
 function renderCurrent() {
   const current = state.current;
-  byId("conversation-title").textContent = current?.title || "New task";
+  byId("conversation-title").textContent = conversationTitle(current?.title || "新建对话");
   byId("cwd").value = current?.cwd || state.bootstrap?.defaultCwd || "";
   byId("model").value = current?.model || "chatgpt-web/medium";
   byId("effort").value = current?.effort || "high";
   const status = current?.status || "idle";
   const pill = byId("conversation-status");
-  pill.textContent = status.replaceAll("_", " ");
+  pill.textContent = STATUS_LABELS[status] || status.replaceAll("_", " ");
   pill.className = `status-pill ${status}`;
   const active = ["running", "stopping"].includes(status);
   byId("stop-turn").classList.toggle("hidden", !active);
   byId("send-turn").disabled = active || !current || current.status === "read_only";
   byId("prompt").disabled = !current || current.status === "read_only";
-  byId("archive-conversation").title = current?.archived ? "Unarchive" : "Archive";
+  byId("archive-conversation").title = current?.archived ? "取消归档" : "归档";
   renderConversationList();
   renderTimeline();
 }
@@ -186,7 +238,7 @@ function openStream(id) {
     void refreshCurrent(id);
   });
   stream.addEventListener("error", () => {
-    if (state.current?.id === id) byId("health-label").textContent = "Reconnecting";
+    if (state.current?.id === id) byId("health-label").textContent = "正在重新连接";
   });
 }
 
@@ -205,8 +257,8 @@ async function createConversation() {
     body: JSON.stringify({ cwd, model: byId("model").value || "chatgpt-web/medium", effort: byId("effort").value || "high" }),
   });
   state.archived = false;
-  byId("list-label").textContent = "Recent";
-  byId("archive-toggle").textContent = "Archived";
+  byId("list-label").textContent = "最近";
+  byId("archive-toggle").textContent = "已归档";
   await loadConversations();
   await openConversation(payload.conversation.id);
   byId("prompt").focus();
@@ -248,7 +300,7 @@ async function saveSettings() {
     state.current = payload.conversation;
     renderCurrent();
     await loadConversations();
-    showToast("Conversation settings updated.");
+    showToast("对话设置已更新。");
   } catch (error) { showToast(error.message, true); }
 }
 
@@ -267,14 +319,14 @@ function bindSuggestions() {
 async function init() {
   try {
     state.bootstrap = await api("/api/bootstrap");
-    for (const model of state.bootstrap.models) byId("model").append(new Option(model.slug.replace("chatgpt-web/", ""), model.slug));
+    for (const model of state.bootstrap.models) byId("model").append(new Option(model.slug, model.slug));
     for (const effort of state.bootstrap.efforts) byId("effort").append(new Option(effort, effort));
     byId("cwd").value = state.bootstrap.defaultCwd;
     byId("model").value = "chatgpt-web/medium";
     byId("effort").value = "high";
     const healthy = state.bootstrap.health.status === "ok";
     byId("health-dot").className = `status-dot ${healthy ? "ok" : "error"}`;
-    byId("health-label").textContent = healthy ? "AI 服务：已连接" : "AI 服务：CLI 不可用";
+    byId("health-label").textContent = healthy ? "工作台已就绪" : "AI 服务：CLI 不可用";
     byId("health-detail").textContent = `127.0.0.1:${state.bootstrap.port} · v${state.bootstrap.version}`;
     await loadConversations(true);
     renderCurrent();
@@ -306,7 +358,7 @@ byId("stop-turn").addEventListener("click", async () => {
 });
 byId("rename-conversation").addEventListener("click", async () => {
   if (!state.current) return;
-  const title = window.prompt("Conversation title", state.current.title)?.trim();
+  const title = window.prompt("对话标题", state.current.title)?.trim();
   if (!title) return;
   try {
     state.current = (await api(`/api/conversations/${state.current.id}`, { method: "PATCH", body: JSON.stringify({ title }) })).conversation;
@@ -321,7 +373,7 @@ byId("archive-conversation").addEventListener("click", async () => {
   } catch (error) { showToast(error.message, true); }
 });
 byId("delete-conversation").addEventListener("click", async () => {
-  if (!state.current || !window.confirm(`Delete “${state.current.title}”? This removes the local history copy, not the Codex rollout.`)) return;
+  if (!state.current || !window.confirm(`删除“${state.current.title}”？这会删除本地历史副本，但不会删除 Codex rollout。`)) return;
   try {
     await api(`/api/conversations/${state.current.id}`, { method: "DELETE", body: "{}" });
     closeStream(); state.current = null; state.messages = []; renderCurrent(); await loadConversations(true);
@@ -336,14 +388,14 @@ byId("search").addEventListener("input", (event) => {
 byId("archive-toggle").addEventListener("click", async () => {
   state.archived = !state.archived;
   state.current = null; state.messages = []; closeStream();
-  byId("list-label").textContent = state.archived ? "Archived" : "Recent";
-  byId("archive-toggle").textContent = state.archived ? "Recent" : "Archived";
+  byId("list-label").textContent = state.archived ? "已归档" : "最近";
+  byId("archive-toggle").textContent = state.archived ? "最近" : "已归档";
   renderCurrent(); await loadConversations(true);
 });
 byId("import-history").addEventListener("click", async () => {
   try {
     const result = await api("/api/import", { method: "POST", body: "{}" });
-    showToast(`Imported ${result.conversations} conversations and ${result.messages} events.`);
+    showToast(`已导入 ${result.conversations} 个对话和 ${result.messages} 条事件。`);
     await loadConversations(!state.current);
   } catch (error) { showToast(error.message, true); }
 });

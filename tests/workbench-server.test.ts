@@ -67,6 +67,10 @@ describe("Workbench HTTP server", () => {
     expect(payload.models.map((model: { slug: string }) => model.slug)).toContain("chatgpt-web/medium");
     expect(payload.health.codexCliVersion).toBe("0.146.1");
     expect(JSON.stringify(payload)).not.toContain(cookie.split("=")[1]!);
+    const toolView = await fetch(`${handle.url}/assets/tool-view.js`);
+    expect(toolView.status).toBe(200);
+    expect(toolView.headers.get("content-type")).toContain("text/javascript");
+    expect(await toolView.text()).toContain("pairToolMessages");
   });
 
   test("rejects unauthenticated, cross-origin, and missing-CSRF mutations", async () => {

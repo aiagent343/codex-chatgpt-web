@@ -107,6 +107,7 @@ for (const relativePath of [
   "app/workbench/index.html",
   "app/workbench/styles.css",
   "app/workbench/app.js",
+  "app/workbench/tool-view.js",
 ]) {
   bundleId.update(relativePath);
   bundleId.update("\0");

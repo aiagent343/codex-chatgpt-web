@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -16,34 +16,34 @@
             <div class="brand-name">智罗盘AI</div>
             <div class="brand-subtitle">AI 工作台</div>
           </div>
-          <button id="sidebar-toggle" class="icon-button mobile-only" aria-label="Close sidebar">×</button>
+          <button id="sidebar-toggle" class="icon-button mobile-only" aria-label="关闭侧栏">×</button>
         </header>
 
         <button id="new-conversation" class="new-button">
           <span aria-hidden="true">＋</span>
-          New task
+          新建对话
         </button>
 
         <label class="search-box">
           <span aria-hidden="true">⌕</span>
-          <input id="search" type="search" placeholder="Search conversations" autocomplete="off" />
+          <input id="search" type="search" placeholder="搜索对话" autocomplete="off" />
         </label>
 
         <div class="list-heading">
-          <span id="list-label">Recent</span>
-          <button id="archive-toggle" class="text-button">Archived</button>
+          <span id="list-label">最近</span>
+          <button id="archive-toggle" class="text-button">已归档</button>
         </div>
-        <nav id="conversation-list" class="conversation-list" aria-label="Conversations"></nav>
+        <nav id="conversation-list" class="conversation-list" aria-label="对话列表"></nav>
 
         <footer class="sidebar-footer">
           <button id="import-history" class="footer-action">
             <span aria-hidden="true">⇣</span>
-            Import CLI history
+            导入 CLI 历史
           </button>
           <div class="runtime-status">
             <span id="health-dot" class="status-dot"></span>
             <div>
-              <div id="health-label">Connecting</div>
+              <div id="health-label">正在连接</div>
               <div id="health-detail" class="muted">127.0.0.1</div>
             </div>
           </div>
@@ -52,44 +52,44 @@
 
       <main class="workspace">
         <header class="topbar">
-          <button id="open-sidebar" class="icon-button mobile-only" aria-label="Open sidebar">☰</button>
+          <button id="open-sidebar" class="icon-button mobile-only" aria-label="打开侧栏">☰</button>
           <div class="title-block">
             <div class="eyebrow">智罗盘AI · Codex</div>
-            <h1 id="conversation-title">New task</h1>
+            <h1 id="conversation-title">新建对话</h1>
           </div>
           <div class="topbar-actions">
-            <span id="conversation-status" class="status-pill">Idle</span>
-            <button id="rename-conversation" class="icon-button" aria-label="Rename conversation" title="Rename">✎</button>
-            <button id="archive-conversation" class="icon-button" aria-label="Archive conversation" title="Archive">⌁</button>
-            <button id="delete-conversation" class="icon-button danger" aria-label="Delete conversation" title="Delete">⌫</button>
+            <span id="conversation-status" class="status-pill">空闲</span>
+            <button id="rename-conversation" class="icon-button" aria-label="重命名对话" title="重命名">✎</button>
+            <button id="archive-conversation" class="icon-button" aria-label="归档对话" title="归档">⌁</button>
+            <button id="delete-conversation" class="icon-button danger" aria-label="删除对话" title="删除">⌫</button>
           </div>
         </header>
 
-        <section class="session-bar" aria-label="Conversation configuration">
+        <section class="session-bar" aria-label="对话设置">
           <label class="field cwd-field">
-            <span>Working directory</span>
+            <span>工作目录</span>
             <input id="cwd" type="text" spellcheck="false" placeholder="F:\path\to\project" />
           </label>
           <label class="field compact-field">
-            <span>Model</span>
+            <span>模型</span>
             <select id="model"></select>
           </label>
           <label class="field compact-field">
-            <span>Effort</span>
+            <span>推理强度</span>
             <select id="effort"></select>
           </label>
-          <button id="save-settings" class="secondary-button">Apply</button>
+          <button id="save-settings" class="secondary-button">应用</button>
         </section>
 
         <section id="timeline" class="timeline" aria-live="polite">
           <div id="empty-state" class="empty-state">
             <div class="empty-glyph" aria-hidden="true">›_</div>
-            <h2>Start a local Codex task</h2>
-            <p>Choose a working directory, then ask Codex to inspect, explain, or work with your project.</p>
+            <h2>开始本地智罗盘AI任务</h2>
+            <p>选择工作目录，然后让智罗盘AI检查、解释或处理你的项目。</p>
             <div class="suggestion-grid">
-              <button class="suggestion" data-prompt="Analyze this project structure and summarize its architecture. Use shell tools to inspect files, but do not modify anything.">Analyze this project</button>
-              <button class="suggestion" data-prompt="Inspect the current git status and recent commits, then summarize the repository state without changing files.">Review repository state</button>
-              <button class="suggestion" data-prompt="Use shell tools to identify the main entry points and test commands, then give me a concise development guide.">Map entry points</button>
+              <button class="suggestion" data-prompt="分析此项目结构并总结其架构。使用 shell 工具检查文件，但不要修改任何内容。">分析当前项目</button>
+              <button class="suggestion" data-prompt="检查当前 git 状态和最近提交，然后在不修改文件的前提下总结仓库状态。">检查仓库状态</button>
+              <button class="suggestion" data-prompt="使用 shell 工具识别主要入口和测试命令，然后给我一份简洁的开发指南。">梳理程序入口</button>
             </div>
           </div>
         </section>
@@ -98,16 +98,16 @@
 
         <section class="composer-wrap">
           <form id="composer" class="composer">
-            <textarea id="prompt" rows="1" maxlength="65536" placeholder="Ask Codex to work on this directory…"></textarea>
+            <textarea id="prompt" rows="1" maxlength="65536" placeholder="让智罗盘AI处理这个目录…"></textarea>
             <div class="composer-footer">
-              <span class="composer-hint">Enter to send · Shift+Enter for a new line</span>
+              <span class="composer-hint">Enter 发送 · Shift+Enter 换行</span>
               <div class="composer-actions">
-                <button id="stop-turn" class="stop-button hidden" type="button">■ Stop</button>
-                <button id="send-turn" class="send-button" type="submit" aria-label="Send message">↑</button>
+                <button id="stop-turn" class="stop-button hidden" type="button">■ 停止</button>
+                <button id="send-turn" class="send-button" type="submit" aria-label="发送消息">↑</button>
               </div>
             </div>
           </form>
-          <p class="local-note">Local agent tools can access your computer. Review the selected working directory before sending.</p>
+          <p class="local-note">本地 Agent 工具可以访问你的电脑；发送前请确认所选工作目录。</p>
         </section>
       </main>
     </div>
