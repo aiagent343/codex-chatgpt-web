@@ -5,6 +5,7 @@ import { deterministicTitle, WorkbenchDatabase } from "./database";
 import { redactWorkbenchText, WorkbenchLogger } from "./logging";
 import type { CodexJsonEvent, CodexRunner, ConversationRecord, MessageRecord } from "./types";
 import { CHATGPT_WEB_MODEL_ROUTES } from "../chatgpt-web-models";
+import { ArtifactService, type PreparedArtifact } from "./artifacts";
 
 const MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
 const EFFORTS = new Set(["minimal", "low", "medium", "high", "xhigh", "ultra"]);
@@ -51,13 +52,14 @@ function boundedContent(value: string): string {
 }
 
 export class ConversationManager {
-  private active: { conversationId: string; controller: AbortController; runId: string } | null = null;
+  private active: { conversationId: string; controller: AbortController; runId: string; artifact: PreparedArtifact | null } | null = null;
   private readonly subscribers = new Map<string, Set<Subscriber>>();
 
   constructor(
     readonly database: WorkbenchDatabase,
     readonly runner: CodexRunner,
     readonly logger: WorkbenchLogger,
+    readonly artifacts?: ArtifactService,
   ) {}
 
   activeTurnCount(): number {
@@ -152,11 +154,14 @@ export class ConversationManager {
       this.database.updateConversation(conversationId, { title: deterministicTitle(prompt) });
     }
     const runId = randomUUID();
+    const artifact = this.artifacts?.isPresentationRequest(prompt)
+      ? this.artifacts.prepare(conversationId, runId)
+      : null;
     const controller = new AbortController();
-    this.active = { conversationId, controller, runId };
+    this.active = { conversationId, controller, runId, artifact };
     this.database.updateConversation(conversationId, { status: "running", lastTurnAt: new Date().toISOString() });
     this.logger.write("info", "turn.started", { conversationId, runId, resumed: Boolean(conversation.codexThreadId) });
-    void this.executeTurn(this.database.getConversation(conversationId)!, prompt, runId, controller);
+    void this.executeTurn(this.database.getConversation(conversationId)!, prompt, runId, controller, artifact);
     return { runId, userMessage };
   }
 
@@ -173,6 +178,7 @@ export class ConversationManager {
     prompt: string,
     runId: string,
     controller: AbortController,
+    artifact: PreparedArtifact | null,
   ): Promise<void> {
     let sawFinal = false;
     let terminalEventError: string | null = null;
@@ -184,6 +190,7 @@ export class ConversationManager {
         model: conversation.model,
         effort: conversation.effort,
         ...(conversation.codexThreadId ? { threadId: conversation.codexThreadId } : {}),
+        ...(artifact ? { artifactNonce: artifact.request.nonce } : {}),
       }, async event => {
         if (event.type === "thread.started" && typeof event.thread_id === "string") {
           this.database.upsertSessionLink({
@@ -212,8 +219,25 @@ export class ConversationManager {
             const message = this.database.getMessage(call.messageId);
             if (message) this.publish(message);
           } else {
+            const rawOutput = typeof event.item.aggregated_output === "string" ? event.item.aggregated_output : "";
+            if (artifact && this.artifacts) {
+              const completedArtifact = this.artifacts.finishFromToolOutput(artifact, rawOutput);
+              if (completedArtifact) {
+                this.logger.write("info", "artifact.completed", {
+                  conversationId: conversation.id,
+                  runId,
+                  artifactId: completedArtifact.id,
+                  status: completedArtifact.status,
+                  backend: completedArtifact.backend,
+                  slideCount: completedArtifact.slideCount,
+                });
+              }
+            }
+            const displayOutput = rawOutput.split(/\r?\n/)
+              .map(line => line.startsWith("ZHILUOPAN_ARTIFACT_RESULT:") ? "[智罗盘AI artifact registered]" : line)
+              .join("\n");
             const output = redactWorkbenchText(
-              boundedContent(typeof event.item.aggregated_output === "string" ? event.item.aggregated_output : ""),
+              boundedContent(displayOutput),
               MAX_EVENT_CONTENT_CHARS,
             );
             this.database.completeToolCall({
@@ -233,7 +257,20 @@ export class ConversationManager {
         }
         if (event.type === "item.completed" && event.item?.type === "agent_message"
           && typeof event.item.text === "string") {
-          const message = this.database.appendMessage(conversation.id, "ASSISTANT", boundedContent(event.item.text), {
+          let assistantText = event.item.text;
+          if (artifact && this.artifacts) {
+            const completion = await this.artifacts.finishFromAssistant(artifact, assistantText);
+            assistantText = completion.displayText || `PPTX 已生成：${completion.record.filename}`;
+            this.logger.write("info", "artifact.completed", {
+              conversationId: conversation.id,
+              runId,
+              artifactId: completion.record.id,
+              status: completion.record.status,
+              backend: completion.record.backend,
+              slideCount: completion.record.slideCount,
+            });
+          }
+          const message = this.database.appendMessage(conversation.id, "ASSISTANT", boundedContent(assistantText), {
             role: "assistant",
             itemId: typeof event.item.id === "string" ? event.item.id : null,
           });
@@ -265,6 +302,7 @@ export class ConversationManager {
         });
       }
       if (result.cancelled) {
+        if (artifact && this.artifacts) this.artifacts.failIfPending(artifact, "Artifact generation was stopped by the user.");
         this.database.updateConversation(conversation.id, { status: "idle" });
         const message = this.database.appendMessage(conversation.id, "SYSTEM_STATUS", "Turn stopped by user.", {
           role: "system",
@@ -276,6 +314,9 @@ export class ConversationManager {
       } else if (!sawFinal) {
         throw new Error("Codex CLI completed without a final assistant message");
       } else {
+        if (artifact && this.artifacts) {
+          this.artifacts.failIfPending(artifact, "Codex completed without invoking the PPTX artifact generator.");
+        }
         this.database.updateConversation(conversation.id, { status: "idle" });
         const message = this.database.appendMessage(conversation.id, "SYSTEM_STATUS", "Turn completed.", {
           role: "system",
@@ -291,6 +332,7 @@ export class ConversationManager {
       });
     } catch (error) {
       const content = redactWorkbenchText(error instanceof Error ? error.message : String(error));
+      if (artifact && this.artifacts) this.artifacts.failIfPending(artifact, content);
       this.database.updateConversation(conversation.id, { status: "error" });
       const message = this.database.appendMessage(conversation.id, "ERROR", content, {
         role: "system",
@@ -299,6 +341,7 @@ export class ConversationManager {
       this.publish(message);
       this.logger.write("error", "turn.failed", { conversationId: conversation.id, runId, message: content });
     } finally {
+      if (artifact && this.artifacts) this.artifacts.cleanup(artifact);
       if (this.active?.runId === runId) this.active = null;
     }
   }

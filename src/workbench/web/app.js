@@ -8,6 +8,7 @@ const state = {
   conversations: [],
   current: null,
   messages: [],
+  artifacts: [],
   archived: false,
   query: "",
   stream: null,
@@ -156,6 +157,57 @@ function messageElement(message, toolOutputs) {
       card.append(pending);
     }
     body.append(card);
+  } else if (message.eventType === "ARTIFACT") {
+    const artifact = message.metadata;
+    const card = document.createElement("section");
+    card.className = `artifact-card ${artifact.status}${artifact.exists ? "" : " missing"}`;
+    const icon = document.createElement("div");
+    icon.className = "artifact-icon";
+    icon.textContent = "PPTX";
+    const detail = document.createElement("div");
+    detail.className = "artifact-detail";
+    const name = document.createElement("div");
+    name.className = "artifact-name";
+    name.textContent = artifact.filename;
+    const meta = document.createElement("div");
+    meta.className = "artifact-meta";
+    const size = artifact.sizeBytes ? `${(artifact.sizeBytes / 1024).toFixed(1)} KB` : "";
+    const slides = artifact.slideCount ? `${artifact.slideCount} 页` : "";
+    const sha = artifact.sha256 ? `SHA-256 ${artifact.sha256.slice(0, 12)}…` : "";
+    meta.textContent = artifact.status === "generating" ? "正在生成可编辑演示文稿…"
+      : artifact.status === "failed" ? (artifact.error || "生成失败")
+        : artifact.exists ? [slides, size, sha].filter(Boolean).join(" · ") : "文件已被移动或删除";
+    detail.append(name, meta);
+    const actions = document.createElement("div");
+    actions.className = "artifact-actions";
+    const actionButton = (text, handler) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "artifact-action";
+      button.textContent = text;
+      button.disabled = artifact.status !== "ready" || !artifact.exists;
+      button.addEventListener("click", handler);
+      return button;
+    };
+    actions.append(actionButton("打开", async () => {
+      try { await api(`/api/conversations/${artifact.conversationId}/artifacts/${artifact.id}/open`, { method: "POST", body: "{}" }); }
+      catch (error) { showToast(error.message, true); void refreshCurrent(artifact.conversationId); }
+    }));
+    const download = document.createElement("a");
+    download.className = `artifact-action${artifact.status !== "ready" || !artifact.exists ? " disabled" : ""}`;
+    download.textContent = "下载 / 保存";
+    download.href = artifact.status === "ready" && artifact.exists
+      ? `/api/conversations/${artifact.conversationId}/artifacts/${artifact.id}/download`
+      : "#";
+    download.download = artifact.filename;
+    if (artifact.status !== "ready" || !artifact.exists) download.addEventListener("click", event => event.preventDefault());
+    actions.append(download);
+    actions.append(actionButton("打开所在文件夹", async () => {
+      try { await api(`/api/conversations/${artifact.conversationId}/artifacts/${artifact.id}/reveal`, { method: "POST", body: "{}" }); }
+      catch (error) { showToast(error.message, true); void refreshCurrent(artifact.conversationId); }
+    }));
+    card.append(icon, detail, actions);
+    body.append(card);
   } else if (message.eventType === "TOOL_OUTPUT") {
     return null;
   } else {
@@ -168,7 +220,7 @@ function messageElement(message, toolOutputs) {
 function renderTimeline() {
   const timeline = byId("timeline");
   timeline.replaceChildren();
-  if (state.messages.length === 0) {
+  if (state.messages.length === 0 && state.artifacts.length === 0) {
     const empty = emptyTemplate.cloneNode(true);
     empty.id = "empty-state";
     timeline.append(empty);
@@ -176,7 +228,20 @@ function renderTimeline() {
     return;
   }
   const outputs = pairToolMessages(state.messages);
-  for (const message of state.messages) {
+  const artifactMessages = state.artifacts.map((artifact) => ({
+    id: `artifact:${artifact.id}`,
+    conversationId: artifact.conversationId,
+    seq: Number.MAX_SAFE_INTEGER,
+    eventType: "ARTIFACT",
+    role: "artifact",
+    content: artifact.filename,
+    itemId: artifact.id,
+    createdAt: artifact.createdAt,
+    metadata: artifact,
+  }));
+  const timelineMessages = [...state.messages, ...artifactMessages]
+    .sort((left, right) => new Date(left.createdAt).getTime() - new Date(right.createdAt).getTime() || left.seq - right.seq);
+  for (const message of timelineMessages) {
     const element = messageElement(message, outputs);
     if (element) timeline.append(element);
   }
@@ -216,6 +281,7 @@ async function openConversation(id) {
   const payload = await api(`/api/conversations/${id}`);
   state.current = payload.conversation;
   state.messages = payload.messages;
+  state.artifacts = payload.artifacts || [];
   renderCurrent();
   openStream(id);
   byId("sidebar-toggle").closest(".sidebar").classList.remove("open");
@@ -246,6 +312,8 @@ async function refreshCurrent(id) {
   const payload = await api(`/api/conversations/${id}`);
   if (state.current?.id !== id) return;
   state.current = payload.conversation;
+  state.messages = payload.messages;
+  state.artifacts = payload.artifacts || [];
   renderCurrent();
   await loadConversations();
 }
@@ -369,14 +437,14 @@ byId("archive-conversation").addEventListener("click", async () => {
   if (!state.current) return;
   try {
     await api(`/api/conversations/${state.current.id}`, { method: "PATCH", body: JSON.stringify({ archived: !state.current.archived }) });
-    closeStream(); state.current = null; state.messages = []; renderCurrent(); await loadConversations(true);
+    closeStream(); state.current = null; state.messages = []; state.artifacts = []; renderCurrent(); await loadConversations(true);
   } catch (error) { showToast(error.message, true); }
 });
 byId("delete-conversation").addEventListener("click", async () => {
   if (!state.current || !window.confirm(`删除“${state.current.title}”？这会删除本地历史副本，但不会删除 Codex rollout。`)) return;
   try {
     await api(`/api/conversations/${state.current.id}`, { method: "DELETE", body: "{}" });
-    closeStream(); state.current = null; state.messages = []; renderCurrent(); await loadConversations(true);
+    closeStream(); state.current = null; state.messages = []; state.artifacts = []; renderCurrent(); await loadConversations(true);
   } catch (error) { showToast(error.message, true); }
 });
 let searchTimer;
@@ -387,7 +455,7 @@ byId("search").addEventListener("input", (event) => {
 });
 byId("archive-toggle").addEventListener("click", async () => {
   state.archived = !state.archived;
-  state.current = null; state.messages = []; closeStream();
+  state.current = null; state.messages = []; state.artifacts = []; closeStream();
   byId("list-label").textContent = state.archived ? "已归档" : "最近";
   byId("archive-toggle").textContent = state.archived ? "最近" : "已归档";
   renderCurrent(); await loadConversations(true);

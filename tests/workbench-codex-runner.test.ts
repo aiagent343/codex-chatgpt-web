@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildCodexArguments } from "../src/workbench/codex-runner";
+import { artifactAwarePrompt, buildCodexArguments } from "../src/workbench/codex-runner";
 
 const base = {
   conversationId: "conversation",
@@ -31,5 +31,17 @@ describe("Workbench Codex runner contract", () => {
     expect(() => buildCodexArguments({ ...base, threadId: "--last" })).toThrow("invalid Codex thread id");
     expect(() => buildCodexArguments({ ...base, effort: "infinite" })).toThrow("Unsupported reasoning effort");
     expect(() => buildCodexArguments(base, "unsafe-everything")).toThrow("Unsupported Workbench sandbox mode");
+  });
+
+  test("requests final semantic Markdown without asking the model to generate PPTX in shell", () => {
+    const nonce = "a".repeat(43);
+    const prompt = artifactAwarePrompt({ ...base, artifactNonce: nonce });
+    expect(prompt).not.toContain(nonce);
+    expect(prompt).toContain("必须恰好提供 11 个内容页");
+    expect(prompt).toContain("不要使用 #、Markdown 标题、项目符号");
+    expect(prompt).toContain("每一轮最多调用一个 shell_command");
+    expect(prompt).toContain("不要用 shell 写演示文稿语义稿");
+    expect(prompt).not.toContain("ZHILUOPAN_ARTIFACT_RUNTIME");
+    expect(prompt).not.toContain("Set-Content");
   });
 });

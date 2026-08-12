@@ -5,6 +5,7 @@ export const WORKBENCH_EVENT_TYPES = [
   "TOOL_OUTPUT",
   "ERROR",
   "SYSTEM_STATUS",
+  "ARTIFACT",
 ] as const;
 
 export type WorkbenchEventType = typeof WORKBENCH_EVENT_TYPES[number];
@@ -63,6 +64,28 @@ export interface ToolCallRecord {
   completedAt: string | null;
 }
 
+export interface ArtifactRecord {
+  id: string;
+  conversationId: string;
+  turnId: string;
+  type: "pptx";
+  filename: string;
+  absolutePath: string;
+  mimeType: string;
+  sizeBytes: number | null;
+  sha256: string | null;
+  status: "generating" | "ready" | "failed";
+  backend: string | null;
+  slideCount: number | null;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublicArtifactRecord extends Omit<ArtifactRecord, "absolutePath"> {
+  exists: boolean;
+}
+
 export interface WorkbenchHealth {
   status: "ok" | "degraded";
   service: "codex-web-workbench";
@@ -102,6 +125,7 @@ export interface RunTurnOptions {
   model: string;
   effort: string;
   threadId?: string;
+  artifactNonce?: string;
 }
 
 export interface CodexRunResult {

@@ -1,0 +1,235 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve, sep } from "node:path";
+import { parseArtifactResult } from "../artifacts/cli";
+import { assertArtifactPath, generatePptx, PPTX_MIME, validatePptx } from "../artifacts/pptx";
+import { parsePresentationMarkdown, presentationFilename } from "../artifacts/semantic-presentation";
+import type { ArtifactGenerationRequest, ArtifactGenerationResult } from "../artifacts/types";
+import type { ArtifactRecord, PublicArtifactRecord } from "./types";
+import { WorkbenchDatabase } from "./database";
+
+const PPTX_INTENT = /(?:\bpptx?\b|power\s*point|幻灯片|演示文稿|做成\s*(?:一份|一个)?\s*ppt)/iu;
+
+export interface PreparedArtifact {
+  artifactId: string;
+  requestPath: string;
+  specPath: string;
+  request: ArtifactGenerationRequest;
+}
+
+export interface ExtractedPresentationEnvelope {
+  markdown: string;
+  displayText: string;
+}
+
+export function extractPresentationEnvelope(text: string, nonce: string): ExtractedPresentationEnvelope {
+  const begin = `[[[ZHILUOPAN_PPTX_SPEC_BEGIN:${nonce}]]]`;
+  const end = `[[[ZHILUOPAN_PPTX_SPEC_END:${nonce}]]]`;
+  const protocolMarkers = text.match(/\[\[\[ZHILUOPAN_PPTX_SPEC_(?:BEGIN|END):/g) ?? [];
+  if (protocolMarkers.length === 0) {
+    const markdown = text.trim();
+    if (!markdown) throw new Error("Assistant returned an empty PPTX semantic response");
+    return { markdown, displayText: "" };
+  }
+  const beginIndex = text.indexOf(begin);
+  const endIndex = text.indexOf(end);
+  if (protocolMarkers.length !== 2 || beginIndex < 0 || endIndex < 0
+    || text.indexOf(begin, beginIndex + begin.length) >= 0
+    || text.indexOf(end, endIndex + end.length) >= 0
+    || endIndex <= beginIndex + begin.length) {
+    throw new Error("Assistant returned an invalid PPTX semantic envelope");
+  }
+  const markdown = text.slice(beginIndex + begin.length, endIndex).trim();
+  if (!markdown) throw new Error("Assistant returned an empty PPTX semantic envelope");
+  const displayText = `${text.slice(0, beginIndex)}${text.slice(endIndex + end.length)}`.trim();
+  return { markdown, displayText };
+}
+
+export class ArtifactService {
+  readonly root: string;
+  readonly requestRoot: string;
+
+  constructor(
+    readonly database: WorkbenchDatabase,
+    root: string,
+    readonly backend: "auto" | "powerpoint-com" | "pptxgenjs" = "auto",
+  ) {
+    this.root = resolve(root);
+    this.requestRoot = join(this.root, ".requests");
+    mkdirSync(this.requestRoot, { recursive: true });
+  }
+
+  isPresentationRequest(prompt: string): boolean {
+    return PPTX_INTENT.test(prompt);
+  }
+
+  prepare(conversationId: string, turnId: string): PreparedArtifact {
+    const artifactId = randomUUID();
+    const nonce = randomBytes(32).toString("base64url");
+    const request: ArtifactGenerationRequest = {
+      schemaVersion: 1,
+      artifactId,
+      conversationId,
+      turnId,
+      nonce,
+      outputRoot: this.root,
+    };
+    const requestPath = join(this.requestRoot, `${turnId}.json`);
+    const specPath = join(this.requestRoot, `${turnId}.presentation.md`);
+    writeFileSync(requestPath, `${JSON.stringify(request)}\n`, { encoding: "utf8", mode: 0o600 });
+    const planned = assertArtifactPath(this.root, join(this.root, conversationId, artifactId, "presentation.pptx"));
+    this.database.createArtifact({
+      id: artifactId,
+      conversationId,
+      turnId,
+      type: "pptx",
+      filename: "presentation.pptx",
+      absolutePath: planned,
+      mimeType: PPTX_MIME,
+    });
+    return { artifactId, requestPath, specPath, request };
+  }
+
+  finishFromToolOutput(prepared: PreparedArtifact, output: string): ArtifactRecord | null {
+    const result = parseArtifactResult(output);
+    if (!result) return null;
+    this.assertResult(prepared, result);
+    if (result.status === "failed") {
+      return this.database.updateArtifact(prepared.artifactId, {
+        filename: basename(result.filename),
+        absolutePath: assertArtifactPath(this.root, result.absolutePath),
+        status: "failed",
+        backend: result.backend,
+        error: result.error?.slice(0, 2_000) || "Artifact generation failed",
+      });
+    }
+    const absolutePath = assertArtifactPath(this.root, result.absolutePath);
+    const expectedDirectory = resolve(this.root, prepared.request.conversationId, prepared.artifactId);
+    if (dirname(absolutePath) !== expectedDirectory) throw new Error("Artifact result path does not match its registry owner");
+    const validation = validatePptx(absolutePath);
+    if (result.validation && (result.validation.sha256 !== validation.sha256 || result.validation.slideCount !== validation.slideCount)) {
+      throw new Error("Artifact result validation did not match the registered file");
+    }
+    return this.database.updateArtifact(prepared.artifactId, {
+      filename: basename(result.filename),
+      absolutePath,
+      sizeBytes: validation.sizeBytes,
+      sha256: validation.sha256,
+      status: "ready",
+      backend: result.backend,
+      slideCount: validation.slideCount,
+      error: null,
+    });
+  }
+
+  async finishFromAssistant(
+    prepared: PreparedArtifact,
+    assistantText: string,
+  ): Promise<{ record: ArtifactRecord; displayText: string }> {
+    try {
+      const extracted = extractPresentationEnvelope(assistantText, prepared.request.nonce);
+      writeFileSync(prepared.specPath, `${extracted.markdown}\n`, { encoding: "utf8", mode: 0o600 });
+      const spec = parsePresentationMarkdown(extracted.markdown);
+      const filename = presentationFilename(spec.title);
+      const directory = assertArtifactPath(
+        this.root,
+        join(this.root, prepared.request.conversationId, prepared.artifactId),
+      );
+      const absolutePath = assertArtifactPath(this.root, resolve(directory, filename));
+      const generated = await generatePptx(spec, absolutePath, { backend: this.backend });
+      const record = this.database.updateArtifact(prepared.artifactId, {
+        filename,
+        absolutePath,
+        sizeBytes: generated.validation.sizeBytes,
+        sha256: generated.validation.sha256,
+        status: "ready",
+        backend: generated.backend,
+        slideCount: generated.validation.slideCount,
+        error: null,
+      });
+      if (!record) throw new Error("Artifact registry row disappeared during generation");
+      return { record, displayText: extracted.displayText };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.database.updateArtifact(prepared.artifactId, { status: "failed", error: message.slice(0, 2_000) });
+      throw error;
+    }
+  }
+
+  failIfPending(prepared: PreparedArtifact, reason: string): ArtifactRecord | null {
+    const current = this.database.getArtifact(prepared.artifactId);
+    if (!current || current.status !== "generating") return current;
+    return this.database.updateArtifact(prepared.artifactId, { status: "failed", error: reason.slice(0, 2_000) });
+  }
+
+  cleanup(prepared: PreparedArtifact): void {
+    try { unlinkSync(prepared.requestPath); } catch {}
+    try { unlinkSync(prepared.specPath); } catch {}
+  }
+
+  listPublic(conversationId: string): PublicArtifactRecord[] {
+    return this.database.listArtifacts(conversationId).map(record => this.toPublic(record));
+  }
+
+  requireOwned(conversationId: string, artifactId: string): ArtifactRecord {
+    const record = this.database.getConversationArtifact(conversationId, artifactId);
+    if (!record) throw new Error("Artifact not found for this conversation");
+    this.assertRegisteredPath(record);
+    return record;
+  }
+
+  requireById(artifactId: string): ArtifactRecord {
+    const record = this.database.getArtifact(artifactId);
+    if (!record) throw new Error("Artifact not found");
+    this.assertRegisteredPath(record);
+    return record;
+  }
+
+  toPublic(record: ArtifactRecord): PublicArtifactRecord {
+    let available = false;
+    try {
+      this.assertRegisteredPath(record);
+      available = record.status === "ready" && existsSync(record.absolutePath);
+    } catch {}
+    const { absolutePath: _path, ...publicRecord } = record;
+    return { ...publicRecord, exists: available };
+  }
+
+  fileBytes(record: ArtifactRecord): Uint8Array {
+    this.assertRegisteredPath(record);
+    if (record.status !== "ready" || !existsSync(record.absolutePath)) throw new Error("Artifact file is unavailable");
+    return readFileSync(record.absolutePath);
+  }
+
+  open(record: ArtifactRecord, reveal = false): void {
+    this.assertRegisteredPath(record);
+    if (record.status !== "ready" || !existsSync(record.absolutePath)) throw new Error("Artifact file is unavailable");
+    if (process.platform === "win32") {
+      const executable = reveal ? "explorer.exe" : join(process.env.SystemRoot || "C:\\Windows", "explorer.exe");
+      const args = reveal ? [`/select,${record.absolutePath}`] : [record.absolutePath];
+      Bun.spawn([executable, ...args], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).unref();
+    } else if (process.platform === "darwin") {
+      Bun.spawn(["open", ...(reveal ? ["-R"] : []), record.absolutePath], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).unref();
+    } else {
+      Bun.spawn(["xdg-open", reveal ? dirname(record.absolutePath) : record.absolutePath], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).unref();
+    }
+  }
+
+  private assertResult(prepared: PreparedArtifact, result: ArtifactGenerationResult): void {
+    if (result.schemaVersion !== 1
+      || result.artifactId !== prepared.artifactId
+      || result.conversationId !== prepared.request.conversationId
+      || result.turnId !== prepared.request.turnId
+      || result.nonce !== prepared.request.nonce
+      || result.type !== "pptx"
+      || result.mimeType !== PPTX_MIME) {
+      throw new Error("Artifact result did not match its one-time registry request");
+    }
+  }
+
+  private assertRegisteredPath(record: ArtifactRecord): void {
+    const actual = assertArtifactPath(this.root, record.absolutePath);
+    const owner = resolve(this.root, record.conversationId, record.id);
+    if (dirname(actual) !== owner || !actual.endsWith(".pptx")) throw new Error("Artifact registry path is invalid");
+  }
+}

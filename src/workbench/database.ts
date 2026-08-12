@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import type {
   ConversationRecord,
   ConversationStatus,
+  ArtifactRecord,
   MessageRecord,
   SessionLinkRecord,
   ToolCallRecord,
@@ -51,6 +52,24 @@ interface SessionLinkRow {
   verified_at: string | null;
 }
 
+interface ArtifactRow {
+  id: string;
+  conversation_id: string;
+  turn_id: string;
+  type: "pptx";
+  filename: string;
+  absolute_path: string;
+  mime_type: string;
+  size_bytes: number | null;
+  sha256: string | null;
+  status: "generating" | "ready" | "failed";
+  backend: string | null;
+  slide_count: number | null;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS workbench_meta (
   key TEXT PRIMARY KEY,
@@ -74,7 +93,7 @@ CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY,
   conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
   seq INTEGER NOT NULL,
-  event_type TEXT NOT NULL CHECK (event_type IN ('USER','ASSISTANT','TOOL_CALL','TOOL_OUTPUT','ERROR','SYSTEM_STATUS')),
+  event_type TEXT NOT NULL CHECK (event_type IN ('USER','ASSISTANT','TOOL_CALL','TOOL_OUTPUT','ERROR','SYSTEM_STATUS','ARTIFACT')),
   role TEXT,
   content TEXT NOT NULL,
   item_id TEXT,
@@ -116,11 +135,30 @@ CREATE TABLE IF NOT EXISTS session_links (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS artifacts (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  turn_id TEXT NOT NULL,
+  type TEXT NOT NULL CHECK (type IN ('pptx')),
+  filename TEXT NOT NULL,
+  absolute_path TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size_bytes INTEGER,
+  sha256 TEXT,
+  status TEXT NOT NULL CHECK (status IN ('generating','ready','failed')),
+  backend TEXT,
+  slide_count INTEGER,
+  error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(conversation_id, turn_id, id)
+);
 CREATE INDEX IF NOT EXISTS idx_conversations_updated ON conversations(archived, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_conversations_status ON conversations(status);
 CREATE INDEX IF NOT EXISTS idx_messages_conversation_seq ON messages(conversation_id, seq);
 CREATE INDEX IF NOT EXISTS idx_tool_calls_conversation ON tool_calls(conversation_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_session_links_thread ON session_links(codex_thread_id);
+CREATE INDEX IF NOT EXISTS idx_artifacts_conversation ON artifacts(conversation_id, created_at);
 `;
 
 function now(): string {
@@ -162,6 +200,26 @@ function messageFromRow(row: MessageRow): MessageRecord {
   };
 }
 
+function artifactFromRow(row: ArtifactRow): ArtifactRecord {
+  return {
+    id: row.id,
+    conversationId: row.conversation_id,
+    turnId: row.turn_id,
+    type: row.type,
+    filename: row.filename,
+    absolutePath: row.absolute_path,
+    mimeType: row.mime_type,
+    sizeBytes: row.size_bytes,
+    sha256: row.sha256,
+    status: row.status,
+    backend: row.backend,
+    slideCount: row.slide_count,
+    error: row.error,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 export function deterministicTitle(prompt: string, maxLength = 72): string {
   const compact = prompt.replace(/\s+/g, " ").trim();
   if (!compact) return "New conversation";
@@ -181,13 +239,15 @@ export class WorkbenchDatabase {
       this.sqlite.exec("PRAGMA synchronous = NORMAL");
     }
     this.sqlite.exec(SCHEMA);
-    this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('schema_version', '1')").run();
+    this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('schema_version', '2')").run();
     this.recoverInterruptedConversations();
+    this.recoverInterruptedArtifacts();
     this.sqlite.exec("PRAGMA optimize");
   }
 
   close(): void {
-    this.sqlite.close(false);
+    Bun.gc(true);
+    this.sqlite.close(true);
   }
 
   recoverInterruptedConversations(): number {
@@ -208,6 +268,18 @@ export class WorkbenchDatabase {
     });
     transaction();
     return interrupted.length;
+  }
+
+  recoverInterruptedArtifacts(): number {
+    const statement = this.sqlite.query(`
+      UPDATE artifacts SET status = 'failed', error = 'Artifact generation was interrupted.', updated_at = ?
+      WHERE status = 'generating'
+    `);
+    try {
+      return statement.run(now()).changes;
+    } finally {
+      statement.finalize();
+    }
   }
 
   createConversation(input: {
@@ -409,6 +481,70 @@ export class WorkbenchDatabase {
     const row = this.sqlite.query("SELECT conversation_id FROM session_links WHERE codex_thread_id = ?")
       .get(threadId) as { conversation_id: string } | null;
     return row?.conversation_id ?? null;
+  }
+
+  createArtifact(input: {
+    id: string;
+    conversationId: string;
+    turnId: string;
+    type: "pptx";
+    filename: string;
+    absolutePath: string;
+    mimeType: string;
+    createdAt?: string;
+  }): ArtifactRecord {
+    const createdAt = input.createdAt ?? now();
+    this.sqlite.query(`
+      INSERT INTO artifacts(
+        id, conversation_id, turn_id, type, filename, absolute_path, mime_type,
+        status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'generating', ?, ?)
+    `).run(input.id, input.conversationId, input.turnId, input.type, input.filename,
+      input.absolutePath, input.mimeType, createdAt, createdAt);
+    return this.getArtifact(input.id)!;
+  }
+
+  updateArtifact(id: string, fields: {
+    filename?: string;
+    absolutePath?: string;
+    sizeBytes?: number | null;
+    sha256?: string | null;
+    status?: "generating" | "ready" | "failed";
+    backend?: string | null;
+    slideCount?: number | null;
+    error?: string | null;
+  }): ArtifactRecord | null {
+    const entries: Array<[string, string | number | null]> = [];
+    if (fields.filename !== undefined) entries.push(["filename", fields.filename]);
+    if (fields.absolutePath !== undefined) entries.push(["absolute_path", fields.absolutePath]);
+    if (fields.sizeBytes !== undefined) entries.push(["size_bytes", fields.sizeBytes]);
+    if (fields.sha256 !== undefined) entries.push(["sha256", fields.sha256]);
+    if (fields.status !== undefined) entries.push(["status", fields.status]);
+    if (fields.backend !== undefined) entries.push(["backend", fields.backend]);
+    if (fields.slideCount !== undefined) entries.push(["slide_count", fields.slideCount]);
+    if (fields.error !== undefined) entries.push(["error", fields.error]);
+    if (!entries.length) return this.getArtifact(id);
+    entries.push(["updated_at", now()]);
+    this.sqlite.query(`UPDATE artifacts SET ${entries.map(([key]) => `${key} = ?`).join(", ")} WHERE id = ?`)
+      .run(...entries.map(([, value]) => value), id);
+    return this.getArtifact(id);
+  }
+
+  getArtifact(id: string): ArtifactRecord | null {
+    const row = this.sqlite.query("SELECT * FROM artifacts WHERE id = ?").get(id) as ArtifactRow | null;
+    return row ? artifactFromRow(row) : null;
+  }
+
+  getConversationArtifact(conversationId: string, id: string): ArtifactRecord | null {
+    const row = this.sqlite.query("SELECT * FROM artifacts WHERE id = ? AND conversation_id = ?")
+      .get(id, conversationId) as ArtifactRow | null;
+    return row ? artifactFromRow(row) : null;
+  }
+
+  listArtifacts(conversationId: string): ArtifactRecord[] {
+    const rows = this.sqlite.query("SELECT * FROM artifacts WHERE conversation_id = ? ORDER BY created_at ASC")
+      .all(conversationId) as ArtifactRow[];
+    return rows.map(artifactFromRow);
   }
 
   startToolCall(input: {

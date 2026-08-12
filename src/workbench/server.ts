@@ -11,6 +11,7 @@ import { isolatedCodexHome, WORKBENCH_HOST, WORKBENCH_PORT, workbenchDataDir } f
 import type { CodexRunner, MessageRecord, WorkbenchHealth } from "./types";
 import { VERSION } from "../version";
 import { CHATGPT_WEB_MODEL_ROUTES } from "../chatgpt-web-models";
+import { ArtifactService } from "./artifacts";
 
 const MAX_JSON_BODY_BYTES = 128 * 1024;
 const SESSION_COOKIE = "cww_session";
@@ -27,6 +28,7 @@ export interface WorkbenchServerOptions {
   database?: WorkbenchDatabase;
   logger?: WorkbenchLogger;
   runner?: CodexRunner;
+  artifactService?: ArtifactService;
 }
 
 export interface WorkbenchServerHandle {
@@ -35,6 +37,7 @@ export interface WorkbenchServerHandle {
   readonly url: string;
   readonly database: WorkbenchDatabase;
   readonly manager: ConversationManager;
+  readonly artifacts: ArtifactService;
   health(): WorkbenchHealth;
   stop(): Promise<void>;
 }
@@ -117,6 +120,12 @@ function requestConversationId(pathname: string, suffix = ""): string | null {
   return id && UUID_PATTERN.test(id) ? id : null;
 }
 
+function requestArtifactIds(pathname: string, action: "download" | "open" | "reveal"): { conversationId: string; artifactId: string } | null {
+  const match = new RegExp(`^/api/conversations/([^/]+)/artifacts/([^/]+)/${action}$`).exec(pathname);
+  if (!match || !UUID_PATTERN.test(match[1]!) || !UUID_PATTERN.test(match[2]!)) return null;
+  return { conversationId: match[1]!, artifactId: match[2]! };
+}
+
 export function launchWorkbench(options: WorkbenchServerOptions = {}): WorkbenchServerHandle {
   const host = options.host ?? WORKBENCH_HOST;
   if (host !== WORKBENCH_HOST) throw new Error("Workbench must bind to 127.0.0.1");
@@ -126,7 +135,8 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
   const database = options.database ?? new WorkbenchDatabase(databasePath);
   const logger = options.logger ?? new WorkbenchLogger(join(dataDir, "workbench.log"));
   const runner = options.runner ?? new ProcessCodexRunner({ codexHome: options.codexHome ?? isolatedCodexHome() });
-  const manager = options.manager ?? new ConversationManager(database, runner, logger);
+  const artifacts = options.artifactService ?? new ArtifactService(database, join(dataDir, "artifacts"));
+  const manager = options.manager ?? new ConversationManager(database, runner, logger, artifacts);
   const assets = assetDirectory(options.assetDir);
   const startedAt = Date.now();
   const csrfSecret = randomBytes(32).toString("base64url");
@@ -222,7 +232,7 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
         if (conversationId && req.method === "GET") {
           const conversation = database.getConversation(conversationId);
           if (!conversation) throw new WorkbenchError("Conversation not found", 404, "not_found");
-          return json({ conversation, messages: database.listMessages(conversationId) });
+          return json({ conversation, messages: database.listMessages(conversationId), artifacts: artifacts.listPublic(conversationId) });
         }
         if (conversationId && req.method === "PATCH") {
           const body = await readJsonBody(req);
@@ -279,6 +289,30 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
           headers.set("connection", "keep-alive");
           return new Response(stream, { headers });
         }
+        const downloadArtifact = requestArtifactIds(url.pathname, "download");
+        if (downloadArtifact && req.method === "GET") {
+          let record;
+          try { record = artifacts.requireOwned(downloadArtifact.conversationId, downloadArtifact.artifactId); }
+          catch { throw new WorkbenchError("Artifact not found", 404, "artifact_not_found"); }
+          let bytes;
+          try { bytes = artifacts.fileBytes(record); }
+          catch { throw new WorkbenchError("Artifact file is unavailable", 410, "artifact_missing"); }
+          const headers = securityHeaders(record.mimeType);
+          headers.set("content-length", String(bytes.byteLength));
+          headers.set("content-disposition", `attachment; filename*=UTF-8''${encodeURIComponent(record.filename)}`);
+          return new Response(new Blob([bytes as unknown as BlobPart]), { headers });
+        }
+        const openArtifact = requestArtifactIds(url.pathname, "open");
+        const revealArtifact = requestArtifactIds(url.pathname, "reveal");
+        if ((openArtifact || revealArtifact) && req.method === "POST") {
+          const target = openArtifact ?? revealArtifact!;
+          let record;
+          try { record = artifacts.requireOwned(target.conversationId, target.artifactId); }
+          catch { throw new WorkbenchError("Artifact not found", 404, "artifact_not_found"); }
+          try { artifacts.open(record, Boolean(revealArtifact)); }
+          catch { throw new WorkbenchError("Artifact file is unavailable", 410, "artifact_missing"); }
+          return json({ opened: true, reveal: Boolean(revealArtifact) });
+        }
         if (req.method === "POST" && url.pathname === "/api/import") {
           if (manager.activeTurnCount() > 0) throw new WorkbenchError("Stop the active turn before importing history", 409, "turn_active");
           const result = importCodexHistory(database, options.codexHome ?? isolatedCodexHome());
@@ -327,6 +361,7 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
     url: `http://${host}:${actualPort}`,
     database,
     manager,
+    artifacts,
     health,
     async stop() {
       if (stopped) return;

@@ -8,6 +8,32 @@ const SUPPORTED_CODEX_VERSION = "0.146.1";
 const THREAD_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EFFORTS = new Set(["minimal", "low", "medium", "high", "xhigh", "ultra"]);
 
+export function artifactAwarePrompt(options: RunTurnOptions): string {
+  if (!options.artifactNonce) return options.prompt;
+  return `你正在智罗盘AI Workbench 中处理一个演示文稿文件请求。请遵循以下产品协议：
+1. 不要生成或执行 Python、VBA、PowerPoint COM 源码，也不要安装任何包。
+2. 你只负责演示文稿的语义内容。可以使用 shell 完成必要的只读分析，但每一轮最多调用一个 shell_command，必须等待其结果后再决定下一步，不要并行调用工具。不要用 shell 写演示文稿语义稿、调用 PPTX 生成器或创建 PPTX 文件；Workbench 会在你的最终回答完成后确定性生成文件。
+3. 使用不会被网页渲染器改写的严格纯文本分段格式：第一段是演示文稿标题；第二段必须以“Subtitle: ”开头；随后必须恰好提供 11 个内容页，每页恰好两个非空段落（页面标题、一个完整要点）。每个段落之间留一个空行。不要使用 #、Markdown 标题、项目符号、编号或代码围栏。每页聚焦一个结论，避免重复和空泛文案。
+4. 最终回答只返回完整的纯文本语义稿本身，不要加解释或交付说明，不要把语义稿放进 shell 命令。Workbench 会把这个 final 作为当前一次性 artifact request 的语义输入。
+
+演示文稿标题
+
+Subtitle: 可选副标题
+
+第一页标题
+
+第一页的完整关键观点
+
+第二页标题
+
+第二页的完整关键观点
+
+（继续保持相同格式，直到第十一页）
+
+用户原始请求：
+${options.prompt}`;
+}
+
 function executableCandidates(env: NodeJS.ProcessEnv): string[] {
   const configured = env.CODEX_WEB_GPT_CODEX_BIN?.trim();
   const candidates = [
@@ -128,7 +154,7 @@ export class ProcessCodexRunner implements CodexRunner {
         CODEX_HOME: this.codexHome,
         CODEX_CHATGPT_WEB_CODEX_JOURNAL: journalPath,
       },
-      stdin: new Blob([options.prompt]),
+      stdin: new Blob([artifactAwarePrompt(options)]),
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -143,6 +169,7 @@ export class ProcessCodexRunner implements CodexRunner {
     else signal.addEventListener("abort", abort, { once: true });
 
     let stderr = "";
+    let streamError: unknown = null;
     const stdoutPromise = readStream(child.stdout, async line => {
       let event: CodexJsonEvent;
       try {
@@ -152,6 +179,9 @@ export class ProcessCodexRunner implements CodexRunner {
       }
       if (event.type === "thread.started" && typeof event.thread_id === "string") threadId = event.thread_id;
       await onEvent(event);
+    }).catch(error => {
+      streamError = error;
+      try { child.kill(); } catch {}
     });
     const stderrPromise = readStream(child.stderr, line => {
       if (stderr.length < MAX_STDERR_CHARS) {
@@ -162,6 +192,7 @@ export class ProcessCodexRunner implements CodexRunner {
     const exitCode = await child.exited;
     await Promise.allSettled([stdoutPromise, stderrPromise]);
     signal.removeEventListener("abort", abort);
+    if (streamError) throw streamError;
     return { exitCode, threadId, stderr: stderr.trim(), cancelled };
   }
 }

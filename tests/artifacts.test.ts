@@ -1,0 +1,284 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ARTIFACT_RESULT_PREFIX, parseArtifactResult } from "../src/artifacts/cli";
+import { generatePptx, powerPointComAvailable, PPTX_MIME, validatePptx } from "../src/artifacts/pptx";
+import { parsePresentationMarkdown, presentationFilename } from "../src/artifacts/semantic-presentation";
+import type { ArtifactGenerationResult } from "../src/artifacts/types";
+import { ArtifactService, extractPresentationEnvelope } from "../src/workbench/artifacts";
+import { WorkbenchDatabase } from "../src/workbench/database";
+
+const roots: string[] = [];
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+});
+
+function root(): string {
+  const path = mkdtempSync(join(tmpdir(), "zhiluopan-artifact-test-"));
+  roots.push(path);
+  return path;
+}
+
+function markdown(slides = 10): string {
+  return [
+    "# 智罗盘AI：PowerShell 助手升级方案",
+    "Subtitle: 可编辑、可验证、可持续交付",
+    ...Array.from({ length: slides }, (_, index) => [
+      `## 第 ${index + 1} 页：结论 ${index + 1}`,
+      "- 中文、English 与 PowerShell $_ 保持完整",
+      "- 路径 C:\\Tools\\repos 与引号 \"text\" 不需要代码转义",
+      "- 每页只表达一个核心判断",
+    ].join("\n")),
+  ].join("\n\n");
+}
+
+function conversation(database: WorkbenchDatabase, id?: string) {
+  return database.createConversation({ id, cwd: process.cwd(), model: "chatgpt-web/medium", effort: "high" });
+}
+
+function marker(result: ArtifactGenerationResult): string {
+  return `${ARTIFACT_RESULT_PREFIX}${Buffer.from(JSON.stringify(result)).toString("base64url")}`;
+}
+
+describe("PPTX artifact generation", () => {
+  test("extracts exactly one nonce-bound semantic envelope without altering its Markdown", () => {
+    const nonce = "artifactNonce_1234567890_artifactNonce";
+    const markdown = "# 标题\r\n\r\n## 页面\r\n- 引号 \\\"、反斜杠 \\\\ 与中文";
+    const extracted = extractPresentationEnvelope(
+      `交付说明\n[[[ZHILUOPAN_PPTX_SPEC_BEGIN:${nonce}]]]\n${markdown}\n[[[ZHILUOPAN_PPTX_SPEC_END:${nonce}]]]\n请下载文件。`,
+      nonce,
+    );
+    expect(extracted.markdown).toBe(markdown);
+    expect(extracted.displayText).toBe("交付说明\n\n请下载文件。");
+    expect(extractPresentationEnvelope(extracted.markdown, nonce)).toEqual({ markdown, displayText: "" });
+    expect(() => extractPresentationEnvelope(
+      `[[[ZHILUOPAN_PPTX_SPEC_BEGIN:${nonce}]]]\n${markdown}`, nonce,
+    )).toThrow("invalid PPTX semantic envelope");
+    expect(() => extractPresentationEnvelope(
+      `[[[ZHILUOPAN_PPTX_SPEC_BEGIN:wrong]]]\nx\n[[[ZHILUOPAN_PPTX_SPEC_END:wrong]]]`, nonce,
+    )).toThrow("invalid PPTX semantic envelope");
+  });
+
+  test("parses Unicode semantic Markdown without source-code indentation", () => {
+    const spec = parsePresentationMarkdown(markdown());
+    expect(spec.title).toContain("智罗盘AI");
+    expect(spec.slides).toHaveLength(10);
+    expect(spec.slides[0]!.bullets[0]).toContain("PowerShell $_");
+    expect(presentationFilename(spec.title)).toEndWith(".pptx");
+  });
+
+  test("deterministically parses strict unmarked three-paragraph slide blocks", () => {
+    const spec = parsePresentationMarkdown([
+      "智罗盘AI 产品方案", "", "Subtitle: 稳定交付", "",
+      "故障根因", "", "模型生成的代码缺少缩进", "", "传输链路逐字符保持", "",
+      "产品边界", "", "模型负责语义", "", "程序负责序列化",
+      "交付验证", "", "生成结果必须可重新打开", "", "文件哈希必须可审计",
+    ].join("\n"));
+    expect(spec).toEqual({
+      title: "智罗盘AI 产品方案",
+      subtitle: "稳定交付",
+      slides: [
+        { title: "故障根因", bullets: ["模型生成的代码缺少缩进", "传输链路逐字符保持"] },
+        { title: "产品边界", bullets: ["模型负责语义", "程序负责序列化"] },
+        { title: "交付验证", bullets: ["生成结果必须可重新打开", "文件哈希必须可审计"] },
+      ],
+    });
+    expect(parsePresentationMarkdown("标题\n\n页面一\n\n一个要点\n\n页面二\n\n另一个要点").slides).toEqual([
+      { title: "页面一", bullets: ["一个要点"] },
+      { title: "页面二", bullets: ["另一个要点"] },
+    ]);
+    expect(() => parsePresentationMarkdown([
+      "标题", "", "页面一", "", "要点一", "", "要点二", "", "页面二", "", "要点三", "", "要点四",
+    ].join("\n"))).toThrow("unambiguous");
+  });
+
+  test("parses the DOM-stable eleven-page title-plus-point format without ambiguity", () => {
+    const raw = [
+      "智罗盘AI Artifact 方案",
+      "Subtitle: 确定性交付",
+      ...Array.from({ length: 11 }, (_, index) => [
+        `第 ${index + 1} 页标题`,
+        `第 ${index + 1} 页的完整关键观点`,
+      ]).flat(),
+    ].join("\n\n");
+    const spec = parsePresentationMarkdown(raw);
+    expect(spec.slides).toHaveLength(11);
+    expect(spec.slides[10]).toEqual({ title: "第 11 页标题", bullets: ["第 11 页的完整关键观点"] });
+  });
+
+  test("generates an editable 11-slide PPTX with the isolated fallback", async () => {
+    const output = join(root(), "中文演示文稿.pptx");
+    const outcome = await generatePptx(parsePresentationMarkdown(markdown()), output, {
+      backend: "pptxgenjs",
+      validateWithCom: false,
+    });
+    expect(outcome.backend).toBe("pptxgenjs");
+    expect(outcome.validation.slideCount).toBe(11);
+    expect(outcome.validation.zipValid).toBe(true);
+    expect(outcome.validation.sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(validatePptx(output).slideCount).toBe(11);
+  });
+
+  test("auto backend falls back when the COM helper is unavailable", async () => {
+    const output = join(root(), "fallback.pptx");
+    const outcome = await generatePptx(parsePresentationMarkdown(markdown(2)), output, {
+      backend: "auto",
+      helperPath: join(root(), "missing-helper.ps1"),
+      validateWithCom: false,
+    });
+    expect(outcome.backend).toBe("pptxgenjs");
+    expect(outcome.validation.slideCount).toBe(3);
+  });
+
+  test("uses the fixed PowerPoint COM helper and reopens the result when available", async () => {
+    if (!powerPointComAvailable()) return;
+    const output = join(root(), "powerpoint-com.pptx");
+    const outcome = await generatePptx(parsePresentationMarkdown(markdown(2)), output, {
+      backend: "powerpoint-com",
+      validateWithCom: true,
+    });
+    expect(outcome.backend).toBe("powerpoint-com");
+    expect(outcome.validation).toMatchObject({ slideCount: 3, zipValid: true, comReopenValid: true });
+  }, 60_000);
+
+  test("rejects malformed or empty semantic specs", () => {
+    expect(() => parsePresentationMarkdown("no headings")).toThrow("needs Markdown headings");
+    expect(() => parsePresentationMarkdown("# Deck only")).toThrow("content slides");
+    expect(parseArtifactResult("not a marker")).toBeNull();
+  });
+});
+
+describe("Artifact registry", () => {
+  test("the bundled CLI consumes semantic Markdown and emits one framed result", async () => {
+    const data = root();
+    const database = new WorkbenchDatabase(join(data, "workbench.sqlite"));
+    const owner = conversation(database);
+    const service = new ArtifactService(database, join(data, "artifacts"));
+    const prepared = service.prepare(owner.id, crypto.randomUUID());
+    writeFileSync(prepared.specPath, markdown(2), "utf8");
+    const child = Bun.spawn([
+      process.execPath, join(import.meta.dir, "..", "src", "cli.ts"), "artifact", "pptx",
+      "--request", prepared.requestPath, "--spec", prepared.specPath, "--backend", "pptxgenjs",
+    ], { stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+    ]);
+    expect(exitCode).toBe(0);
+    expect(stderr).toBe("");
+    expect(stdout.trim().split(/\r?\n/)).toHaveLength(1);
+    const result = parseArtifactResult(stdout);
+    expect(result).toMatchObject({ status: "ready", artifactId: prepared.artifactId, backend: "pptxgenjs" });
+    expect(service.finishFromToolOutput(prepared, stdout)?.status).toBe("ready");
+    database.close();
+  });
+
+  test("the bundled CLI reports malformed semantic content as a framed failure", async () => {
+    const data = root();
+    const database = new WorkbenchDatabase(join(data, "workbench.sqlite"));
+    const owner = conversation(database);
+    const service = new ArtifactService(database, join(data, "artifacts"));
+    const prepared = service.prepare(owner.id, crypto.randomUUID());
+    writeFileSync(prepared.specPath, "not a presentation", "utf8");
+    const child = Bun.spawn([
+      process.execPath, join(import.meta.dir, "..", "src", "cli.ts"), "artifact", "pptx",
+      "--request", prepared.requestPath, "--spec", prepared.specPath, "--backend", "pptxgenjs",
+    ], { stdout: "pipe", stderr: "pipe" });
+    const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+    expect(exitCode).toBe(1);
+    expect(parseArtifactResult(stdout)).toMatchObject({ status: "failed", artifactId: prepared.artifactId });
+    expect(service.finishFromToolOutput(prepared, stdout)?.status).toBe("failed");
+    database.close();
+  });
+
+  test("persists a ready artifact across restart and detects a deleted file", async () => {
+    const data = root();
+    const databasePath = join(data, "workbench.sqlite");
+    let database = new WorkbenchDatabase(databasePath);
+    const owner = conversation(database);
+    let service = new ArtifactService(database, join(data, "artifacts"));
+    const turnId = crypto.randomUUID();
+    const prepared = service.prepare(owner.id, turnId);
+    const spec = parsePresentationMarkdown(markdown(2));
+    const filename = presentationFilename(spec.title);
+    const output = join(service.root, owner.id, prepared.artifactId, filename);
+    const generated = await generatePptx(spec, output, { backend: "pptxgenjs", validateWithCom: false });
+    const result: ArtifactGenerationResult = {
+      schemaVersion: 1,
+      artifactId: prepared.artifactId,
+      conversationId: owner.id,
+      turnId,
+      nonce: prepared.request.nonce,
+      status: "ready",
+      type: "pptx",
+      filename,
+      absolutePath: output,
+      mimeType: PPTX_MIME,
+      backend: generated.backend,
+      validation: generated.validation,
+    };
+    const ready = service.finishFromToolOutput(prepared, marker(result));
+    expect(ready?.status).toBe("ready");
+    expect(service.listPublic(owner.id)[0]?.exists).toBe(true);
+    service.cleanup(prepared);
+    database.close();
+
+    database = new WorkbenchDatabase(databasePath);
+    service = new ArtifactService(database, join(data, "artifacts"));
+    expect(service.listPublic(owner.id)[0]?.slideCount).toBe(3);
+    unlinkSync(output);
+    expect(service.listPublic(owner.id)[0]?.exists).toBe(false);
+    database.close();
+  });
+
+  test("marks interrupted generation failed after database restart", () => {
+    const data = root();
+    const databasePath = join(data, "workbench.sqlite");
+    let database = new WorkbenchDatabase(databasePath);
+    const owner = conversation(database);
+    const service = new ArtifactService(database, join(data, "artifacts"));
+    const prepared = service.prepare(owner.id, crypto.randomUUID());
+    expect(database.getArtifact(prepared.artifactId)?.status).toBe("generating");
+    database.close();
+    database = new WorkbenchDatabase(databasePath);
+    expect(database.getArtifact(prepared.artifactId)?.status).toBe("failed");
+    database.close();
+  });
+
+  test("enforces canonical paths and conversation ownership", () => {
+    const data = root();
+    const database = new WorkbenchDatabase(join(data, "workbench.sqlite"));
+    const first = conversation(database);
+    const second = conversation(database);
+    const service = new ArtifactService(database, join(data, "artifacts"));
+    const prepared = service.prepare(first.id, crypto.randomUUID());
+    expect(() => service.requireOwned(second.id, prepared.artifactId)).toThrow("not found");
+    database.updateArtifact(prepared.artifactId, { absolutePath: join(data, "outside.pptx") });
+    expect(() => service.requireOwned(first.id, prepared.artifactId)).toThrow("escaped");
+    database.close();
+  });
+
+  test("rejects forged result ownership and nonce", () => {
+    const data = root();
+    const database = new WorkbenchDatabase(join(data, "workbench.sqlite"));
+    const owner = conversation(database);
+    const service = new ArtifactService(database, join(data, "artifacts"));
+    const prepared = service.prepare(owner.id, crypto.randomUUID());
+    const forged: ArtifactGenerationResult = {
+      schemaVersion: 1,
+      artifactId: prepared.artifactId,
+      conversationId: owner.id,
+      turnId: prepared.request.turnId,
+      nonce: "A".repeat(43),
+      status: "failed",
+      type: "pptx",
+      filename: "forged.pptx",
+      absolutePath: join(service.root, owner.id, prepared.artifactId, "forged.pptx"),
+      mimeType: PPTX_MIME,
+      backend: "pptxgenjs",
+      error: "forged",
+    };
+    expect(() => service.finishFromToolOutput(prepared, marker(forged))).toThrow("one-time");
+    database.close();
+  });
+});

@@ -13,7 +13,7 @@ const paths: string[] = [];
 
 afterEach(async () => {
   for (const handle of handles.splice(0)) await handle.stop();
-  for (const path of paths.splice(0)) rmSync(path, { recursive: true, force: true });
+  for (const path of paths.splice(0)) rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 async function startHarness() {
@@ -47,7 +47,7 @@ async function startHarness() {
   const html = await rootResponse.text();
   const cookie = rootResponse.headers.get("set-cookie")!.split(";", 1)[0]!;
   const csrf = /name="workbench-csrf" content="([^"]+)"/.exec(html)![1]!;
-  return { handle, database, cookie, csrf, html };
+  return { handle, database, cookie, csrf, html, root };
 }
 
 function authenticatedHeaders(cookie: string, extra: Record<string, string> = {}): Headers {

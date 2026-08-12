@@ -47,6 +47,7 @@ Tables:
 - `tool_calls`: one row per Codex command item
 - `tool_outputs`: one output per tool call
 - `session_links`: Workbench conversation to authoritative Codex thread and rollout
+- `artifacts`: conversation-owned generated files, turn id, type, filename, canonical path, MIME, size, SHA-256, backend, slide count, lifecycle status, and bounded failure detail
 
 Startup changes stale `running` or `stopping` conversations to `error` and adds an interruption event. It does not replay tools.
 
@@ -64,6 +65,25 @@ Tool events are keyed by `(conversation_id, codex_item_id)` and protected by a u
 
 Stopping aborts only the currently owned Codex child. A later user turn resumes the same Codex thread, including its already-recorded tool output.
 
+## Deterministic PPTX artifacts
+
+Presentation requests use a product-owned Artifact Service instead of asking the model to author Python, VBA, or PowerPoint COM source code. After any necessary serial read-only shell inspection, the model's final answer supplies only a strict DOM-stable semantic presentation: deck title, `Subtitle:`, then exactly eleven title-plus-point content-page pairs. Workbench binds that final to the already-created conversation/turn artifact request and performs deterministic serialization:
+
+```text
+final semantic presentation text
+  -> bounded parser
+  -> fixed PowerPoint COM helper (preferred when Office is available)
+  -> bundled PptxGenJS fallback (no global Python or package installation)
+  -> OOXML ZIP + ppt/presentation.xml + slide-count + size + SHA-256 validation
+  -> optional PowerPoint read-only reopen validation
+  -> SQLite artifact registry
+  -> Workbench ARTIFACT card
+```
+
+The registry request is created before the turn and owns a random nonce, artifact id, conversation id, turn id, and canonical output root. The normal Workbench path consumes the final semantic text directly in that owned request and never asks the model to serialize or execute a generator command. The standalone installed artifact CLI remains available for controlled generation and emits one nonce-bound result marker; Workbench accepts that compatibility result only when the request identity, MIME type, canonical owner directory, SHA-256, and slide count agree.
+
+Artifact HTTP routes accept registry ids only. They never accept a filesystem path query. Download, open, and reveal actions re-resolve the registered canonical path beneath the product artifact root and verify conversation ownership. The public API omits absolute paths. A missing or moved file remains visible in history with an unavailable state instead of reading a replacement path.
+
 ## Import
 
 Import reads the isolated CLI `state_5.sqlite` in read-only mode and reads rollout JSONL without modifying either source. Indexed threads with an existing rollout are resumable. Orphan rollout files are imported as transcript-only and receive `read_only` status.
@@ -77,6 +97,7 @@ Import reads the isolated CLI `state_5.sqlite` in read-only mode and reads rollo
 - No CORS opt-in is provided; framing and cross-origin resources are denied.
 - Workbench diagnostics record identifiers and state, not prompts, tool content, cookies, authorization, or tokens.
 - User-visible event content is passed through bounded secret redaction before it is returned by the HTTP API.
+- Artifact files can be downloaded or opened only through a conversation-owned registry id; arbitrary-path reads and cross-conversation ids are rejected.
 - The MVP executes non-interactive Codex turns with `approval_policy=never` and `danger-full-access`, matching the validated isolated CLI workflow. The UI states this explicitly; users must review the per-conversation CWD before sending. `CODEX_WEB_GPT_WORKBENCH_SANDBOX` can narrow the sandbox for controlled deployments.
 
 ## Development

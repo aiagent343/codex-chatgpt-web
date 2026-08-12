@@ -1,0 +1,59 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ARTIFACT_RESULT_PREFIX } from "../src/artifacts/cli";
+import { generatePptx, PPTX_MIME } from "../src/artifacts/pptx";
+import type { ArtifactGenerationResult } from "../src/artifacts/types";
+import { WorkbenchDatabase } from "../src/workbench/database";
+import { WorkbenchLogger } from "../src/workbench/logging";
+import { ConversationManager } from "../src/workbench/manager";
+import { launchWorkbench, type WorkbenchServerHandle } from "../src/workbench/server";
+import type { CodexRunner } from "../src/workbench/types";
+
+const handles: WorkbenchServerHandle[] = [];
+const roots: string[] = [];
+afterEach(async () => {
+  for (const handle of handles.splice(0)) await handle.stop();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+});
+describe("Workbench artifact HTTP API", () => {
+  test("serves a registered artifact by owner ids and rejects arbitrary paths", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-artifact-http-"));
+    roots.push(root);
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn() { throw new Error("not used"); } };
+    const logger = new WorkbenchLogger(join(root, "workbench.log"));
+    const manager = new ConversationManager(database, runner, logger);
+    const handle = launchWorkbench({ port: 0, dataDir: root, database, runner, manager, logger, assetDir: join(import.meta.dir, "..", "src", "workbench", "web") });
+    handles.push(handle);
+    const rootResponse = await fetch(handle.url);
+    const html = await rootResponse.text();
+    const cookie = rootResponse.headers.get("set-cookie")!.split(";", 1)[0]!;
+    const owner = database.createConversation({ cwd: process.cwd(), model: "chatgpt-web/medium", effort: "high" });
+    const other = database.createConversation({ cwd: process.cwd(), model: "chatgpt-web/medium", effort: "high" });
+    const turnId = crypto.randomUUID();
+    const prepared = handle.artifacts.prepare(owner.id, turnId);
+    const filename = "受控文件.pptx";
+    const output = join(handle.artifacts.root, owner.id, prepared.artifactId, filename);
+    const generated = await generatePptx({ title: "受控文件", slides: [{ title: "内容", bullets: ["安全"] }] }, output, { backend: "pptxgenjs", validateWithCom: false });
+    const result: ArtifactGenerationResult = {
+      schemaVersion: 1, artifactId: prepared.artifactId, conversationId: owner.id, turnId,
+      nonce: prepared.request.nonce, status: "ready", type: "pptx", filename, absolutePath: output,
+      mimeType: PPTX_MIME, backend: generated.backend, validation: generated.validation,
+    };
+    handle.artifacts.finishFromToolOutput(prepared, `${ARTIFACT_RESULT_PREFIX}${Buffer.from(JSON.stringify(result)).toString("base64url")}`);
+    const headers = new Headers({ cookie });
+    const conversation = await fetch(`${handle.url}/api/conversations/${owner.id}`, { headers });
+    const payload = await conversation.json();
+    expect(payload.artifacts[0].filename).toBe(filename);
+    expect(JSON.stringify(payload)).not.toContain(output);
+    const download = await fetch(`${handle.url}/api/conversations/${owner.id}/artifacts/${prepared.artifactId}/download`, { headers });
+    expect(download.status).toBe(200);
+    expect(download.headers.get("content-type")).toContain("presentationml.presentation");
+    expect((await download.arrayBuffer()).byteLength).toBe(generated.validation.sizeBytes);
+    expect((await fetch(`${handle.url}/api/conversations/${other.id}/artifacts/${prepared.artifactId}/download`, { headers })).status).toBe(404);
+    expect((await fetch(`${handle.url}/api/artifacts/download?path=${encodeURIComponent(output)}`, { headers })).status).toBe(404);
+    expect(html).toContain("workbench-csrf");
+  });
+});

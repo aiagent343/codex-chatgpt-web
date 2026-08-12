@@ -23,7 +23,9 @@ class ScriptedRunner implements CodexRunner {
 
 const temporaryDirectories: string[] = [];
 afterEach(() => {
-  for (const path of temporaryDirectories.splice(0)) rmSync(path, { recursive: true, force: true });
+  for (const path of temporaryDirectories.splice(0)) {
+    rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 });
 
 function harness(runner: CodexRunner) {

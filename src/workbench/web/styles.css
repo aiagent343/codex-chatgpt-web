@@ -134,6 +134,30 @@ button { color: inherit; }
 .message.error .message-body, .message.system .message-body { padding: 11px 13px; border: 1px solid #513238; border-radius: 9px; background: #24171a; color: #ffb4b4; font-size: 12px; }
 .message.system .message-body { border-color: var(--line); background: var(--panel); color: var(--muted); }
 
+.artifact-card {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 14px;
+  padding: 15px; border: 1px solid #315d58; border-radius: 12px; background: linear-gradient(145deg, #14201f, #11171a);
+}
+.artifact-card.generating { border-color: var(--line-strong); }
+.artifact-card.failed, .artifact-card.missing { border-color: #513238; background: #211719; }
+.artifact-icon {
+  display: grid; place-items: center; width: 46px; height: 46px; border-radius: 10px;
+  color: #10201e; background: var(--accent); font: 800 10px/1 ui-monospace, SFMono-Regular, Consolas, monospace;
+  letter-spacing: .04em;
+}
+.artifact-card.failed .artifact-icon, .artifact-card.missing .artifact-icon { color: #2d1619; background: var(--danger); }
+.artifact-detail { min-width: 0; }
+.artifact-name { overflow: hidden; color: var(--text); font-size: 13px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+.artifact-meta { margin-top: 5px; color: var(--muted); font-size: 10px; line-height: 1.5; }
+.artifact-actions { display: flex; align-items: center; gap: 7px; }
+.artifact-action {
+  display: inline-flex; align-items: center; justify-content: center; min-height: 30px; padding: 0 10px;
+  border: 1px solid var(--line-strong); border-radius: 7px; color: #cbd1d8; background: var(--panel-3);
+  font-size: 10px; text-decoration: none; cursor: pointer;
+}
+.artifact-action:hover:not(:disabled):not(.disabled) { border-color: var(--accent); color: var(--accent-strong); }
+.artifact-action:disabled, .artifact-action.disabled { opacity: .42; cursor: not-allowed; }
+
 .composer-wrap { position: absolute; z-index: 4; right: 0; bottom: 0; left: 0; padding: 24px max(28px, calc((100% - 920px) / 2)) 18px; background: linear-gradient(0deg, var(--bg) 68%, rgba(13,15,18,0)); pointer-events: none; }
 .composer { padding: 10px 11px 9px 15px; border: 1px solid var(--line-strong); border-radius: 14px; background: #161a20; box-shadow: 0 18px 55px rgba(0,0,0,.4); pointer-events: auto; }
 .composer:focus-within { border-color: #53636f; box-shadow: 0 18px 55px rgba(0,0,0,.45), 0 0 0 3px rgba(139,213,202,.05); }
@@ -174,4 +198,6 @@ button { color: inherit; }
   .suggestion-grid { grid-template-columns: 1fr; }
   .suggestion { min-height: 0; }
   .composer-hint { display: none; }
+  .artifact-card { grid-template-columns: auto minmax(0, 1fr); }
+  .artifact-actions { grid-column: 1 / -1; flex-wrap: wrap; }
 }

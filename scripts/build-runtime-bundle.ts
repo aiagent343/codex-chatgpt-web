@@ -38,6 +38,8 @@ if (!build.success) {
   throw new Error(`Runtime bundle failed: ${build.logs.map(log => log.message).join("; ")}`);
 }
 cpSync(join(root, "src", "workbench", "web"), join(appDir, "workbench"), { recursive: true });
+mkdirSync(join(appDir, "artifacts"), { recursive: true });
+copyFileSync(join(root, "src", "artifacts", "pptx", "create-presentation.ps1"), join(appDir, "artifacts", "create-presentation.ps1"));
 
 const browserHelperBuild = await Bun.build({
   entrypoints: [join(root, "src", "adapters", "chatgpt-web", "browser-helper-main.ts")],
@@ -108,6 +110,7 @@ for (const relativePath of [
   "app/workbench/styles.css",
   "app/workbench/app.js",
   "app/workbench/tool-view.js",
+  "app/artifacts/create-presentation.ps1",
 ]) {
   bundleId.update(relativePath);
   bundleId.update("\0");
