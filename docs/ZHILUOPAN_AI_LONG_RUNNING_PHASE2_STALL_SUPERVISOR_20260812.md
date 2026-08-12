@@ -20,6 +20,35 @@
 
 本 checkpoint 只保存已完成的实现与自动验证成果，不表示 Phase 2 最终验收通过。High 恢复后必须另行取得完整的 `requested=high -> actual=high -> tool -> tool output -> continuation -> final` 证据，再创建独立 finalization commit；不得 amend 本 checkpoint。
 
+## Final High acceptance
+
+- `REAL_HIGH_TEST=PASS`
+- `REQUESTED_EFFORT=high`
+- `ACTUAL_EFFORT=high`
+- `REAL_OVER_300S_TEST=PASS`
+- `FINAL_RECEIVED=true`
+- `OLD_300S_TIMEOUT_SEEN=false`
+- `STREAM_DISCONNECT_SEEN=false`
+- `DUPLICATE_TOOL_DISPATCH=false`
+- `PHASE2_FINAL_ACCEPTANCE=true`
+
+2026-08-12 的安装版 2.0.3 最终验收使用 `chatgpt-web/high` 分析
+`F:\onedrive\桌面\MT5_AI_自动迭代器_运行包 - 副本`。Workbench conversation
+`55ef24cb-eb61-44cb-a536-a4266ad3e5f1`、Codex thread
+`019ff4cc-506d-7a50-819c-33955033e425` 从 07:07:33 到 07:43:53（约 36 分 20 秒）
+持续执行。每个 BrowserTurn 均记录
+`reasoning effort verified requested=high actual=high strategy=slider ariaValueNow=2`。
+
+持久事件为 1 USER、26 TOOL_CALL、26 TOOL_OUTPUT、1 ASSISTANT 和 1 SYSTEM_STATUS；所有工具输出
+均已完成，event sequence 无重复，最终 native relay state 为 `FINAL`。任务自然跨过旧 300 秒边界，
+没有 300000 ms absolute timeout、Provider silence timeout、stream disconnect 或 capacity error。
+完成后 Provider 的 HTTP/browser/native-relay counters 与 Workbench activeTurns 全部归零；SQLite
+`integrity_check=ok`，Mission outbox pending=0。
+
+最终验收后的定向测试为 70 pass / 0 fail；typecheck、594 pass / 1 skip / 0 fail 全量回归、
+runtime build、relocatable smoke、NSIS package 和 packaged smoke 全部通过。本 finalization 只结束
+Phase 2 验收，仍未进入 Phase 3。
+
 ## Timeout authority
 
 修改前存在两套可能终止正常长任务的计时：Browser 默认 300,000 ms absolute turn timeout，以及 Provider 对 adapter event silence 的 300 秒 watchdog。Browser 的旧 activity 判据还包含 `running` 和宽泛 DOM/HTML signature 变化，spinner 或 rerender 可能造成假活跃。
