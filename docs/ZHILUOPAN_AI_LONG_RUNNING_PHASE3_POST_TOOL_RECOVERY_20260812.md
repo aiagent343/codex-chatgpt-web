@@ -39,3 +39,31 @@ Phase 3 定向测试：18 pass / 0 fail。覆盖 completed/multiple/failed tool 
 真实安装版 process restart PASS：在全新临时 Mission 中完成 seed read 与一次 `VERIFIABLE_SIDE_EFFECT` 文件写入后，精确停止 Launcher/Provider；原 HTTP 客户端如预期 connection refused。lease 过期后以无 fault-injection 的普通安装版重启，startup scan 记录 `turn.post_tool_restart_recovery_started`，同一 Mission 只新增一次 SHA/read tool 并返回 final。持久 operation 恰为 read、write、restart 后 read 三条且全部 COMPLETED；write operation 仅一条、dispatch=1。最终 SHA-256=`F1F215F065E0B448B2DEBE21D3D93BA47803132D6C73D32EE20E09DA458CC33D`。
 
 最终要求：`POST_TOOL_AUTO_RECOVERY=true`；`UNKNOWN_NON_IDEMPOTENT_AUTO_REPLAY=false`；已完成副作用重复派发=0。
+
+## Final installed user-visible acceptance
+
+冻结结论：
+
+- `PHASE3_FINAL_ACCEPTANCE=true`
+- `USER_VISIBLE_ACCEPTANCE=PASS`
+- `VISIBLE_INSTALLED_BUILD=PASS`
+- `INSTALLED_BUILD_HEAD=76d2ae804fe6e7b95010cb1227bf094fbda31ad7`
+- `REAL_PHASE3_E2E=PASS`
+- `REAL_HIGH_REGRESSION_TEST=PASS`
+- `POST_TOOL_AUTO_RECOVERY=true`
+- `DUPLICATE_SIDE_EFFECT_TOOL=0`
+- `PROCESS_RESTART_RECOVERY=PASS`
+- `WRITE_FILE_IDEMPOTENCY=PASS`
+- `GIT_IDEMPOTENCY=PASS`
+- `ARTIFACT_IDEMPOTENCY=PASS`
+- `FULL_TEST_RESULT=612 pass / 1 skip / 0 fail`
+
+本人在可见安装版智罗盘AI Workbench 中完成真实人工操作。人工任务要求在桌面写入并读取验证文件，结果为：
+
+- `PATH=F:\onedrive\桌面\phase3_user_acceptance.txt`
+- `CONTENT=Phase 3 user acceptance test`
+- `EXACT_MATCH=true`
+- `LENGTH=28`
+- `FINAL_RECEIVED=true`
+
+测试工具调用、stdout 与最终回复均在 Workbench 中正常可见。必须如实说明：测试文件在最终 `Set-Content` 之前已经可以由 `Get-Content` 成功读取，因此本次人工测试不声称“首次创建此前不存在的文件”。它实际验证的是可见 Workbench、真实工具执行、写入/读取、精确内容校验以及最终回复的完整用户链路。
