@@ -143,11 +143,12 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
   const missionRepository = new MissionRepository(database);
   const postToolRecovery = new PostToolRecoveryCoordinator(missionRepository);
   installPostToolRecoveryCoordinator(postToolRecovery);
-  const manager = options.manager ?? new ConversationManager(database, runner, logger, artifacts, postToolRecovery);
   const missionJournal = new MissionJournalFlusher(database, join(dataDir, "mission-recovery.jsonl"));
   const missionRecoveryCoordinator = new MissionRecoveryCoordinator(missionRepository, missionJournal, {
     instanceId: phase3RuntimeInstanceId, leaseMs: postToolRecovery.leaseMs,
   });
+  const manager = options.manager ?? new ConversationManager(database, runner, logger, artifacts, postToolRecovery,
+    missionRecoveryCoordinator);
   const missionRecovery = missionRecoveryCoordinator.scan();
   logger.write("info", "mission.recovery_scan_completed", {
     instanceId: missionRecovery.instanceId,
@@ -169,8 +170,15 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
   }, 1_000);
   missionJournalTimer.unref?.();
   const missionLeaseTimer = setInterval(() => {
-    postToolRecovery.renewOwnedLeases();
-    try { missionRecoveryCoordinator.scan(); } catch (error) {
+    missionRecoveryCoordinator.renewHeartbeat();
+    try {
+      const periodic = missionRecoveryCoordinator.scan();
+      for (const plan of periodic.plans) {
+        if (plan.recommendedAction !== "RESUME_SAFE" || plan.retryableOperations.length > 0
+          || plan.verifyRequiredOperations.length > 0 || plan.unknownOperations.length > 0) continue;
+        if (manager.activeTurnCount() === 0) manager.resumePhase4Mission(plan.missionId, plan.failureDomain ?? "LEASE_EXPIRED");
+      }
+    } catch (error) {
       logger.write("error", "mission.periodic_recovery_scan_failed", {
         message: error instanceof Error ? error.message : String(error),
       });
@@ -379,16 +387,17 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
 
   void (async () => {
     for (const plan of missionRecovery.plans) {
-      if (plan.recommendedAction !== "RESUME_SAFE" || plan.completedOperations.length === 0
-        || plan.retryableOperations.length > 0 || plan.verifyRequiredOperations.length > 0 || plan.unknownOperations.length > 0) continue;
+      if (plan.recommendedAction !== "RESUME_SAFE"
+        || plan.verifyRequiredOperations.length > 0 || plan.unknownOperations.length > 0) continue;
       while (!stopped && manager.activeTurnCount() > 0) await Bun.sleep(100);
       if (stopped) return;
-      manager.resumeRecoveredMission(plan.missionId);
+      manager.resumePhase4Mission(plan.missionId, plan.failureDomain ?? "WORKBENCH_PROCESS_LOST");
     }
   })();
 
   function health(): WorkbenchHealth {
     const counts = database.counts();
+    const recoveryHealth = missionRepository.recoveryHealth();
     return {
       status: cliError ? "degraded" : "ok",
       service: "codex-web-workbench",
@@ -401,6 +410,8 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
       messages: counts.messages,
       databasePath: createHash("sha256").update(databasePath).digest("hex").slice(0, 16),
       codexCliVersion: runner.cliVersion,
+      ...recoveryHealth,
+      activeRecoveries: missionRecoveryCoordinator.activeRecoveryCount(),
     };
   }
 

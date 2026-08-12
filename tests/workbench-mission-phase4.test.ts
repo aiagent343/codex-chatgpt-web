@@ -1,0 +1,196 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { WorkbenchDatabase } from "../src/workbench/database";
+import { MissionJournalFlusher } from "../src/workbench/mission/journal";
+import { MissionRepository } from "../src/workbench/mission/repository";
+import { MissionRecoveryCoordinator } from "../src/workbench/mission/recovery";
+import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
+import { classifyMissionFailure, componentRecoveryBackoffMs } from "../src/workbench/mission/phase4-recovery";
+
+const roots: string[] = [];
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+
+function fixture(options: { componentBudget?: number; overallBudget?: number } = {}) {
+  const root = mkdtempSync(join(tmpdir(), "cww-phase4-")); roots.push(root);
+  const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+  const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
+  const repository = new MissionRepository(database);
+  const postTool = new PostToolRecoveryCoordinator(repository, { instanceId: "owner-a", leaseMs: 60_000 });
+  const context = postTool.createTurnMission({ conversationId: conversation.id, title: "phase4", goal: "recover",
+    threadId: "019ff000-0000-7000-8000-000000000004" });
+  const journal = new MissionJournalFlusher(database, join(root, "mission.jsonl"));
+  const recovery = new MissionRecoveryCoordinator(repository, journal, {
+    instanceId: "owner-a", leaseMs: 60_000, sleep: async () => {}, ...options,
+  });
+  return { root, database, conversation, repository, postTool, context, journal, recovery };
+}
+
+function completeTool(value: ReturnType<typeof fixture>, key = "write", safetyClass: "READ_ONLY" | "VERIFIABLE_SIDE_EFFECT" = "VERIFIABLE_SIDE_EFFECT") {
+  let operation = value.repository.prepareOperation({ missionId: value.context.mission.id, stepId: value.context.step.id,
+    attemptId: value.context.attempt.id, operationKey: key, toolName: "shell_command", safetyClass,
+    operationInput: { command: safetyClass === "READ_ONLY" ? "Get-Date" : "Set-Content result.txt once" } }, value.context.mission.fencingToken);
+  operation = value.repository.transitionOperation(operation.id, "DISPATCHING", value.context.mission.fencingToken);
+  operation = value.repository.transitionOperation(operation.id, "DISPATCHED", value.context.mission.fencingToken);
+  return value.repository.transitionOperation(operation.id, "COMPLETED", value.context.mission.fencingToken, { output: "done" });
+}
+
+describe("Mission Runtime Phase 4 process recovery", () => {
+  test("failure domains remain structured and backoff is bounded with deterministic jitter", () => {
+    expect(classifyMissionFailure(new Error("browser helper exited unexpectedly"))).toBe("BROWSER_WORKER_CRASH");
+    expect(classifyMissionFailure(new Error("browser page crashed"))).toBe("BROWSER_PAGE_CRASH");
+    expect(classifyMissionFailure(new Error("Selected model is at capacity"))).toBe("EXTERNAL_MODEL_CAPACITY");
+    expect(classifyMissionFailure(new Error("codex child exited 1"))).toBe("CODEX_CHILD_CRASH");
+    const first = componentRecoveryBackoffMs("CODEX_CHILD_CRASH", 1, "mission");
+    expect(first).toBe(componentRecoveryBackoffMs("CODEX_CHILD_CRASH", 1, "mission"));
+    expect(componentRecoveryBackoffMs("CODEX_CHILD_CRASH", 30, "mission")).toBeLessThanOrEqual(33_000);
+  });
+
+  test("browser page, worker, and process recovery recreate only the component after completed tools", async () => {
+    for (const [domain, expected] of [["BROWSER_PAGE_CRASH", "browser-page"], ["BROWSER_WORKER_CRASH", "browser-worker"],
+      ["BROWSER_PROCESS_CRASH", "browser-process"]] as const) {
+      const value = fixture();
+      const operation = completeTool(value, domain);
+      value.postTool.markActiveAttemptFailure(value.context.mission.id, domain, "crashed");
+      const plan = value.recovery.planComponentFailure(value.context.mission.id, domain, "crashed");
+      expect(plan.completedOperations).toEqual([operation.id]);
+      expect(plan.component).toBe(expected);
+      let calls = 0;
+      const result = await value.recovery.execute(plan, {
+        recreateBrowserPage: () => { calls += 1; }, recreateBrowserWorker: () => { calls += 1; },
+        restartBrowserProcess: () => { calls += 1; },
+      });
+      expect(result.status).toBe("RECOVERED");
+      expect(calls).toBe(1);
+      expect(value.repository.getOperation(operation.id)?.status).toBe("COMPLETED");
+      value.database.close();
+    }
+  });
+
+  test("Codex child crash before a tool resumes the real thread with a new Attempt", async () => {
+    const value = fixture();
+    value.postTool.markActiveAttemptFailure(value.context.mission.id, "CODEX_CHILD_CRASH", "child exited");
+    const plan = value.recovery.planComponentFailure(value.context.mission.id, "CODEX_CHILD_CRASH", "child exited");
+    expect(plan.component).toBe("codex-child");
+    const mission = value.repository.getMission(value.context.mission.id)!;
+    if (mission.status === "RUNNING") value.repository.transitionMission(mission.id, "RECOVERING", mission.fencingToken);
+    const resumed = value.postTool.resumeAfterComponentFailure(mission.id, "CODEX_CHILD_CRASH");
+    expect(resumed?.context.attempt.codexThreadId).toBe("019ff000-0000-7000-8000-000000000004");
+    expect(resumed?.prompt).toContain("No tool operation was dispatched");
+    value.database.close();
+  });
+
+  test("Codex child crash after a completed side effect never reopens it", async () => {
+    const value = fixture();
+    const completed = completeTool(value);
+    value.postTool.markActiveAttemptFailure(value.context.mission.id, "CODEX_CHILD_CRASH", "child exited");
+    value.recovery.planComponentFailure(value.context.mission.id, "CODEX_CHILD_CRASH", "child exited");
+    let mission = value.repository.getMission(value.context.mission.id)!;
+    if (mission.status === "RUNNING") mission = value.repository.transitionMission(mission.id, "RECOVERING", mission.fencingToken);
+    const resumed = value.postTool.resumeAfterComponentFailure(mission.id, "CODEX_CHILD_CRASH");
+    expect(resumed?.prompt).toContain(completed.id);
+    expect(value.repository.getOperation(completed.id)?.status).toBe("COMPLETED");
+    expect(value.repository.listOperations(mission.id)).toHaveLength(1);
+    value.database.close();
+  });
+
+  test("safe interrupted operation is retryable but unknown non-idempotent enters WAITING_USER", () => {
+    const safe = fixture();
+    let read = safe.repository.prepareOperation({ missionId: safe.context.mission.id, stepId: safe.context.step.id,
+      attemptId: safe.context.attempt.id, operationKey: "read", toolName: "shell_command", safetyClass: "READ_ONLY",
+      operationInput: { command: "Get-Date" } }, safe.context.mission.fencingToken);
+    read = safe.repository.transitionOperation(read.id, "DISPATCHING", safe.context.mission.fencingToken);
+    safe.postTool.failSafeInFlightOperations(safe.context.mission.id);
+    const safePlan = safe.recovery.planComponentFailure(safe.context.mission.id, "CODEX_CHILD_CRASH", "exit");
+    expect(safePlan.retryableOperations).toEqual([read.id]);
+    expect(safePlan.recoveryAction).toBe("RESUME_CODEX");
+    safe.database.close();
+
+    const unsafe = fixture();
+    let send = unsafe.repository.prepareOperation({ missionId: unsafe.context.mission.id, stepId: unsafe.context.step.id,
+      attemptId: unsafe.context.attempt.id, operationKey: "send", toolName: "send_email", safetyClass: "NON_IDEMPOTENT_SIDE_EFFECT",
+      operationInput: { to: "test@example.invalid" } }, unsafe.context.mission.fencingToken);
+    send = unsafe.repository.transitionOperation(send.id, "DISPATCHING", unsafe.context.mission.fencingToken);
+    send = unsafe.repository.transitionOperation(send.id, "DISPATCHED", unsafe.context.mission.fencingToken);
+    const unsafePlan = unsafe.recovery.planComponentFailure(unsafe.context.mission.id, "CODEX_CHILD_CRASH", "exit");
+    expect(unsafePlan.unknownOperations).toEqual([send.id]);
+    expect(unsafe.repository.getMission(unsafe.context.mission.id)?.status).toBe("WAITING_USER");
+    unsafe.database.close();
+  });
+
+  test("expired lease takeover fences every stale owner mutation", () => {
+    const value = fixture();
+    const old = value.repository.getMission(value.context.mission.id)!;
+    const takeoverAt = new Date(Date.now() + 120_000);
+    const next = value.repository.takeoverExpiredMission(old.id, "owner-b", 60_000, takeoverAt);
+    expect(next.fencingToken).toBe(old.fencingToken + 1);
+    const staleWrites = [
+      () => value.repository.transitionMission(old.id, "RECOVERING", old.fencingToken),
+      () => value.repository.checkpoint({ missionId: old.id, eventType: "MISSION_STATE_CHANGE", state: {} }, old.fencingToken),
+      () => value.repository.bindAttemptRuntime(value.context.attempt.id, old.fencingToken, { browserTurnId: "stale" }),
+    ];
+    let successful = 0;
+    for (const write of staleWrites) { try { write(); successful += 1; } catch (error) { expect(error).toMatchObject({ code: "fencing_conflict" }); } }
+    expect(successful).toBe(0);
+    value.database.close();
+  });
+
+  test("component and overall circuit breaker stop repeated restart loops", async () => {
+    const value = fixture({ componentBudget: 2, overallBudget: 3 });
+    value.postTool.markActiveAttemptFailure(value.context.mission.id, "PROVIDER_PROCESS_LOST", "lost");
+    const plan = value.recovery.planComponentFailure(value.context.mission.id, "PROVIDER_PROCESS_LOST", "lost");
+    let restarts = 0;
+    const result = await value.recovery.execute(plan, { restartProvider: () => { restarts += 1; throw new Error("start failed"); } });
+    expect(result.status).toBe("WAITING_USER");
+    expect(restarts).toBe(2);
+    expect(value.repository.getMission(value.context.mission.id)?.status).toBe("WAITING_USER");
+    expect(value.repository.listRecoveryEvents(value.context.mission.id).some(event => event.eventType === "MISSION_RECOVERY_EXHAUSTED")).toBe(true);
+    value.database.close();
+  });
+
+  test("recovery journal remains transactional and flushes all component events", async () => {
+    const value = fixture(); completeTool(value, "read", "READ_ONLY");
+    value.postTool.markActiveAttemptFailure(value.context.mission.id, "WORKBENCH_PROCESS_LOST", "restart");
+    const plan = value.recovery.planComponentFailure(value.context.mission.id, "WORKBENCH_PROCESS_LOST", "restart");
+    await value.recovery.execute(plan, { resumeWorkbench: () => true });
+    expect(value.journal.flush().pendingRecords).toBe(0);
+    expect(value.database.integrityCheck()).toBe("ok");
+    expect(value.repository.listRecoveryEvents(value.context.mission.id).map(event => event.eventType)).toContain("MISSION_RECOVERY_SUCCEEDED");
+    value.database.close();
+  });
+
+  test("all Phase 4 failure domains generate the documented recovery ladder", () => {
+    const domains = [
+      "BROWSER_PAGE_CRASH", "BROWSER_WORKER_CRASH", "BROWSER_PROCESS_CRASH", "CODEX_CHILD_CRASH",
+      "PROVIDER_PROCESS_LOST", "WORKBENCH_PROCESS_LOST", "TRANSPORT_DISCONNECT", "COMPONENT_START_FAILURE",
+      "LEASE_EXPIRED", "EXTERNAL_MODEL_CAPACITY", "MODEL_STALL",
+    ] as const;
+    for (const domain of domains) {
+      const value = fixture();
+      value.postTool.markActiveAttemptFailure(value.context.mission.id, domain, domain);
+      const plan = value.recovery.planComponentFailure(value.context.mission.id, domain, domain);
+      expect(plan.failureDomain).toBe(domain);
+      expect(plan.recoveryLevel).toBeGreaterThanOrEqual(1);
+      expect(plan.recoveryLevel).toBeLessThanOrEqual(6);
+      expect(plan.fencingToken).toBe(value.repository.getMission(value.context.mission.id)?.fencingToken);
+      value.database.close();
+    }
+  });
+
+  test("multiple sequential component failures preserve one Mission owner", async () => {
+    const value = fixture();
+    const completed = completeTool(value);
+    for (const domain of ["BROWSER_PAGE_CRASH", "CODEX_CHILD_CRASH", "PROVIDER_PROCESS_LOST"] as const) {
+      const plan = value.recovery.planComponentFailure(value.context.mission.id, domain, domain);
+      const hooks = {
+        recreateBrowserPage: () => true, resumeCodex: () => true, restartProvider: () => true,
+      };
+      expect((await value.recovery.execute(plan, hooks)).status).toBe("RECOVERED");
+      expect(value.repository.getOperation(completed.id)?.status).toBe("COMPLETED");
+    }
+    expect(value.repository.getMission(value.context.mission.id)?.ownerInstanceId).toBe("owner-a");
+    expect(value.repository.recoveryHealth().orphanAttempts).toBe(0);
+    value.database.close();
+  });
+});

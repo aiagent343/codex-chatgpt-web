@@ -7,6 +7,8 @@ import type { CodexJsonEvent, CodexRunner, ConversationRecord, MessageRecord } f
 import { CHATGPT_WEB_MODEL_ROUTES, codexEffortForChatGptWebModel } from "../chatgpt-web-models";
 import { ArtifactService, type PreparedArtifact } from "./artifacts";
 import type { PostToolRecoveryCoordinator } from "./mission/post-tool-recovery";
+import type { MissionRecoveryCoordinator } from "./mission/recovery";
+import { classifyMissionFailure } from "./mission/phase4-recovery";
 
 const MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
 const MAX_PROMPT_CHARS = 64 * 1024;
@@ -61,6 +63,7 @@ export class ConversationManager {
     readonly logger: WorkbenchLogger,
     readonly artifacts?: ArtifactService,
     readonly missionRecovery?: PostToolRecoveryCoordinator,
+    readonly processRecovery?: MissionRecoveryCoordinator,
   ) {}
 
   activeTurnCount(): number {
@@ -223,6 +226,27 @@ export class ConversationManager {
     });
     this.publish(message);
     this.logger.write("info", "turn.post_tool_restart_recovery_started", { conversationId: conversation.id, runId, missionId });
+    void this.executeTurn({ ...conversation, codexThreadId: resumed.context.attempt.codexThreadId },
+      resumed.prompt, runId, controller, null);
+    return true;
+  }
+
+  resumePhase4Mission(missionId: string, recoveryReason: string): boolean {
+    if (this.active || !this.missionRecovery) return false;
+    const resumed = this.missionRecovery.resumeAfterComponentFailure(missionId, recoveryReason);
+    if (!resumed) return false;
+    const conversation = this.database.getConversation(resumed.context.mission.conversationId);
+    if (!conversation || !resumed.context.attempt.codexThreadId) return false;
+    const runId = randomUUID();
+    const controller = new AbortController();
+    this.active = { conversationId: conversation.id, controller, runId, artifact: null,
+      missionId, attemptId: resumed.context.attempt.id };
+    this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
+    const message = this.database.appendMessage(conversation.id, "SYSTEM_STATUS", "Recovering Mission after a component failure.", {
+      role: "system", metadata: { code: "phase4_component_recovery", runId, missionId, recoveryReason },
+    });
+    this.publish(message);
+    this.logger.write("info", "turn.phase4_component_recovery_started", { conversationId: conversation.id, runId, missionId, recoveryReason });
     void this.executeTurn({ ...conversation, codexThreadId: resumed.context.attempt.codexThreadId },
       resumed.prompt, runId, controller, null);
     return true;
@@ -403,6 +427,35 @@ export class ConversationManager {
       }
     } catch (error) {
       const content = redactWorkbenchText(error instanceof Error ? error.message : String(error));
+      const activeMissionId = this.active?.runId === runId ? this.active.missionId : undefined;
+      const failureDomain = classifyMissionFailure(error);
+      if (activeMissionId && this.missionRecovery && this.processRecovery) {
+        try {
+          if (this.active?.runId === runId) this.active = null;
+          this.missionRecovery.markActiveAttemptFailure(activeMissionId, failureDomain, content);
+          this.missionRecovery.failSafeInFlightOperations(activeMissionId);
+          const plan = this.processRecovery.planComponentFailure(activeMissionId, failureDomain, content);
+          const result = await this.processRecovery.execute(plan, {
+            recreateBrowserPage: () => this.resumePhase4Mission(activeMissionId, failureDomain),
+            recreateBrowserWorker: () => this.resumePhase4Mission(activeMissionId, failureDomain),
+            restartBrowserProcess: () => this.resumePhase4Mission(activeMissionId, failureDomain),
+            resumeCodex: () => this.resumePhase4Mission(activeMissionId, failureDomain),
+            restartProvider: () => this.resumePhase4Mission(activeMissionId, failureDomain),
+            resumeWorkbench: () => this.resumePhase4Mission(activeMissionId, failureDomain),
+          });
+          if (result.status === "RECOVERED") {
+            this.logger.write("info", "turn.phase4_component_recovery_scheduled", {
+              conversationId: conversation.id, runId, missionId: activeMissionId, failureDomain,
+            });
+            return;
+          }
+        } catch (recoveryError) {
+          this.logger.write("error", "turn.phase4_component_recovery_failed", {
+            conversationId: conversation.id, runId, missionId: activeMissionId, failureDomain,
+            message: recoveryError instanceof Error ? recoveryError.message : String(recoveryError),
+          });
+        }
+      }
       if (artifact && this.artifacts) this.artifacts.failIfPending(artifact, content);
       this.database.updateConversation(conversation.id, { status: "error" });
       const message = this.database.appendMessage(conversation.id, "ERROR", content, {

@@ -1,0 +1,67 @@
+import { createHash } from "node:crypto";
+import type {
+  MissionFailureDomain, RecoveryComponent, RecoveryPlanAction,
+} from "./types";
+
+export const PHASE4_COMPONENT_BUDGET = 3;
+export const PHASE4_OVERALL_RECOVERY_BUDGET = 12;
+
+export interface RecoveryLadderStep {
+  level: number;
+  action: RecoveryPlanAction;
+  component: RecoveryComponent;
+}
+
+const FAILURE_LADDER: Record<MissionFailureDomain, RecoveryLadderStep> = {
+  BROWSER_PAGE_CRASH: { level: 2, action: "RECREATE_BROWSER", component: "browser-page" },
+  BROWSER_WORKER_CRASH: { level: 2, action: "RECREATE_BROWSER", component: "browser-worker" },
+  BROWSER_PROCESS_CRASH: { level: 3, action: "RECREATE_BROWSER", component: "browser-process" },
+  CODEX_CHILD_CRASH: { level: 4, action: "RESUME_CODEX", component: "codex-child" },
+  PROVIDER_PROCESS_LOST: { level: 5, action: "SAFE_RESUME", component: "provider" },
+  WORKBENCH_PROCESS_LOST: { level: 6, action: "SAFE_RESUME", component: "workbench" },
+  TRANSPORT_DISCONNECT: { level: 1, action: "SAFE_RESUME", component: "browser-page" },
+  COMPONENT_START_FAILURE: { level: 5, action: "SAFE_RESUME", component: "provider" },
+  LEASE_EXPIRED: { level: 6, action: "SAFE_RESUME", component: "mission-owner" },
+  STALE_OWNER: { level: 6, action: "WAITING_USER", component: "mission-owner" },
+  EXTERNAL_MODEL_CAPACITY: { level: 1, action: "SAFE_RESUME", component: "browser-page" },
+  MODEL_STALL: { level: 1, action: "SAFE_RESUME", component: "browser-page" },
+};
+
+export function recoveryLadderStep(domain: MissionFailureDomain): RecoveryLadderStep {
+  return FAILURE_LADDER[domain];
+}
+
+export function classifyMissionFailure(error: unknown): MissionFailureDomain {
+  const value = error as { code?: unknown; message?: unknown; failureDomain?: unknown };
+  if (typeof value?.failureDomain === "string" && value.failureDomain in FAILURE_LADDER) {
+    return value.failureDomain as MissionFailureDomain;
+  }
+  const code = typeof value?.code === "string" ? value.code : "";
+  const message = typeof value?.message === "string" ? value.message : String(error ?? "");
+  const text = `${code} ${message}`;
+  if (/selected model is at capacity|capacity/i.test(text)) return "EXTERNAL_MODEL_CAPACITY";
+  if (/idle_timeout|confirmed.?stall|model.?stall/i.test(text)) return "MODEL_STALL";
+  if (/browser helper exited|worker (?:exited|crashed)|browser.?worker/i.test(text)) return "BROWSER_WORKER_CRASH";
+  if (/browser (?:process )?(?:disconnected|exited)|browser_process/i.test(text)) return "BROWSER_PROCESS_CRASH";
+  if (/page crashed|tab was closed|page_crash/i.test(text)) return "BROWSER_PAGE_CRASH";
+  if (/provider.*(?:lost|exited|unavailable)|10061|ECONNREFUSED.*17841/i.test(text)) return "PROVIDER_PROCESS_LOST";
+  if (/transport|stream disconnected|connection (?:closed|reset)/i.test(text)) return "TRANSPORT_DISCONNECT";
+  if (/spawn|start failure|failed to start/i.test(text)) return "COMPONENT_START_FAILURE";
+  return "CODEX_CHILD_CRASH";
+}
+
+/** Bounded exponential backoff with deterministic per-Mission jitter for replayable tests. */
+export function componentRecoveryBackoffMs(
+  domain: MissionFailureDomain,
+  attempt: number,
+  missionId = "",
+): number {
+  const base = domain === "EXTERNAL_MODEL_CAPACITY" ? 5_000
+    : domain === "MODEL_STALL" ? 1_000
+      : domain === "PROVIDER_PROCESS_LOST" || domain === "WORKBENCH_PROCESS_LOST" ? 1_500
+        : 500;
+  const bounded = Math.min(30_000, base * (2 ** Math.max(0, attempt - 1)));
+  const digest = createHash("sha256").update(`${missionId}:${domain}:${attempt}`).digest();
+  const jitter = (digest.readUInt16BE(0) / 0xffff) * 0.2 + 0.9;
+  return Math.round(bounded * jitter);
+}

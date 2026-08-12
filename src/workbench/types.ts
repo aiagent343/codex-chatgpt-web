@@ -98,6 +98,10 @@ export interface WorkbenchHealth {
   messages: number;
   databasePath: string;
   codexCliVersion: string | null;
+  activeMissions: number;
+  staleLeases: number;
+  orphanAttempts: number;
+  activeRecoveries: number;
 }
 
 export interface CodexJsonEvent {

@@ -39,6 +39,23 @@ export type RecoveryRecommendedAction =
   | "WAITING_USER"
   | "TERMINAL";
 
+export const MISSION_FAILURE_DOMAINS = [
+  "BROWSER_PAGE_CRASH", "BROWSER_WORKER_CRASH", "BROWSER_PROCESS_CRASH",
+  "CODEX_CHILD_CRASH", "PROVIDER_PROCESS_LOST", "WORKBENCH_PROCESS_LOST",
+  "TRANSPORT_DISCONNECT", "COMPONENT_START_FAILURE", "LEASE_EXPIRED", "STALE_OWNER",
+  "EXTERNAL_MODEL_CAPACITY", "MODEL_STALL",
+] as const;
+export type MissionFailureDomain = typeof MISSION_FAILURE_DOMAINS[number];
+
+export const RECOVERY_PLAN_ACTIONS = [
+  "SAFE_RESUME", "RECONCILE_OPERATION", "RECREATE_BROWSER", "RESUME_CODEX",
+  "WAITING_USER", "TERMINAL",
+] as const;
+export type RecoveryPlanAction = typeof RECOVERY_PLAN_ACTIONS[number];
+
+export type RecoveryComponent = "browser-page" | "browser-worker" | "browser-process"
+  | "codex-child" | "provider" | "workbench" | "mission-owner";
+
 export interface MissionRecord {
   id: string;
   conversationId: string;
@@ -147,6 +164,13 @@ export interface RecoveryPlan {
   verifyRequiredOperations: string[];
   unknownOperations: string[];
   recommendedAction: RecoveryRecommendedAction;
+  failureDomain?: MissionFailureDomain;
+  recoveryAction?: RecoveryPlanAction;
+  recoveryLevel?: number;
+  component?: RecoveryComponent;
+  recoveryAttempt?: number;
+  overallRecoveryAttempt?: number;
+  fencingToken?: number;
 }
 
 export class MissionRuntimeError extends Error {

@@ -19,8 +19,10 @@ import {
   type MissionStepRecord,
   type MissionStepStatus,
   type OperationSafetyClass,
+  type MissionFailureDomain,
   type RecoveryPlan,
 } from "./types";
+import { recoveryLadderStep } from "./phase4-recovery";
 
 const ACTIVE_MISSION_STATUSES = ["RUNNING", "RECOVERING", "VERIFYING"] as const;
 const NON_TERMINAL_ATTEMPTS = ["CREATED", "STARTED", "ACTIVE"] as const;
@@ -129,6 +131,17 @@ export class MissionRepository {
     return (this.database.sqlite.query(`SELECT * FROM missions WHERE status IN (${placeholders}) ORDER BY created_at`)
       .all(...ACTIVE_MISSION_STATUSES) as any[]).map(missionFromRow);
   }
+  recoveryHealth(at = new Date()): { activeMissions: number; staleLeases: number; orphanAttempts: number } {
+    const timestamp = at.toISOString();
+    const activeMissions = (this.database.sqlite.query(`SELECT COUNT(*) AS count FROM missions
+      WHERE status IN ('RUNNING','RECOVERING','VERIFYING')`).get() as { count: number }).count;
+    const staleLeases = (this.database.sqlite.query(`SELECT COUNT(*) AS count FROM missions
+      WHERE status IN ('RUNNING','RECOVERING','VERIFYING') AND (lease_expires_at IS NULL OR lease_expires_at<=?)`).get(timestamp) as { count: number }).count;
+    const orphanAttempts = (this.database.sqlite.query(`SELECT COUNT(*) AS count FROM mission_attempts a
+      JOIN missions m ON m.id=a.mission_id WHERE a.status IN ('CREATED','STARTED','ACTIVE')
+      AND m.status NOT IN ('RUNNING','RECOVERING','VERIFYING')`).get() as { count: number }).count;
+    return { activeMissions, staleLeases, orphanAttempts };
+  }
   listSteps(missionId: string): MissionStepRecord[] {
     return (this.database.sqlite.query("SELECT * FROM mission_steps WHERE mission_id = ? ORDER BY ordinal")
       .all(missionId) as any[]).map(stepFromRow);
@@ -182,8 +195,52 @@ export class MissionRepository {
   }
   latestRecoveryPlan(missionId: string): RecoveryPlan | null {
     const row = this.database.sqlite.query(`SELECT recovery_plan_json FROM mission_recovery_events
-      WHERE mission_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(missionId) as { recovery_plan_json: string } | null;
+      WHERE mission_id=? AND event_type='RECOVERY_PLAN_CREATED' ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(missionId) as { recovery_plan_json: string } | null;
     return row ? parseJson(row.recovery_plan_json) as RecoveryPlan : null;
+  }
+  countRecoveryEvents(missionId: string, eventType?: string): number {
+    const row = eventType
+      ? this.database.sqlite.query("SELECT COUNT(*) AS count FROM mission_recovery_events WHERE mission_id=? AND event_type=?").get(missionId, eventType)
+      : this.database.sqlite.query("SELECT COUNT(*) AS count FROM mission_recovery_events WHERE mission_id=?").get(missionId);
+    return (row as { count: number }).count;
+  }
+  listRecoveryEvents(missionId: string): Array<{ eventType: string; plan: unknown; createdAt: string; fencingToken: number }> {
+    return (this.database.sqlite.query(`SELECT event_type,recovery_plan_json,created_at,fencing_token
+      FROM mission_recovery_events WHERE mission_id=? ORDER BY created_at,rowid`).all(missionId) as any[])
+      .map(row => ({ eventType: row.event_type, plan: parseJson(row.recovery_plan_json),
+        createdAt: row.created_at, fencingToken: row.fencing_token }));
+  }
+
+  recordRecoveryEvent(missionId: string, expectedFencingToken: number, eventType: string,
+    payload: unknown, refs: { stepId?: string; attemptId?: string; operationId?: string } = {},
+  ): MissionCheckpointRecord {
+    let checkpoint!: MissionCheckpointRecord;
+    const timestamp = now();
+    this.database.sqlite.transaction(() => {
+      this.assertFence(missionId, expectedFencingToken);
+      this.database.sqlite.query(`INSERT INTO mission_recovery_events(
+        id,mission_id,event_type,recovery_plan_json,created_at,fencing_token
+      ) VALUES(?,?,?,?,?,?)`).run(randomUUID(), missionId, eventType, json(payload), timestamp, expectedFencingToken);
+      checkpoint = this.insertCheckpoint({ missionId, ...refs, eventType: "MISSION_STATE_CHANGE",
+        state: { missionEvent: eventType, ...((payload && typeof payload === "object" && !Array.isArray(payload)) ? payload as object : { payload }) } },
+      expectedFencingToken, timestamp);
+    })();
+    return checkpoint;
+  }
+
+  markAttemptFailure(id: string, status: "FAILED_RECOVERABLE" | "FAILED_TERMINAL" | "INTERRUPTED" | "ABANDONED",
+    expectedFencingToken: number, input: { failureClass: MissionFailureDomain; failureCode?: string; failureSummary?: string },
+  ): MissionAttemptRecord {
+    const current = attemptFromRow(this.database.sqlite.query("SELECT * FROM mission_attempts WHERE id=?").get(id));
+    assertTransition(current.status, status, ATTEMPT_TRANSITIONS, "attempt");
+    const timestamp = now();
+    this.database.sqlite.transaction(() => {
+      this.assertFence(current.missionId, expectedFencingToken);
+      this.database.sqlite.query(`UPDATE mission_attempts SET status=?,failure_class=?,failure_code=?,failure_summary=?,
+        last_progress_at=?,ended_at=?,version=version+1 WHERE id=?`).run(status, input.failureClass,
+        input.failureCode ?? null, input.failureSummary ?? null, timestamp, timestamp, id);
+    })();
+    return attemptFromRow(this.database.sqlite.query("SELECT * FROM mission_attempts WHERE id=?").get(id));
   }
 
   createMission(input: { conversationId: string; title: string; goal: string; acceptanceCriteria?: unknown; id?: string }): MissionRecord {
@@ -378,6 +435,25 @@ export class MissionRepository {
     return operationFromRow(this.database.sqlite.query("SELECT * FROM mission_operations WHERE id=?").get(id));
   }
 
+  reopenSafeOperation(id: string, expectedFencingToken: number): MissionOperationRecord {
+    const current = this.getOperation(id);
+    if (!current) throw new MissionRuntimeError("Mission operation not found", "not_found");
+    if (current.status !== "FAILED" || (current.safetyClass !== "READ_ONLY" && current.safetyClass !== "IDEMPOTENT")) {
+      throw new MissionRuntimeError("Only failed safe operations can be reopened", "unsafe_operation_replay");
+    }
+    const timestamp = now();
+    this.database.sqlite.transaction(() => {
+      this.assertFence(current.missionId, expectedFencingToken);
+      this.database.sqlite.query(`UPDATE mission_operations SET status='DISPATCHING',dispatch_started_at=?,updated_at=?,
+        version=version+1 WHERE id=? AND status='FAILED'`).run(timestamp, timestamp, id);
+      this.insertCheckpoint({ missionId: current.missionId, stepId: current.stepId, attemptId: current.attemptId,
+        operationId: current.id, eventType: "MODEL_CONTINUATION",
+        state: { missionEvent: "SAFE_OPERATION_RETRY_STARTED", operationId: current.id,
+          safetyClass: current.safetyClass } }, expectedFencingToken, timestamp);
+    })();
+    return this.getOperation(id)!;
+  }
+
   acquireMissionLease(missionId: string, instanceId: string, leaseMs: number, at = new Date()): MissionRecord {
     if (leaseMs <= 0 || !Number.isFinite(leaseMs)) throw new MissionRuntimeError("Lease duration must be positive", "invalid_lease");
     const expires = new Date(at.getTime() + leaseMs).toISOString();
@@ -425,7 +501,8 @@ export class MissionRepository {
     return checkpoint;
   }
 
-  recoverExpiredMission(missionId: string, instanceId: string, leaseMs: number, at = new Date()): RecoveryPlan | null {
+  recoverExpiredMission(missionId: string, instanceId: string, leaseMs: number, at = new Date(),
+    failureDomain: MissionFailureDomain = "LEASE_EXPIRED"): RecoveryPlan | null {
     const before = this.requireMission(missionId);
     if (!ACTIVE_MISSION_STATUSES.includes(before.status as any)) return null;
     if (before.leaseExpiresAt && before.leaseExpiresAt > at.toISOString()) return null;
@@ -434,7 +511,8 @@ export class MissionRepository {
     const completed: string[] = [], retryable: string[] = [], verify: string[] = [], unknown: string[] = [];
     for (const operation of operations) {
       if (operation.status === "COMPLETED") completed.push(operation.id);
-      else if (operation.status === "PREPARED") retryable.push(operation.id);
+      else if (operation.status === "PREPARED"
+        || (operation.status === "FAILED" && (operation.safetyClass === "READ_ONLY" || operation.safetyClass === "IDEMPOTENT"))) retryable.push(operation.id);
       else if (operation.status === "DISPATCHING" || operation.status === "DISPATCHED") {
         if (operation.safetyClass === "READ_ONLY" || operation.safetyClass === "IDEMPOTENT") retryable.push(operation.id);
         else if (operation.safetyClass === "VERIFIABLE_SIDE_EFFECT") verify.push(operation.id);
@@ -444,14 +522,24 @@ export class MissionRepository {
     const activeAttempts = this.listAttempts(missionId).filter(attempt => NON_TERMINAL_ATTEMPTS.includes(attempt.status as any));
     const activeAttempt = activeAttempts.at(-1);
     const recommendedAction = unknown.length ? "WAITING_USER" : verify.length ? "VERIFY_BEFORE_RESUME" : "RESUME_SAFE";
+    const ladder = recoveryLadderStep(failureDomain);
     const plan: RecoveryPlan = { missionId, fromCheckpointSeq: owned.lastCheckpointSeq,
       currentStepId: owned.currentStepId, interruptedAttemptId: activeAttempt?.id ?? null,
       completedOperations: completed, retryableOperations: retryable,
-      verifyRequiredOperations: verify, unknownOperations: unknown, recommendedAction };
+      verifyRequiredOperations: verify, unknownOperations: unknown, recommendedAction,
+      failureDomain, recoveryAction: unknown.length ? "WAITING_USER"
+        : verify.length ? "RECONCILE_OPERATION" : ladder.action,
+      recoveryLevel: ladder.level, component: ladder.component,
+      recoveryAttempt: this.countRecoveryEvents(missionId, "RECOVERY_PLAN_CREATED") + 1,
+      overallRecoveryAttempt: before.recoveryCount + 1, fencingToken: owned.fencingToken };
     this.database.sqlite.transaction(() => {
       this.assertFence(missionId, owned.fencingToken);
       for (const attempt of activeAttempts) this.database.sqlite.query(`UPDATE mission_attempts SET status='INTERRUPTED',ended_at=?,
         last_progress_at=?,version=version+1 WHERE id=?`).run(at.toISOString(), at.toISOString(), attempt.id);
+      for (const id of retryable) this.database.sqlite.query(`UPDATE mission_operations SET status=CASE
+        WHEN status IN ('DISPATCHING','DISPATCHED') THEN 'FAILED' ELSE status END,
+        output_json=CASE WHEN status IN ('DISPATCHING','DISPATCHED') THEN ? ELSE output_json END,
+        updated_at=?,version=version+1 WHERE id=?`).run(json({ interrupted: true, retryable: true }), at.toISOString(), id);
       for (const id of unknown) this.database.sqlite.query("UPDATE mission_operations SET status='UNKNOWN',updated_at=?,version=version+1 WHERE id=?")
         .run(at.toISOString(), id);
       if (owned.currentStepId) this.database.sqlite.query(`UPDATE mission_steps SET status='RECOVERING',version=version+1
@@ -460,9 +548,9 @@ export class MissionRepository {
       this.database.sqlite.query(`UPDATE missions SET status=?,recovery_count=recovery_count+1,updated_at=?,version=version+1
         WHERE id=? AND fencing_token=?`).run(nextStatus, at.toISOString(), missionId, owned.fencingToken);
       this.database.sqlite.query(`INSERT INTO mission_recovery_events(id,mission_id,event_type,recovery_plan_json,created_at,fencing_token)
-        VALUES(?,?,'STARTUP_RECOVERY_PLANNED',?,?,?)`).run(randomUUID(), missionId, json(plan), at.toISOString(), owned.fencingToken);
+        VALUES(?,?,'RECOVERY_PLAN_CREATED',?,?,?)`).run(randomUUID(), missionId, json(plan), at.toISOString(), owned.fencingToken);
       this.insertCheckpoint({ missionId, stepId: owned.currentStepId ?? undefined, eventType: "MISSION_STATE_CHANGE",
-        state: { recoveryPlan: plan, status: nextStatus } }, owned.fencingToken, at.toISOString());
+        state: { missionEvent: "RECOVERY_PLAN_CREATED", recoveryPlan: plan, status: nextStatus } }, owned.fencingToken, at.toISOString());
     })();
     return plan;
   }

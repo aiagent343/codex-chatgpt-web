@@ -185,6 +185,37 @@ export class PostToolRecoveryCoordinator {
     return this.repository.transitionOperation(operation.id, "COMPLETED", mission.fencingToken, { output, observedEffect });
   }
 
+  markActiveAttemptFailure(missionId: string, failureClass: import("./types").MissionFailureDomain,
+    summary: string): MissionContext | null {
+    const mission = this.ensureLease(missionId);
+    if (!mission || !mission.currentStepId) return null;
+    const step = this.repository.listSteps(missionId).find(value => value.id === mission.currentStepId);
+    if (!step) return null;
+    const attempt = this.repository.listAttempts(missionId).find(value => value.id === step.currentAttemptId)
+      ?? this.repository.listAttempts(missionId).at(-1);
+    if (!attempt) return null;
+    if (["STARTED", "ACTIVE"].includes(attempt.status)) {
+      this.repository.markAttemptFailure(attempt.id, "FAILED_RECOVERABLE", mission.fencingToken, {
+        failureClass, failureCode: failureClass.toLowerCase(), failureSummary: summary,
+      });
+    }
+    return { mission: this.repository.getMission(missionId)!, step,
+      attempt: this.repository.listAttempts(missionId).find(value => value.id === attempt.id)! };
+  }
+
+  failSafeInFlightOperations(missionId: string): void {
+    const mission = this.ensureLease(missionId);
+    if (!mission) return;
+    for (const operation of this.repository.listOperations(missionId)) {
+      if ((operation.status === "DISPATCHING" || operation.status === "DISPATCHED")
+        && (operation.safetyClass === "READ_ONLY" || operation.safetyClass === "IDEMPOTENT")) {
+        this.repository.transitionOperation(operation.id, "FAILED", mission.fencingToken, {
+          output: { interrupted: true, retryable: true },
+        });
+      }
+    }
+  }
+
   reconcileOperation(operationId: string, options: {
     verifyEffect?: (operation: MissionOperationRecord) => { completed: boolean; output?: unknown; observedEffect?: unknown };
   } = {}): OperationReconciliationResult {
@@ -250,16 +281,25 @@ export class PostToolRecoveryCoordinator {
   }
 
   resumeAfterRestart(missionId: string): { context: MissionContext; prompt: string } | null {
+    return this.resumeAfterComponentFailure(missionId, "PROCESS_RESTART_AFTER_TOOL_COMPLETED", false,
+      "process-restart-continuation");
+  }
+
+  resumeAfterComponentFailure(missionId: string, recoveryReason: string,
+    allowNoOperations = true, attemptComponent = "phase4-component-recovery"): { context: MissionContext; prompt: string } | null {
     let mission = this.ensureLease(missionId);
     if (!mission || mission.status !== "RECOVERING" || !mission.currentStepId) return null;
     const currentStepId = mission.currentStepId;
     const step = this.repository.listSteps(mission.id).find(candidate => candidate.id === currentStepId);
     if (!step || step.status !== "RECOVERING") return null;
     const operations = this.repository.listOperations(mission.id);
-    if (operations.length === 0 || operations.some(operation => operation.status !== "COMPLETED")) return null;
+    const unsafeUnresolved = operations.some(operation => operation.status !== "COMPLETED"
+      && !((operation.status === "PREPARED" || operation.status === "FAILED")
+        && (operation.safetyClass === "READ_ONLY" || operation.safetyClass === "IDEMPOTENT")));
+    if ((!allowNoOperations && operations.length === 0) || unsafeUnresolved) return null;
     const previousAttempt = this.repository.listAttempts(mission.id).at(-1);
     this.repository.transitionStep(step.id, "RUNNING", mission.fencingToken);
-    const attempt = this.repository.createAttempt({ missionId: mission.id, stepId: step.id, component: "process-restart-continuation",
+    const attempt = this.repository.createAttempt({ missionId: mission.id, stepId: step.id, component: attemptComponent,
       ...(previousAttempt ? { recoveryFromAttemptId: previousAttempt.id } : {}) }, mission.fencingToken);
     this.repository.transitionAttempt(attempt.id, "STARTED", mission.fencingToken);
     const activeAttempt = this.repository.transitionAttempt(attempt.id, "ACTIVE", mission.fencingToken);
@@ -271,11 +311,15 @@ export class PostToolRecoveryCoordinator {
       missionId: mission.id,
       stepId: step.id,
       attemptId: activeAttempt.id,
-      recoveryReason: "PROCESS_RESTART_AFTER_TOOL_COMPLETED",
+      recoveryReason,
       missionGoal: mission.goal,
       stepObjective: step.objective,
-      completedOperations: operations.map(operation => ({ operationId: operation.id, toolName: operation.toolName,
+      completedOperations: operations.filter(operation => operation.status === "COMPLETED").map(operation => ({ operationId: operation.id, toolName: operation.toolName,
         canonicalInputHash: operation.canonicalInputHash, outputHash: operation.outputHash, output: boundedOutput(operation.output) })),
+      retryableOperations: operations.filter(operation => operation.status === "PREPARED" || operation.status === "FAILED").map(operation => ({
+        operationId: operation.id, toolName: operation.toolName, canonicalInputHash: operation.canonicalInputHash,
+        safetyClass: operation.safetyClass,
+      })),
       lastSafeCheckpointSeq: this.repository.getMission(mission.id)!.lastCheckpointSeq,
       continuationNonce: randomBytes(16).toString("hex"),
     };
@@ -286,9 +330,16 @@ export class PostToolRecoveryCoordinator {
       context: { mission, step: this.repository.listSteps(mission.id).find(candidate => candidate.id === step.id)!,
         attempt: this.repository.listAttempts(mission.id).find(candidate => candidate.id === activeAttempt.id)! },
       prompt: [
-        "Continue the interrupted Mission from the durable post-tool checkpoint below.",
-        "Every listed tool operation already completed. Do not request or execute any of them again.",
-        "Use their authoritative outputs to choose the next distinct operation or produce the final answer.",
+        "Continue the interrupted Mission from the durable recovery checkpoint below.",
+        ...(operations.some(operation => operation.status === "COMPLETED") ? [
+          "Every listed tool operation already completed. Do not request or execute any of them again.",
+          "Use their authoritative outputs to choose the next distinct operation or produce the final answer.",
+        ] : [
+          "No tool operation was dispatched before the component failure. Resume the original Mission goal.",
+        ]),
+        ...(operations.some(operation => operation.status === "PREPARED" || operation.status === "FAILED") ? [
+          "Operations listed as retryable are READ_ONLY or IDEMPOTENT and may be requested again if still needed.",
+        ] : []),
         "The runtime independently blocks duplicate operation dispatch.",
         `<continuation_recovery_envelope>${JSON.stringify(envelope)}</continuation_recovery_envelope>`,
       ].join("\n"),
@@ -322,7 +373,10 @@ export class PostToolRecoveryCoordinator {
         if (operations.some(candidate => candidate.id === operation.id)) {
           throw new Error(`Duplicate Mission operation in one tool batch: ${operation.id}`);
         }
-        const dispatching = operation.status === "PREPARED"
+        const dispatching = operation.status === "FAILED"
+          && (operation.safetyClass === "READ_ONLY" || operation.safetyClass === "IDEMPOTENT")
+          ? this.repository.reopenSafeOperation(operation.id, context.mission.fencingToken)
+          : operation.status === "PREPARED"
           ? this.repository.transitionOperation(operation.id, "DISPATCHING", context.mission.fencingToken)
           : operation;
         operations.push(dispatching);
