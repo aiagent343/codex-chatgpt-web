@@ -206,6 +206,12 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
       .toEqual(createAcceptanceContract({ missionId, originalUserRequest: "create result.txt", cwd: root, createdAt }));
   });
 
+  test("Chinese exact-content phrase excludes grammar particles from expected bytes", () => {
+    const contract = createAcceptanceContract({ missionId: randomUUID(),
+      originalUserRequest: "创建 result.txt，内容必须为 VERIFY_ME_20260812，并读回确认", cwd: process.cwd() });
+    expect(contract.requirements.find(value => value.type === "FILE_EXACT")?.expected?.content).toBe("VERIFY_ME_20260812");
+  });
+
   test("false completion is withheld, repairs only the gap, then publishes one verified final", async () => {
     const root = mkdtempSync(join(tmpdir(), "zlp-phase5-manager-")); roots.push(root);
     const database = new WorkbenchDatabase(join(root, "workbench.sqlite")); databases.push(database);

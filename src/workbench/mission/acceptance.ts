@@ -84,7 +84,7 @@ function explicitFileRequirements(goal: string, cwd: string, target: AcceptanceR
     addRequirement(target, { description: `Required output exists: ${path}`, type: "FILE_EXISTS", required: true,
       verificationMode: "DETERMINISTIC", expected: { path } });
     const escaped = raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const exact = new RegExp(`${escaped}[\\s\\S]{0,240}?(?:内容(?:必须|为|是)?|content(?: must be| is)?)[：:\\s“”"']*([A-Za-z0-9_.\\-\\u4e00-\\u9fff ]{3,160})`, "i").exec(goal)?.[1]?.trim();
+    const exact = new RegExp(`${escaped}[\\s\\S]{0,240}?(?:内容(?:必须)?(?:为|是)?|content(?: must be| is)?)[：:\\s“”"']*([A-Za-z0-9_.\\-\\u4e00-\\u9fff ]{3,160})`, "i").exec(goal)?.[1]?.trim();
     if (exact) addRequirement(target, { description: `Required exact content for ${path}`, type: "FILE_EXACT", required: true,
       verificationMode: "DETERMINISTIC", expected: { path, content: exact } });
   }
