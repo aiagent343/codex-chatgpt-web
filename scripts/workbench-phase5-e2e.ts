@@ -11,10 +11,11 @@ const html = await root.text();
 const cookie = root.headers.get("set-cookie")?.split(";", 1)[0];
 const csrf = /name="workbench-csrf" content="([^"]+)"/.exec(html)?.[1];
 if (!cookie || !csrf) throw new Error("Workbench did not establish its local request session");
-const mutation = { cookie, origin: baseUrl, "x-workbench-csrf": csrf, "content-type": "application/json" };
+const sessionCookie: string = cookie;
+const mutation = { cookie: sessionCookie, origin: baseUrl, "x-workbench-csrf": csrf, "content-type": "application/json" };
 
 async function api(path: string, options: RequestInit = {}): Promise<any> {
-  const response = await fetch(`${baseUrl}${path}`, { ...options, headers: { cookie, ...(options.headers ?? {}) } });
+  const response = await fetch(`${baseUrl}${path}`, { ...options, headers: { cookie: sessionCookie, ...(options.headers ?? {}) } });
   const payload = response.status === 204 ? null : await response.json();
   if (!response.ok) throw new Error(`${path} failed: ${JSON.stringify(payload)}`);
   return payload;
