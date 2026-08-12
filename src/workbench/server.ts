@@ -15,6 +15,7 @@ import { ArtifactService } from "./artifacts";
 import { MissionJournalFlusher } from "./mission/journal";
 import { MissionRecoveryCoordinator } from "./mission/recovery";
 import { MissionRepository } from "./mission/repository";
+import { installPostToolRecoveryCoordinator, phase3RuntimeInstanceId, PostToolRecoveryCoordinator } from "./mission/post-tool-recovery";
 
 const MAX_JSON_BODY_BYTES = 128 * 1024;
 const SESSION_COOKIE = "cww_session";
@@ -139,10 +140,15 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
   const logger = options.logger ?? new WorkbenchLogger(join(dataDir, "workbench.log"));
   const runner = options.runner ?? new ProcessCodexRunner({ codexHome: options.codexHome ?? isolatedCodexHome() });
   const artifacts = options.artifactService ?? new ArtifactService(database, join(dataDir, "artifacts"));
-  const manager = options.manager ?? new ConversationManager(database, runner, logger, artifacts);
   const missionRepository = new MissionRepository(database);
+  const postToolRecovery = new PostToolRecoveryCoordinator(missionRepository);
+  installPostToolRecoveryCoordinator(postToolRecovery);
+  const manager = options.manager ?? new ConversationManager(database, runner, logger, artifacts, postToolRecovery);
   const missionJournal = new MissionJournalFlusher(database, join(dataDir, "mission-recovery.jsonl"));
-  const missionRecovery = new MissionRecoveryCoordinator(missionRepository, missionJournal).scan();
+  const missionRecoveryCoordinator = new MissionRecoveryCoordinator(missionRepository, missionJournal, {
+    instanceId: phase3RuntimeInstanceId, leaseMs: postToolRecovery.leaseMs,
+  });
+  const missionRecovery = missionRecoveryCoordinator.scan();
   logger.write("info", "mission.recovery_scan_completed", {
     instanceId: missionRecovery.instanceId,
     plans: missionRecovery.plans.length,
@@ -162,6 +168,15 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
     }
   }, 1_000);
   missionJournalTimer.unref?.();
+  const missionLeaseTimer = setInterval(() => {
+    postToolRecovery.renewOwnedLeases();
+    try { missionRecoveryCoordinator.scan(); } catch (error) {
+      logger.write("error", "mission.periodic_recovery_scan_failed", {
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }, 20_000);
+  missionLeaseTimer.unref?.();
   const assets = assetDirectory(options.assetDir);
   const startedAt = Date.now();
   const csrfSecret = randomBytes(32).toString("base64url");
@@ -362,6 +377,16 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
   });
   actualPort = server.port ?? requestedPort;
 
+  void (async () => {
+    for (const plan of missionRecovery.plans) {
+      if (plan.recommendedAction !== "RESUME_SAFE" || plan.completedOperations.length === 0
+        || plan.retryableOperations.length > 0 || plan.verifyRequiredOperations.length > 0 || plan.unknownOperations.length > 0) continue;
+      while (!stopped && manager.activeTurnCount() > 0) await Bun.sleep(100);
+      if (stopped) return;
+      manager.resumeRecoveredMission(plan.missionId);
+    }
+  })();
+
   function health(): WorkbenchHealth {
     const counts = database.counts();
     return {
@@ -391,7 +416,9 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
     async stop() {
       if (stopped) return;
       stopped = true;
+      installPostToolRecoveryCoordinator(undefined);
       clearInterval(missionJournalTimer);
+      clearInterval(missionLeaseTimer);
       const active = manager.activeConversationId();
       if (active) manager.stopTurn(active);
       await server.stop(true);

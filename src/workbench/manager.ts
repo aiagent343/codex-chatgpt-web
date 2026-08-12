@@ -6,6 +6,7 @@ import { redactWorkbenchText, WorkbenchLogger } from "./logging";
 import type { CodexJsonEvent, CodexRunner, ConversationRecord, MessageRecord } from "./types";
 import { CHATGPT_WEB_MODEL_ROUTES, codexEffortForChatGptWebModel } from "../chatgpt-web-models";
 import { ArtifactService, type PreparedArtifact } from "./artifacts";
+import type { PostToolRecoveryCoordinator } from "./mission/post-tool-recovery";
 
 const MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
 const MAX_PROMPT_CHARS = 64 * 1024;
@@ -50,7 +51,8 @@ function boundedContent(value: string): string {
 }
 
 export class ConversationManager {
-  private active: { conversationId: string; controller: AbortController; runId: string; artifact: PreparedArtifact | null } | null = null;
+  private active: { conversationId: string; controller: AbortController; runId: string; artifact: PreparedArtifact | null;
+    missionId?: string; attemptId?: string } | null = null;
   private readonly subscribers = new Map<string, Set<Subscriber>>();
 
   constructor(
@@ -58,6 +60,7 @@ export class ConversationManager {
     readonly runner: CodexRunner,
     readonly logger: WorkbenchLogger,
     readonly artifacts?: ArtifactService,
+    readonly missionRecovery?: PostToolRecoveryCoordinator,
   ) {}
 
   activeTurnCount(): number {
@@ -182,7 +185,14 @@ export class ConversationManager {
       ? this.artifacts.prepare(conversationId, runId)
       : null;
     const controller = new AbortController();
-    this.active = { conversationId, controller, runId, artifact };
+    const missionContext = this.missionRecovery?.createTurnMission({
+      conversationId: conversation.id,
+      title: deterministicTitle(prompt),
+      goal: prompt,
+      ...(conversation.codexThreadId ? { threadId: conversation.codexThreadId } : {}),
+    });
+    this.active = { conversationId, controller, runId, artifact,
+      ...(missionContext ? { missionId: missionContext.mission.id, attemptId: missionContext.attempt.id } : {}) };
     this.database.updateConversation(conversationId, { status: "running", lastTurnAt: new Date().toISOString() });
     this.logger.write("info", "turn.started", { conversationId, runId, resumed: Boolean(conversation.codexThreadId) });
     void this.executeTurn(this.database.getConversation(conversationId)!, prompt, runId, controller, artifact);
@@ -194,6 +204,27 @@ export class ConversationManager {
     this.database.updateConversation(conversationId, { status: "stopping" });
     this.logger.write("info", "turn.stop_requested", { conversationId, runId: this.active.runId });
     this.active.controller.abort();
+    return true;
+  }
+
+  resumeRecoveredMission(missionId: string): boolean {
+    if (this.active || !this.missionRecovery) return false;
+    const resumed = this.missionRecovery.resumeAfterRestart(missionId);
+    if (!resumed) return false;
+    const conversation = this.database.getConversation(resumed.context.mission.conversationId);
+    if (!conversation || !resumed.context.attempt.codexThreadId) return false;
+    const runId = randomUUID();
+    const controller = new AbortController();
+    this.active = { conversationId: conversation.id, controller, runId, artifact: null,
+      missionId: missionId, attemptId: resumed.context.attempt.id };
+    this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
+    const message = this.database.appendMessage(conversation.id, "SYSTEM_STATUS", "Recovering durable post-tool continuation after restart.", {
+      role: "system", metadata: { code: "post_tool_restart_recovery", runId, missionId },
+    });
+    this.publish(message);
+    this.logger.write("info", "turn.post_tool_restart_recovery_started", { conversationId: conversation.id, runId, missionId });
+    void this.executeTurn({ ...conversation, codexThreadId: resumed.context.attempt.codexThreadId },
+      resumed.prompt, runId, controller, null);
     return true;
   }
 
@@ -217,6 +248,9 @@ export class ConversationManager {
         ...(artifact ? { artifactNonce: artifact.request.nonce } : {}),
       }, async event => {
         if (event.type === "thread.started" && typeof event.thread_id === "string") {
+          if (this.active?.runId === runId && this.active.missionId && this.active.attemptId) {
+            this.missionRecovery?.bindThread(this.active.missionId, this.active.attemptId, event.thread_id);
+          }
           this.database.upsertSessionLink({
             conversationId: conversation.id,
             codexThreadId: event.thread_id,
@@ -234,6 +268,9 @@ export class ConversationManager {
           const itemId = `${runId}:${rawItemId}`;
           const command = typeof event.item.command === "string" ? event.item.command : "[command unavailable]";
           if (event.type === "item.started") {
+            if (this.active?.runId === runId && this.active.missionId) {
+              this.missionRecovery?.markToolStarted(this.active.missionId, command);
+            }
             const call = this.database.startToolCall({
               conversationId: conversation.id,
               codexItemId: itemId,
@@ -244,6 +281,13 @@ export class ConversationManager {
             if (message) this.publish(message);
           } else {
             const rawOutput = typeof event.item.aggregated_output === "string" ? event.item.aggregated_output : "";
+            if (this.active?.runId === runId && this.active.missionId) {
+              this.missionRecovery?.completeTool(this.active.missionId, command, {
+                output: rawOutput,
+                status: typeof event.item.status === "string" ? event.item.status : "completed",
+                exitCode: typeof event.item.exit_code === "number" ? event.item.exit_code : null,
+              });
+            }
             if (artifact && this.artifacts) {
               const completedArtifact = this.artifacts.finishFromToolOutput(artifact, rawOutput);
               if (completedArtifact) {
@@ -354,6 +398,9 @@ export class ConversationManager {
         cancelled: result.cancelled,
         exitCode: result.exitCode,
       });
+      if (this.active?.runId === runId && this.active.missionId) {
+        this.missionRecovery?.completeMission(this.active.missionId, !result.cancelled && result.exitCode === 0 && sawFinal && !terminalEventError);
+      }
     } catch (error) {
       const content = redactWorkbenchText(error instanceof Error ? error.message : String(error));
       if (artifact && this.artifacts) this.artifacts.failIfPending(artifact, content);
@@ -364,6 +411,9 @@ export class ConversationManager {
       });
       this.publish(message);
       this.logger.write("error", "turn.failed", { conversationId: conversation.id, runId, message: content });
+      if (this.active?.runId === runId && this.active.missionId) {
+        this.missionRecovery?.completeMission(this.active.missionId, false);
+      }
     } finally {
       if (artifact && this.artifacts) this.artifacts.cleanup(artifact);
       if (this.active?.runId === runId) this.active = null;

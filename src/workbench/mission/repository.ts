@@ -110,6 +110,12 @@ function operationFromRow(row: any): MissionOperationRecord {
     dispatchStartedAt: row.dispatch_started_at, completedAt: row.completed_at,
     createdAt: row.created_at, updatedAt: row.updated_at, version: row.version };
 }
+function checkpointFromRow(row: any): MissionCheckpointRecord {
+  return { id: row.id, sequence: row.sequence, missionId: row.mission_id,
+    stepId: row.step_id, attemptId: row.attempt_id, operationId: row.operation_id,
+    eventType: row.event_type, state: parseJson(row.state_json), stateHash: row.state_hash,
+    createdAt: row.created_at, fencingToken: row.fencing_token };
+}
 
 export class MissionRepository {
   constructor(readonly database: WorkbenchDatabase) {}
@@ -139,6 +145,40 @@ export class MissionRepository {
     const row = this.database.sqlite.query("SELECT * FROM mission_operations WHERE mission_id = ? AND operation_key = ?")
       .get(missionId, operationKey) as any;
     return row ? operationFromRow(row) : null;
+  }
+  getOperation(id: string): MissionOperationRecord | null {
+    const row = this.database.sqlite.query("SELECT * FROM mission_operations WHERE id = ?").get(id) as any;
+    return row ? operationFromRow(row) : null;
+  }
+  listCheckpoints(missionId: string): MissionCheckpointRecord[] {
+    return (this.database.sqlite.query("SELECT * FROM mission_checkpoints WHERE mission_id = ? ORDER BY sequence")
+      .all(missionId) as any[]).map(checkpointFromRow);
+  }
+  findActiveMissionContext(input: { threadId?: string; cwd?: string }): {
+    mission: MissionRecord; step: MissionStepRecord; attempt: MissionAttemptRecord;
+  } | null {
+    const find = (condition: string, value: string, requireUnique = false) => this.database.sqlite.query(`SELECT m.id AS mission_id,s.id AS step_id,a.id AS attempt_id
+      FROM missions m
+      JOIN conversations c ON c.id=m.conversation_id
+      JOIN mission_steps s ON s.id=m.current_step_id
+      JOIN mission_attempts a ON a.id=s.current_attempt_id
+      WHERE m.status IN ('RUNNING','RECOVERING','VERIFYING')
+        AND s.status IN ('RUNNING','RECOVERING','VERIFYING')
+        AND (${condition})
+      ORDER BY m.updated_at DESC LIMIT ${requireUnique ? 2 : 1}`).all(value) as Array<{
+        mission_id: string; step_id: string; attempt_id: string;
+      }>;
+    // A bound Codex thread is authoritative. CWD is only a one-time bootstrap while
+    // thread.started has not yet supplied a durable thread id, and must be unambiguous.
+    let rows = input.threadId ? find("a.codex_thread_id = ?", input.threadId) : [];
+    if (rows.length === 0 && input.cwd) rows = find("a.codex_thread_id IS NULL AND LOWER(c.cwd) = LOWER(?)", input.cwd, true);
+    if (rows.length !== 1) return null;
+    const row = rows[0];
+    return {
+      mission: this.requireMission(row.mission_id),
+      step: stepFromRow(this.database.sqlite.query("SELECT * FROM mission_steps WHERE id=?").get(row.step_id)),
+      attempt: attemptFromRow(this.database.sqlite.query("SELECT * FROM mission_attempts WHERE id=?").get(row.attempt_id)),
+    };
   }
   latestRecoveryPlan(missionId: string): RecoveryPlan | null {
     const row = this.database.sqlite.query(`SELECT recovery_plan_json FROM mission_recovery_events
@@ -235,7 +275,8 @@ export class MissionRepository {
           json(input.operationInput), json(input.expectedEffect), timestamp, timestamp);
         this.insertCheckpoint({ missionId: input.missionId, stepId: input.stepId, attemptId: input.attemptId,
           operationId: id, eventType: "TOOL_DECISION", state: { operationId: id, operationKey: input.operationKey,
-            toolName: input.toolName, safetyClass: input.safetyClass, canonicalInputHash: computedInputHash } },
+            missionEvent: "TOOL_PREPARED", toolName: input.toolName, safetyClass: input.safetyClass,
+            canonicalInputHash: computedInputHash } },
         expectedFencingToken, timestamp);
       })();
     } catch (error) {
@@ -296,6 +337,24 @@ export class MissionRepository {
     return attemptFromRow(this.database.sqlite.query("SELECT * FROM mission_attempts WHERE id=?").get(id));
   }
 
+  bindAttemptRuntime(id: string, expectedFencingToken: number, fields: {
+    codexThreadId?: string; codexTurnId?: string; requestId?: string; responseId?: string;
+    traceId?: string; browserTurnId?: string;
+  }): MissionAttemptRecord {
+    const current = attemptFromRow(this.database.sqlite.query("SELECT * FROM mission_attempts WHERE id=?").get(id));
+    this.database.sqlite.transaction(() => {
+      this.assertFence(current.missionId, expectedFencingToken);
+      this.database.sqlite.query(`UPDATE mission_attempts SET
+        codex_thread_id=COALESCE(?,codex_thread_id),codex_turn_id=COALESCE(?,codex_turn_id),
+        request_id=COALESCE(?,request_id),response_id=COALESCE(?,response_id),
+        trace_id=COALESCE(?,trace_id),browser_turn_id=COALESCE(?,browser_turn_id),
+        last_progress_at=?,version=version+1 WHERE id=?`).run(
+        fields.codexThreadId ?? null, fields.codexTurnId ?? null, fields.requestId ?? null,
+        fields.responseId ?? null, fields.traceId ?? null, fields.browserTurnId ?? null, now(), id);
+    })();
+    return attemptFromRow(this.database.sqlite.query("SELECT * FROM mission_attempts WHERE id=?").get(id));
+  }
+
   transitionOperation(id: string, status: MissionOperationStatus, expectedFencingToken: number,
     fields: { output?: unknown; observedEffect?: unknown } = {}): MissionOperationRecord {
     assertEnum(status, OPERATION_STATUSES, "operation status");
@@ -307,10 +366,13 @@ export class MissionRepository {
       completed_at=CASE WHEN ?='COMPLETED' THEN ? ELSE completed_at END, updated_at=?, version=version+1 WHERE id=?`)
       .run(status, outputText, fields.output === undefined ? current.outputHash : sha256(outputText), json(fields.observedEffect),
         status, timestamp, status, timestamp, timestamp, id);
-    const event = status === "DISPATCHING" ? "TOOL_DISPATCHED"
+    const event = status === "DISPATCHING" ? "MODEL_CONTINUATION"
+      : status === "DISPATCHED" ? "TOOL_DISPATCHED"
       : status === "COMPLETED" ? "TOOL_COMPLETED" : undefined;
     if (event) this.mutateWithCheckpoint(current.missionId, expectedFencingToken, event,
-      { operationId: id, status, outputHash: fields.output === undefined ? current.outputHash : sha256(outputText) },
+      { operationId: id, status,
+        missionEvent: status === "DISPATCHING" ? "TOOL_DISPATCH_STARTED" : status === "DISPATCHED" ? "TOOL_DISPATCHED" : "TOOL_COMPLETED",
+        outputHash: fields.output === undefined ? current.outputHash : sha256(outputText) },
       mutate, { stepId: current.stepId, attemptId: current.attemptId, operationId: id });
     else this.database.sqlite.transaction(() => { this.assertFence(current.missionId, expectedFencingToken); mutate(); })();
     return operationFromRow(this.database.sqlite.query("SELECT * FROM mission_operations WHERE id=?").get(id));
@@ -366,7 +428,7 @@ export class MissionRepository {
   recoverExpiredMission(missionId: string, instanceId: string, leaseMs: number, at = new Date()): RecoveryPlan | null {
     const before = this.requireMission(missionId);
     if (!ACTIVE_MISSION_STATUSES.includes(before.status as any)) return null;
-    if (before.leaseExpiresAt && before.leaseExpiresAt > at.toISOString() && before.ownerInstanceId !== instanceId) return null;
+    if (before.leaseExpiresAt && before.leaseExpiresAt > at.toISOString()) return null;
     const owned = this.takeoverExpiredMission(missionId, instanceId, leaseMs, at);
     const operations = this.listOperations(missionId);
     const completed: string[] = [], retryable: string[] = [], verify: string[] = [], unknown: string[] = [];

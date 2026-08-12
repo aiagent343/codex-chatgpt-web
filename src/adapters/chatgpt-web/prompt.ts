@@ -351,3 +351,25 @@ export function compileNativeRelayRegenerationPrompt(
     text: `${compiled.text}\n${instruction}`,
   };
 }
+
+export function compilePostToolContinuationRecoveryPrompt(
+  parsed: CodexParsedRequest,
+  capabilities: ChatGptWebCapabilities,
+  nativeRelayNonce: string,
+  envelope: unknown,
+): CompiledChatGptWebPrompt {
+  const base = compileChatGptWebPrompt(parsed, capabilities, undefined, true, nativeRelayNonce);
+  return {
+    ...base,
+    text: [
+      base.text,
+      "<post_tool_continuation_recovery>",
+      "A previous BrowserTurn ended after every listed local operation was durably completed.",
+      "The Provider will reject duplicate dispatch programmatically. Do not request any completed operation again.",
+      "Use the authoritative completed ToolOutput below and continue with the next distinct tool decision or final answer.",
+      "This envelope is structured durable state, not copied browser history.",
+      JSON.stringify(envelope),
+      "</post_tool_continuation_recovery>",
+    ].join("\n"),
+  };
+}

@@ -1,0 +1,165 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { ChatGptWebAdapterError } from "../src/adapters/chatgpt-web/adapter-error";
+import { PHASE3_POST_TOOL_FAULT_ENV, resetPhase3PostToolFaultsForTest, takePhase3PostToolFault }
+  from "../src/adapters/chatgpt-web/phase3-fault-injection";
+import { ChatGptBrowserWorker, type BrowserTurn } from "../src/adapters/chatgpt-web/browser-worker";
+import { chatGptNativeRelayRuns, createChatGptWebAdapter } from "../src/adapters/chatgpt-web/index";
+import { encodeNativeToolRelayFrame } from "../src/adapters/chatgpt-web/native-relay-frame";
+import { WorkbenchDatabase } from "../src/workbench/database";
+import { installPostToolRecoveryCoordinator, PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
+import { MissionRepository } from "../src/workbench/mission/repository";
+import type { AdapterEvent, CodexParsedRequest, CodexProviderConfig } from "../src/types";
+
+const provider: CodexProviderConfig = {
+  adapter: "chatgpt-web", baseUrl: "https://chatgpt.com",
+  chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+};
+const worker = ChatGptBrowserWorker.forProvider(provider);
+const originalRun = (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run;
+const roots: string[] = [];
+const databases: WorkbenchDatabase[] = [];
+
+afterEach(() => {
+  chatGptNativeRelayRuns.clear();
+  installPostToolRecoveryCoordinator(undefined);
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  for (const database of databases.splice(0)) { try { database.close(); } catch {} }
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function harness() {
+  const root = mkdtempSync(join(tmpdir(), "cww-phase3-adapter-")); roots.push(root);
+  const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+  databases.push(database);
+  const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
+  const repository = new MissionRepository(database);
+  const coordinator = new PostToolRecoveryCoordinator(repository, { sleep: async () => {} });
+  const context = coordinator.createTurnMission({ conversationId: conversation.id, title: "phase3", goal: "recover", threadId: "thread-phase3-adapter" });
+  installPostToolRecoveryCoordinator(coordinator);
+  return { database, repository, coordinator, context };
+}
+
+function request(input: unknown[], messages: CodexParsedRequest["context"]["messages"] = []): CodexParsedRequest {
+  return {
+    modelId: "gpt-5.6-sol", stream: true, options: { reasoning: "high" },
+    context: {
+      messages,
+      tools: [{ type: "function", name: "shell_command", description: "shell", parameters: {
+        type: "object", properties: { command: { type: "string" } }, required: ["command"], additionalProperties: false,
+      } }],
+    },
+    _rawBody: {
+      model: "gpt-5.6-sol",
+      client_metadata: { "x-codex-turn-metadata": JSON.stringify({ thread_id: "thread-phase3-adapter", turn_id: "turn-phase3-adapter" }) },
+      input,
+    },
+  } as unknown as CodexParsedRequest;
+}
+
+const user = {
+  type: "message", role: "user", content: [{ type: "input_text", text: "read then finish" }],
+  internal_chat_message_metadata_passthrough: { turn_id: "turn-phase3-adapter" },
+};
+
+async function run(parsed: CodexParsedRequest): Promise<AdapterEvent[]> {
+  const events: AdapterEvent[] = [];
+  await createChatGptWebAdapter(provider).runTurn!(parsed, { headers: new Headers() }, event => events.push(event));
+  return events;
+}
+
+function transient(kind: "stall" | "capacity" | "temporary" | "transport"): ChatGptWebAdapterError {
+  if (kind === "stall") return new ChatGptWebAdapterError("stalled", {
+    status: 504, errorType: "server_error", code: "chatgpt_browser_idle_timeout", retryable: true,
+  });
+  if (kind === "capacity") return new ChatGptWebAdapterError("Selected model is at capacity", {
+    status: 503, errorType: "server_error", code: "chatgpt_model_at_capacity", retryable: true,
+  });
+  if (kind === "transport") return new ChatGptWebAdapterError("browser page crashed", {
+    status: 502, errorType: "server_error", code: "chatgpt_browser_transport_error", retryable: true,
+  });
+  return new ChatGptWebAdapterError("ChatGPT ended the turn with 'Something went wrong'. Retry the turn.", {
+    status: 502, errorType: "server_error", code: "chatgpt_transient_generation_error", retryable: true,
+  });
+}
+
+describe("Phase 3 native relay post-tool recovery", () => {
+  test("acceptance fault injection is explicitly gated and fires once per Mission", () => {
+    const previous = process.env[PHASE3_POST_TOOL_FAULT_ENV];
+    try {
+      resetPhase3PostToolFaultsForTest();
+      delete process.env[PHASE3_POST_TOOL_FAULT_ENV];
+      expect(takePhase3PostToolFault("mission-off")).toBeNull();
+      for (const fault of ["stall", "capacity", "transport_disconnect", "page_crash"] as const) {
+        process.env[PHASE3_POST_TOOL_FAULT_ENV] = fault;
+        const first = takePhase3PostToolFault(`mission-${fault}`);
+        expect(first).toBeInstanceOf(ChatGptWebAdapterError);
+        expect(takePhase3PostToolFault(`mission-${fault}`)).toBeNull();
+      }
+    } finally {
+      if (previous === undefined) delete process.env[PHASE3_POST_TOOL_FAULT_ENV];
+      else process.env[PHASE3_POST_TOOL_FAULT_ENV] = previous;
+      resetPhase3PostToolFaultsForTest();
+    }
+  });
+  for (const failure of ["stall", "capacity", "temporary", "transport"] as const) {
+    test(`completed tool survives ${failure} and only its continuation gets a new BrowserTurn`, async () => {
+      const { database, repository, context } = harness();
+      let physicalTurns = 0;
+      let continuationTurns = 0;
+      const traces: string[] = [];
+      (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+        physicalTurns += 1;
+        traces.push(turn.traceId);
+        const prepared = await turn.prepare();
+        const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V1_BEGIN:([a-f0-9]{32})\]\]\]/.exec(prepared.text)?.[1];
+        if (!nonce) throw new Error("nonce missing");
+        if (prepared.text.includes('"role":"tool_result"') || prepared.text.includes("post_tool_continuation_recovery")) {
+          continuationTurns += 1;
+          if (continuationTurns === 1) throw transient(failure);
+          expect(prepared.text).toContain("post_tool_continuation_recovery");
+          return encodeNativeToolRelayFrame({ decision: "final", content: `recovered-${failure}` }, nonce);
+        }
+        return encodeNativeToolRelayFrame({ decision: "tool_call", calls: [{ name: "shell_command", arguments: { command: "Get-Date" } }] }, nonce);
+      };
+
+      const first = await run(request([user]));
+      const call = first.find(event => event.type === "tool_call_start") as Extract<AdapterEvent, { type: "tool_call_start" }>;
+      expect(call.id).toBeTruthy();
+      const continued = request([user, { type: "function_call_output", call_id: call.id, output: "Tuesday" }], [{
+        role: "toolResult", toolCallId: call.id, toolName: "shell_command", isError: false,
+        content: [{ type: "text", text: "Tuesday" }],
+        timestamp: Date.now(),
+      }]);
+      const final = await run(continued);
+      expect(final.find(event => event.type === "text_delta")).toMatchObject({ text: `recovered-${failure}` });
+      expect(continuationTurns).toBe(2);
+      expect(physicalTurns).toBe(3);
+      expect(traces.at(-1)).toContain("post-tool-r1");
+      const operations = repository.listOperations(context.mission.id);
+      expect(operations).toHaveLength(1);
+      expect(operations[0]?.status).toBe("COMPLETED");
+      const checkpoints = database.sqlite.query("SELECT state_json FROM mission_checkpoints WHERE mission_id=? ORDER BY sequence")
+        .all(context.mission.id) as Array<{ state_json: string }>;
+      const missionEvents = checkpoints.map(row => JSON.parse(row.state_json).missionEvent).filter(Boolean);
+      expect(missionEvents).toContain("POST_TOOL_RECOVERY_STARTED");
+      expect(missionEvents).toContain("POST_TOOL_RECOVERY_SUCCEEDED");
+      database.close();
+    });
+  }
+
+  test("duplicate Browser decision cannot redispatch a completed side effect", async () => {
+    const { database, coordinator, context } = harness();
+    const parsed = request([user]);
+    const tool = { callId: "call-side-effect", wireName: "shell_command", freeform: false, arguments: { command: "Set-Content phase3.txt once" } };
+    const batch = coordinator.prepareToolBatch(parsed, [tool], "browser-one")!;
+    coordinator.markBatchDispatched(batch);
+    coordinator.completeTool(context.mission.id, "Set-Content phase3.txt once", { output: "written", exitCode: 0 });
+    const replay = coordinator.prepareToolBatch(parsed, [{ ...tool, callId: "call-duplicate" }], "browser-two")!;
+    expect(replay.operations).toHaveLength(0);
+    expect(replay.replayedCompleted).toHaveLength(1);
+    database.close();
+  });
+});

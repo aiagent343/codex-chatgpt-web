@@ -19,11 +19,14 @@ import { countNativeToolOutputs, NativeRelayStateMachine, type NativeRelayStateE
 import type { NativeToolDecision } from "./native-tool-decision";
 import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity } from "./environment";
 import { resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
-import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt, compileNativeRelayRegenerationPrompt } from "./prompt";
+import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt, compileNativeRelayRegenerationPrompt, compilePostToolContinuationRecoveryPrompt } from "./prompt";
 import { TurnBroker, type BrokerToolRequest, type BrokerToolResult } from "./turn-broker";
 import { ChatGptBrowserProgressFeed, ChatGptNativeRelayRuns, ChatGptTextFeed, ChatGptTraceFeed, chatGptCompactionSourceExecutionKey, chatGptNativeRelayExecutionKey, chatGptTurnExecutionKey, chatGptTurnSessions, type ChatGptBrowserOutcome, type ChatGptTraceEvent, type ChatGptTurnRuntime, type ChatGptTurnSession } from "./turn-execution";
 import { estimateChatGptWebUsage } from "./usage";
 import { ChatGptThreadEnvironmentStore } from "./thread-environment";
+import { classifyPostToolRecoveryError, postToolRecoveryBackoffMs, postToolRecoveryCoordinator,
+  type ContinuationRecoveryEnvelope } from "../../workbench/mission/post-tool-recovery";
+import { takePhase3PostToolFault } from "./phase3-fault-injection";
 
 function brokerSocketPath(provider: CodexProviderConfig): string {
   const configured = provider.chatgptWeb?.brokerSocketPath?.trim();
@@ -355,6 +358,8 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
           browserAbortSignal => (async () => {
             const identity = extractChatGptTurnIdentity(parsed);
             const completedToolOutputs = countNativeToolOutputs(parsed._rawBody, identity.turnId);
+            const missionRecovery = postToolRecoveryCoordinator();
+            const missionContext = completedToolOutputs > 0 ? missionRecovery?.persistToolOutputs(parsed) : null;
             const relayState = new NativeRelayStateMachine({
               traceId,
               ...(incoming.requestId ? { requestId: incoming.requestId } : {}),
@@ -376,20 +381,30 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                 : compileNativeRelayRegenerationPrompt(parsed, turnCapabilities, relayNonce, retryAttempt);
               let rawAnswer: string | undefined;
               let browserTurnId = baseBrowserTurnId;
+              let recoveryEnvelope: ContinuationRecoveryEnvelope | undefined;
               const maxTransientAttempts = NATIVE_RELAY_TRANSIENT_MAX_RECOVERIES + 1;
               for (let transientAttempt = 1; transientAttempt <= maxTransientAttempts; transientAttempt += 1) {
                 browserTurnId = transientAttempt === 1
                   ? baseBrowserTurnId
                   : `${baseBrowserTurnId}-transient-r${transientAttempt - 1}`;
+                if (recoveryEnvelope) browserTurnId = recoveryEnvelope.newBrowserTurnId;
                 relayState.begin(browserTurnId, attempt, transientAttempt);
                 try {
+                  const recoveryPrompt = recoveryEnvelope
+                    ? compilePostToolContinuationRecoveryPrompt(parsed, turnCapabilities, relayNonce, recoveryEnvelope)
+                    : compiledPrompt;
+                  const injectedFault = completedToolOutputs > 0 && missionContext && !recoveryEnvelope
+                    && missionRecovery?.hasCompletedSideEffect(missionContext.mission.id)
+                    ? takePhase3PostToolFault(missionContext.mission.id)
+                    : null;
+                  if (injectedFault) throw injectedFault;
                   rawAnswer = await worker.run({
                     traceId: browserTurnId,
                     modelId: parsed.modelId,
                     reasoning: parsed.options.reasoning,
                     capabilities: turnCapabilities,
                     responseTextMode: "visible-text",
-                    prepare: async () => ({ ...compiledPrompt, release: () => {} }),
+                    prepare: async () => ({ ...recoveryPrompt, release: () => {} }),
                     abortSignal: browserAbortSignal,
                     onStateChange: state => relayState.browser(state),
                     onTextDelta: () => {},
@@ -399,6 +414,40 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                   const transient = isChatGptTransientGenerationError(error);
                   const browserStall = isPreToolBrowserStall(error);
                   const preToolStall = completedToolOutputs === 0 && browserStall;
+                  const recoveryClass = completedToolOutputs > 0 ? classifyPostToolRecoveryError(error) : null;
+                  if (completedToolOutputs > 0 && missionRecovery && missionContext && recoveryClass
+                    && missionRecovery.canRecover(missionContext, recoveryClass)) {
+                    if (recoveryEnvelope) missionRecovery.finishRecovery(recoveryEnvelope, false);
+                    relayState.transient(recoveryClass);
+                    relayState.abandoned(error instanceof Error ? error.message : recoveryClass);
+                    const nextBrowserTurnId = `${baseBrowserTurnId}-post-tool-r${transientAttempt}`;
+                    recoveryEnvelope = missionRecovery.startRecovery(missionContext, {
+                      errorClass: recoveryClass,
+                      previousBrowserTurnId: browserTurnId,
+                      newBrowserTurnId: nextBrowserTurnId,
+                      modelRoute: parsed.modelId,
+                      effort: parsed.options.reasoning ?? "high",
+                      originalDecisionContextHash: executionDigest,
+                    });
+                    relayState.recovering("durable_post_tool_continuation");
+                    await missionRecovery.waitBeforeRecovery(recoveryClass, recoveryEnvelope.recoveryAttempt);
+                    continue;
+                  }
+                  if (completedToolOutputs > 0 && missionRecovery && missionContext && (browserStall || recoveryClass)) {
+                    if (recoveryEnvelope) missionRecovery.finishRecovery(recoveryEnvelope, false);
+                    if (recoveryClass) missionRecovery.markRecoveryExhausted(missionContext, recoveryClass);
+                    relayState.fatal(error instanceof ChatGptWebAdapterError ? error.code : recoveryClass ?? "post_tool_recovery_unsafe");
+                    throw new ChatGptWebAdapterError(
+                      `ChatGPT post-tool continuation could not be recovered safely (trace=${traceId}, attempts=${transientAttempt})`, {
+                        status: error instanceof ChatGptWebAdapterError ? error.status : 502,
+                        errorType: "server_error",
+                        code: "chatgpt_post_tool_recovery_exhausted",
+                        retryable: false,
+                        metadata: { traceId, browserTurnId, phase: "continuation", modelRoute: parsed.modelId,
+                          adapterEffort: parsed.options.reasoning ?? "high", recoveryAttempt: transientAttempt,
+                          toolState: missionContext ? "TOOL_COMPLETED_DURABLE" : "TOOL_STATE_UNAVAILABLE" },
+                      });
+                  }
                   if (browserStall && completedToolOutputs > 0) {
                     relayState.fatal(error.code);
                     throw new ChatGptWebAdapterError(error.message, {
@@ -493,6 +542,7 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                   relayNonce,
                   parsed,
                 );
+                if (recoveryEnvelope) missionRecovery?.finishRecovery(recoveryEnvelope, true);
                 logNativeResponsesDiagnostic(
                   "decision",
                   {
@@ -646,6 +696,15 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
           parsed,
           decision.requests,
         );
+
+        const durableBatch = postToolRecoveryCoordinator()?.prepareToolBatch(parsed, decision.requests, traceId);
+        if (durableBatch?.replayedCompleted.length) {
+          throw new ChatGptWebAdapterError(
+            `ChatGPT attempted to replay ${durableBatch.replayedCompleted.length} completed Mission operation(s)`, {
+              status: 409, errorType: "invalid_request_error", code: "completed_operation_replay_blocked", retryable: false,
+              metadata: { traceId, completedOperations: durableBatch.replayedCompleted.length },
+            });
+        }
 
         relayResult.state.dispatched();
 
