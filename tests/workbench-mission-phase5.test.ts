@@ -95,7 +95,9 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
       operationInput: { command: "Get-Dat" } }, mission.fencingToken);
     item.repository.transitionOperation(failed.id, "DISPATCHING", mission.fencingToken);
     item.repository.transitionOperation(failed.id, "DISPATCHED", mission.fencingToken);
-    item.repository.transitionOperation(failed.id, "COMPLETED", mission.fencingToken, { output: { exitCode: 1, output: "not found" } });
+    item.repository.transitionOperation(failed.id, "COMPLETED", mission.fencingToken, {
+      output: { type: "function_call_output", output: "Exit code: 1\nOutput:\nCommandNotFoundException" },
+    });
     expect(item.verifier.verifyDeterministic(mission.id, item.root).status).toBe("FAIL_RECOVERABLE");
     const corrected = item.repository.prepareOperation({ missionId: mission.id, stepId: item.context.step.id,
       attemptId: item.context.attempt.id, operationKey: "corrected", toolName: "shell_command", safetyClass: "READ_ONLY",

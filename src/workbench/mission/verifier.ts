@@ -16,9 +16,14 @@ function bounded(value: unknown, limit = 1_000): string {
 }
 
 function operationExitCode(output: unknown): number | null {
+  if (typeof output === "string") {
+    const parsed = /^Exit code:\s*(-?\d+)/im.exec(output)?.[1];
+    return parsed === undefined ? null : Number(parsed);
+  }
   if (!output || typeof output !== "object" || Array.isArray(output)) return null;
   const value = (output as Record<string, unknown>).exitCode;
-  return typeof value === "number" ? value : null;
+  if (typeof value === "number") return value;
+  return operationExitCode((output as Record<string, unknown>).output);
 }
 
 function resultFor(requirement: AcceptanceRequirement, status: VerificationRequirementResult["status"], reason: string,
