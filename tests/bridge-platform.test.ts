@@ -95,3 +95,45 @@ test("Darwin SSE remains decodable through Bun.serve under sustained chunking", 
     await server.stop(true);
   }
 });
+
+test("browser semantic progress renews transport liveness without becoming model output", async () => {
+  async function* progressEvents(): AsyncGenerator<AdapterEvent> {
+    for (let sequence = 1; sequence <= 4; sequence += 1) {
+      await Bun.sleep(15);
+      yield {
+        type: "browser_progress",
+        state: "ACTIVE",
+        progressSequence: sequence,
+        elapsedMs: sequence * 15,
+        idleMs: 0,
+        lastProgressKind: "reasoning_growth",
+      };
+    }
+    yield { type: "text_delta", text: "complete", phase: "final_answer" };
+    yield { type: "done", endTurn: true };
+  }
+  const body = await new Response(bridgeToResponsesSSE(
+    progressEvents(), "chatgpt-web/test", undefined, undefined, undefined, undefined,
+    10, { stallTimeoutSec: 0.03, streamPlatform: "win32" },
+  )).text();
+  expect(body).toContain("event: response.completed");
+  expect(body).not.toContain("upstream_transport_timeout");
+  expect(body).not.toContain("browser_progress");
+  expect(body).not.toContain("reasoning_growth");
+  expect(body).toContain("complete");
+});
+
+test("transport keepalive never mutates BrowserTurn semantic progress", async () => {
+  const { ProgressAwareBrowserTurnSupervisor } = await import("../src/adapters/chatgpt-web/stall-supervisor");
+  let mono = 0;
+  const supervisor = new ProgressAwareBrowserTurnSupervisor({
+    idleTimeoutMs: 100, absoluteSafetyCapMs: 1_000, diagnosticObservationMs: 20,
+  }, { now: () => mono, wallNow: () => Date.parse("2026-08-12T00:00:00Z") + mono });
+  supervisor.activate();
+  const before = supervisor.currentSnapshot();
+  for (let index = 0; index < 10; index += 1) mono += 10; // transport-only heartbeats
+  const after = supervisor.currentSnapshot();
+  expect(after.progressSequence).toBe(before.progressSequence);
+  expect(after.idleMs).toBe(100);
+  expect(supervisor.evaluate().type).toBe("diagnostic_probe");
+});

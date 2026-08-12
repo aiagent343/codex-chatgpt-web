@@ -368,7 +368,6 @@ export function providerConfig(config: AppConfig): CodexProviderConfig {
       brokerSocketPath: config.brokerSocketPath,
       threadEnvironmentStatePath: join(getConfigDir(), "runtime", "thread-environments.json"),
       headed: config.headed,
-      turnTimeoutMs: DEFAULT_CHATGPT_WEB_TURN_TIMEOUT_MS,
       localToolsEnabled: config.mode === "full",
       proAvailable: config.proAvailable,
       autoApproveToolCalls: config.autoApproveToolCalls,

@@ -21,7 +21,7 @@ import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity } from "./env
 import { resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
 import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt, compileNativeRelayRegenerationPrompt } from "./prompt";
 import { TurnBroker, type BrokerToolRequest, type BrokerToolResult } from "./turn-broker";
-import { ChatGptNativeRelayRuns, ChatGptTextFeed, ChatGptTraceFeed, chatGptCompactionSourceExecutionKey, chatGptNativeRelayExecutionKey, chatGptTurnExecutionKey, chatGptTurnSessions, type ChatGptBrowserOutcome, type ChatGptTraceEvent, type ChatGptTurnRuntime, type ChatGptTurnSession } from "./turn-execution";
+import { ChatGptBrowserProgressFeed, ChatGptNativeRelayRuns, ChatGptTextFeed, ChatGptTraceFeed, chatGptCompactionSourceExecutionKey, chatGptNativeRelayExecutionKey, chatGptTurnExecutionKey, chatGptTurnSessions, type ChatGptBrowserOutcome, type ChatGptTraceEvent, type ChatGptTurnRuntime, type ChatGptTurnSession } from "./turn-execution";
 import { estimateChatGptWebUsage } from "./usage";
 import { ChatGptThreadEnvironmentStore } from "./thread-environment";
 
@@ -181,6 +181,13 @@ export function isChatGptTransientGenerationError(error: unknown): error is Chat
     && error.retryable;
 }
 
+export function isPreToolBrowserStall(error: unknown): error is ChatGptWebAdapterError {
+  return error instanceof ChatGptWebAdapterError
+    && error.status === 504
+    && error.code === "chatgpt_browser_idle_timeout"
+    && error.retryable;
+}
+
 function logNativeRelayState(event: NativeRelayStateEvent): void {
   console.info(`[chatgpt-web] native relay state ${JSON.stringify(event)}`);
   logNativeResponsesDiagnostic("state", { ...event } as Record<string, unknown>);
@@ -215,6 +222,7 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
     const trace = new ChatGptTraceFeed();
     const text = new ChatGptTextFeed();
     if (!mode.localTools) {
+      const progress = new ChatGptBrowserProgressFeed();
       const browser = worker.run({
         traceId,
         modelId: parsed.modelId,
@@ -222,6 +230,7 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
         capabilities: turnCapabilities,
         prepare: async () => ({ ...compileChatGptWebPrompt(parsed, turnCapabilities), release: () => {} }),
         abortSignal: browserAbort.signal,
+        onProgress: snapshot => progress.push(snapshot),
         onReasoningSummary: (text, continuation) => trace.push({ kind: "reasoning", text, ...(continuation ? { continuation: true } : {}) }),
         onCommentary: (text, continuation) => trace.push({ kind: "commentary", text, ...(continuation ? { continuation: true } : {}) }),
         onTextDelta: delta => text.push(delta),
@@ -231,11 +240,13 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
         browser,
         trace,
         text,
+        progress,
         cancel: () => browserAbort.abort(),
       };
     }
     if (!environment) throw new Error("Tool-capable ChatGPT web mode requires a trusted Codex environment");
     const token = deferred<string>();
+    const progress = new ChatGptBrowserProgressFeed();
     let tokenSettled = false;
     let activeToken: string | undefined;
     const browser = worker.run({
@@ -261,6 +272,7 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
         }
       },
       abortSignal: browserAbort.signal,
+      onProgress: snapshot => progress.push(snapshot),
       onReasoningSummary: (text, continuation) => trace.push({ kind: "reasoning", text, ...(continuation ? { continuation: true } : {}) }),
       onCommentary: (text, continuation) => trace.push({ kind: "commentary", text, ...(continuation ? { continuation: true } : {}) }),
       onTextDelta: delta => text.push(delta),
@@ -277,6 +289,7 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
       browser,
       trace,
       text,
+      progress,
       cancel: () => {
         browserAbort.abort();
         if (activeToken) broker.revoke(activeToken);
@@ -383,11 +396,34 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                   });
                   break;
                 } catch (error) {
-                  if (!isChatGptTransientGenerationError(error)) {
+                  const transient = isChatGptTransientGenerationError(error);
+                  const browserStall = isPreToolBrowserStall(error);
+                  const preToolStall = completedToolOutputs === 0 && browserStall;
+                  if (browserStall && completedToolOutputs > 0) {
+                    relayState.fatal(error.code);
+                    throw new ChatGptWebAdapterError(error.message, {
+                      status: error.status,
+                      errorType: error.errorType,
+                      code: error.code,
+                      retryable: error.retryable,
+                      metadata: {
+                        ...(error.metadata ?? {}),
+                        traceId,
+                        browserTurnId,
+                        phase: "continuation",
+                        modelRoute: parsed.modelId,
+                        adapterEffort: parsed.options.reasoning ?? "high",
+                        recoveryAttempt: transientAttempt,
+                        toolState: "TOOL_COMPLETED",
+                      },
+                    });
+                  }
+                  if (!transient && !preToolStall) {
                     relayState.fatal(error instanceof Error ? error.name : "unknown_error");
                     throw error;
                   }
-                  relayState.transient(error.code);
+                  if (preToolStall) relayState.stall(error.code);
+                  else relayState.transient(error.code);
                   console.warn(
                     `[chatgpt-web] native relay transient recovery ${JSON.stringify({
                       traceId,
@@ -402,18 +438,38 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                       transientAttempt,
                       maxTransientAttempts,
                       reason: error.code,
+                      recoveryClass: preToolStall ? "PRE_TOOL_STALL" : "TRANSIENT_GENERATION",
                     })}`,
                   );
-                  if (transientAttempt < maxTransientAttempts) continue;
-                  relayState.fatal("chatgpt_transient_generation_exhausted");
+                  if (transientAttempt < maxTransientAttempts) {
+                    relayState.abandoned(error.code);
+                    relayState.recovering("new_temporary_chat");
+                    continue;
+                  }
+                  relayState.fatal(preToolStall
+                    ? "chatgpt_browser_stall_recovery_exhausted"
+                    : "chatgpt_transient_generation_exhausted");
+                  const lastMetadata = error.metadata ?? {};
                   throw new ChatGptWebAdapterError(
-                    `ChatGPT transient generation failure persisted after ${transientAttempt} completed BrowserTurns`
+                    `ChatGPT browser recovery remained unsuccessful after ${transientAttempt} completed BrowserTurns`
                     + ` (trace=${traceId}, phase=${completedToolOutputs > 0 ? "continuation" : "pre-tool"}, attempts=${transientAttempt})`,
                     {
-                      status: 502,
+                      status: preToolStall ? 504 : 502,
                       errorType: "server_error",
-                      code: "chatgpt_transient_generation_exhausted",
+                      code: preToolStall
+                        ? "chatgpt_browser_stall_recovery_exhausted"
+                        : "chatgpt_transient_generation_exhausted",
                       retryable: false,
+                      metadata: {
+                        ...lastMetadata,
+                        traceId,
+                        browserTurnId,
+                        phase: "pre-tool",
+                        modelRoute: parsed.modelId,
+                        adapterEffort: parsed.options.reasoning ?? "high",
+                        recoveryAttempt: transientAttempt,
+                        toolState: "NONE_DISPATCHED",
+                      },
                     },
                   );
                 }
@@ -547,6 +603,7 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
               errorType: error.errorType,
               code: error.code,
               retryable: error.retryable,
+              ...(error.metadata !== undefined ? { metadata: error.metadata } : {}),
             });
             return;
           }
@@ -711,6 +768,8 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
             const browserOutcome = session.browserOutcome.then(outcome => ({ type: "browser" as const, outcome }));
             let nextTrace = session.runtime.trace.next(toolWaitAbort.signal).then(event => ({ type: "trace" as const, event }));
             let nextText = session.runtime.text.wait(toolWaitAbort.signal).then(() => ({ type: "text" as const }));
+            const progressFeed = session.runtime.progress;
+            let nextProgress = progressFeed?.next(toolWaitAbort.signal).then(snapshot => ({ type: "progress" as const, snapshot }));
             for (;;) {
               const next = await withAbort(
                 Promise.race([
@@ -718,6 +777,7 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                   browserOutcome,
                   nextTrace,
                   nextText,
+                  ...(nextProgress ? [nextProgress] : []),
                 ]),
                 incoming.abortSignal,
               );
@@ -729,6 +789,19 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
               if (next.type === "text") {
                 emitNewText(session.runtime.text.drain());
                 nextText = session.runtime.text.wait(toolWaitAbort.signal).then(() => ({ type: "text" as const }));
+                continue;
+              }
+              if (next.type === "progress") {
+                emit({
+                  type: "browser_progress",
+                  state: next.snapshot.state,
+                  progressSequence: next.snapshot.progressSequence,
+                  elapsedMs: next.snapshot.elapsedMs,
+                  idleMs: next.snapshot.idleMs,
+                  lastProgressKind: next.snapshot.lastProgressKind,
+                });
+                nextProgress = progressFeed!.next(toolWaitAbort.signal)
+                  .then(snapshot => ({ type: "progress" as const, snapshot }));
                 continue;
               }
               emitNewTrace(session.runtime.trace.drain());
@@ -785,6 +858,7 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
             errorType: error.errorType,
             code: error.code,
             retryable: error.retryable,
+            ...(error.metadata !== undefined ? { metadata: error.metadata } : {}),
           });
           return;
         }

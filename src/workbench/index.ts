@@ -7,5 +7,6 @@ export { ArtifactService } from "./artifacts";
 export { MissionRepository, canonicalMissionInputHash } from "./mission/repository";
 export { MissionJournalFlusher } from "./mission/journal";
 export { MissionRecoveryCoordinator } from "./mission/recovery";
+export { MissionBrowserProgressRecorder, MISSION_BROWSER_PROGRESS_CHECKPOINT_INTERVAL_MS } from "./mission/browser-progress";
 export type * from "./mission/types";
 export type * from "./types";

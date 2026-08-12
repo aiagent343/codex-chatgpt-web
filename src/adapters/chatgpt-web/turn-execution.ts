@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AdapterEvent, CodexParsedRequest } from "../../types";
+import type { BrowserProgressSnapshot } from "./stall-supervisor";
 import type { BrokerToolRequest } from "./turn-broker";
 import {
   extractChatGptCompactionSourceRevision,
@@ -114,10 +115,62 @@ export class ChatGptTextFeed {
   }
 }
 
+interface ProgressWaiter {
+  resolve: (snapshot: BrowserProgressSnapshot) => void;
+  reject: (error: Error) => void;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+}
+
+/** Semantic progress only. Transport heartbeats intentionally never enter this feed. */
+export class ChatGptBrowserProgressFeed {
+  private latest?: BrowserProgressSnapshot;
+  private readonly waiters = new Set<ProgressWaiter>();
+
+  push(snapshot: BrowserProgressSnapshot): void {
+    const waiter = this.waiters.values().next().value as ProgressWaiter | undefined;
+    if (!waiter) {
+      this.latest = snapshot;
+      return;
+    }
+    this.waiters.delete(waiter);
+    if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort);
+    waiter.resolve(snapshot);
+  }
+
+  drain(): BrowserProgressSnapshot[] {
+    if (!this.latest) return [];
+    const snapshot = this.latest;
+    this.latest = undefined;
+    return [snapshot];
+  }
+
+  next(signal?: AbortSignal): Promise<BrowserProgressSnapshot> {
+    const queued = this.latest;
+    if (queued) {
+      this.latest = undefined;
+      return Promise.resolve(queued);
+    }
+    if (signal?.aborted) return Promise.reject(new DOMException("progress wait aborted", "AbortError"));
+    return new Promise<BrowserProgressSnapshot>((resolveWait, rejectWait) => {
+      const waiter: ProgressWaiter = { resolve: resolveWait, reject: rejectWait, ...(signal ? { signal } : {}) };
+      if (signal) {
+        waiter.onAbort = () => {
+          this.waiters.delete(waiter);
+          rejectWait(new DOMException("progress wait aborted", "AbortError"));
+        };
+        signal.addEventListener("abort", waiter.onAbort, { once: true });
+      }
+      this.waiters.add(waiter);
+    });
+  }
+}
+
 interface ChatGptTurnRuntimeBase {
   browser: Promise<string>;
   trace: ChatGptTraceFeed;
   text: ChatGptTextFeed;
+  progress?: ChatGptBrowserProgressFeed;
   cancel: () => void;
 }
 

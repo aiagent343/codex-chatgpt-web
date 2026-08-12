@@ -1025,6 +1025,16 @@ test("browser response idle timeout refreshes only for explicit activity", () =>
   expect(activity.timedOut(1_150)).toBe(true);
 
   activity.observe({
+    running: true,
+    responsePresent: true,
+    currentText: "",
+    currentHtml: "<div class='rerendered'>same spinner</div>",
+    completionActionVisible: false,
+    traceText: "Thinking",
+  }, 1_155);
+  expect(activity.timedOut(1_155)).toBe(true);
+
+  activity.observe({
     running: false,
     responsePresent: true,
     currentText: "answer",
@@ -1079,10 +1089,11 @@ test("absolute response timeout starts only after ChatGPT accepts submission", (
   const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
   const submissionIndex = workerSource.indexOf("submissionEvidence = evidence");
   const sentAtIndex = workerSource.indexOf("const sentAt = Date.now()", submissionIndex);
-  const deadlineIndex = workerSource.indexOf("sentAt + this.config.turnTimeoutMs", sentAtIndex);
+  const deadlineIndex = workerSource.indexOf("resolveBrowserTurnTimeoutProfile(turn.reasoning, this.config.turnTimeoutMs)", sentAtIndex);
   expect(submissionIndex).toBeGreaterThan(-1);
   expect(sentAtIndex).toBeGreaterThan(submissionIndex);
   expect(deadlineIndex).toBeGreaterThan(sentAtIndex);
+  expect(workerSource).not.toContain("sentAt + this.config.turnTimeoutMs");
 });
 
 test("stalled-turn diagnostics record DOM metrics without response or overlay content", () => {
@@ -1131,4 +1142,19 @@ test("visible reasoning keeps the browser turn healthy before final assistant ma
   };
   expect(health.update(reasoning, 1_000)).toBeUndefined();
   expect(health.update(reasoning, 10_000)).toBeUndefined();
+});
+
+test("BrowserTurn failures have distinct structured stall, cap, explicit, and transport codes", () => {
+  const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
+  for (const code of [
+    "chatgpt_browser_idle_timeout",
+    "chatgpt_browser_absolute_safety_cap",
+    "chatgpt_browser_explicit_error",
+    "chatgpt_browser_transport_error",
+  ]) {
+    expect(workerSource).toContain(`code: "${code}"`);
+  }
+  expect(workerSource).toContain('phase: "post-submit"');
+  expect(workerSource).toContain("lastMeaningfulProgressAt:");
+  expect(workerSource).toContain("progressSequence:");
 });

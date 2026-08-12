@@ -8,6 +8,10 @@ export type NativeRelayState =
   | "CONTINUING"
   | "FINAL"
   | "TRANSIENT_ERROR"
+  | "SUSPECTED_STALL"
+  | "CONFIRMED_STALL"
+  | "RECOVERING"
+  | "ABANDONED"
   | "FATAL_ERROR";
 
 export interface NativeRelayStateEvent {
@@ -56,6 +60,9 @@ export class NativeRelayStateMachine {
   }
 
   transient(reason: string): void { this.transition("TRANSIENT_ERROR", reason); }
+  stall(reason: string): void { this.transition("CONFIRMED_STALL", reason); }
+  recovering(reason: string): void { this.transition("RECOVERING", reason); }
+  abandoned(reason: string): void { this.transition("ABANDONED", reason); }
   fatal(reason: string): void { this.transition("FATAL_ERROR", reason); }
 
   decision(type: "tool_calls" | "final"): void {

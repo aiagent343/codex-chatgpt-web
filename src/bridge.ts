@@ -56,6 +56,7 @@ function adapterFailureFromEvent(event: Extract<AdapterEvent, { type: "error" }>
   const error = classifyError(httpStatus, event.errorType ?? fallback.error.type, event.message);
   if (event.errorType !== undefined) error.type = event.errorType;
   if (event.code !== undefined) error.code = event.code;
+  if (event.metadata !== undefined) error.metadata = event.metadata;
   return { httpStatus, error };
 }
 
@@ -480,6 +481,9 @@ export function bridgeToResponsesSSE(
           if (next.done) { upstreamDone = true; break; }
           const event = next.value;
           let terminalEvent = false;
+          // This watchdog owns transport death only. Browser semantic stalls are decided by the
+          // ProgressAwareBrowserTurnSupervisor. A keepalive proves the adapter transport is alive
+          // without fabricating model output, so it legitimately renews this transport lease.
           activity = true;
           stallTicks = 0;
           reportFirstOutput(event);
@@ -493,6 +497,10 @@ export function bridgeToResponsesSSE(
             if (event.type !== "done" && event.type !== "incomplete" && event.type !== "error") continue;
           }
           switch (event.type) {
+            case "browser_progress": {
+              // Provider-private liveness evidence. Do not fabricate Responses model content.
+              continue;
+            }
             case "assistant_boundary": {
               // A guarded continuation starts a fresh assistant output item while keeping the
               // intermediate, suspicious text in the same Responses turn.
@@ -848,7 +856,7 @@ export function bridgeToResponsesSSE(
             emit("response.incomplete", {
               response: {
                 ...responseSnapshot("incomplete", finishedItems),
-                incomplete_details: { reason: "upstream_stall_timeout" },
+                incomplete_details: { reason: "upstream_transport_timeout" },
               },
             });
             reportTerminal("incomplete");

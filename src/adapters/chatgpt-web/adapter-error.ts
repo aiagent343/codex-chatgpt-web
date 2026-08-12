@@ -3,6 +3,7 @@ export interface ChatGptWebAdapterErrorOptions {
   errorType: string;
   code: string;
   retryable: boolean;
+  metadata?: Record<string, string | number | boolean | null | undefined>;
 }
 
 export class ChatGptWebAdapterError extends Error {
@@ -10,6 +11,7 @@ export class ChatGptWebAdapterError extends Error {
   readonly errorType: string;
   readonly code: string;
   readonly retryable: boolean;
+  readonly metadata?: Record<string, string | number | boolean | null | undefined>;
 
   constructor(message: string, options: ChatGptWebAdapterErrorOptions) {
     super(message);
@@ -18,5 +20,6 @@ export class ChatGptWebAdapterError extends Error {
     this.errorType = options.errorType;
     this.code = options.code;
     this.retryable = options.retryable;
+    this.metadata = options.metadata;
   }
 }

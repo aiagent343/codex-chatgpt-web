@@ -208,6 +208,15 @@ export interface CodexProviderContinuationState {
 
 export type AdapterEvent =
   | { type: "heartbeat" }
+  | {
+      /** Internal-only BrowserTurn liveness lease. The SSE bridge consumes it and emits no model content. */
+      type: "browser_progress";
+      state: string;
+      progressSequence: number;
+      elapsedMs: number;
+      idleMs: number;
+      lastProgressKind: string;
+    }
   | { type: "text_delta"; text: string; phase?: CodexMessagePhase }
   | { type: "thinking_delta"; thinking: string }
   // Opaque signed-reasoning metadata preserved when it appears in a Codex history.
@@ -255,6 +264,7 @@ export type AdapterEvent =
       errorType?: string;
       code?: string;
       retryable?: boolean;
+      metadata?: Record<string, string | number | boolean | null | undefined>;
     };
 
 /**

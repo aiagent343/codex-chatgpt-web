@@ -37,6 +37,12 @@ import { resolveChatGptWebContextLimits } from "../../chatgpt-web-models";
 import { LauncherBrowserHelperClient } from "./launcher-helper-client";
 import { MAX_CHATGPT_BROWSER_TABS } from "./concurrency";
 import { ChatGptWebAdapterError } from "./adapter-error";
+import {
+  ProgressAwareBrowserTurnSupervisor,
+  resolveBrowserTurnTimeoutProfile,
+  type BrowserProgressSnapshot,
+  type BrowserTurnStateTransition,
+} from "./stall-supervisor";
 
 export { MAX_CHATGPT_BROWSER_TABS } from "./concurrency";
 
@@ -221,6 +227,9 @@ export interface BrowserTurn {
   prepare: () => Promise<CompiledChatGptWebPrompt & { release: () => void }>;
   abortSignal?: AbortSignal;
   onHeartbeat?: () => void;
+  /** Semantic browser progress, distinct from a transport keepalive. */
+  onProgress?: (snapshot: BrowserProgressSnapshot) => void;
+  onSupervisorTransition?: (transition: BrowserTurnStateTransition) => void;
   /** Browser lifecycle evidence used by state-aware native relay recovery. */
   onStateChange?: (state: "SUBMITTED" | "GENERATING") => void;
   /** Visible ChatGPT reasoning-summary step titles only; never hidden chain-of-thought. */
@@ -364,14 +373,13 @@ export class ChatGptTurnActivityTracker {
     completionActionVisible: boolean;
     traceText: string;
   }, now = Date.now()): void {
-    const signature = [
-      state.responsePresent ? "1" : "0",
-      state.currentText,
-      state.currentHtml,
-      state.completionActionVisible ? "1" : "0",
-      state.traceText,
-    ].join("\0");
-    if (state.running || signature !== this.previousSignature) this.lastActivityAt = now;
+    const signature = [state.currentText, state.traceText].join("\0");
+    const previous = this.previousSignature?.split("\0") ?? ["", ""];
+    const meaningfulGrowth = state.currentText.length > previous[0]!.length
+      || state.traceText.length > previous[1]!.length;
+    const completionChanged = state.completionActionVisible
+      && this.previousSignature !== signature;
+    if (meaningfulGrowth || completionChanged) this.lastActivityAt = now;
     this.previousSignature = signature;
   }
 
@@ -1836,6 +1844,7 @@ export class ChatGptBrowserWorker {
     const requestedMode = resolveChatGptWebModelMode(turn.modelId, turn.reasoning, turn.capabilities);
     const prepared = await turn.prepare();
     const diagnostics = new ChatGptBrowserDiagnostics(turn.traceId);
+    let activeSupervisor: ProgressAwareBrowserTurnSupervisor | undefined;
     let turnConnection: Browser | undefined;
     let managedPage: Page | undefined;
     let diagnosticPage: Page | undefined;
@@ -1945,9 +1954,28 @@ export class ChatGptBrowserWorker {
       turn.onStateChange?.("SUBMITTED");
       if (submissionEvidence === "generation_running") turn.onStateChange?.("GENERATING");
       const sentAt = Date.now();
-      const hardDeadline = this.config.turnTimeoutMs === undefined
-        ? undefined
-        : sentAt + this.config.turnTimeoutMs;
+      const supervisor = new ProgressAwareBrowserTurnSupervisor(
+        resolveBrowserTurnTimeoutProfile(turn.reasoning, this.config.turnTimeoutMs),
+        undefined,
+        transition => {
+          console.info(`[chatgpt-web] browser supervisor ${JSON.stringify({
+            traceId: turn.traceId,
+            modelRoute: turn.modelId,
+            adapterEffort: turn.reasoning ?? "high",
+            state: transition.state,
+            previousState: transition.previousState,
+            reason: transition.reason,
+            elapsedMs: transition.snapshot.elapsedMs,
+            idleMs: transition.snapshot.idleMs,
+            lastProgressKind: transition.snapshot.lastProgressKind,
+            progressSequence: transition.snapshot.progressSequence,
+          })}`);
+          turn.onSupervisorTransition?.(transition);
+        },
+        snapshot => turn.onProgress?.(snapshot),
+      );
+      activeSupervisor = supervisor;
+      supervisor.activate();
       await diagnostics.capture(page, "send-accepted");
 
       let lastHeartbeat = 0;
@@ -1959,7 +1987,6 @@ export class ChatGptBrowserWorker {
       const markdownBuffer = new ChatGptMarkdownBuffer();
       const completionTracker = new ChatGptCompletionTracker();
       const domHealthTracker = new ChatGptTurnDomHealthTracker();
-      const activityTracker = new ChatGptTurnActivityTracker(sentAt);
       for (;;) {
         if (page.isClosed()) {
           throw new Error("ChatGPT browser tab was closed; the Codex turn was terminated");
@@ -1968,11 +1995,6 @@ export class ChatGptBrowserWorker {
           const stop = page.locator(CHATGPT_STOP_BUTTON_SELECTOR).last();
           if (await stop.isVisible().catch(() => false)) await stop.press("Enter").catch(() => {});
           throw new DOMException("ChatGPT web turn aborted", "AbortError");
-        }
-        if (hardDeadline !== undefined && Date.now() >= hardDeadline) {
-          throw new Error(
-            `ChatGPT web turn exceeded the ${this.config.turnTimeoutMs}ms absolute response timeout after submission`,
-          );
         }
         if (Date.now() - lastHeartbeat >= 10_000) {
           turn.onHeartbeat?.();
@@ -2001,13 +2023,16 @@ export class ChatGptBrowserWorker {
           if (!sawRunning) turn.onStateChange?.("GENERATING");
           sawRunning = true;
         }
-        activityTracker.observe({
-          running,
-          responsePresent: snapshot.responsePresent,
-          currentText: snapshot.visibleText,
-          currentHtml: snapshot.fullHtml,
-          completionActionVisible: snapshot.completionActionVisible,
-          traceText: snapshot.traceBlocks.map(block => `${block.kind}:${block.text}`).join("\n"),
+        supervisor.observe({
+          visibleText: snapshot.visibleText,
+          reasoningText: snapshot.traceBlocks.map(block => `${block.kind}:${block.text}`).join("\n"),
+          ...(turn.responseTextMode === "visible-text" ? { relayText: snapshot.visibleText } : {}),
+          generationState: running
+            ? "GENERATING"
+            : snapshot.responsePresent
+              ? "RESPONSE_PRESENT"
+              : "AWAITING_RESPONSE",
+          completionEvidence: snapshot.completionActionVisible ? "COMPLETION_ACTION_VISIBLE" : "",
         });
         if (snapshot.responsePresent) {
           if (!capturedResponse) {
@@ -2038,6 +2063,7 @@ export class ChatGptBrowserWorker {
             currentHtml: snapshot.fullHtml,
             completionActionVisible: snapshot.completionActionVisible,
           })) {
+            supervisor.complete();
             if (snapshot.visibleText === "api_tool unavailable") {
               throw new Error("ChatGPT selected mode rejected the Codex Native MCP tool (api_tool unavailable)");
             }
@@ -2073,9 +2099,56 @@ export class ChatGptBrowserWorker {
           });
           if (domError) throw new Error(domError);
         }
-        if (activityTracker.timedOut()) {
-          throw new Error(
-            `ChatGPT web turn became idle for ${activityTracker.idleFor()}ms while waiting for a completed response`,
+        const supervision = supervisor.evaluate();
+        if (supervision.type === "diagnostic_probe") {
+          // Passing a diagnostic marker enables the deep response DOM + accessibility capture;
+          // it is not surfaced as a turn failure unless the observation window also expires.
+          await diagnostics.capture(page, "stall-suspected", new Error("semantic stall diagnostic probe"));
+          const diagnostic = await this.stalledTurnDiagnostic(page, responseTurn).catch(error => JSON.stringify({
+            diagnosticError: error instanceof Error ? error.message : String(error),
+          }));
+          console.warn(`[chatgpt-web] browser stall diagnostic ${JSON.stringify({
+            traceId: turn.traceId,
+            elapsedMs: supervision.snapshot.elapsedMs,
+            idleMs: supervision.snapshot.idleMs,
+            progressSequence: supervision.snapshot.progressSequence,
+            ui: diagnostic,
+          })}`);
+        } else if (supervision.type === "confirmed_stall") {
+          const metadata = {
+            traceId: turn.traceId,
+            browserTurnId: turn.traceId,
+            phase: "post-submit",
+            modelRoute: turn.modelId,
+            adapterEffort: turn.reasoning ?? "high",
+            elapsedMs: supervision.snapshot.elapsedMs,
+            idleMs: supervision.snapshot.idleMs,
+            lastMeaningfulProgressAt: supervision.snapshot.lastMeaningfulProgressAt,
+            lastProgressKind: supervision.snapshot.lastProgressKind,
+            progressSequence: supervision.snapshot.progressSequence,
+          };
+          throw new ChatGptWebAdapterError(
+            `ChatGPT browser turn confirmed stalled after semantic idle observation`
+            + ` (trace=${turn.traceId}, elapsedMs=${supervision.snapshot.elapsedMs}, idleMs=${supervision.snapshot.idleMs}, progressSequence=${supervision.snapshot.progressSequence})`,
+            { status: 504, errorType: "server_error", code: "chatgpt_browser_idle_timeout", retryable: true, metadata },
+          );
+        } else if (supervision.type === "absolute_safety_cap") {
+          const metadata = {
+            traceId: turn.traceId,
+            browserTurnId: turn.traceId,
+            phase: "post-submit",
+            modelRoute: turn.modelId,
+            adapterEffort: turn.reasoning ?? "high",
+            elapsedMs: supervision.snapshot.elapsedMs,
+            idleMs: supervision.snapshot.idleMs,
+            lastMeaningfulProgressAt: supervision.snapshot.lastMeaningfulProgressAt,
+            lastProgressKind: supervision.snapshot.lastProgressKind,
+            progressSequence: supervision.snapshot.progressSequence,
+          };
+          throw new ChatGptWebAdapterError(
+            `ChatGPT browser turn reached its absolute safety cap`
+            + ` (trace=${turn.traceId}, elapsedMs=${supervision.snapshot.elapsedMs}, idleMs=${supervision.snapshot.idleMs}, progressSequence=${supervision.snapshot.progressSequence})`,
+            { status: 504, errorType: "server_error", code: "chatgpt_browser_absolute_safety_cap", retryable: false, metadata },
           );
         }
         await new Promise(resolveSleep => setTimeout(resolveSleep, 250));
@@ -2089,10 +2162,63 @@ export class ChatGptBrowserWorker {
       console.info(`[chatgpt-web] browser turn ${turn.traceId} completed (markdownChars=${finalText.length})`);
       return finalText;
     } catch (error) {
-      if (diagnosticPage && !diagnosticPage.isClosed()) {
-        await diagnostics.capture(diagnosticPage, "turn-failed", error);
+      let reportedError = error;
+      if (activeSupervisor && ["ACTIVE", "SUSPECTED_STALL"].includes(activeSupervisor.currentState())) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (error instanceof DOMException && error.name === "AbortError") {
+          activeSupervisor.abandon("caller aborted BrowserTurn");
+        } else if (/tab was closed|browser helper exited|browser disconnected|page crashed/i.test(message)) {
+          activeSupervisor.transportError("browser transport became unavailable");
+          if (!(error instanceof ChatGptWebAdapterError)) {
+            const snapshot = activeSupervisor.currentSnapshot();
+            reportedError = new ChatGptWebAdapterError(message, {
+              status: 502,
+              errorType: "server_error",
+              code: "chatgpt_browser_transport_error",
+              retryable: true,
+              metadata: {
+                traceId: turn.traceId,
+                browserTurnId: turn.traceId,
+                phase: "post-submit",
+                modelRoute: turn.modelId,
+                adapterEffort: turn.reasoning ?? "high",
+                elapsedMs: snapshot.elapsedMs,
+                idleMs: snapshot.idleMs,
+                lastMeaningfulProgressAt: snapshot.lastMeaningfulProgressAt,
+                lastProgressKind: snapshot.lastProgressKind,
+                progressSequence: snapshot.progressSequence,
+              },
+            });
+          }
+        } else {
+          activeSupervisor.explicitError(error instanceof ChatGptWebAdapterError ? error.code : "browser_turn_error");
+          if (!(error instanceof ChatGptWebAdapterError)) {
+            const snapshot = activeSupervisor.currentSnapshot();
+            reportedError = new ChatGptWebAdapterError(message, {
+              status: 502,
+              errorType: "server_error",
+              code: "chatgpt_browser_explicit_error",
+              retryable: false,
+              metadata: {
+                traceId: turn.traceId,
+                browserTurnId: turn.traceId,
+                phase: "post-submit",
+                modelRoute: turn.modelId,
+                adapterEffort: turn.reasoning ?? "high",
+                elapsedMs: snapshot.elapsedMs,
+                idleMs: snapshot.idleMs,
+                lastMeaningfulProgressAt: snapshot.lastMeaningfulProgressAt,
+                lastProgressKind: snapshot.lastProgressKind,
+                progressSequence: snapshot.progressSequence,
+              },
+            });
+          }
+        }
       }
-      throw error;
+      if (diagnosticPage && !diagnosticPage.isClosed()) {
+        await diagnostics.capture(diagnosticPage, "turn-failed", reportedError);
+      }
+      throw reportedError;
     } finally {
       prepared.release();
       if (turnConnection) {

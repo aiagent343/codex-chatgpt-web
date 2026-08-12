@@ -4,6 +4,7 @@ import { notifyLauncherTurn, readLauncherBrowserHostDescriptor } from "../../lau
 import { ChatGptWebAdapterError } from "./adapter-error";
 import type { CompiledChatGptWebPrompt } from "./prompt";
 import type { BrowserTurn, ResolvedBrowserConfig } from "./browser-worker";
+import type { BrowserProgressSnapshot, BrowserTurnStateTransition } from "./stall-supervisor";
 
 interface PendingTurn {
   turn: BrowserTurn;
@@ -15,7 +16,7 @@ interface PendingTurn {
 
 type HelperMessage =
   | { type: "ready" }
-  | { type: "event"; id: string; event: "heartbeat" | "reasoning" | "commentary" | "text" | "state"; text?: string; continuation?: boolean; state?: "SUBMITTED" | "GENERATING" }
+  | { type: "event"; id: string; event: "heartbeat" | "reasoning" | "commentary" | "text" | "state" | "progress" | "supervisor"; text?: string; continuation?: boolean; state?: "SUBMITTED" | "GENERATING"; snapshot?: BrowserProgressSnapshot; transition?: BrowserTurnStateTransition }
   | { type: "result"; id: string; text: string }
   | {
       type: "error";
@@ -26,6 +27,7 @@ type HelperMessage =
       errorType?: string;
       code?: string;
       retryable?: boolean;
+      metadata?: Record<string, string | number | boolean | null | undefined>;
     };
 
 function parseHelperMessage(line: string): HelperMessage {
@@ -43,7 +45,7 @@ function parseHelperMessage(line: string): HelperMessage {
     const text = message.text;
     const continuation = message.continuation;
     const state = message.state;
-    if (!["heartbeat", "reasoning", "commentary", "text", "state"].includes(String(event))) {
+    if (!["heartbeat", "reasoning", "commentary", "text", "state", "progress", "supervisor"].includes(String(event))) {
       throw new Error("Launcher browser helper emitted an unknown event");
     }
     if (text !== undefined && typeof text !== "string") {
@@ -58,13 +60,21 @@ function parseHelperMessage(line: string): HelperMessage {
     if (event !== "state" && state !== undefined) {
       throw new Error("Launcher browser helper non-state event carried state data");
     }
+    if (event === "progress" && (!message.snapshot || typeof message.snapshot !== "object")) {
+      throw new Error("Launcher browser helper progress event is invalid");
+    }
+    if (event === "supervisor" && (!message.transition || typeof message.transition !== "object")) {
+      throw new Error("Launcher browser helper supervisor event is invalid");
+    }
     return {
       type: "event",
       id: message.id,
-      event: event as "heartbeat" | "reasoning" | "commentary" | "text" | "state",
+      event: event as "heartbeat" | "reasoning" | "commentary" | "text" | "state" | "progress" | "supervisor",
       ...(text !== undefined ? { text: text as string } : {}),
       ...(continuation !== undefined ? { continuation: continuation as boolean } : {}),
       ...(state !== undefined ? { state: state as "SUBMITTED" | "GENERATING" } : {}),
+      ...(message.snapshot !== undefined ? { snapshot: message.snapshot as BrowserProgressSnapshot } : {}),
+      ...(message.transition !== undefined ? { transition: message.transition as BrowserTurnStateTransition } : {}),
     };
   }
   if (message.type === "result") {
@@ -81,6 +91,7 @@ function parseHelperMessage(line: string): HelperMessage {
     const errorType = message.errorType;
     const code = message.code;
     const retryable = message.retryable;
+    const metadata = message.metadata;
     const structured = status !== undefined
       || errorType !== undefined
       || code !== undefined
@@ -96,6 +107,7 @@ function parseHelperMessage(line: string): HelperMessage {
         || typeof code !== "string"
         || !code
         || typeof retryable !== "boolean"
+        || (metadata !== undefined && (!metadata || typeof metadata !== "object" || Array.isArray(metadata)))
       ))) {
       throw new Error("Launcher browser helper error payload is invalid");
     }
@@ -109,6 +121,7 @@ function parseHelperMessage(line: string): HelperMessage {
         errorType: errorType as string,
         code: code as string,
         retryable: retryable as boolean,
+        ...(metadata !== undefined ? { metadata: metadata as Record<string, string | number | boolean | null | undefined> } : {}),
       } : {}),
     };
   }
@@ -169,7 +182,7 @@ export class LauncherBrowserHelperClient {
           config: {
             appName: this.config.appName,
             browserHostDescriptorPath: this.config.browserHostDescriptorPath!,
-            turnTimeoutMs: this.config.turnTimeoutMs,
+            ...(this.config.turnTimeoutMs !== undefined ? { turnTimeoutMs: this.config.turnTimeoutMs } : {}),
             autoApproveToolCalls: this.config.autoApproveToolCalls,
           },
           turn: {
@@ -293,6 +306,8 @@ export class LauncherBrowserHelperClient {
     if (!pending) return;
     if (message.type === "event") {
       if (message.event === "heartbeat") pending.turn.onHeartbeat?.();
+      else if (message.event === "progress" && message.snapshot) pending.turn.onProgress?.(message.snapshot);
+      else if (message.event === "supervisor" && message.transition) pending.turn.onSupervisorTransition?.(message.transition);
       else if (message.event === "state" && message.state) pending.turn.onStateChange?.(message.state);
       else if (message.event === "reasoning" && message.text) {
         pending.turn.onReasoningSummary?.(message.text, message.continuation === true);
@@ -311,6 +326,7 @@ export class LauncherBrowserHelperClient {
           errorType: message.errorType!,
           code: message.code!,
           retryable: message.retryable!,
+          ...(message.metadata !== undefined ? { metadata: message.metadata } : {}),
         })
         : message.name === "AbortError"
           ? new DOMException(message.message, "AbortError")

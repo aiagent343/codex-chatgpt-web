@@ -13,7 +13,7 @@ interface RunMessage {
   config: {
     appName: string;
     browserHostDescriptorPath: string;
-    turnTimeoutMs: number;
+    turnTimeoutMs?: number;
     autoApproveToolCalls: boolean;
   };
   turn: {
@@ -123,6 +123,8 @@ async function run(message: RunMessage): Promise<void> {
     prepare: async () => ({ ...message.turn.prepared, release: () => {} }),
     abortSignal: abortController.signal,
     onHeartbeat: () => writeProtocol({ type: "event", id: message.id, event: "heartbeat" }),
+    onProgress: snapshot => writeProtocol({ type: "event", id: message.id, event: "progress", snapshot }),
+    onSupervisorTransition: transition => writeProtocol({ type: "event", id: message.id, event: "supervisor", transition }),
     onStateChange: state => writeProtocol({ type: "event", id: message.id, event: "state", state }),
     onReasoningSummary: (text, continuation) => writeProtocol({
       type: "event",
@@ -148,6 +150,7 @@ async function run(message: RunMessage): Promise<void> {
         errorType: error.errorType,
         code: error.code,
         retryable: error.retryable,
+        ...(error.metadata !== undefined ? { metadata: error.metadata } : {}),
       } : {}),
     });
   } finally {

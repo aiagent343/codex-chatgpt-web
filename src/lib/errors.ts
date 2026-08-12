@@ -2,6 +2,7 @@ export interface CodexErrorPayload {
   message: string;
   type: string;
   code: string | null;
+  metadata?: Record<string, string | number | boolean | null | undefined>;
 }
 
 function isSubscriptionGateMessage(text: string): boolean {
