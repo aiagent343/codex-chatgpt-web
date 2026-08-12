@@ -36,4 +36,6 @@ Phase 3 定向测试：18 pass / 0 fail。覆盖 completed/multiple/failed tool 
 
 正常 MT5 High 回归：第一次宽泛分析自然执行 11 个只读 tool，跨多个独立 transient episode；该运行暴露并修复 per-error budget 未按成功 episode 重置的问题。重启扫描证明 11 个 COMPLETED operation 没有重放，但该次上游 fresh BrowserTurn 3 次 pre-tool recovery 未收敛，因此不计 final PASS。收敛后的受控只读 High 回归严格执行 3 TOOL_CALL / 3 TOOL_OUTPUT 并返回 final，write dispatch=0。
 
+真实安装版 process restart PASS：在全新临时 Mission 中完成 seed read 与一次 `VERIFIABLE_SIDE_EFFECT` 文件写入后，精确停止 Launcher/Provider；原 HTTP 客户端如预期 connection refused。lease 过期后以无 fault-injection 的普通安装版重启，startup scan 记录 `turn.post_tool_restart_recovery_started`，同一 Mission 只新增一次 SHA/read tool 并返回 final。持久 operation 恰为 read、write、restart 后 read 三条且全部 COMPLETED；write operation 仅一条、dispatch=1。最终 SHA-256=`F1F215F065E0B448B2DEBE21D3D93BA47803132D6C73D32EE20E09DA458CC33D`。
+
 最终要求：`POST_TOOL_AUTO_RECOVERY=true`；`UNKNOWN_NON_IDEMPOTENT_AUTO_REPLAY=false`；已完成副作用重复派发=0。
