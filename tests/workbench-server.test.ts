@@ -144,6 +144,8 @@ describe("Workbench HTTP server", () => {
     const relative = await fetch(`${handle.url}/api/conversations`, {
       method: "POST", headers, body: JSON.stringify({ cwd: "relative/path" }),
     });
-    expect(relative.status).toBe(400);
+    expect(relative.status).toBe(201);
+    const relativePayload = await relative.json();
+    expect(relativePayload.cwdResolution).toMatchObject({ fallbackUsed: true });
   });
 });

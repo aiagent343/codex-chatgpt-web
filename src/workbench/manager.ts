@@ -1,6 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { isAbsolute, resolve } from "node:path";
-import { statSync } from "node:fs";
 import { deterministicTitle, WorkbenchDatabase } from "./database";
 import { redactWorkbenchText, WorkbenchLogger } from "./logging";
 import type { CodexJsonEvent, CodexRunner, ConversationRecord, MessageRecord } from "./types";
@@ -9,6 +7,7 @@ import { ArtifactService, type PreparedArtifact } from "./artifacts";
 import type { PostToolRecoveryCoordinator } from "./mission/post-tool-recovery";
 import type { MissionRecoveryCoordinator } from "./mission/recovery";
 import { classifyMissionFailure } from "./mission/phase4-recovery";
+import { existingAbsoluteDirectory } from "./cwd";
 
 const MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
 const MAX_PROMPT_CHARS = 64 * 1024;
@@ -26,13 +25,11 @@ export class WorkbenchError extends Error {
 
 function requireDirectory(pathname: string): string {
   const trimmed = pathname.trim();
-  if (!trimmed || trimmed.length > MAX_PATH_CHARS || !isAbsolute(trimmed)) {
+  if (!trimmed || trimmed.length > MAX_PATH_CHARS) {
     throw new WorkbenchError("CWD must be an existing absolute directory", 400, "invalid_cwd");
   }
-  const resolved = resolve(trimmed);
-  try {
-    if (!statSync(resolved).isDirectory()) throw new Error("not a directory");
-  } catch {
+  const resolved = existingAbsoluteDirectory(trimmed);
+  if (!resolved) {
     throw new WorkbenchError("CWD must be an existing absolute directory", 400, "invalid_cwd");
   }
   return resolved;

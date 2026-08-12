@@ -13,6 +13,7 @@ const state = {
   query: "",
   stream: null,
   toastTimer: null,
+  cwdExplicitlyEdited: false,
 };
 
 async function api(path, options = {}) {
@@ -283,7 +284,9 @@ async function openConversation(id) {
   state.current = payload.conversation;
   state.messages = payload.messages;
   state.artifacts = payload.artifacts || [];
+  state.cwdExplicitlyEdited = false;
   renderCurrent();
+  if (payload.cwdExists === false) showToast("原工作目录已不存在；新建对话时将自动选择有效目录。", false);
   openStream(id);
   byId("sidebar-toggle").closest(".sidebar").classList.remove("open");
 }
@@ -320,16 +323,20 @@ async function refreshCurrent(id) {
 }
 
 async function createConversation() {
-  const cwd = byId("cwd").value.trim() || state.bootstrap.defaultCwd;
+  const cwd = state.cwdExplicitlyEdited ? byId("cwd").value.trim() : undefined;
   const payload = await api("/api/conversations", {
     method: "POST",
-    body: JSON.stringify({ cwd, model: byId("model").value || "chatgpt-web/medium", effort: byId("effort").value || "medium" }),
+    body: JSON.stringify({ cwd, rememberCwd: state.cwdExplicitlyEdited,
+      model: byId("model").value || "chatgpt-web/medium", effort: byId("effort").value || "medium" }),
   });
   state.archived = false;
   byId("list-label").textContent = "最近";
   byId("archive-toggle").textContent = "已归档";
   await loadConversations();
   await openConversation(payload.conversation.id);
+  if (payload.cwdResolution?.fallbackUsed) {
+    showToast(`原工作目录已不存在，已切换到：${payload.conversation.cwd}`, false);
+  }
   byId("prompt").focus();
 }
 
@@ -362,11 +369,17 @@ async function sendTurn(promptOverride) {
 async function saveSettings() {
   if (!state.current) return createConversation();
   try {
+    const settings = { model: byId("model").value, effort: byId("effort").value };
+    if (state.cwdExplicitlyEdited) {
+      settings.cwd = byId("cwd").value;
+      settings.rememberCwd = true;
+    }
     const payload = await api(`/api/conversations/${state.current.id}`, {
       method: "PATCH",
-      body: JSON.stringify({ cwd: byId("cwd").value, model: byId("model").value, effort: byId("effort").value }),
+      body: JSON.stringify(settings),
     });
     state.current = payload.conversation;
+    state.cwdExplicitlyEdited = false;
     renderCurrent();
     await loadConversations();
     showToast("对话设置已更新。");
@@ -393,6 +406,7 @@ async function init() {
       byId("model").append(new Option(`GPT-5.6 Sol · ${effortLabel}`, model.slug));
     }
     byId("cwd").value = state.bootstrap.defaultCwd;
+    state.cwdExplicitlyEdited = false;
     byId("model").value = "chatgpt-web/medium";
     byId("effort").value = "medium";
     const healthy = state.bootstrap.health.status === "ok";
@@ -415,6 +429,7 @@ byId("prompt").addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); void sendTurn(); }
 });
 byId("save-settings").addEventListener("click", () => void saveSettings());
+byId("cwd").addEventListener("input", () => { state.cwdExplicitlyEdited = true; });
 byId("model").addEventListener("change", () => {
   const selected = state.bootstrap?.models.find((model) => model.slug === byId("model").value);
   if (selected?.defaultEffort) byId("effort").value = selected.defaultEffort;

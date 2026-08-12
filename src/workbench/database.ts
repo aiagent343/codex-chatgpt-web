@@ -257,6 +257,16 @@ export class WorkbenchDatabase {
     this.sqlite.close(true);
   }
 
+  getMeta(key: string): string | null {
+    const row = this.sqlite.query("SELECT value FROM workbench_meta WHERE key = ?").get(key) as { value: string } | null;
+    return row?.value ?? null;
+  }
+
+  setMeta(key: string, value: string): void {
+    this.sqlite.query("INSERT INTO workbench_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .run(key, value);
+  }
+
   recoverInterruptedConversations(): number {
     const interrupted = this.sqlite.query(
       "SELECT id FROM conversations WHERE status IN ('running','stopping')",

@@ -16,10 +16,12 @@ import { MissionJournalFlusher } from "./mission/journal";
 import { MissionRecoveryCoordinator } from "./mission/recovery";
 import { MissionRepository } from "./mission/repository";
 import { installPostToolRecoveryCoordinator, phase3RuntimeInstanceId, PostToolRecoveryCoordinator } from "./mission/post-tool-recovery";
+import { existingAbsoluteDirectory, resolveNewConversationCwd } from "./cwd";
 
 const MAX_JSON_BODY_BYTES = 128 * 1024;
 const SESSION_COOKIE = "cww_session";
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const NEW_CONVERSATION_CWD_KEY = "new_conversation_cwd";
 
 export interface WorkbenchServerOptions {
   host?: string;
@@ -33,6 +35,8 @@ export interface WorkbenchServerOptions {
   logger?: WorkbenchLogger;
   runner?: CodexRunner;
   artifactService?: ArtifactService;
+  defaultCwd?: string;
+  homeDirectory?: string;
 }
 
 export interface WorkbenchServerHandle {
@@ -137,6 +141,13 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
   const dataDir = options.dataDir ?? workbenchDataDir();
   const databasePath = options.databasePath ?? join(dataDir, "workbench.sqlite");
   const database = options.database ?? new WorkbenchDatabase(databasePath);
+  const homeDirectory = options.homeDirectory ?? homedir();
+  const productDefaultCwd = options.defaultCwd ?? homeDirectory;
+  const currentDefaultCwd = () => resolveNewConversationCwd({
+    recentCwd: database.getMeta(NEW_CONVERSATION_CWD_KEY),
+    productDefaultCwd,
+    homeDirectory,
+  }).cwd;
   const logger = options.logger ?? new WorkbenchLogger(join(dataDir, "workbench.log"));
   const runner = options.runner ?? new ProcessCodexRunner({ codexHome: options.codexHome ?? isolatedCodexHome() });
   const artifacts = options.artifactService ?? new ArtifactService(database, join(dataDir, "artifacts"));
@@ -248,7 +259,7 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
             version: VERSION,
             host,
             port: actualPort,
-            defaultCwd: homedir(),
+            defaultCwd: currentDefaultCwd(),
             models: CHATGPT_WEB_MODEL_ROUTES.map(route => ({
               slug: route.slug,
               displayName: route.displayName,
@@ -268,19 +279,30 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
         }
         if (req.method === "POST" && url.pathname === "/api/conversations") {
           const body = await readJsonBody(req);
+          const explicitCwd = typeof body.cwd === "string" ? body.cwd : undefined;
+          const cwdResolution = resolveNewConversationCwd({
+            explicitCwd,
+            recentCwd: database.getMeta(NEW_CONVERSATION_CWD_KEY),
+            productDefaultCwd,
+            homeDirectory,
+          });
           const conversation = manager.createConversation({
-            cwd: typeof body.cwd === "string" ? body.cwd : "",
+            cwd: cwdResolution.cwd,
             model: typeof body.model === "string" ? body.model : undefined,
             effort: typeof body.effort === "string" ? body.effort : undefined,
             title: typeof body.title === "string" ? body.title : undefined,
           });
-          return json({ conversation }, 201);
+          if (body.rememberCwd === true && cwdResolution.source === "explicit") {
+            database.setMeta(NEW_CONVERSATION_CWD_KEY, cwdResolution.cwd);
+          }
+          return json({ conversation, cwdResolution }, 201);
         }
         const conversationId = requestConversationId(url.pathname);
         if (conversationId && req.method === "GET") {
           const conversation = database.getConversation(conversationId);
           if (!conversation) throw new WorkbenchError("Conversation not found", 404, "not_found");
-          return json({ conversation, messages: database.listMessages(conversationId), artifacts: artifacts.listPublic(conversationId) });
+          return json({ conversation, cwdExists: existingAbsoluteDirectory(conversation.cwd) !== null,
+            messages: database.listMessages(conversationId), artifacts: artifacts.listPublic(conversationId) });
         }
         if (conversationId && req.method === "PATCH") {
           const body = await readJsonBody(req);
@@ -291,6 +313,9 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
             ...(typeof body.effort === "string" ? { effort: body.effort } : {}),
             ...(typeof body.archived === "boolean" ? { archived: body.archived } : {}),
           });
+          if (body.rememberCwd === true && typeof body.cwd === "string") {
+            database.setMeta(NEW_CONVERSATION_CWD_KEY, conversation.cwd);
+          }
           return json({ conversation });
         }
         if (conversationId && req.method === "DELETE") {
