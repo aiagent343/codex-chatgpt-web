@@ -1,0 +1,135 @@
+export const MISSION_SCHEMA_VERSION = 3;
+
+export const MISSION_SCHEMA = `
+CREATE TABLE IF NOT EXISTS missions (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  goal TEXT NOT NULL,
+  acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL CHECK (status IN ('QUEUED','PLANNING','RUNNING','RECOVERING','VERIFYING','WAITING_USER','COMPLETED','FAILED_TERMINAL','CANCELLED')),
+  current_step_id TEXT REFERENCES mission_steps(id) ON DELETE SET NULL,
+  owner_instance_id TEXT,
+  lease_expires_at TEXT,
+  fencing_token INTEGER NOT NULL DEFAULT 0,
+  recovery_count INTEGER NOT NULL DEFAULT 0,
+  last_checkpoint_seq INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  updated_at TEXT NOT NULL,
+  completed_at TEXT,
+  version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS mission_steps (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+  ordinal INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  objective TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('PENDING','READY','RUNNING','RECOVERING','VERIFYING','COMPLETED','WAITING_USER','FAILED','CANCELLED')),
+  dependencies_json TEXT NOT NULL DEFAULT '[]',
+  input_json TEXT NOT NULL DEFAULT 'null',
+  acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+  retry_policy_json TEXT NOT NULL DEFAULT '{}',
+  current_attempt_id TEXT REFERENCES mission_attempts(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  completed_at TEXT,
+  version INTEGER NOT NULL DEFAULT 1,
+  UNIQUE(mission_id, ordinal)
+);
+CREATE TABLE IF NOT EXISTS mission_attempts (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+  step_id TEXT NOT NULL REFERENCES mission_steps(id) ON DELETE CASCADE,
+  attempt_no INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('CREATED','STARTED','ACTIVE','SUCCEEDED','FAILED_RECOVERABLE','FAILED_TERMINAL','INTERRUPTED','ABANDONED')),
+  component TEXT NOT NULL,
+  codex_thread_id TEXT,
+  codex_turn_id TEXT,
+  request_id TEXT,
+  response_id TEXT,
+  trace_id TEXT,
+  browser_turn_id TEXT,
+  started_at TEXT,
+  last_progress_at TEXT,
+  ended_at TEXT,
+  failure_class TEXT,
+  failure_code TEXT,
+  failure_summary TEXT,
+  recovery_from_attempt_id TEXT REFERENCES mission_attempts(id),
+  version INTEGER NOT NULL DEFAULT 1,
+  UNIQUE(step_id, attempt_no)
+);
+CREATE TABLE IF NOT EXISTS mission_operations (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+  step_id TEXT NOT NULL REFERENCES mission_steps(id) ON DELETE CASCADE,
+  attempt_id TEXT NOT NULL REFERENCES mission_attempts(id) ON DELETE CASCADE,
+  operation_key TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  canonical_input_hash TEXT NOT NULL,
+  safety_class TEXT NOT NULL CHECK (safety_class IN ('READ_ONLY','IDEMPOTENT','VERIFIABLE_SIDE_EFFECT','NON_IDEMPOTENT_SIDE_EFFECT')),
+  status TEXT NOT NULL CHECK (status IN ('PREPARED','DISPATCHING','DISPATCHED','COMPLETED','FAILED','UNKNOWN','CANCELLED')),
+  input_json TEXT NOT NULL,
+  output_json TEXT NOT NULL DEFAULT 'null',
+  output_hash TEXT,
+  expected_effect_json TEXT NOT NULL DEFAULT 'null',
+  observed_effect_json TEXT NOT NULL DEFAULT 'null',
+  dispatch_started_at TEXT,
+  completed_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  UNIQUE(mission_id, operation_key)
+);
+CREATE TABLE IF NOT EXISTS mission_checkpoints (
+  id TEXT PRIMARY KEY,
+  sequence INTEGER NOT NULL UNIQUE,
+  mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+  step_id TEXT REFERENCES mission_steps(id) ON DELETE SET NULL,
+  attempt_id TEXT REFERENCES mission_attempts(id) ON DELETE SET NULL,
+  operation_id TEXT REFERENCES mission_operations(id) ON DELETE SET NULL,
+  event_type TEXT NOT NULL CHECK (event_type IN ('PLAN_CREATED','STEP_STARTED','MODEL_REQUEST_CREATED','TOOL_DECISION','TOOL_DISPATCHED','TOOL_COMPLETED','FILE_CHANGED','ARTIFACT_READY','MODEL_CONTINUATION','STEP_COMPLETED','VERIFY_RESULT','MISSION_STATE_CHANGE')),
+  state_json TEXT NOT NULL,
+  state_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  fencing_token INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mission_recovery_events (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+  event_type TEXT NOT NULL,
+  recovery_plan_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  fencing_token INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mission_verification_results (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+  step_id TEXT REFERENCES mission_steps(id) ON DELETE SET NULL,
+  status TEXT NOT NULL,
+  criteria_json TEXT NOT NULL,
+  evidence_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  fencing_token INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mission_journal_outbox (
+  sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+  checkpoint_id TEXT NOT NULL UNIQUE,
+  payload TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  previous_record_hash TEXT,
+  created_at TEXT NOT NULL,
+  flushed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_missions_recovery ON missions(status, lease_expires_at);
+CREATE INDEX IF NOT EXISTS idx_missions_conversation ON missions(conversation_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_mission_steps_status ON mission_steps(mission_id, status, ordinal);
+CREATE INDEX IF NOT EXISTS idx_mission_attempts_status ON mission_attempts(mission_id, status);
+CREATE INDEX IF NOT EXISTS idx_mission_operations_status ON mission_operations(mission_id, status);
+CREATE INDEX IF NOT EXISTS idx_mission_checkpoints_mission ON mission_checkpoints(mission_id, sequence);
+CREATE INDEX IF NOT EXISTS idx_mission_recovery_events_mission ON mission_recovery_events(mission_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_mission_journal_pending ON mission_journal_outbox(flushed_at, sequence);
+`;

@@ -1,0 +1,452 @@
+import { createHash, randomUUID } from "node:crypto";
+import type { WorkbenchDatabase } from "../database";
+import {
+  ATTEMPT_STATUSES,
+  MISSION_CHECKPOINT_EVENTS,
+  MISSION_STATUSES,
+  OPERATION_SAFETY_CLASSES,
+  OPERATION_STATUSES,
+  STEP_STATUSES,
+  MissionRuntimeError,
+  type MissionAttemptRecord,
+  type MissionAttemptStatus,
+  type MissionCheckpointEvent,
+  type MissionCheckpointRecord,
+  type MissionOperationRecord,
+  type MissionOperationStatus,
+  type MissionRecord,
+  type MissionStatus,
+  type MissionStepRecord,
+  type MissionStepStatus,
+  type OperationSafetyClass,
+  type RecoveryPlan,
+} from "./types";
+
+const ACTIVE_MISSION_STATUSES = ["RUNNING", "RECOVERING", "VERIFYING"] as const;
+const NON_TERMINAL_ATTEMPTS = ["CREATED", "STARTED", "ACTIVE"] as const;
+
+const MISSION_TRANSITIONS: Record<MissionStatus, readonly MissionStatus[]> = {
+  QUEUED: ["PLANNING", "CANCELLED"],
+  PLANNING: ["RUNNING", "WAITING_USER", "FAILED_TERMINAL", "CANCELLED"],
+  RUNNING: ["RECOVERING", "VERIFYING", "WAITING_USER", "FAILED_TERMINAL", "CANCELLED"],
+  RECOVERING: ["RUNNING", "VERIFYING", "WAITING_USER", "FAILED_TERMINAL", "CANCELLED"],
+  VERIFYING: ["RUNNING", "RECOVERING", "COMPLETED", "WAITING_USER", "FAILED_TERMINAL", "CANCELLED"],
+  WAITING_USER: ["RUNNING", "RECOVERING", "CANCELLED", "FAILED_TERMINAL"],
+  COMPLETED: [], FAILED_TERMINAL: [], CANCELLED: [],
+};
+const STEP_TRANSITIONS: Record<MissionStepStatus, readonly MissionStepStatus[]> = {
+  PENDING: ["READY", "CANCELLED"], READY: ["RUNNING", "CANCELLED"],
+  RUNNING: ["RECOVERING", "VERIFYING", "COMPLETED", "WAITING_USER", "FAILED", "CANCELLED"],
+  RECOVERING: ["RUNNING", "VERIFYING", "WAITING_USER", "FAILED", "CANCELLED"],
+  VERIFYING: ["RUNNING", "COMPLETED", "WAITING_USER", "FAILED", "CANCELLED"],
+  COMPLETED: [], WAITING_USER: ["READY", "RUNNING", "RECOVERING", "FAILED", "CANCELLED"],
+  FAILED: [], CANCELLED: [],
+};
+const ATTEMPT_TRANSITIONS: Record<MissionAttemptStatus, readonly MissionAttemptStatus[]> = {
+  CREATED: ["STARTED", "INTERRUPTED", "ABANDONED"],
+  STARTED: ["ACTIVE", "FAILED_RECOVERABLE", "FAILED_TERMINAL", "INTERRUPTED", "ABANDONED"],
+  ACTIVE: ["SUCCEEDED", "FAILED_RECOVERABLE", "FAILED_TERMINAL", "INTERRUPTED", "ABANDONED"],
+  SUCCEEDED: [], FAILED_RECOVERABLE: [], FAILED_TERMINAL: [], INTERRUPTED: [], ABANDONED: [],
+};
+const OPERATION_TRANSITIONS: Record<MissionOperationStatus, readonly MissionOperationStatus[]> = {
+  PREPARED: ["DISPATCHING", "CANCELLED"],
+  DISPATCHING: ["DISPATCHED", "COMPLETED", "FAILED", "UNKNOWN", "CANCELLED"],
+  DISPATCHED: ["COMPLETED", "FAILED", "UNKNOWN", "CANCELLED"],
+  COMPLETED: [], FAILED: [], UNKNOWN: [], CANCELLED: [],
+};
+
+function now(): string { return new Date().toISOString(); }
+function json(value: unknown): string { return JSON.stringify(value ?? null); }
+function parseJson(value: string): unknown { try { return JSON.parse(value); } catch { return null; } }
+function sha256(value: string): string { return createHash("sha256").update(value).digest("hex"); }
+function sortJson(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortJson);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.keys(value as Record<string, unknown>).sort()
+    .map(key => [key, sortJson((value as Record<string, unknown>)[key])]));
+}
+export function canonicalMissionInputHash(value: unknown): string {
+  return sha256(JSON.stringify(sortJson(JSON.parse(json(value)))));
+}
+function assertEnum<T extends string>(value: T, values: readonly T[], label: string): void {
+  if (!values.includes(value)) throw new MissionRuntimeError(`Invalid ${label}: ${value}`, "invalid_state");
+}
+function assertTransition<T extends string>(from: T, to: T, transitions: Record<T, readonly T[]>, label: string): void {
+  if (from === to || transitions[from]?.includes(to)) return;
+  throw new MissionRuntimeError(`Invalid ${label} transition: ${from} -> ${to}`, "invalid_transition");
+}
+function missionFromRow(row: any): MissionRecord {
+  return { id: row.id, conversationId: row.conversation_id, title: row.title, goal: row.goal,
+    acceptanceCriteria: parseJson(row.acceptance_criteria_json), status: row.status,
+    currentStepId: row.current_step_id, ownerInstanceId: row.owner_instance_id,
+    leaseExpiresAt: row.lease_expires_at, fencingToken: row.fencing_token,
+    recoveryCount: row.recovery_count, lastCheckpointSeq: row.last_checkpoint_seq,
+    createdAt: row.created_at, startedAt: row.started_at, updatedAt: row.updated_at,
+    completedAt: row.completed_at, version: row.version };
+}
+function stepFromRow(row: any): MissionStepRecord {
+  return { id: row.id, missionId: row.mission_id, ordinal: row.ordinal, kind: row.kind,
+    title: row.title, objective: row.objective, status: row.status,
+    dependencies: parseJson(row.dependencies_json) as string[], input: parseJson(row.input_json),
+    acceptanceCriteria: parseJson(row.acceptance_criteria_json), retryPolicy: parseJson(row.retry_policy_json),
+    currentAttemptId: row.current_attempt_id, createdAt: row.created_at, startedAt: row.started_at,
+    completedAt: row.completed_at, version: row.version };
+}
+function attemptFromRow(row: any): MissionAttemptRecord {
+  return { id: row.id, missionId: row.mission_id, stepId: row.step_id, attemptNo: row.attempt_no,
+    status: row.status, component: row.component, codexThreadId: row.codex_thread_id,
+    codexTurnId: row.codex_turn_id, requestId: row.request_id, responseId: row.response_id,
+    traceId: row.trace_id, browserTurnId: row.browser_turn_id, startedAt: row.started_at,
+    lastProgressAt: row.last_progress_at, endedAt: row.ended_at, failureClass: row.failure_class,
+    failureCode: row.failure_code, failureSummary: row.failure_summary,
+    recoveryFromAttemptId: row.recovery_from_attempt_id, version: row.version };
+}
+function operationFromRow(row: any): MissionOperationRecord {
+  return { id: row.id, missionId: row.mission_id, stepId: row.step_id, attemptId: row.attempt_id,
+    operationKey: row.operation_key, toolName: row.tool_name, canonicalInputHash: row.canonical_input_hash,
+    safetyClass: row.safety_class, status: row.status, input: parseJson(row.input_json),
+    output: parseJson(row.output_json), outputHash: row.output_hash,
+    expectedEffect: parseJson(row.expected_effect_json), observedEffect: parseJson(row.observed_effect_json),
+    dispatchStartedAt: row.dispatch_started_at, completedAt: row.completed_at,
+    createdAt: row.created_at, updatedAt: row.updated_at, version: row.version };
+}
+
+export class MissionRepository {
+  constructor(readonly database: WorkbenchDatabase) {}
+
+  getMission(id: string): MissionRecord | null {
+    const row = this.database.sqlite.query("SELECT * FROM missions WHERE id = ?").get(id) as any;
+    return row ? missionFromRow(row) : null;
+  }
+  listRecoverableMissions(): MissionRecord[] {
+    const placeholders = ACTIVE_MISSION_STATUSES.map(() => "?").join(",");
+    return (this.database.sqlite.query(`SELECT * FROM missions WHERE status IN (${placeholders}) ORDER BY created_at`)
+      .all(...ACTIVE_MISSION_STATUSES) as any[]).map(missionFromRow);
+  }
+  listSteps(missionId: string): MissionStepRecord[] {
+    return (this.database.sqlite.query("SELECT * FROM mission_steps WHERE mission_id = ? ORDER BY ordinal")
+      .all(missionId) as any[]).map(stepFromRow);
+  }
+  listAttempts(missionId: string): MissionAttemptRecord[] {
+    return (this.database.sqlite.query("SELECT * FROM mission_attempts WHERE mission_id = ? ORDER BY step_id, attempt_no")
+      .all(missionId) as any[]).map(attemptFromRow);
+  }
+  listOperations(missionId: string): MissionOperationRecord[] {
+    return (this.database.sqlite.query("SELECT * FROM mission_operations WHERE mission_id = ? ORDER BY rowid")
+      .all(missionId) as any[]).map(operationFromRow);
+  }
+  getOperationByKey(missionId: string, operationKey: string): MissionOperationRecord | null {
+    const row = this.database.sqlite.query("SELECT * FROM mission_operations WHERE mission_id = ? AND operation_key = ?")
+      .get(missionId, operationKey) as any;
+    return row ? operationFromRow(row) : null;
+  }
+  latestRecoveryPlan(missionId: string): RecoveryPlan | null {
+    const row = this.database.sqlite.query(`SELECT recovery_plan_json FROM mission_recovery_events
+      WHERE mission_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(missionId) as { recovery_plan_json: string } | null;
+    return row ? parseJson(row.recovery_plan_json) as RecoveryPlan : null;
+  }
+
+  createMission(input: { conversationId: string; title: string; goal: string; acceptanceCriteria?: unknown; id?: string }): MissionRecord {
+    const id = input.id ?? randomUUID(); const timestamp = now();
+    this.database.sqlite.transaction(() => {
+      this.database.sqlite.query(`INSERT INTO missions(
+        id,conversation_id,title,goal,acceptance_criteria_json,status,created_at,updated_at
+      ) VALUES(?,?,?,?,?,'QUEUED',?,?)`).run(id, input.conversationId, input.title, input.goal,
+        json(input.acceptanceCriteria ?? []), timestamp, timestamp);
+    })();
+    return this.getMission(id)!;
+  }
+
+  addStep(input: { missionId: string; ordinal: number; kind: string; title: string; objective: string;
+    dependencies?: string[]; stepInput?: unknown; acceptanceCriteria?: unknown; retryPolicy?: unknown; id?: string },
+  expectedFencingToken: number): MissionStepRecord {
+    const id = input.id ?? randomUUID(); const timestamp = now();
+    this.database.sqlite.transaction(() => {
+      this.assertFence(input.missionId, expectedFencingToken);
+      for (const dependency of input.dependencies ?? []) {
+        const row = this.database.sqlite.query("SELECT ordinal FROM mission_steps WHERE id = ? AND mission_id = ?")
+          .get(dependency, input.missionId) as { ordinal: number } | null;
+        if (!row || row.ordinal >= input.ordinal) throw new MissionRuntimeError("Step dependency must reference an earlier step", "invalid_dependency");
+      }
+      this.database.sqlite.query(`INSERT INTO mission_steps(
+        id,mission_id,ordinal,kind,title,objective,status,dependencies_json,input_json,acceptance_criteria_json,retry_policy_json,created_at
+      ) VALUES(?,?,?,?,?,?,'PENDING',?,?,?,?,?)`).run(id, input.missionId, input.ordinal, input.kind,
+        input.title, input.objective, json(input.dependencies ?? []), json(input.stepInput),
+        json(input.acceptanceCriteria ?? []), json(input.retryPolicy ?? {}), timestamp);
+    })();
+    return stepFromRow(this.database.sqlite.query("SELECT * FROM mission_steps WHERE id = ?").get(id));
+  }
+
+  createAttempt(input: { missionId: string; stepId: string; component: string; recoveryFromAttemptId?: string; id?: string }, expectedFencingToken: number): MissionAttemptRecord {
+    const id = input.id ?? randomUUID();
+    this.assertFence(input.missionId, expectedFencingToken);
+    const result = this.database.sqlite.transaction(() => {
+      this.assertFence(input.missionId, expectedFencingToken);
+      const row = this.database.sqlite.query("SELECT COALESCE(MAX(attempt_no),0)+1 AS next FROM mission_attempts WHERE step_id = ?")
+        .get(input.stepId) as { next: number };
+      this.database.sqlite.query(`INSERT INTO mission_attempts(
+        id,mission_id,step_id,attempt_no,status,component,recovery_from_attempt_id
+      ) VALUES(?,?,?,?,'CREATED',?,?)`).run(id, input.missionId, input.stepId, row.next, input.component,
+        input.recoveryFromAttemptId ?? null);
+      this.database.sqlite.query("UPDATE mission_steps SET current_attempt_id=?, version=version+1 WHERE id=? AND mission_id=?")
+        .run(id, input.stepId, input.missionId);
+      return this.database.sqlite.query("SELECT * FROM mission_attempts WHERE id = ?").get(id);
+    })();
+    return attemptFromRow(result);
+  }
+
+  setCurrentStep(missionId: string, stepId: string, expectedFencingToken: number): MissionRecord {
+    this.database.sqlite.transaction(() => {
+      this.assertFence(missionId, expectedFencingToken);
+      const exists = this.database.sqlite.query("SELECT 1 AS ok FROM mission_steps WHERE id=? AND mission_id=?")
+        .get(stepId, missionId);
+      if (!exists) throw new MissionRuntimeError("Mission step not found", "not_found");
+      this.database.sqlite.query("UPDATE missions SET current_step_id=?,updated_at=?,version=version+1 WHERE id=?")
+        .run(stepId, now(), missionId);
+    })();
+    return this.requireMission(missionId);
+  }
+
+  prepareOperation(input: { missionId: string; stepId: string; attemptId: string; operationKey: string;
+    toolName: string; canonicalInputHash?: string; safetyClass: OperationSafetyClass; operationInput: unknown;
+    expectedEffect?: unknown; id?: string }, expectedFencingToken: number): MissionOperationRecord {
+    assertEnum(input.safetyClass, OPERATION_SAFETY_CLASSES, "operation safety class");
+    const id = input.id ?? randomUUID(); const timestamp = now();
+    const computedInputHash = canonicalMissionInputHash(input.operationInput);
+    if (input.canonicalInputHash !== undefined && input.canonicalInputHash !== computedInputHash) {
+      throw new MissionRuntimeError("Operation canonical input hash does not match its input", "input_hash_mismatch");
+    }
+    const existing = this.getOperationByKey(input.missionId, input.operationKey);
+    if (existing) {
+      if (existing.canonicalInputHash !== computedInputHash || existing.toolName !== input.toolName
+        || existing.safetyClass !== input.safetyClass) {
+        throw new MissionRuntimeError("Operation key was reused with different semantics", "operation_identity_conflict");
+      }
+      return existing;
+    }
+    try {
+      this.database.sqlite.transaction(() => {
+        this.assertFence(input.missionId, expectedFencingToken);
+        this.database.sqlite.query(`INSERT INTO mission_operations(
+          id,mission_id,step_id,attempt_id,operation_key,tool_name,canonical_input_hash,safety_class,status,
+          input_json,expected_effect_json,created_at,updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,'PREPARED',?,?,?,?)`).run(id, input.missionId, input.stepId, input.attemptId,
+          input.operationKey, input.toolName, computedInputHash, input.safetyClass,
+          json(input.operationInput), json(input.expectedEffect), timestamp, timestamp);
+        this.insertCheckpoint({ missionId: input.missionId, stepId: input.stepId, attemptId: input.attemptId,
+          operationId: id, eventType: "TOOL_DECISION", state: { operationId: id, operationKey: input.operationKey,
+            toolName: input.toolName, safetyClass: input.safetyClass, canonicalInputHash: computedInputHash } },
+        expectedFencingToken, timestamp);
+      })();
+    } catch (error) {
+      const raced = this.getOperationByKey(input.missionId, input.operationKey);
+      if (raced) return raced;
+      throw error;
+    }
+    return this.getOperationByKey(input.missionId, input.operationKey)!;
+  }
+
+  transitionMission(id: string, status: MissionStatus, expectedFencingToken: number): MissionRecord {
+    assertEnum(status, MISSION_STATUSES, "mission status");
+    const current = this.requireMission(id); assertTransition(current.status, status, MISSION_TRANSITIONS, "mission");
+    const timestamp = now();
+    this.mutateWithCheckpoint(id, expectedFencingToken, "MISSION_STATE_CHANGE", { from: current.status, to: status }, () => {
+      const completedAt = ["COMPLETED", "FAILED_TERMINAL", "CANCELLED"].includes(status) ? timestamp : null;
+      this.database.sqlite.query(`UPDATE missions SET status=?, started_at=COALESCE(started_at,?), completed_at=?,
+        updated_at=?, version=version+1 WHERE id=? AND fencing_token=?`)
+        .run(status, status === "QUEUED" ? null : timestamp, completedAt, timestamp, id, expectedFencingToken);
+    });
+    return this.requireMission(id);
+  }
+
+  transitionStep(id: string, status: MissionStepStatus, expectedFencingToken: number): MissionStepRecord {
+    assertEnum(status, STEP_STATUSES, "step status");
+    const current = stepFromRow(this.database.sqlite.query("SELECT * FROM mission_steps WHERE id=?").get(id));
+    assertTransition(current.status, status, STEP_TRANSITIONS, "step");
+    if (status === "READY") {
+      for (const dependencyId of current.dependencies) {
+        const dependency = this.database.sqlite.query("SELECT status FROM mission_steps WHERE id=? AND mission_id=?")
+          .get(dependencyId, current.missionId) as { status: MissionStepStatus } | null;
+        if (!dependency || dependency.status !== "COMPLETED") {
+          throw new MissionRuntimeError("Step dependencies must be completed before the step becomes READY", "dependency_incomplete");
+        }
+      }
+    }
+    const timestamp = now();
+    const mutate = () => this.database.sqlite.query(`UPDATE mission_steps SET status=?, started_at=COALESCE(started_at,?),
+      completed_at=?, version=version+1 WHERE id=?`).run(status, status === "PENDING" || status === "READY" ? null : timestamp,
+      ["COMPLETED", "FAILED", "CANCELLED"].includes(status) ? timestamp : null, id);
+    const event = status === "RUNNING" ? "STEP_STARTED" : status === "COMPLETED" ? "STEP_COMPLETED" : undefined;
+    if (event) this.mutateWithCheckpoint(current.missionId, expectedFencingToken, event, { stepId: id, status }, mutate, { stepId: id });
+    else this.database.sqlite.transaction(() => { this.assertFence(current.missionId, expectedFencingToken); mutate(); })();
+    return stepFromRow(this.database.sqlite.query("SELECT * FROM mission_steps WHERE id=?").get(id));
+  }
+
+  transitionAttempt(id: string, status: MissionAttemptStatus, expectedFencingToken: number): MissionAttemptRecord {
+    assertEnum(status, ATTEMPT_STATUSES, "attempt status");
+    const current = attemptFromRow(this.database.sqlite.query("SELECT * FROM mission_attempts WHERE id=?").get(id));
+    assertTransition(current.status, status, ATTEMPT_TRANSITIONS, "attempt");
+    const timestamp = now(); const ended = ["SUCCEEDED","FAILED_RECOVERABLE","FAILED_TERMINAL","INTERRUPTED","ABANDONED"].includes(status);
+    const mutate = () => this.database.sqlite.query(`UPDATE mission_attempts SET status=?, started_at=COALESCE(started_at,?),
+      last_progress_at=?, ended_at=?, version=version+1 WHERE id=?`).run(status,
+      status === "CREATED" ? null : timestamp, timestamp, ended ? timestamp : null, id);
+    if (status === "STARTED") this.mutateWithCheckpoint(current.missionId, expectedFencingToken,
+      "MODEL_REQUEST_CREATED", { attemptId: id }, mutate, { stepId: current.stepId, attemptId: id });
+    else this.database.sqlite.transaction(() => { this.assertFence(current.missionId, expectedFencingToken); mutate(); })();
+    return attemptFromRow(this.database.sqlite.query("SELECT * FROM mission_attempts WHERE id=?").get(id));
+  }
+
+  transitionOperation(id: string, status: MissionOperationStatus, expectedFencingToken: number,
+    fields: { output?: unknown; observedEffect?: unknown } = {}): MissionOperationRecord {
+    assertEnum(status, OPERATION_STATUSES, "operation status");
+    const current = operationFromRow(this.database.sqlite.query("SELECT * FROM mission_operations WHERE id=?").get(id));
+    assertTransition(current.status, status, OPERATION_TRANSITIONS, "operation");
+    const timestamp = now(); const outputText = json(fields.output);
+    const mutate = () => this.database.sqlite.query(`UPDATE mission_operations SET status=?, output_json=?, output_hash=?, observed_effect_json=?,
+      dispatch_started_at=CASE WHEN ? IN ('DISPATCHING','DISPATCHED') THEN COALESCE(dispatch_started_at,?) ELSE dispatch_started_at END,
+      completed_at=CASE WHEN ?='COMPLETED' THEN ? ELSE completed_at END, updated_at=?, version=version+1 WHERE id=?`)
+      .run(status, outputText, fields.output === undefined ? current.outputHash : sha256(outputText), json(fields.observedEffect),
+        status, timestamp, status, timestamp, timestamp, id);
+    const event = status === "DISPATCHING" ? "TOOL_DISPATCHED"
+      : status === "COMPLETED" ? "TOOL_COMPLETED" : undefined;
+    if (event) this.mutateWithCheckpoint(current.missionId, expectedFencingToken, event,
+      { operationId: id, status, outputHash: fields.output === undefined ? current.outputHash : sha256(outputText) },
+      mutate, { stepId: current.stepId, attemptId: current.attemptId, operationId: id });
+    else this.database.sqlite.transaction(() => { this.assertFence(current.missionId, expectedFencingToken); mutate(); })();
+    return operationFromRow(this.database.sqlite.query("SELECT * FROM mission_operations WHERE id=?").get(id));
+  }
+
+  acquireMissionLease(missionId: string, instanceId: string, leaseMs: number, at = new Date()): MissionRecord {
+    if (leaseMs <= 0 || !Number.isFinite(leaseMs)) throw new MissionRuntimeError("Lease duration must be positive", "invalid_lease");
+    const expires = new Date(at.getTime() + leaseMs).toISOString();
+    return this.database.sqlite.transaction(() => {
+      const current = this.requireMission(missionId);
+      const live = current.leaseExpiresAt !== null && current.leaseExpiresAt > at.toISOString();
+      if (live && current.ownerInstanceId !== instanceId) {
+        throw new MissionRuntimeError("Mission lease is held by another live owner", "lease_conflict");
+      }
+      const newOwner = current.ownerInstanceId !== instanceId || !live;
+      const changed = this.database.sqlite.query(`UPDATE missions SET owner_instance_id=?, lease_expires_at=?,
+        fencing_token=fencing_token+?, updated_at=?, version=version+1 WHERE id=? AND fencing_token=?`)
+        .run(instanceId, expires, newOwner ? 1 : 0, at.toISOString(), missionId, current.fencingToken).changes;
+      if (!changed) throw new MissionRuntimeError("Mission lease acquisition was fenced", "fencing_conflict");
+      return this.requireMission(missionId);
+    })();
+  }
+
+  takeoverExpiredMission(missionId: string, instanceId: string, leaseMs: number, at = new Date()): MissionRecord {
+    return this.acquireMissionLease(missionId, instanceId, leaseMs, at);
+  }
+
+  renewMissionLease(missionId: string, instanceId: string, expectedFencingToken: number, leaseMs: number, at = new Date()): MissionRecord {
+    if (leaseMs <= 0 || !Number.isFinite(leaseMs)) throw new MissionRuntimeError("Lease duration must be positive", "invalid_lease");
+    const expires = new Date(at.getTime() + leaseMs).toISOString();
+    const changed = this.database.sqlite.query(`UPDATE missions SET lease_expires_at=?,updated_at=?,version=version+1
+      WHERE id=? AND owner_instance_id=? AND fencing_token=? AND lease_expires_at>?`)
+      .run(expires, at.toISOString(), missionId, instanceId, expectedFencingToken, at.toISOString()).changes;
+    if (!changed) throw new MissionRuntimeError("Mission lease renewal was fenced or expired", "fencing_conflict");
+    return this.requireMission(missionId);
+  }
+
+  releaseMissionLease(missionId: string, instanceId: string, expectedFencingToken: number): MissionRecord {
+    const changed = this.database.sqlite.query(`UPDATE missions SET owner_instance_id=NULL,lease_expires_at=NULL,
+      updated_at=?,version=version+1 WHERE id=? AND owner_instance_id=? AND fencing_token=?`)
+      .run(now(), missionId, instanceId, expectedFencingToken).changes;
+    if (!changed) throw new MissionRuntimeError("Mission lease release was fenced", "fencing_conflict");
+    return this.requireMission(missionId);
+  }
+
+  checkpoint(input: { missionId: string; stepId?: string; attemptId?: string; operationId?: string;
+    eventType: MissionCheckpointEvent; state: unknown }, expectedFencingToken: number): MissionCheckpointRecord {
+    let checkpoint!: MissionCheckpointRecord;
+    this.mutateWithCheckpoint(input.missionId, expectedFencingToken, input.eventType, input.state, () => {}, input, value => { checkpoint = value; });
+    return checkpoint;
+  }
+
+  recoverExpiredMission(missionId: string, instanceId: string, leaseMs: number, at = new Date()): RecoveryPlan | null {
+    const before = this.requireMission(missionId);
+    if (!ACTIVE_MISSION_STATUSES.includes(before.status as any)) return null;
+    if (before.leaseExpiresAt && before.leaseExpiresAt > at.toISOString() && before.ownerInstanceId !== instanceId) return null;
+    const owned = this.takeoverExpiredMission(missionId, instanceId, leaseMs, at);
+    const operations = this.listOperations(missionId);
+    const completed: string[] = [], retryable: string[] = [], verify: string[] = [], unknown: string[] = [];
+    for (const operation of operations) {
+      if (operation.status === "COMPLETED") completed.push(operation.id);
+      else if (operation.status === "PREPARED") retryable.push(operation.id);
+      else if (operation.status === "DISPATCHING" || operation.status === "DISPATCHED") {
+        if (operation.safetyClass === "READ_ONLY" || operation.safetyClass === "IDEMPOTENT") retryable.push(operation.id);
+        else if (operation.safetyClass === "VERIFIABLE_SIDE_EFFECT") verify.push(operation.id);
+        else unknown.push(operation.id);
+      }
+    }
+    const activeAttempts = this.listAttempts(missionId).filter(attempt => NON_TERMINAL_ATTEMPTS.includes(attempt.status as any));
+    const activeAttempt = activeAttempts.at(-1);
+    const recommendedAction = unknown.length ? "WAITING_USER" : verify.length ? "VERIFY_BEFORE_RESUME" : "RESUME_SAFE";
+    const plan: RecoveryPlan = { missionId, fromCheckpointSeq: owned.lastCheckpointSeq,
+      currentStepId: owned.currentStepId, interruptedAttemptId: activeAttempt?.id ?? null,
+      completedOperations: completed, retryableOperations: retryable,
+      verifyRequiredOperations: verify, unknownOperations: unknown, recommendedAction };
+    this.database.sqlite.transaction(() => {
+      this.assertFence(missionId, owned.fencingToken);
+      for (const attempt of activeAttempts) this.database.sqlite.query(`UPDATE mission_attempts SET status='INTERRUPTED',ended_at=?,
+        last_progress_at=?,version=version+1 WHERE id=?`).run(at.toISOString(), at.toISOString(), attempt.id);
+      for (const id of unknown) this.database.sqlite.query("UPDATE mission_operations SET status='UNKNOWN',updated_at=?,version=version+1 WHERE id=?")
+        .run(at.toISOString(), id);
+      if (owned.currentStepId) this.database.sqlite.query(`UPDATE mission_steps SET status='RECOVERING',version=version+1
+        WHERE id=? AND status IN ('RUNNING','VERIFYING','RECOVERING')`).run(owned.currentStepId);
+      const nextStatus = unknown.length ? "WAITING_USER" : "RECOVERING";
+      this.database.sqlite.query(`UPDATE missions SET status=?,recovery_count=recovery_count+1,updated_at=?,version=version+1
+        WHERE id=? AND fencing_token=?`).run(nextStatus, at.toISOString(), missionId, owned.fencingToken);
+      this.database.sqlite.query(`INSERT INTO mission_recovery_events(id,mission_id,event_type,recovery_plan_json,created_at,fencing_token)
+        VALUES(?,?,'STARTUP_RECOVERY_PLANNED',?,?,?)`).run(randomUUID(), missionId, json(plan), at.toISOString(), owned.fencingToken);
+      this.insertCheckpoint({ missionId, stepId: owned.currentStepId ?? undefined, eventType: "MISSION_STATE_CHANGE",
+        state: { recoveryPlan: plan, status: nextStatus } }, owned.fencingToken, at.toISOString());
+    })();
+    return plan;
+  }
+
+  private requireMission(id: string): MissionRecord {
+    const mission = this.getMission(id); if (!mission) throw new MissionRuntimeError("Mission not found", "not_found"); return mission;
+  }
+  private assertFence(missionId: string, expected: number): MissionRecord {
+    const mission = this.requireMission(missionId);
+    if (mission.fencingToken !== expected) throw new MissionRuntimeError("Stale Mission owner fencing token", "fencing_conflict");
+    return mission;
+  }
+  private mutateWithCheckpoint(missionId: string, expectedFencingToken: number, eventType: MissionCheckpointEvent,
+    state: unknown, mutation: () => void, refs: { stepId?: string; attemptId?: string; operationId?: string } = {},
+    capture?: (record: MissionCheckpointRecord) => void): void {
+    this.database.sqlite.transaction(() => {
+      this.assertFence(missionId, expectedFencingToken); mutation();
+      const checkpoint = this.insertCheckpoint({ missionId, ...refs, eventType, state }, expectedFencingToken, now());
+      capture?.(checkpoint);
+    })();
+  }
+  private insertCheckpoint(input: { missionId: string; stepId?: string; attemptId?: string; operationId?: string;
+    eventType: MissionCheckpointEvent; state: unknown }, fencingToken: number, timestamp: string): MissionCheckpointRecord {
+    assertEnum(input.eventType, MISSION_CHECKPOINT_EVENTS, "checkpoint event");
+    const sequence = (this.database.sqlite.query(`SELECT COALESCE(MAX(sequence),0)+1 AS next FROM (
+      SELECT sequence FROM mission_checkpoints UNION ALL SELECT sequence FROM mission_journal_outbox
+    )`).get() as { next: number }).next;
+    const id = randomUUID(); const stateJson = json(input.state); const stateHash = sha256(stateJson);
+    this.database.sqlite.query(`INSERT INTO mission_checkpoints(
+      id,sequence,mission_id,step_id,attempt_id,operation_id,event_type,state_json,state_hash,created_at,fencing_token
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(id, sequence, input.missionId, input.stepId ?? null,
+      input.attemptId ?? null, input.operationId ?? null, input.eventType, stateJson, stateHash, timestamp, fencingToken);
+    const previous = this.database.sqlite.query("SELECT payload_hash FROM mission_journal_outbox ORDER BY sequence DESC LIMIT 1")
+      .get() as { payload_hash: string } | null;
+    const payload = json({ schemaVersion: 1, sequence, timestamp, missionId: input.missionId,
+      stepId: input.stepId ?? null, attemptId: input.attemptId ?? null, operationId: input.operationId ?? null,
+      eventType: input.eventType, payloadHash: stateHash, previousRecordHash: previous?.payload_hash ?? null,
+      redactedMetadata: { fencingToken } });
+    const payloadHash = sha256(payload);
+    this.database.sqlite.query(`INSERT INTO mission_journal_outbox(
+      sequence,checkpoint_id,payload,payload_hash,previous_record_hash,created_at
+    ) VALUES(?,?,?,?,?,?)`).run(sequence, id, payload, payloadHash, previous?.payload_hash ?? null, timestamp);
+    this.database.sqlite.query("UPDATE missions SET last_checkpoint_seq=?,updated_at=? WHERE id=? AND fencing_token=?")
+      .run(sequence, timestamp, input.missionId, fencingToken);
+    return { id, sequence, missionId: input.missionId, stepId: input.stepId ?? null,
+      attemptId: input.attemptId ?? null, operationId: input.operationId ?? null,
+      eventType: input.eventType, state: input.state, stateHash, createdAt: timestamp, fencingToken };
+  }
+}

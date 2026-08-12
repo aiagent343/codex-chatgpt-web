@@ -11,6 +11,7 @@ import type {
   WorkbenchEventType,
 } from "./types";
 import { ensureParentDirectory } from "./paths";
+import { MISSION_SCHEMA, MISSION_SCHEMA_VERSION } from "./mission/schema";
 
 interface ConversationRow {
   id: string;
@@ -236,10 +237,16 @@ export class WorkbenchDatabase {
     this.sqlite.exec("PRAGMA busy_timeout = 5000");
     if (path !== ":memory:") {
       this.sqlite.exec("PRAGMA journal_mode = WAL");
-      this.sqlite.exec("PRAGMA synchronous = NORMAL");
+      // Mission dispatch checkpoints are safety boundaries. FULL preserves committed intent across
+      // process crashes and gives SQLite its strongest documented fsync behavior for OS/power loss.
+      this.sqlite.exec("PRAGMA synchronous = FULL");
     }
     this.sqlite.exec(SCHEMA);
-    this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('schema_version', '2')").run();
+    this.sqlite.transaction(() => {
+      this.sqlite.exec(MISSION_SCHEMA);
+      this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('schema_version', ?)")
+        .run(String(MISSION_SCHEMA_VERSION));
+    })();
     this.recoverInterruptedConversations();
     this.recoverInterruptedArtifacts();
     this.sqlite.exec("PRAGMA optimize");

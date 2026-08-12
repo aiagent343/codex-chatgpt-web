@@ -12,6 +12,9 @@ import type { CodexRunner, MessageRecord, WorkbenchHealth } from "./types";
 import { VERSION } from "../version";
 import { CHATGPT_WEB_MODEL_ROUTES } from "../chatgpt-web-models";
 import { ArtifactService } from "./artifacts";
+import { MissionJournalFlusher } from "./mission/journal";
+import { MissionRecoveryCoordinator } from "./mission/recovery";
+import { MissionRepository } from "./mission/repository";
 
 const MAX_JSON_BODY_BYTES = 128 * 1024;
 const SESSION_COOKIE = "cww_session";
@@ -137,6 +140,28 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
   const runner = options.runner ?? new ProcessCodexRunner({ codexHome: options.codexHome ?? isolatedCodexHome() });
   const artifacts = options.artifactService ?? new ArtifactService(database, join(dataDir, "artifacts"));
   const manager = options.manager ?? new ConversationManager(database, runner, logger, artifacts);
+  const missionRepository = new MissionRepository(database);
+  const missionJournal = new MissionJournalFlusher(database, join(dataDir, "mission-recovery.jsonl"));
+  const missionRecovery = new MissionRecoveryCoordinator(missionRepository, missionJournal).scan();
+  logger.write("info", "mission.recovery_scan_completed", {
+    instanceId: missionRecovery.instanceId,
+    plans: missionRecovery.plans.length,
+    skippedLiveLeases: missionRecovery.skippedLiveLeases.length,
+    journalAppended: missionRecovery.journal.appendedRecords,
+    journalTruncatedBytes: missionRecovery.journal.truncatedBytes,
+    journalPending: missionRecovery.journal.pendingRecords,
+  });
+  const missionJournalTimer = setInterval(() => {
+    try {
+      const result = missionJournal.flush();
+      if (result.appendedRecords || result.truncatedBytes) logger.write("info", "mission.journal_flushed", { ...result });
+    } catch (error) {
+      logger.write("error", "mission.journal_flush_failed", {
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }, 1_000);
+  missionJournalTimer.unref?.();
   const assets = assetDirectory(options.assetDir);
   const startedAt = Date.now();
   const csrfSecret = randomBytes(32).toString("base64url");
@@ -366,9 +391,13 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
     async stop() {
       if (stopped) return;
       stopped = true;
+      clearInterval(missionJournalTimer);
       const active = manager.activeConversationId();
       if (active) manager.stopTurn(active);
       await server.stop(true);
+      try { missionJournal.flush(); } catch (error) {
+        logger.write("error", "mission.journal_final_flush_failed", { message: error instanceof Error ? error.message : String(error) });
+      }
       database.close();
       logger.write("info", "workbench.stopped", { port: actualPort });
     },

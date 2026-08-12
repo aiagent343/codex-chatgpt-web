@@ -4,4 +4,8 @@ export { ConversationManager, WorkbenchError } from "./manager";
 export { buildCodexArguments, ProcessCodexRunner, SUPPORTED_CODEX_VERSION } from "./codex-runner";
 export { importCodexHistory } from "./importer";
 export { ArtifactService } from "./artifacts";
+export { MissionRepository, canonicalMissionInputHash } from "./mission/repository";
+export { MissionJournalFlusher } from "./mission/journal";
+export { MissionRecoveryCoordinator } from "./mission/recovery";
+export type * from "./mission/types";
 export type * from "./types";
