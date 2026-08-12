@@ -5,7 +5,7 @@
 基线：`c8c799cc2ceb123f933574f8cd7dfb69aaa66fc3`  
 实现提交：`c7a5a41c4a18d35aa39ce396992daedaefe91264`
 
-本文记录 Process / Component Crash Recovery、Mission Recovery Coordinator 与 Lease / Fencing Takeover 的实现和自动/真实安装版验收。它不代表 Phase 5 开始，不包含语义完成度 verifier，也不表示 merge main、push、stable tag 或 stable freeze。
+本文记录 Process / Component Crash Recovery、Mission Recovery Coordinator 与 Lease / Fencing Takeover 的实现和自动/真实安装版验收。Phase 4 最终人工验收已经通过；本文不代表 Phase 5 开始，不包含语义完成度 verifier，也不表示 merge main。
 
 ## Recovery architecture audit
 
@@ -44,7 +44,7 @@ SQLite schema 维持 v3。恢复事件通过合法 checkpoint kind 加 structure
 
 Phase 4 targeted：10 pass / 0 fail。覆盖 Browser page/worker/process、Codex child tool 前后、safe/unknown operation、过期 lease takeover、stale owner fencing、组件和 overall circuit breaker、transactional journal、全部 failure domains，以及连续多组件故障下的唯一 Mission owner。
 
-Phase 1/2/3 compatibility targeted：40 pass / 0 fail。完整回归：622 pass / 1 skip / 0 fail。typecheck、runtime build、NSIS package、packaged smoke 均 PASS。
+Phase 1/2/3 compatibility targeted：40 pass / 0 fail。stale-CWD 回归：10 pass / 0 fail。最终完整回归：632 pass / 1 skip / 0 fail。typecheck、runtime build、NSIS package、packaged smoke 均 PASS。
 
 自动验证结论：
 
@@ -77,13 +77,40 @@ Phase 1/2/3 compatibility targeted：40 pass / 0 fail。完整回归：622 pass 
 
 ## Build and acceptance state
 
-- `INSTALLED_BUILD_HEAD=c7a5a41c4a18d35aa39ce396992daedaefe91264`
-- `PACKAGE_SHA256=B87B94BAB2CA8B6299253F6DB30AFF03D39B58CA081F636922128B377B9D6A36`
+- `INSTALLED_BUILD_HEAD=ac91f4cc52f48fc7dd1a38d43ed3fe9e34a2f73f`
+- `PACKAGE_SHA256=41C7365532F32887E584AF9D970A6C7EF8EA1D424B5F87751CB44CC47F2C52B2`
 - `REAL_PROVIDER_CRASH_E2E=PASS`
 - `REAL_WORKBENCH_RESTART_E2E=PASS`
 - `REAL_CODEX_CHILD_CRASH_E2E=PASS`
 - `DUPLICATE_SIDE_EFFECT_TOOL=0`
+- `DUPLICATE_MISSION_OWNER=0`
+- `UNKNOWN_NON_IDEMPOTENT_AUTO_REPLAY=false`
 - `COMPLETED_OPERATION_REPLAY=0`
-- `USER_VISIBLE_ACCEPTANCE=pending_user_confirmation`
+- `PHASE4_FINAL_ACCEPTANCE=true`
+- `USER_VISIBLE_ACCEPTANCE=PASS`
 
-最终用户可见安装版保持启动，等待本人完成 Phase 4 人工验收。人工确认前不 push、不创建 stable backup/tag/bundle、不 merge main。
+## Final user-visible acceptance
+
+### Stale CWD retest
+
+人工重新选择 cwd 已被删除的 Phase 4 历史对话后点击“新建对话”，新对话成功创建并自动切换到真实存在的用户目录。随后真实执行 `Get-Date`，tool output 与 final 均正常返回。历史 conversation cwd metadata 保持不变，Phase 3/4 临时 E2E cwd 不再污染新对话默认目录。
+
+- `STALE_CWD_FIX_USER_RETEST=PASS`
+- `NEW_CONVERSATION_CREATED=true`
+- `GET_DATE_TOOL_OUTPUT=PASS`
+- `FINAL_RECEIVED=true`
+
+### Full-app restart Mission recovery
+
+人工 Mission 使用 `phase4_restart_user_test_20260812_2140.txt`，目标内容为 `PHASE4_RESTART_RECOVERY_OK`。Mission 运行并进入 `Start-Sleep -Seconds 120` 后，智罗盘AI在任务未完成时关闭/重启。用户没有重新提交原始任务；重新打开后界面明确出现：
+
+`Recovering Mission after a component failure.`
+
+原 Mission 自动继续执行 `Get-Content`，文件内容仍为 `PHASE4_RESTART_RECOVERY_OK`，最终回复“任务已经完成。”正常返回。人工界面粘贴记录未包含最初 write tool 卡片，因此不据此声明人工可见 write dispatch 次数；`DUPLICATE_SIDE_EFFECT_TOOL=0` 继续以 deterministic 与 installed E2E 证据为准。
+
+- `FULL_APP_RESTART_USER_TEST=PASS`
+- `MISSION_RESUMED_WITHOUT_USER_RESUBMIT=PASS`
+- `USER_OBSERVED_RECOVERY_STATUS=Recovering Mission after a component failure.`
+- `FINAL_RECEIVED=true`
+
+最终冻结结论：`PHASE4_FINAL_ACCEPTANCE=true`、`USER_VISIBLE_ACCEPTANCE=PASS`。Phase 4 stable freeze 不进入 Phase 5，不恢复旧 watchdog，不 merge main。
