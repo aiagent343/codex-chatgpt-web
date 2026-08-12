@@ -1,0 +1,232 @@
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createAcceptanceContract, type AcceptanceRequirement, type MissionAcceptanceContract,
+  type VerificationEvidence, type VerificationGap, type VerificationRequirementResult,
+  type VerificationResult, type VerificationStatus } from "./acceptance";
+import type { ArtifactRecord } from "../types";
+import type { MissionRepository } from "./repository";
+
+export const PHASE5_VERIFICATION_REPAIR_BUDGET = 3;
+
+function sha256(value: string | Uint8Array): string { return createHash("sha256").update(value).digest("hex"); }
+function bounded(value: unknown, limit = 1_000): string {
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  return text.length <= limit ? text : `${text.slice(0, limit)}…`;
+}
+
+function operationExitCode(output: unknown): number | null {
+  if (!output || typeof output !== "object" || Array.isArray(output)) return null;
+  const value = (output as Record<string, unknown>).exitCode;
+  return typeof value === "number" ? value : null;
+}
+
+function resultFor(requirement: AcceptanceRequirement, status: VerificationRequirementResult["status"], reason: string,
+  evidenceRefs: string[] = []): VerificationRequirementResult {
+  return { ...requirement, status, reason, evidenceRefs };
+}
+
+function gap(index: number, requirement: AcceptanceRequirement, expected: string, actual: string): VerificationGap {
+  return { gapId: `GAP_${String(index).padStart(3, "0")}_${requirement.requirementId}`,
+    requirementId: requirement.requirementId, expected, actual,
+    repairInstruction: `Satisfy only this missing requirement: ${requirement.description}. Expected ${expected}; observed ${actual}.` };
+}
+
+export interface DeterministicVerification {
+  contract: MissionAcceptanceContract;
+  requirements: VerificationRequirementResult[];
+  evidence: VerificationEvidence[];
+  gaps: VerificationGap[];
+  modelAssistedPending: AcceptanceRequirement[];
+  status: VerificationStatus;
+  reasonCode: string;
+}
+
+export class MissionVerifier {
+  constructor(readonly repository: MissionRepository,
+    readonly listArtifacts: (conversationId: string) => ArtifactRecord[] = conversationId => repository.database.listArtifacts(conversationId)) {}
+
+  ensureContract(missionId: string, cwd: string): MissionAcceptanceContract {
+    let mission = this.repository.getMission(missionId);
+    if (!mission) throw new Error(`Mission not found: ${missionId}`);
+    const existing = this.repository.getAcceptanceContract(missionId);
+    if (existing) return existing;
+    const contract = createAcceptanceContract({ missionId, originalUserRequest: mission.goal, cwd, createdAt: mission.createdAt });
+    mission = this.repository.setAcceptanceContract(missionId, contract, mission.fencingToken);
+    return this.repository.getAcceptanceContract(mission.id)!;
+  }
+
+  verifyDeterministic(missionId: string, cwd: string): DeterministicVerification {
+    const mission = this.repository.getMission(missionId);
+    if (!mission) throw new Error(`Mission not found: ${missionId}`);
+    const contract = this.ensureContract(missionId, cwd);
+    const operations = this.repository.listOperations(missionId);
+    const steps = this.repository.listSteps(missionId);
+    const artifacts = this.listArtifacts(mission.conversationId);
+    const evidence: VerificationEvidence[] = operations.map(operation => ({
+      evidenceId: `operation:${operation.id}`, kind: "TOOL_OPERATION", sourceId: operation.id,
+      summary: `${operation.toolName} ${operation.status}; safety=${operation.safetyClass}; output=${bounded(operation.output)}`,
+      ...(operation.outputHash ? { sha256: operation.outputHash } : {}),
+    }));
+    const requirements: VerificationRequirementResult[] = [];
+    const gaps: VerificationGap[] = [];
+    const modelAssistedPending: AcceptanceRequirement[] = [];
+    let waitingUser = false;
+
+    for (const requirement of contract.requirements) {
+      const evidenceRefs: string[] = [];
+      let current: VerificationRequirementResult;
+      if (!requirement.required) current = resultFor(requirement, "PASS", "Optional requirement does not block completion");
+      else if (requirement.verificationMode === "USER_CONFIRMATION") {
+        waitingUser = true; current = resultFor(requirement, "WAITING_USER", "Explicit user confirmation is required");
+      } else if (requirement.verificationMode === "MODEL_ASSISTED") {
+        modelAssistedPending.push(requirement); current = resultFor(requirement, "PENDING", "Requires structured model-assisted judgement");
+      } else if (requirement.type === "UNSAFE_OPERATION_GATE") {
+        const unsafe = operations.filter(operation => operation.safetyClass === "NON_IDEMPOTENT_SIDE_EFFECT" && operation.status === "UNKNOWN");
+        if (unsafe.length) { waitingUser = true; current = resultFor(requirement, "WAITING_USER", "Unknown non-idempotent operation cannot be replayed",
+          unsafe.map(value => `operation:${value.id}`)); }
+        else current = resultFor(requirement, "PASS", "No unknown non-idempotent operation exists");
+      } else if (requirement.type === "OPERATION_RESOLUTION") {
+        const unresolved = operations.filter(operation => !["COMPLETED", "CANCELLED"].includes(operation.status));
+        const completedByTime = operations.filter(operation => operation.status === "COMPLETED")
+          .sort((left, right) => (left.completedAt ?? left.updatedAt).localeCompare(right.completedAt ?? right.updatedAt));
+        const lastSuccessfulIndex = completedByTime.findLastIndex(operation => {
+          const exitCode = operationExitCode(operation.output);
+          return exitCode === null || exitCode === 0;
+        });
+        const failedWithoutLaterSuccess = completedByTime.filter((operation, index) => {
+          const exitCode = operationExitCode(operation.output);
+          return exitCode !== null && exitCode !== 0 && index > lastSuccessfulIndex;
+        });
+        if (unresolved.length || failedWithoutLaterSuccess.length) {
+          const evidenceIds = [...unresolved, ...failedWithoutLaterSuccess].map(value => `operation:${value.id}`);
+          current = resultFor(requirement, "FAIL",
+            `${unresolved.length} unresolved and ${failedWithoutLaterSuccess.length} uncorrected failed operation(s)`, evidenceIds);
+          gaps.push(gap(gaps.length + 1, requirement, "all dispatched operations COMPLETED or safely CANCELLED",
+            [...unresolved.map(value => `${value.toolName}:${value.status}`),
+              ...failedWithoutLaterSuccess.map(value => `${value.toolName}:exit=${operationExitCode(value.output)}`)].join(", ")));
+        } else current = resultFor(requirement, "PASS", `${operations.length} durable operation(s) resolved`, operations.map(value => `operation:${value.id}`));
+      } else if (requirement.type === "DIRECTORY_EXISTS") {
+        const path = String(requirement.expected?.path ?? "");
+        if (!path || !existsSync(path) || !statSync(path).isDirectory()) {
+          current = resultFor(requirement, "FAIL", "Required directory is missing");
+          gaps.push(gap(gaps.length + 1, requirement, `${path} is a directory`, "missing"));
+        } else current = resultFor(requirement, "PASS", "Directory exists");
+      } else if (requirement.type === "FILE_EXISTS" || requirement.type === "FILE_EXACT") {
+        const path = String(requirement.expected?.path ?? "");
+        if (!path || !existsSync(path) || !statSync(path).isFile()) {
+          current = resultFor(requirement, "FAIL", "Required file is missing");
+          gaps.push(gap(gaps.length + 1, requirement, `${path} exists`, "missing"));
+        } else {
+          const bytes = readFileSync(path);
+          const id = `file:${sha256(path)}`;
+          evidence.push({ evidenceId: id, kind: "FILE", summary: `${path}; bytes=${bytes.byteLength}`, sha256: sha256(bytes) });
+          evidenceRefs.push(id);
+          if (requirement.type === "FILE_EXACT" && bytes.toString("utf8") !== String(requirement.expected?.content ?? "")) {
+            current = resultFor(requirement, "FAIL", "File content does not exactly match", evidenceRefs);
+            gaps.push(gap(gaps.length + 1, requirement, JSON.stringify(requirement.expected?.content), JSON.stringify(bytes.toString("utf8"))));
+          } else current = resultFor(requirement, "PASS", "Filesystem evidence passed", evidenceRefs);
+        }
+      } else if (requirement.type === "FILE_SHA256") {
+        const path = String(requirement.expected?.path ?? "");
+        const expectedHash = String(requirement.expected?.sha256 ?? "").toLowerCase();
+        const actualHash = path && existsSync(path) && statSync(path).isFile() ? sha256(readFileSync(path)) : "";
+        if (!actualHash || actualHash !== expectedHash) {
+          current = resultFor(requirement, "FAIL", "File SHA-256 does not match");
+          gaps.push(gap(gaps.length + 1, requirement, expectedHash, actualHash || "missing"));
+        } else current = resultFor(requirement, "PASS", "File SHA-256 matches");
+      } else if (requirement.type === "FILE_COUNT") {
+        const path = String(requirement.expected?.path ?? "");
+        const expectedCount = Number(requirement.expected?.count);
+        const suffix = String(requirement.expected?.pattern ?? "").replace(/^\*/, "");
+        const actualCount = path && existsSync(path) && statSync(path).isDirectory()
+          ? readdirSync(path).filter(name => !suffix || name.endsWith(suffix)).length : -1;
+        if (actualCount !== expectedCount) {
+          current = resultFor(requirement, "FAIL", "File count does not match");
+          gaps.push(gap(gaps.length + 1, requirement, String(expectedCount), String(actualCount)));
+        } else current = resultFor(requirement, "PASS", "File count matches");
+      } else if (requirement.type === "TOOL_OUTPUT_PATTERN") {
+        const pattern = String(requirement.expected?.pattern ?? "");
+        const matching = operations.filter(operation => operation.status === "COMPLETED"
+          && new RegExp(pattern, "m").test(JSON.stringify(operation.output)));
+        if (!matching.length) {
+          current = resultFor(requirement, "FAIL", "No durable ToolOutput matched the expected pattern");
+          gaps.push(gap(gaps.length + 1, requirement, pattern, "no match"));
+        } else current = resultFor(requirement, "PASS", "Durable ToolOutput pattern matched",
+          matching.map(value => `operation:${value.id}`));
+      } else if (requirement.type === "GIT_HEAD" || requirement.type === "GIT_COMMIT") {
+        const repositoryPath = String(requirement.expected?.repositoryPath ?? cwd);
+        const expected = String(requirement.expected?.sha ?? "");
+        let actual = "";
+        try {
+          actual = execFileSync("git", ["-C", repositoryPath, "rev-parse",
+            requirement.type === "GIT_HEAD" ? "HEAD" : `${expected}^{commit}`], { encoding: "utf8", timeout: 10_000 }).trim();
+        } catch {}
+        const passed = requirement.type === "GIT_HEAD" ? actual === expected : Boolean(actual);
+        if (!passed) {
+          current = resultFor(requirement, "FAIL", "Git identity could not be verified");
+          gaps.push(gap(gaps.length + 1, requirement, expected, actual || "not found"));
+        } else current = resultFor(requirement, "PASS", "Git identity verified");
+      } else if (requirement.type === "ARTIFACT_READY") {
+        const ready = artifacts.filter(artifact => artifact.status === "ready" && artifact.sha256 && existsSync(artifact.absolutePath));
+        if (!ready.length) {
+          current = resultFor(requirement, "FAIL", "No ready artifact with a readable file and SHA exists");
+          gaps.push(gap(gaps.length + 1, requirement, "ready artifact registry row + file + SHA", "missing"));
+        } else {
+          for (const artifact of ready) {
+            const actualHash = sha256(readFileSync(artifact.absolutePath));
+            const id = `artifact:${artifact.id}`;
+            evidence.push({ evidenceId: id, kind: "ARTIFACT", sourceId: artifact.id,
+              summary: `${artifact.filename}; status=${artifact.status}; hashMatches=${actualHash === artifact.sha256}`, sha256: actualHash });
+            evidenceRefs.push(id);
+          }
+          const mismatch = ready.some(artifact => sha256(readFileSync(artifact.absolutePath)) !== artifact.sha256);
+          const invalidPptx = ready.some(artifact => artifact.filename.toLowerCase().endsWith(".pptx")
+            && !readFileSync(artifact.absolutePath).subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04])));
+          if (mismatch) { current = resultFor(requirement, "FAIL", "Artifact SHA mismatch", evidenceRefs);
+            gaps.push(gap(gaps.length + 1, requirement, "artifact SHA matches registry", "mismatch")); }
+          else if (invalidPptx) { current = resultFor(requirement, "FAIL", "PPTX does not have a ZIP/OOXML signature", evidenceRefs);
+            gaps.push(gap(gaps.length + 1, requirement, "valid PPTX/ZIP signature", "invalid")); }
+          else current = resultFor(requirement, "PASS", "Artifact registry, file, and SHA evidence passed", evidenceRefs);
+        }
+      } else current = resultFor(requirement, "FAIL", "Unsupported deterministic requirement type");
+      requirements.push(current);
+    }
+
+    const incompleteSteps = steps.filter(step => step.id !== mission.currentStepId && step.status !== "COMPLETED");
+    if (incompleteSteps.length) {
+      const synthetic: AcceptanceRequirement = { requirementId: "REQ_REQUIRED_STEPS", description: "All required prior Steps complete",
+        type: "STEP_DEPENDENCIES", required: true, verificationMode: "DETERMINISTIC", evidenceRefs: [], status: "FAIL" };
+      requirements.push(resultFor(synthetic, "FAIL", `${incompleteSteps.length} required Step(s) incomplete`));
+      gaps.push(gap(gaps.length + 1, synthetic, "all prior Steps COMPLETED", incompleteSteps.map(value => `${value.id}:${value.status}`).join(", ")));
+    }
+    const status: VerificationStatus = waitingUser ? "WAITING_USER" : gaps.length ? "FAIL_RECOVERABLE"
+      : modelAssistedPending.length ? "FAIL_RECOVERABLE" : "PASS";
+    return { contract, requirements, evidence, gaps, modelAssistedPending, status,
+      reasonCode: waitingUser ? "user_confirmation_or_unsafe_unknown" : gaps.length ? "deterministic_gaps"
+        : modelAssistedPending.length ? "model_assisted_pending" : "deterministic_pass" };
+  }
+
+  createResult(missionId: string, deterministic: DeterministicVerification, candidateFinalHash: string,
+    modelDecision?: { status: VerificationStatus; reasonCode: string; gaps: string[] }): VerificationResult {
+    const prior = this.repository.listVerificationResults(missionId).length;
+    const modelGaps = (modelDecision?.gaps ?? []).map((description, index) => ({
+      gapId: `GAP_MODEL_${prior + 1}_${index + 1}`, requirementId: deterministic.modelAssistedPending[index]?.requirementId ?? "REQ_MODEL_ASSISTED",
+      expected: "semantic requirement satisfied", actual: description,
+      repairInstruction: `Resolve only this semantic verification gap: ${description}`,
+    }));
+    const status = deterministic.status === "WAITING_USER" || deterministic.gaps.length ? deterministic.status
+      : deterministic.modelAssistedPending.length ? modelDecision?.status ?? "FAIL_RECOVERABLE" : "PASS";
+    return { verificationId: randomUUID(), missionId, checkedAt: new Date().toISOString(),
+      contractVersion: deterministic.contract.contractVersion, status,
+      requirements: deterministic.requirements.map(requirement => deterministic.modelAssistedPending.some(value => value.requirementId === requirement.requirementId)
+        ? { ...requirement, status: status === "PASS" ? "PASS" : status === "WAITING_USER" ? "WAITING_USER" : "FAIL",
+          reason: modelDecision?.reasonCode ?? requirement.reason } : requirement),
+      evidence: deterministic.evidence, gaps: [...deterministic.gaps, ...modelGaps],
+      reasonCode: deterministic.gaps.length || deterministic.status === "WAITING_USER" ? deterministic.reasonCode
+        : modelDecision?.reasonCode ?? deterministic.reasonCode,
+      recommendedNextAction: status === "PASS" ? "COMPLETE" : status === "FAIL_RECOVERABLE" ? "REPAIR_GAPS"
+        : status === "WAITING_USER" ? "ASK_USER" : "TERMINAL",
+      candidateFinalHash, repairAttempt: prior };
+  }
+}

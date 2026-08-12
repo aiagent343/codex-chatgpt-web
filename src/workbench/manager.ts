@@ -8,6 +8,8 @@ import type { PostToolRecoveryCoordinator } from "./mission/post-tool-recovery";
 import type { MissionRecoveryCoordinator } from "./mission/recovery";
 import { classifyMissionFailure } from "./mission/phase4-recovery";
 import { existingAbsoluteDirectory } from "./cwd";
+import { MissionCompletionCoordinator, type CompletionGateOutcome } from "./mission/completion";
+import { parseModelVerifierDecision } from "./mission/acceptance";
 
 const MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
 const MAX_PROMPT_CHARS = 64 * 1024;
@@ -53,6 +55,7 @@ export class ConversationManager {
   private active: { conversationId: string; controller: AbortController; runId: string; artifact: PreparedArtifact | null;
     missionId?: string; attemptId?: string } | null = null;
   private readonly subscribers = new Map<string, Set<Subscriber>>();
+  private readonly completion: MissionCompletionCoordinator | null;
 
   constructor(
     readonly database: WorkbenchDatabase,
@@ -61,7 +64,9 @@ export class ConversationManager {
     readonly artifacts?: ArtifactService,
     readonly missionRecovery?: PostToolRecoveryCoordinator,
     readonly processRecovery?: MissionRecoveryCoordinator,
-  ) {}
+  ) {
+    this.completion = missionRecovery ? new MissionCompletionCoordinator(missionRecovery) : null;
+  }
 
   activeTurnCount(): number {
     return this.active ? 1 : 0;
@@ -189,6 +194,7 @@ export class ConversationManager {
       conversationId: conversation.id,
       title: deterministicTitle(prompt),
       goal: prompt,
+      cwd: conversation.cwd,
       ...(conversation.codexThreadId ? { threadId: conversation.codexThreadId } : {}),
     });
     this.active = { conversationId, controller, runId, artifact,
@@ -230,6 +236,12 @@ export class ConversationManager {
 
   resumePhase4Mission(missionId: string, recoveryReason: string): boolean {
     if (this.active || !this.missionRecovery) return false;
+    const missionBeforeResume = this.missionRecovery.repository.getMission(missionId);
+    const lastAttempt = this.missionRecovery.repository.listAttempts(missionId).at(-1);
+    if (this.completion && this.missionRecovery.repository.latestCandidateFinal(missionId)
+      && (missionBeforeResume?.status === "VERIFYING" || lastAttempt?.component.startsWith("mission-verifier"))) {
+      return this.resumeVerification(missionId);
+    }
     const resumed = this.missionRecovery.resumeAfterComponentFailure(missionId, recoveryReason);
     if (!resumed) return false;
     const conversation = this.database.getConversation(resumed.context.mission.conversationId);
@@ -249,6 +261,50 @@ export class ConversationManager {
     return true;
   }
 
+  resumeVerification(missionId: string): boolean {
+    if (this.active || !this.missionRecovery || !this.completion) return false;
+    const mission = this.missionRecovery.repository.getMission(missionId);
+    const conversation = mission ? this.database.getConversation(mission.conversationId) : null;
+    if (!mission || !conversation) return false;
+    const runId = randomUUID();
+    const controller = new AbortController();
+    this.active = { conversationId: conversation.id, controller, runId, artifact: null, missionId };
+    this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
+    this.publishStatus(conversation.id, "正在恢复任务完成验证…", "verification_restart_recovery", { runId, missionId });
+    void (async () => {
+      try {
+        const outcome = this.completion!.resume(missionId, conversation.cwd);
+        const scheduled = await this.handleCompletionOutcome(conversation, runId, controller, outcome);
+        if (!scheduled && this.active?.runId === runId) this.active = null;
+      } catch (error) {
+        this.logger.write("error", "mission.verification_restart_failed", { missionId,
+          message: error instanceof Error ? error.message : String(error) });
+        if (this.active?.runId === runId) this.active = null;
+        const failureDomain = classifyMissionFailure(error);
+        if (this.processRecovery) {
+          try {
+            this.missionRecovery!.markActiveAttemptFailure(missionId, failureDomain,
+              error instanceof Error ? error.message : String(error));
+            const plan = this.processRecovery.planComponentFailure(missionId, failureDomain,
+              error instanceof Error ? error.message : String(error));
+            await this.processRecovery.execute(plan, {
+              recreateBrowserPage: () => this.resumeVerification(missionId),
+              recreateBrowserWorker: () => this.resumeVerification(missionId),
+              restartBrowserProcess: () => this.resumeVerification(missionId),
+              resumeCodex: () => this.resumeVerification(missionId),
+              restartProvider: () => this.resumeVerification(missionId),
+              resumeWorkbench: () => this.resumeVerification(missionId),
+            });
+          } catch (recoveryError) {
+            this.logger.write("error", "mission.verifier_component_recovery_failed", { missionId,
+              message: recoveryError instanceof Error ? recoveryError.message : String(recoveryError) });
+          }
+        }
+      }
+    })();
+    return true;
+  }
+
   private async executeTurn(
     conversation: ConversationRecord,
     prompt: string,
@@ -256,7 +312,7 @@ export class ConversationManager {
     controller: AbortController,
     artifact: PreparedArtifact | null,
   ): Promise<void> {
-    let sawFinal = false;
+    let candidateFinal: { text: string; itemId: string | null } | null = null;
     let terminalEventError: string | null = null;
     try {
       const result = await this.runner.runTurn({
@@ -359,12 +415,8 @@ export class ConversationManager {
               slideCount: completion.record.slideCount,
             });
           }
-          const message = this.database.appendMessage(conversation.id, "ASSISTANT", boundedContent(assistantText), {
-            role: "assistant",
-            itemId: typeof event.item.id === "string" ? event.item.id : null,
-          });
-          sawFinal = true;
-          this.publish(message);
+          candidateFinal = { text: boundedContent(assistantText),
+            itemId: typeof event.item.id === "string" ? event.item.id : null };
           return;
         }
         if (event.type === "error") {
@@ -400,18 +452,24 @@ export class ConversationManager {
         this.publish(message);
       } else if (result.exitCode !== 0 || terminalEventError) {
         throw new Error(terminalEventError || redactWorkbenchText(result.stderr || `Codex CLI exited with code ${result.exitCode}`));
-      } else if (!sawFinal) {
+      } else if (!candidateFinal) {
         throw new Error("Codex CLI completed without a final assistant message");
       } else {
+        const acceptedCandidate = candidateFinal as { text: string; itemId: string | null };
         if (artifact && this.artifacts) {
           this.artifacts.failIfPending(artifact, "Codex completed without invoking the PPTX artifact generator.");
         }
-        this.database.updateConversation(conversation.id, { status: "idle" });
-        const message = this.database.appendMessage(conversation.id, "SYSTEM_STATUS", "Turn completed.", {
-          role: "system",
-          metadata: { code: "turn_completed", runId },
-        });
-        this.publish(message);
+        const activeMissionId = this.active?.runId === runId ? this.active.missionId : undefined;
+        if (activeMissionId && this.completion) {
+          this.publishStatus(conversation.id, "正在验证任务完成情况…", "mission_verifying", { runId, missionId: activeMissionId });
+          const outcome = this.completion.begin(activeMissionId, acceptedCandidate.text, conversation.cwd);
+          const scheduled = await this.handleCompletionOutcome(conversation, runId, controller, outcome, acceptedCandidate.itemId);
+          if (scheduled) return;
+        } else {
+          this.publishAssistant(conversation.id, acceptedCandidate.text, acceptedCandidate.itemId);
+          this.database.updateConversation(conversation.id, { status: "idle" });
+          this.publishStatus(conversation.id, "Turn completed.", "turn_completed", { runId });
+        }
       }
       this.logger.write("info", "turn.completed", {
         conversationId: conversation.id,
@@ -419,9 +477,6 @@ export class ConversationManager {
         cancelled: result.cancelled,
         exitCode: result.exitCode,
       });
-      if (this.active?.runId === runId && this.active.missionId) {
-        this.missionRecovery?.completeMission(this.active.missionId, !result.cancelled && result.exitCode === 0 && sawFinal && !terminalEventError);
-      }
     } catch (error) {
       const content = redactWorkbenchText(error instanceof Error ? error.message : String(error));
       const activeMissionId = this.active?.runId === runId ? this.active.missionId : undefined;
@@ -468,6 +523,77 @@ export class ConversationManager {
       if (artifact && this.artifacts) this.artifacts.cleanup(artifact);
       if (this.active?.runId === runId) this.active = null;
     }
+  }
+
+  private async handleCompletionOutcome(conversation: ConversationRecord, runId: string, controller: AbortController,
+    initial: CompletionGateOutcome, itemId: string | null = null): Promise<boolean> {
+    let outcome = initial;
+    if (outcome.action === "MODEL_VERIFY") {
+      if (!this.completion || !this.active?.missionId) throw new Error("Model verifier lost its Mission context");
+      this.active.attemptId = outcome.context.attempt.id;
+      let verifierText: string | null = null;
+      let verifierError: string | null = null;
+      const threadId = outcome.context.attempt.codexThreadId ?? conversation.codexThreadId ?? undefined;
+      const verifierRun = await this.runner.runTurn({ conversationId: conversation.id, prompt: outcome.prompt,
+        cwd: conversation.cwd, model: conversation.model, effort: conversation.effort, ...(threadId ? { threadId } : {}) }, event => {
+        if (event.type === "thread.started" && typeof event.thread_id === "string" && this.active?.missionId && this.active.attemptId) {
+          this.missionRecovery?.bindThread(this.active.missionId, this.active.attemptId, event.thread_id);
+        }
+        if ((event.type === "item.started" || event.type === "item.completed") && event.item?.type === "command_execution") {
+          throw new Error("Mission verifier attempted to execute a tool");
+        }
+        if (event.type === "item.completed" && event.item?.type === "agent_message" && typeof event.item.text === "string") {
+          verifierText = event.item.text;
+        }
+        if (event.type === "error") verifierError = typeof event.message === "string" ? event.message : "Verifier BrowserTurn failed";
+      }, controller.signal);
+      if (verifierRun.cancelled || verifierRun.exitCode !== 0 || verifierError || !verifierText) {
+        throw new Error(verifierError || verifierRun.stderr || "Verifier BrowserTurn completed without a decision");
+      }
+      const decision = parseModelVerifierDecision(verifierText, outcome.nonce);
+      outcome = this.completion.finishModel(this.active.missionId, outcome, decision);
+    }
+    if (outcome.action === "COMPLETE") {
+      this.publishStatus(conversation.id, "验证通过，任务已完成。", "mission_verification_passed", { runId,
+        verificationId: outcome.result.verificationId });
+      this.publishAssistant(conversation.id, outcome.candidateFinal, itemId);
+      this.database.updateConversation(conversation.id, { status: "idle" });
+      return false;
+    }
+    if (outcome.action === "WAITING_USER") {
+      this.database.updateConversation(conversation.id, { status: "idle" });
+      this.publishStatus(conversation.id, `任务需要用户确认：\n${outcome.result.gaps.map(value => `- ${value.actual}`).join("\n")}`,
+        "mission_waiting_user", { runId, verificationId: outcome.result.verificationId });
+      return false;
+    }
+    if (outcome.action === "REPAIR") {
+      this.publishStatus(conversation.id, `发现未完成项，继续处理：\n${outcome.result.gaps.map(value => `- ${value.actual}`).join("\n")}`,
+        "mission_gap_repair", { runId, verificationId: outcome.result.verificationId });
+      const nextRunId = randomUUID();
+      const nextController = new AbortController();
+      const repairArtifact = this.artifacts && this.missionRecovery
+        && this.artifacts.isPresentationRequest(outcome.context.mission.goal)
+        ? this.artifacts.prepare(conversation.id, nextRunId) : null;
+      this.active = { conversationId: conversation.id, controller: nextController, runId: nextRunId, artifact: repairArtifact,
+        missionId: outcome.context.mission.id, attemptId: outcome.context.attempt.id };
+      const threadId = outcome.context.attempt.codexThreadId ?? conversation.codexThreadId;
+      void this.executeTurn({ ...conversation, ...(threadId ? { codexThreadId: threadId } : {}) },
+        outcome.prompt, nextRunId, nextController, repairArtifact);
+      return true;
+    }
+    return false;
+  }
+
+  private publishAssistant(conversationId: string, text: string, itemId: string | null): void {
+    const message = this.database.appendMessage(conversationId, "ASSISTANT", text, { role: "assistant", itemId });
+    this.publish(message);
+  }
+
+  private publishStatus(conversationId: string, content: string, code: string, metadata: Record<string, unknown> = {}): void {
+    const message = this.database.appendMessage(conversationId, "SYSTEM_STATUS", content, {
+      role: "system", metadata: { code, ...metadata },
+    });
+    this.publish(message);
   }
 
   private publish(message: MessageRecord): void {

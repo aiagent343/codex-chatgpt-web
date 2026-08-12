@@ -60,10 +60,15 @@ test("process restart resumes durable post-tool continuation without redispatch"
     async runTurn(options: RunTurnOptions, emit: (event: CodexJsonEvent) => void | Promise<void>) {
       runnerCalls += 1;
       expect(options.threadId).toBe("019ff000-0000-7000-8000-000000000003");
-      expect(options.prompt).toContain("continuation_recovery_envelope");
-      expect(options.prompt).toContain(operation.id);
+      if (runnerCalls === 1) {
+        expect(options.prompt).toContain("continuation_recovery_envelope");
+        expect(options.prompt).toContain(operation.id);
+      } else expect(options.prompt).toContain("<ZLP_VERIFY nonce=");
       await emit({ type: "thread.started", thread_id: options.threadId });
-      await emit({ type: "item.completed", item: { id: "final", type: "agent_message", text: "restart recovered" } });
+      const nonce = /<ZLP_VERIFY nonce="([a-f0-9]+)">/.exec(options.prompt)?.[1];
+      const text = nonce ? `<ZLP_VERIFY nonce="${nonce}">\n<RESULT>PASS</RESULT>\n<REASON_CODE>semantic_complete</REASON_CODE>\n<GAPS>NONE</GAPS>\n</ZLP_VERIFY nonce="${nonce}">`
+        : "restart recovered";
+      await emit({ type: "item.completed", item: { id: "final", type: "agent_message", text } });
       await emit({ type: "turn.completed" });
       return { exitCode: 0, threadId: options.threadId ?? null, stderr: "", cancelled: false };
     },
@@ -72,7 +77,7 @@ test("process restart resumes durable post-tool continuation without redispatch"
   const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(root, "workbench.log")), undefined, coordinator);
   expect(manager.resumeRecoveredMission(context.mission.id)).toBe(true);
   await waitFor(() => manager.activeTurnCount() === 0);
-  expect(runnerCalls).toBe(1);
+  expect(runnerCalls).toBe(2);
   expect(repository.listOperations(context.mission.id)).toHaveLength(1);
   expect(repository.listOperations(context.mission.id)[0]?.status).toBe("COMPLETED");
   expect(database.listMessages(conversation.id).filter(message => message.eventType === "TOOL_CALL")).toHaveLength(0);

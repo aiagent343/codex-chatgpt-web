@@ -156,6 +156,7 @@ export interface MissionCheckpointRecord {
 
 export interface RecoveryPlan {
   missionId: string;
+  fromStatus?: MissionStatus;
   fromCheckpointSeq: number;
   currentStepId: string | null;
   interruptedAttemptId: string | null;
@@ -172,6 +173,10 @@ export interface RecoveryPlan {
   overallRecoveryAttempt?: number;
   fencingToken?: number;
 }
+
+export type { MissionAcceptanceContract, AcceptanceRequirement, VerificationResult,
+  VerificationRequirementResult, VerificationEvidence, VerificationGap, VerificationStatus,
+  VerificationMode } from "./acceptance";
 
 export class MissionRuntimeError extends Error {
   constructor(message: string, readonly code: string) {

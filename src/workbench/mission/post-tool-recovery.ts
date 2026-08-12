@@ -4,6 +4,7 @@ import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity } from "../..
 import type { BrokerToolRequest } from "../../adapters/chatgpt-web/turn-broker";
 import type { MissionRepository } from "./repository";
 import type { MissionAttemptRecord, MissionOperationRecord, MissionRecord, MissionStepRecord, OperationSafetyClass } from "./types";
+import { createAcceptanceContract, type VerificationResult } from "./acceptance";
 
 const MAX_RECOVERY_OUTPUT_CHARS = 2 * 1024 * 1024;
 const DEFAULT_OVERALL_RECOVERY_BUDGET = 6;
@@ -42,7 +43,7 @@ export type OperationReconciliationResult =
   | { action: "COMPLETED_BY_VERIFICATION"; operation: MissionOperationRecord }
   | { action: "WAITING_USER"; operation: MissionOperationRecord };
 
-interface MissionContext {
+export interface MissionContext {
   mission: MissionRecord;
   step: MissionStepRecord;
   attempt: MissionAttemptRecord;
@@ -128,7 +129,7 @@ export class PostToolRecoveryCoordinator {
     this.leaseMs = this.options.leaseMs ?? 60_000;
   }
 
-  createTurnMission(input: { conversationId: string; title: string; goal: string; threadId?: string }): MissionContext {
+  createTurnMission(input: { conversationId: string; title: string; goal: string; cwd?: string; threadId?: string }): MissionContext {
     const mission = this.repository.createMission({
       conversationId: input.conversationId,
       title: input.title,
@@ -136,6 +137,9 @@ export class PostToolRecoveryCoordinator {
       acceptanceCriteria: ["Codex final answer persisted", "all tool operations durably resolved"],
     });
     const owned = this.repository.acquireMissionLease(mission.id, this.instanceId, this.leaseMs);
+    this.repository.setAcceptanceContract(owned.id, createAcceptanceContract({
+      missionId: owned.id, originalUserRequest: input.goal, cwd: input.cwd ?? process.cwd(), createdAt: owned.createdAt,
+    }), owned.fencingToken);
     this.repository.transitionMission(owned.id, "PLANNING", owned.fencingToken);
     const step = this.repository.addStep({
       missionId: owned.id, ordinal: 1, kind: "CODEX_TURN", title: input.title,
@@ -257,14 +261,8 @@ export class PostToolRecoveryCoordinator {
     const attempts = this.repository.listAttempts(missionId);
     const step = steps.find(candidate => candidate.id === mission.currentStepId) ?? steps.at(-1);
     const attempt = attempts.find(candidate => candidate.id === step?.currentAttemptId) ?? attempts.at(-1);
-    if (success && attempt && ["STARTED", "ACTIVE"].includes(attempt.status)) this.repository.transitionAttempt(attempt.id, "SUCCEEDED", mission.fencingToken);
-    if (success && step && ["RUNNING", "VERIFYING"].includes(step.status)) this.repository.transitionStep(step.id, "COMPLETED", mission.fencingToken);
-    if (success) {
-      let current = this.repository.getMission(missionId)!;
-      if (current.status === "RECOVERING") current = this.repository.transitionMission(missionId, "RUNNING", current.fencingToken);
-      if (current.status === "RUNNING") this.repository.transitionMission(missionId, "VERIFYING", current.fencingToken);
-      this.repository.transitionMission(missionId, "COMPLETED", current.fencingToken);
-    } else {
+    if (success) throw new Error("Phase 5 forbids completing a Mission without an explicit verifier PASS");
+    else {
       if (attempt && ["STARTED", "ACTIVE"].includes(attempt.status)) {
         this.repository.transitionAttempt(attempt.id, "FAILED_RECOVERABLE", mission.fencingToken);
       }
@@ -277,6 +275,116 @@ export class PostToolRecoveryCoordinator {
       if (restartRecoveryExhausted && (current.status === "RECOVERING" || current.status === "VERIFYING")) {
         this.repository.transitionMission(missionId, "WAITING_USER", current.fencingToken);
       }
+    }
+  }
+
+  beginVerification(missionId: string, candidateFinal: string): MissionContext {
+    let mission = this.ensureLease(missionId);
+    if (!mission || !mission.currentStepId) throw new Error(`Mission unavailable for verification: ${missionId}`);
+    const step = this.repository.listSteps(missionId).find(value => value.id === mission!.currentStepId);
+    if (!step) throw new Error(`Mission Step unavailable for verification: ${missionId}`);
+    const attempts = this.repository.listAttempts(missionId);
+    const attempt = attempts.find(value => value.id === step.currentAttemptId) ?? attempts.at(-1);
+    if (!attempt) throw new Error(`Mission Attempt unavailable for verification: ${missionId}`);
+    if (["STARTED", "ACTIVE"].includes(attempt.status)) {
+      this.repository.transitionAttempt(attempt.id, "SUCCEEDED", mission.fencingToken);
+    }
+    if (["RUNNING", "RECOVERING"].includes(step.status)) {
+      this.repository.transitionStep(step.id, "VERIFYING", mission.fencingToken);
+    }
+    mission = this.repository.getMission(missionId)!;
+    if (["RUNNING", "RECOVERING"].includes(mission.status)) {
+      mission = this.repository.transitionMission(missionId, "VERIFYING", mission.fencingToken);
+    }
+    this.repository.recordCandidateFinal(missionId, step.id, attempt.id, candidateFinal, mission.fencingToken);
+    return { mission: this.repository.getMission(missionId)!,
+      step: this.repository.listSteps(missionId).find(value => value.id === step.id)!,
+      attempt: this.repository.listAttempts(missionId).find(value => value.id === attempt.id)! };
+  }
+
+  verificationPassed(missionId: string, result: VerificationResult): void {
+    let mission = this.ensureLease(missionId);
+    if (!mission || mission.status !== "VERIFYING" || !mission.currentStepId || result.status !== "PASS") {
+      throw new Error(`Invalid verifier PASS transition for Mission ${missionId}`);
+    }
+    this.repository.recordVerificationResult(result, mission.currentStepId, mission.fencingToken);
+    const step = this.repository.listSteps(missionId).find(value => value.id === mission!.currentStepId)!;
+    if (step.status === "VERIFYING") this.repository.transitionStep(step.id, "COMPLETED", mission.fencingToken);
+    mission = this.repository.getMission(missionId)!;
+    this.repository.transitionMission(missionId, "COMPLETED", mission.fencingToken);
+  }
+
+  verificationWaitingUser(missionId: string, result: VerificationResult): void {
+    let mission = this.ensureLease(missionId);
+    if (!mission || !mission.currentStepId) throw new Error(`Mission unavailable for WAITING_USER: ${missionId}`);
+    this.repository.recordVerificationResult(result, mission.currentStepId, mission.fencingToken);
+    const step = this.repository.listSteps(missionId).find(value => value.id === mission!.currentStepId)!;
+    if (["RUNNING", "RECOVERING", "VERIFYING"].includes(step.status)) {
+      this.repository.transitionStep(step.id, "WAITING_USER", mission.fencingToken);
+    }
+    mission = this.repository.getMission(missionId)!;
+    if (["RUNNING", "RECOVERING", "VERIFYING"].includes(mission.status)) {
+      this.repository.transitionMission(missionId, "WAITING_USER", mission.fencingToken);
+    }
+  }
+
+  prepareVerificationGapRepair(missionId: string, result: VerificationResult): { context: MissionContext; prompt: string } {
+    let mission = this.ensureLease(missionId);
+    if (!mission || mission.status !== "VERIFYING" || !mission.currentStepId || result.status !== "FAIL_RECOVERABLE") {
+      throw new Error(`Mission unavailable for verification gap repair: ${missionId}`);
+    }
+    this.repository.recordVerificationResult(result, mission.currentStepId, mission.fencingToken);
+    const step = this.repository.listSteps(missionId).find(value => value.id === mission!.currentStepId)!;
+    const previousAttempt = this.repository.listAttempts(missionId).at(-1);
+    this.repository.transitionStep(step.id, "RUNNING", mission.fencingToken);
+    mission = this.repository.transitionMission(missionId, "RUNNING", mission.fencingToken);
+    const attempt = this.repository.createAttempt({ missionId, stepId: step.id, component: "verify-gap-repair",
+      ...(previousAttempt ? { recoveryFromAttemptId: previousAttempt.id } : {}) }, mission.fencingToken);
+    this.repository.transitionAttempt(attempt.id, "STARTED", mission.fencingToken);
+    let activeAttempt = this.repository.transitionAttempt(attempt.id, "ACTIVE", mission.fencingToken);
+    if (previousAttempt?.codexThreadId) activeAttempt = this.repository.bindAttemptRuntime(activeAttempt.id,
+      mission.fencingToken, { codexThreadId: previousAttempt.codexThreadId });
+    const completedEvidence = this.repository.listOperations(missionId).filter(value => value.status === "COMPLETED").map(value => ({
+      operationId: value.id, toolName: value.toolName, inputHash: value.canonicalInputHash, outputHash: value.outputHash,
+    }));
+    const envelope = { schemaVersion: 1, missionId, attemptId: activeAttempt.id, originalGoal: mission.goal,
+      gaps: result.gaps, completedEvidence, repairAttempt: result.repairAttempt + 1 };
+    this.repository.checkpoint({ missionId, stepId: step.id, attemptId: activeAttempt.id, eventType: "MODEL_CONTINUATION",
+      state: { missionEvent: "VERIFY_GAP_REPAIR_STARTED", envelope } }, mission.fencingToken);
+    return { context: { mission: this.repository.getMission(missionId)!,
+      step: this.repository.listSteps(missionId).find(value => value.id === step.id)!, attempt: activeAttempt },
+      prompt: [
+        "The completion verifier found specific unmet requirements. Continue the same Mission and repair only these gaps.",
+        "Do not repeat completed operations. The runtime independently blocks duplicate operation identities.",
+        "After resolving the gaps, provide a complete corrected final answer.",
+        `<verification_gap_repair>${JSON.stringify(envelope)}</verification_gap_repair>`,
+      ].join("\n"), };
+  }
+
+  beginModelVerifierAttempt(missionId: string, component = "mission-verifier"): MissionContext {
+    let mission = this.ensureLease(missionId);
+    if (!mission || !mission.currentStepId || !["VERIFYING", "RECOVERING"].includes(mission.status)) {
+      throw new Error(`Mission unavailable for model-assisted verification: ${missionId}`);
+    }
+    const step = this.repository.listSteps(missionId).find(value => value.id === mission!.currentStepId)!;
+    if (step.status === "RECOVERING") this.repository.transitionStep(step.id, "VERIFYING", mission.fencingToken);
+    if (mission.status === "RECOVERING") mission = this.repository.transitionMission(missionId, "VERIFYING", mission.fencingToken);
+    const previousAttempt = this.repository.listAttempts(missionId).at(-1);
+    const attempt = this.repository.createAttempt({ missionId, stepId: step.id, component,
+      ...(previousAttempt ? { recoveryFromAttemptId: previousAttempt.id } : {}) }, mission.fencingToken);
+    this.repository.transitionAttempt(attempt.id, "STARTED", mission.fencingToken);
+    let active = this.repository.transitionAttempt(attempt.id, "ACTIVE", mission.fencingToken);
+    if (previousAttempt?.codexThreadId) active = this.repository.bindAttemptRuntime(active.id, mission.fencingToken,
+      { codexThreadId: previousAttempt.codexThreadId });
+    return { mission: this.repository.getMission(missionId)!,
+      step: this.repository.listSteps(missionId).find(value => value.id === step.id)!, attempt: active };
+  }
+
+  finishModelVerifierAttempt(missionId: string, attemptId: string): void {
+    const mission = this.ensureLease(missionId);
+    const attempt = this.repository.listAttempts(missionId).find(value => value.id === attemptId);
+    if (mission && attempt && ["STARTED", "ACTIVE"].includes(attempt.status)) {
+      this.repository.transitionAttempt(attemptId, "SUCCEEDED", mission.fencingToken);
     }
   }
 

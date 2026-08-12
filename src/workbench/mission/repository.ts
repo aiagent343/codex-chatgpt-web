@@ -23,6 +23,7 @@ import {
   type RecoveryPlan,
 } from "./types";
 import { recoveryLadderStep } from "./phase4-recovery";
+import type { MissionAcceptanceContract, VerificationResult } from "./acceptance";
 
 const ACTIVE_MISSION_STATUSES = ["RUNNING", "RECOVERING", "VERIFYING"] as const;
 const NON_TERMINAL_ATTEMPTS = ["CREATED", "STARTED", "ACTIVE"] as const;
@@ -125,6 +126,64 @@ export class MissionRepository {
   getMission(id: string): MissionRecord | null {
     const row = this.database.sqlite.query("SELECT * FROM missions WHERE id = ?").get(id) as any;
     return row ? missionFromRow(row) : null;
+  }
+  getAcceptanceContract(missionId: string): MissionAcceptanceContract | null {
+    const mission = this.getMission(missionId);
+    if (!mission || !mission.acceptanceCriteria || Array.isArray(mission.acceptanceCriteria)) return null;
+    const value = mission.acceptanceCriteria as Partial<MissionAcceptanceContract>;
+    return value.schemaVersion === 1 && value.missionId === missionId ? value as MissionAcceptanceContract : null;
+  }
+  setAcceptanceContract(missionId: string, contract: MissionAcceptanceContract, expectedFencingToken: number): MissionRecord {
+    const timestamp = now();
+    this.database.sqlite.transaction(() => {
+      this.assertFence(missionId, expectedFencingToken);
+      this.database.sqlite.query("UPDATE missions SET acceptance_criteria_json=?,updated_at=?,version=version+1 WHERE id=? AND fencing_token=?")
+        .run(json(contract), timestamp, missionId, expectedFencingToken);
+      this.insertCheckpoint({ missionId, eventType: "PLAN_CREATED",
+        state: { missionEvent: "ACCEPTANCE_CONTRACT_CREATED", contractVersion: contract.contractVersion,
+          requirementIds: contract.requirements.map(value => value.requirementId) } }, expectedFencingToken, timestamp);
+    })();
+    return this.requireMission(missionId);
+  }
+  listVerificationResults(missionId: string): VerificationResult[] {
+    return (this.database.sqlite.query("SELECT criteria_json FROM mission_verification_results WHERE mission_id=? ORDER BY created_at,rowid")
+      .all(missionId) as Array<{ criteria_json: string }>).map(row => parseJson(row.criteria_json) as VerificationResult);
+  }
+  latestVerificationResult(missionId: string): VerificationResult | null {
+    return this.listVerificationResults(missionId).at(-1) ?? null;
+  }
+  recordVerificationResult(result: VerificationResult, stepId: string | null,
+    expectedFencingToken: number): VerificationResult {
+    const existing = this.database.sqlite.query("SELECT criteria_json FROM mission_verification_results WHERE id=?")
+      .get(result.verificationId) as { criteria_json: string } | null;
+    if (existing) return parseJson(existing.criteria_json) as VerificationResult;
+    this.database.sqlite.transaction(() => {
+      this.assertFence(result.missionId, expectedFencingToken);
+      this.database.sqlite.query(`INSERT INTO mission_verification_results(
+        id,mission_id,step_id,status,criteria_json,evidence_json,created_at,fencing_token
+      ) VALUES(?,?,?,?,?,?,?,?)`).run(result.verificationId, result.missionId, stepId, result.status,
+        json(result), json(result.evidence), result.checkedAt, expectedFencingToken);
+      this.insertCheckpoint({ missionId: result.missionId, ...(stepId ? { stepId } : {}), eventType: "VERIFY_RESULT",
+        state: { missionEvent: "MISSION_VERIFICATION_RESULT", verificationId: result.verificationId,
+          status: result.status, reasonCode: result.reasonCode, gapIds: result.gaps.map(value => value.gapId),
+          repairAttempt: result.repairAttempt } }, expectedFencingToken, result.checkedAt);
+    })();
+    return result;
+  }
+  latestCandidateFinal(missionId: string): { text: string; hash: string } | null {
+    for (const checkpoint of this.listCheckpoints(missionId).reverse()) {
+      if (checkpoint.eventType !== "MODEL_CONTINUATION" || !checkpoint.state || typeof checkpoint.state !== "object") continue;
+      const state = checkpoint.state as Record<string, unknown>;
+      if (state.missionEvent === "MODEL_FINAL_CANDIDATE" && typeof state.text === "string" && typeof state.hash === "string") {
+        return { text: state.text, hash: state.hash };
+      }
+    }
+    return null;
+  }
+  recordCandidateFinal(missionId: string, stepId: string, attemptId: string, text: string,
+    expectedFencingToken: number): void {
+    this.checkpoint({ missionId, stepId, attemptId, eventType: "MODEL_CONTINUATION",
+      state: { missionEvent: "MODEL_FINAL_CANDIDATE", text, hash: sha256(text) } }, expectedFencingToken);
   }
   listRecoverableMissions(): MissionRecord[] {
     const placeholders = ACTIVE_MISSION_STATUSES.map(() => "?").join(",");
@@ -347,6 +406,16 @@ export class MissionRepository {
   transitionMission(id: string, status: MissionStatus, expectedFencingToken: number): MissionRecord {
     assertEnum(status, MISSION_STATUSES, "mission status");
     const current = this.requireMission(id); assertTransition(current.status, status, MISSION_TRANSITIONS, "mission");
+    if (status === "COMPLETED") {
+      const verification = this.latestVerificationResult(id);
+      const candidate = this.latestCandidateFinal(id);
+      const contract = this.getAcceptanceContract(id);
+      if (!verification || verification.status !== "PASS" || !candidate || !contract
+        || verification.contractVersion !== contract.contractVersion
+        || verification.candidateFinalHash !== candidate.hash) {
+        throw new MissionRuntimeError("Mission completion requires a matching durable verifier PASS", "verification_required");
+      }
+    }
     const timestamp = now();
     this.mutateWithCheckpoint(id, expectedFencingToken, "MISSION_STATE_CHANGE", { from: current.status, to: status }, () => {
       const completedAt = ["COMPLETED", "FAILED_TERMINAL", "CANCELLED"].includes(status) ? timestamp : null;
@@ -523,7 +592,7 @@ export class MissionRepository {
     const activeAttempt = activeAttempts.at(-1);
     const recommendedAction = unknown.length ? "WAITING_USER" : verify.length ? "VERIFY_BEFORE_RESUME" : "RESUME_SAFE";
     const ladder = recoveryLadderStep(failureDomain);
-    const plan: RecoveryPlan = { missionId, fromCheckpointSeq: owned.lastCheckpointSeq,
+    const plan: RecoveryPlan = { missionId, fromStatus: before.status, fromCheckpointSeq: owned.lastCheckpointSeq,
       currentStepId: owned.currentStepId, interruptedAttemptId: activeAttempt?.id ?? null,
       completedOperations: completed, retryableOperations: retryable,
       verifyRequiredOperations: verify, unknownOperations: unknown, recommendedAction,

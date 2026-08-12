@@ -1,0 +1,255 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { WorkbenchDatabase } from "../src/workbench/database";
+import { WorkbenchLogger } from "../src/workbench/logging";
+import { ConversationManager } from "../src/workbench/manager";
+import { acceptanceContractFromJson, createAcceptanceContract, mergeModelAcceptanceContract,
+  modelAcceptanceContractPrompt, parseModelVerifierDecision, verifierNonce,
+  type MissionAcceptanceContract } from "../src/workbench/mission/acceptance";
+import { MissionCompletionCoordinator } from "../src/workbench/mission/completion";
+import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
+import { MissionRepository } from "../src/workbench/mission/repository";
+import { MissionVerifier } from "../src/workbench/mission/verifier";
+import type { CodexJsonEvent, CodexRunner, RunTurnOptions } from "../src/workbench/types";
+
+const roots: string[] = [];
+const databases: WorkbenchDatabase[] = [];
+afterEach(() => {
+  for (const database of databases.splice(0)) try { database.close(); } catch {}
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+function fixture(goal: string, acceptance?: MissionAcceptanceContract) {
+  const root = mkdtempSync(join(tmpdir(), "zlp-phase5-")); roots.push(root);
+  const database = new WorkbenchDatabase(join(root, "workbench.sqlite")); databases.push(database);
+  const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
+  const repository = new MissionRepository(database);
+  const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "phase5-owner", leaseMs: 60_000 });
+  const context = recovery.createTurnMission({ conversationId: conversation.id, title: "phase5", goal, cwd: root,
+    threadId: "thread-phase5" });
+  if (acceptance) repository.setAcceptanceContract(context.mission.id, { ...acceptance, missionId: context.mission.id },
+    repository.getMission(context.mission.id)!.fencingToken);
+  return { root, database, conversation, repository, recovery, context,
+    completion: new MissionCompletionCoordinator(recovery), verifier: new MissionVerifier(repository) };
+}
+
+function deterministicContract(missionId: string, goal: string, requirements: MissionAcceptanceContract["requirements"]): MissionAcceptanceContract {
+  return { schemaVersion: 1, contractVersion: 1, missionId, originalUserRequest: goal,
+    normalizedGoal: goal, requirements, createdAt: new Date().toISOString() };
+}
+
+function requirement(id: string, type: string, expected?: Record<string, unknown>) {
+  return { requirementId: id, description: id, type, expected, required: true as const,
+    verificationMode: "DETERMINISTIC" as const, evidenceRefs: [], status: "PENDING" as const };
+}
+
+describe("Mission Runtime Phase 5 evidence completion gate", () => {
+  test("Acceptance Contract persists with stable requirement ids across restart", () => {
+    const item = fixture("分析项目并列出模块");
+    const before = item.repository.getAcceptanceContract(item.context.mission.id)!;
+    const reopened = new MissionRepository(item.database).getAcceptanceContract(item.context.mission.id)!;
+    expect(reopened).toEqual(before);
+    expect(new Set(before.requirements.map(value => value.requirementId)).size).toBe(before.requirements.length);
+  });
+
+  test("candidate final with missing required file is FAIL_RECOVERABLE and cannot complete", () => {
+    const item = fixture("create result.txt with content VERIFY_ME_20260812");
+    const outcome = item.completion.begin(item.context.mission.id, "任务已经完成。", item.root);
+    expect(outcome.action).toBe("REPAIR");
+    expect(item.repository.getMission(item.context.mission.id)?.status).toBe("RUNNING");
+    expect(item.repository.listVerificationResults(item.context.mission.id)[0]?.status).toBe("FAIL_RECOVERABLE");
+    expect(existsSync(join(item.root, "result.txt"))).toBe(false);
+  });
+
+  test("exact file evidence PASS is the only completion path", () => {
+    const item = fixture("write result.txt content VERIFY_ME_20260812");
+    const contract = item.repository.getAcceptanceContract(item.context.mission.id)!;
+    const path = join(item.root, "result.txt");
+    contract.requirements = [requirement("REQ_FILE", "FILE_EXACT", { path, content: "VERIFY_ME_20260812" })];
+    item.repository.setAcceptanceContract(item.context.mission.id, contract, item.repository.getMission(item.context.mission.id)!.fencingToken);
+    writeFileSync(path, "VERIFY_ME_20260812");
+    const outcome = item.completion.begin(item.context.mission.id, "verified", item.root);
+    expect(outcome.action).toBe("COMPLETE");
+    expect(item.repository.getMission(item.context.mission.id)?.status).toBe("COMPLETED");
+    expect(item.repository.latestVerificationResult(item.context.mission.id)?.status).toBe("PASS");
+  });
+
+  test("repository rejects VERIFYING to COMPLETED without a matching PASS", () => {
+    const item = fixture("simple semantic task");
+    item.recovery.beginVerification(item.context.mission.id, "claim");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    expect(() => item.repository.transitionMission(mission.id, "COMPLETED", mission.fencingToken)).toThrow("verifier PASS");
+  });
+
+  test("uncorrected nonzero tool exit is a recoverable gap but later success resolves it", () => {
+    const item = fixture("run a command");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = item.repository.getAcceptanceContract(mission.id)!;
+    contract.requirements = [requirement("REQ_OP", "OPERATION_RESOLUTION")];
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    const failed = item.repository.prepareOperation({ missionId: mission.id, stepId: item.context.step.id,
+      attemptId: item.context.attempt.id, operationKey: "failed", toolName: "shell_command", safetyClass: "READ_ONLY",
+      operationInput: { command: "Get-Dat" } }, mission.fencingToken);
+    item.repository.transitionOperation(failed.id, "DISPATCHING", mission.fencingToken);
+    item.repository.transitionOperation(failed.id, "DISPATCHED", mission.fencingToken);
+    item.repository.transitionOperation(failed.id, "COMPLETED", mission.fencingToken, { output: { exitCode: 1, output: "not found" } });
+    expect(item.verifier.verifyDeterministic(mission.id, item.root).status).toBe("FAIL_RECOVERABLE");
+    const corrected = item.repository.prepareOperation({ missionId: mission.id, stepId: item.context.step.id,
+      attemptId: item.context.attempt.id, operationKey: "corrected", toolName: "shell_command", safetyClass: "READ_ONLY",
+      operationInput: { command: "Get-Date" } }, mission.fencingToken);
+    item.repository.transitionOperation(corrected.id, "DISPATCHING", mission.fencingToken);
+    item.repository.transitionOperation(corrected.id, "DISPATCHED", mission.fencingToken);
+    item.repository.transitionOperation(corrected.id, "COMPLETED", mission.fencingToken, { output: { exitCode: 0, output: "date" } });
+    expect(item.verifier.verifyDeterministic(mission.id, item.root).status).toBe("PASS");
+  });
+
+  test("artifact requires ready registry, readable file, matching SHA, and PPTX signature", () => {
+    const item = fixture("生成 PPTX");
+    expect(item.verifier.verifyDeterministic(item.context.mission.id, item.root).status).toBe("FAIL_RECOVERABLE");
+    const path = join(item.root, "deck.pptx"); const bytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 1, 2, 3]);
+    writeFileSync(path, bytes);
+    const id = randomUUID();
+    item.database.createArtifact({ id, conversationId: item.conversation.id, turnId: "turn", type: "pptx",
+      filename: "deck.pptx", absolutePath: path, mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation" });
+    item.database.updateArtifact(id, { status: "ready", sizeBytes: bytes.length,
+      sha256: createHash("sha256").update(bytes).digest("hex") });
+    expect(item.verifier.verifyDeterministic(item.context.mission.id, item.root).status).toBe("PASS");
+  });
+
+  test("UNKNOWN non-idempotent side effect enters WAITING_USER", () => {
+    const item = fixture("perform action"); const mission = item.repository.getMission(item.context.mission.id)!;
+    const operation = item.repository.prepareOperation({ missionId: mission.id, stepId: item.context.step.id,
+      attemptId: item.context.attempt.id, operationKey: "unsafe", toolName: "shell_command",
+      safetyClass: "NON_IDEMPOTENT_SIDE_EFFECT", operationInput: { command: "send-once" } }, mission.fencingToken);
+    item.repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
+    item.repository.transitionOperation(operation.id, "UNKNOWN", mission.fencingToken);
+    expect(item.verifier.verifyDeterministic(mission.id, item.root).status).toBe("WAITING_USER");
+  });
+
+  test("model verifier envelope is nonce-bound, unique, and structured", () => {
+    const nonce = verifierNonce();
+    expect(parseModelVerifierDecision(`<ZLP_VERIFY nonce="${nonce}">\n<RESULT>PASS</RESULT>\n<REASON_CODE>ok</REASON_CODE>\n<GAPS>NONE</GAPS>\n</ZLP_VERIFY nonce="${nonce}">`, nonce))
+      .toEqual({ status: "PASS", reasonCode: "ok", gaps: [] });
+    expect(() => parseModelVerifierDecision("PASS", nonce)).toThrow("invalid or non-unique");
+  });
+
+  test("structured model-assisted contract extraction can only add bounded semantic requirements", () => {
+    const missionId = randomUUID(); const nonce = verifierNonce();
+    const contract = createAcceptanceContract({ missionId, originalUserRequest: "分析项目", cwd: process.cwd() });
+    const prompt = modelAcceptanceContractPrompt({ nonce, missionId, originalUserRequest: contract.originalUserRequest,
+      cwd: process.cwd(), deterministicRequirements: contract.requirements });
+    expect(prompt).toContain("DETERMINISTIC_REQUIREMENTS");
+    const merged = mergeModelAcceptanceContract(contract,
+      `<ZLP_ACCEPTANCE nonce="${nonce}">{"requirements":[{"description":"identify entry and three modules","type":"SEMANTIC_COMPLETENESS","required":true,"verificationMode":"MODEL_ASSISTED"}]}</ZLP_ACCEPTANCE nonce="${nonce}">`, nonce);
+    expect(acceptanceContractFromJson(JSON.stringify(merged)).requirements.some(value =>
+      value.description === "identify entry and three modules")).toBe(true);
+    expect(() => mergeModelAcceptanceContract(contract,
+      `<ZLP_ACCEPTANCE nonce="${nonce}">{"requirements":[{"description":"run command","type":"FILE_EXISTS","required":true,"verificationMode":"DETERMINISTIC"}]}</ZLP_ACCEPTANCE nonce="${nonce}">`, nonce)).toThrow("unsupported");
+  });
+
+  test("duplicate verifier event is idempotent and stale owner is fenced", () => {
+    const item = fixture("simple"); const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = item.repository.getAcceptanceContract(mission.id)!;
+    contract.requirements = [];
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    item.recovery.beginVerification(mission.id, "claim");
+    const deterministic = item.verifier.verifyDeterministic(mission.id, item.root);
+    const result = item.verifier.createResult(mission.id, deterministic, createHash("sha256").update("claim").digest("hex"));
+    item.repository.recordVerificationResult(result, item.context.step.id, mission.fencingToken);
+    item.repository.recordVerificationResult(result, item.context.step.id, mission.fencingToken);
+    expect(item.repository.listVerificationResults(mission.id)).toHaveLength(1);
+    expect(() => item.repository.recordVerificationResult({ ...result, verificationId: randomUUID() }, item.context.step.id,
+      mission.fencingToken + 1)).toThrow("fencing");
+  });
+
+  test("A/B evidence is preserved and only missing C appears in repair prompt", () => {
+    const item = fixture("create A.txt B.txt C.txt"); const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = deterministicContract(mission.id, mission.goal, ["A", "B", "C"].map(name =>
+      requirement(`REQ_${name}`, "FILE_EXISTS", { path: join(item.root, `${name}.txt`) })));
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    writeFileSync(join(item.root, "A.txt"), "A"); writeFileSync(join(item.root, "B.txt"), "B");
+    const outcome = item.completion.begin(mission.id, "all done", item.root);
+    expect(outcome.action).toBe("REPAIR");
+    if (outcome.action === "REPAIR") {
+      expect(outcome.result.gaps).toHaveLength(1);
+      expect(outcome.prompt).toContain("C.txt");
+      expect(outcome.result.gaps[0]?.requirementId).toBe("REQ_C");
+    }
+  });
+
+  test("restart plan preserves VERIFYING origin and candidate without dispatching business tools", () => {
+    const item = fixture("analysis task"); item.recovery.beginVerification(item.context.mission.id, "candidate");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const plan = item.repository.recoverExpiredMission(mission.id, "takeover", 60_000,
+      new Date(Date.now() + 120_000));
+    expect(plan?.fromStatus).toBe("VERIFYING");
+    expect(item.repository.latestCandidateFinal(mission.id)?.text).toBe("candidate");
+    expect(item.repository.listOperations(mission.id)).toHaveLength(0);
+  });
+
+  test("repair budget exhaustion becomes WAITING_USER instead of an infinite loop", () => {
+    const item = fixture("create never.txt");
+    let outcome = item.completion.begin(item.context.mission.id, "done", item.root);
+    for (let index = 0; index < 3 && outcome.action === "REPAIR"; index += 1) {
+      outcome = item.completion.begin(item.context.mission.id, "still done", item.root);
+    }
+    expect(outcome.action).toBe("WAITING_USER");
+    expect(item.repository.getMission(item.context.mission.id)?.status).toBe("WAITING_USER");
+  });
+
+  test("contract generator is deterministic for identical Mission identity", () => {
+    const missionId = randomUUID(); const root = process.cwd(); const createdAt = "2026-08-12T00:00:00.000Z";
+    expect(createAcceptanceContract({ missionId, originalUserRequest: "create result.txt", cwd: root, createdAt }))
+      .toEqual(createAcceptanceContract({ missionId, originalUserRequest: "create result.txt", cwd: root, createdAt }));
+  });
+
+  test("false completion is withheld, repairs only the gap, then publishes one verified final", async () => {
+    const root = mkdtempSync(join(tmpdir(), "zlp-phase5-manager-")); roots.push(root);
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite")); databases.push(database);
+    const repository = new MissionRepository(database);
+    const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "phase5-manager", leaseMs: 60_000 });
+    const prompts: string[] = [];
+    let calls = 0;
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn(options: RunTurnOptions,
+      emit: (event: CodexJsonEvent) => void | Promise<void>) {
+      calls += 1; prompts.push(options.prompt);
+      await emit({ type: "thread.started", thread_id: "thread-phase5-manager" });
+      if (calls === 1) {
+        await emit({ type: "item.completed", item: { id: "premature", type: "agent_message", text: "任务已经完成。" } });
+      } else {
+        expect(options.prompt).toContain("verification_gap_repair");
+        writeFileSync(join(root, "result.txt"), "VERIFY_ME_20260812");
+        await emit({ type: "item.started", item: { id: "write", type: "command_execution",
+          command: "Set-Content result.txt VERIFY_ME_20260812" } });
+        await emit({ type: "item.completed", item: { id: "write", type: "command_execution",
+          command: "Set-Content result.txt VERIFY_ME_20260812", aggregated_output: "written", status: "completed", exit_code: 0 } });
+        await emit({ type: "item.completed", item: { id: "corrected", type: "agent_message",
+          text: "已创建并核对 result.txt，内容为 VERIFY_ME_20260812。" } });
+      }
+      await emit({ type: "turn.completed" });
+      return { exitCode: 0, threadId: "thread-phase5-manager", stderr: "", cancelled: false };
+    } };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(root, "workbench.log")),
+      undefined, recovery);
+    const conversation = manager.createConversation({ cwd: root, model: "chatgpt-web/high" });
+    await manager.submitTurn(conversation.id, "创建 result.txt，内容必须 VERIFY_ME_20260812");
+    const started = Date.now();
+    while (manager.activeTurnCount() > 0) {
+      if (Date.now() - started > 3_000) throw new Error("Phase 5 manager repair timed out");
+      await Bun.sleep(10);
+    }
+    const messages = database.listMessages(conversation.id);
+    expect(calls).toBe(2);
+    expect(prompts[1]).toContain("result.txt");
+    expect(messages.filter(value => value.eventType === "ASSISTANT").map(value => value.content))
+      .toEqual(["已创建并核对 result.txt，内容为 VERIFY_ME_20260812。"]);
+    expect(messages.some(value => value.metadata.code === "mission_gap_repair")).toBe(true);
+    expect(messages.some(value => value.metadata.code === "mission_verification_passed")).toBe(true);
+    expect(repository.listRecoverableMissions()).toHaveLength(0);
+    const missionRow = repository.database.sqlite.query("SELECT id FROM missions").get() as { id: string };
+    expect(repository.getMission(missionRow.id)?.status).toBe("COMPLETED");
+  });
+});

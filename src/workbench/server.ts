@@ -187,7 +187,10 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
       for (const plan of periodic.plans) {
         if (plan.recommendedAction !== "RESUME_SAFE" || plan.retryableOperations.length > 0
           || plan.verifyRequiredOperations.length > 0 || plan.unknownOperations.length > 0) continue;
-        if (manager.activeTurnCount() === 0) manager.resumePhase4Mission(plan.missionId, plan.failureDomain ?? "LEASE_EXPIRED");
+        if (manager.activeTurnCount() === 0) {
+          if (plan.fromStatus === "VERIFYING") manager.resumeVerification(plan.missionId);
+          else manager.resumePhase4Mission(plan.missionId, plan.failureDomain ?? "LEASE_EXPIRED");
+        }
       }
     } catch (error) {
       logger.write("error", "mission.periodic_recovery_scan_failed", {
@@ -416,7 +419,8 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
         || plan.verifyRequiredOperations.length > 0 || plan.unknownOperations.length > 0) continue;
       while (!stopped && manager.activeTurnCount() > 0) await Bun.sleep(100);
       if (stopped) return;
-      manager.resumePhase4Mission(plan.missionId, plan.failureDomain ?? "WORKBENCH_PROCESS_LOST");
+      if (plan.fromStatus === "VERIFYING") manager.resumeVerification(plan.missionId);
+      else manager.resumePhase4Mission(plan.missionId, plan.failureDomain ?? "WORKBENCH_PROCESS_LOST");
     }
   })();
 
