@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { chromium, type Browser, type BrowserContext, type Locator, type Page } from "playwright-core";
@@ -8,6 +8,7 @@ import { parseDataUrl } from "../image";
 import { ChatGptMarkdownBuffer, type ChatGptMarkdownSegment } from "./markdown";
 import {
   chatGptEffortLabelsMatch,
+  classifyChatGptComposerControl,
   resolveChatGptWebModelMode,
   type ChatGptWebCapabilities,
   type ChatGptWebModelMode,
@@ -116,7 +117,7 @@ type ChatGptTextScope = Pick<Locator, "getByText">;
 
 const chatGptSessionFailureAlert = (page: Page): Locator => page
   .locator('[role="alert"]')
-  .filter({ hasText: /Failed to load subscription/i })
+  .filter({ hasText: /Failed to load subscription|无法加载订阅/i })
   .last();
 
 export async function throwIfChatGptSessionFailureAlert(page: Page): Promise<void> {
@@ -691,8 +692,13 @@ class ChatGptBrowserDiagnostics {
             captureError: captureError instanceof Error ? captureError.message : String(captureError),
           })),
         ]).then(([responseDom, accessibilityTree]) => ({ responseDom, accessibilityTree }));
-      const [screenshot, state, failure] = await Promise.all([
-        page.screenshot({ animations: "disabled", caret: "hide", timeout: 5_000, type: "png" }),
+      const [screenshotResult, state, failure] = await Promise.all([
+        page.screenshot({ animations: "disabled", caret: "hide", timeout: 5_000, type: "png" })
+          .then(bytes => ({ bytes, error: undefined }))
+          .catch(screenshotError => ({
+            bytes: undefined,
+            error: screenshotError instanceof Error ? screenshotError.message : String(screenshotError),
+          })),
         page.evaluate(({
           composerSelector,
           effortControlSelector,
@@ -726,6 +732,7 @@ class ChatGptBrowserDiagnostics {
               testId: element.getAttribute("data-testid"),
               ariaExpanded: element.getAttribute("aria-expanded"),
               ariaChecked: element.getAttribute("aria-checked"),
+              ariaSelected: element.getAttribute("aria-selected"),
               ariaLabel: element.getAttribute("aria-label"),
               ariaValueMin: element.getAttribute("aria-valuemin"),
               ariaValueMax: element.getAttribute("aria-valuemax"),
@@ -751,6 +758,9 @@ class ChatGptBrowserDiagnostics {
             effortItems: rows(effortItemSelector, 20),
             effortSliders: rows(effortSliderSelector, 10),
             menus: rows('[role="menu"], [role="listbox"], [data-testid="composer-intelligence-picker-content"]', 20),
+            candidateButtons: rows('button, [role="button"]', 60),
+            candidateMenuItems: rows('[role="menuitem"], [role="menuitemradio"]', 60),
+            candidateRadios: rows('[role="radiogroup"], [role="radio"]', 40),
             connectorRows: rows('.__menu-item[tabindex="0"]', 40),
             overlays: rows('[role="dialog"], [role="alert"], [role="status"]', 30),
             turns: {
@@ -771,7 +781,8 @@ class ChatGptBrowserDiagnostics {
         deepFailureCapture,
       ]);
       const capturedAt = new Date().toISOString();
-      atomicWriteFile(join(this.directory, `${stem}.png`), screenshot);
+      const domFingerprint = createHash("sha256").update(JSON.stringify(state)).digest("hex");
+      if (screenshotResult.bytes) atomicWriteFile(join(this.directory, `${stem}.png`), screenshotResult.bytes);
       atomicWriteFile(join(this.directory, `${stem}.json`), `${JSON.stringify({
         version: 1,
         capturedAt,
@@ -781,6 +792,8 @@ class ChatGptBrowserDiagnostics {
           error: redactChatGptUiDiagnostic(error instanceof Error ? error.message : String(error)),
         } : {}),
         ...(failure !== undefined ? { failure } : {}),
+        ...(screenshotResult.error ? { screenshotError: redactChatGptUiDiagnostic(screenshotResult.error) } : {}),
+        domFingerprint,
         state,
       }, null, 2)}\n`);
       console.info(`[chatgpt-web] browser diagnostic trace=${this.traceId} checkpoint=${stem} path=${this.directory}`);
@@ -1043,32 +1056,83 @@ export class ChatGptBrowserWorker {
     const mode = resolveChatGptWebModelMode(modelId, reasoning, capabilities);
     const composer = await this.activeComposer(page);
     const composerForm = composer.locator("xpath=ancestor::form[1]");
-    const currentEffort = composerForm.locator(CHATGPT_EFFORT_CONTROL_SELECTOR).last();
+    const candidateControls = composerForm.locator(CHATGPT_EFFORT_CONTROL_SELECTOR).filter({ visible: true });
     try {
-      await currentEffort.waitFor({ state: "visible", timeout: 70_000 });
+      await candidateControls.first().waitFor({ state: "visible", timeout: 70_000 });
     } catch {
-      throw new Error("ChatGPT rendered the composer but its model/effort control did not become ready");
+      throw new Error("ChatGPT rendered the composer but no semantic model/effort control became ready");
     }
     await settleChatGptUi();
     await throwIfChatGptRateLimitDialog(page);
     await captureDiagnostic?.("effort-control-ready");
 
-    const readControlSignals = async (): Promise<(string | null)[]> => Promise.all([
-      currentEffort.innerText().catch(() => null),
-      currentEffort.getAttribute("aria-label").catch(() => null),
-      currentEffort.getAttribute("aria-valuetext").catch(() => null),
-      currentEffort.getAttribute("data-value").catch(() => null),
+    const readSignals = async (locator: Locator): Promise<(string | null)[]> => Promise.all([
+      locator.innerText().catch(() => null),
+      locator.getAttribute("aria-label").catch(() => null),
+      locator.getAttribute("aria-valuetext").catch(() => null),
+      locator.getAttribute("data-value").catch(() => null),
+      locator.getAttribute("data-testid").catch(() => null),
     ]);
-    const controlMatchesRequestedEffort = async (): Promise<boolean> => (
-      chatGptEffortLabelsMatch(mode.effort, await readControlSignals())
-    );
-
-    // A fresh Temporary Chat often inherits the last confirmed effort. The visible/accessibility
-    // control is authoritative enough to avoid reopening a menu that has nothing to change.
-    if (await controlMatchesRequestedEffort()) {
-      await captureDiagnostic?.("effort-control-confirmed-noop");
-      return mode;
+    let currentEffort: Locator | undefined;
+    const rejectedControls: Array<{ role: string | null; signals: string[] }> = [];
+    for (let index = 0; index < await candidateControls.count(); index += 1) {
+      const candidate = candidateControls.nth(index);
+      const signals = await readSignals(candidate);
+      const identity = classifyChatGptComposerControl({ controlSignals: signals });
+      if (identity === "reasoning-effort") {
+        if (currentEffort) {
+          throw new Error("ChatGPT exposed multiple semantically identified reasoning-effort controls");
+        }
+        currentEffort = candidate;
+      } else {
+        rejectedControls.push({
+          role: await candidate.getAttribute("role").catch(() => null),
+          signals: signals.filter((value): value is string => Boolean(value)).slice(0, 5),
+        });
+      }
     }
+
+    // New ChatGPT surfaces can hide the identity until the menu is opened. Probe candidates one at
+    // a time, then accept only a reasoning-labelled surface/slider or a complete semantic effort set.
+    if (!currentEffort) {
+      for (let index = 0; index < await candidateControls.count() && !currentEffort; index += 1) {
+        const candidate = candidateControls.nth(index);
+        if (await candidate.getAttribute("aria-expanded").catch(() => null) !== "true") await candidate.click();
+        await settleChatGptUi();
+        const visibleItems = page.locator(CHATGPT_EFFORT_ITEM_SELECTOR).filter({ visible: true });
+        const itemLabels = await visibleItems.allInnerTexts().catch(() => [] as string[]);
+        const visibleSurfaces = page.locator(
+          '[data-testid="composer-intelligence-picker-content"], [role="menu"], [role="group"], [role="radiogroup"]',
+        ).filter({ visible: true });
+        const surfaceSignals = await visibleSurfaces.allInnerTexts().catch(() => [] as string[]);
+        const identity = classifyChatGptComposerControl({
+          controlSignals: await readSignals(candidate),
+          surfaceSignals,
+          optionLabels: itemLabels,
+          hasReasoningSlider: await page.locator(CHATGPT_EFFORT_SLIDER_SELECTOR).filter({ visible: true }).count() > 0,
+        });
+        if (identity === "reasoning-effort") currentEffort = candidate;
+        else {
+          rejectedControls[index] = {
+            role: await candidate.getAttribute("role").catch(() => null),
+            signals: (await readSignals(candidate)).filter((value): value is string => Boolean(value)).slice(0, 5),
+          };
+          await page.keyboard.press("Escape").catch(() => {});
+        }
+      }
+    }
+    await captureDiagnostic?.("effort-control-identified");
+
+    if (!currentEffort) {
+      throw new ChatGptWebAdapterError(
+        `ChatGPT did not expose a semantically identified reasoning-effort control`
+        + ` (requested=${mode.effort}; candidates=${await candidateControls.count()};`
+        + ` rejected=${JSON.stringify(rejectedControls.slice(0, 10))}; pageUrl=${JSON.stringify(page.url())})`,
+        { status: 502, errorType: "server_error", code: "chatgpt_effort_control_identity_failed", retryable: true },
+      );
+    }
+
+    const readControlSignals = async (): Promise<(string | null)[]> => readSignals(currentEffort!);
 
     const effortMenu = page.locator(CHATGPT_EFFORT_MENU_SELECTOR).filter({ visible: true }).last();
     const effortChoices = page.locator(CHATGPT_EFFORT_ITEM_SELECTOR).filter({ visible: true });
@@ -1086,33 +1150,40 @@ export class ChatGptBrowserWorker {
       }
       await captureDiagnostic?.(attempt === 1 ? "effort-menu-open-requested" : "effort-menu-open-retried");
 
-      const waitAbort = new AbortController();
-      try {
-        ready = await Promise.race([
-          effortChoices.first().waitFor({ state: "visible", timeout: 25_000, signal: waitAbort.signal })
-            .then(() => "effort" as const),
-          effortSlider.waitFor({ state: "visible", timeout: 25_000, signal: waitAbort.signal })
-            .then(() => "slider" as const),
-          chatGptRateLimitDialog(page).waitFor({ state: "visible", timeout: 25_000, signal: waitAbort.signal })
-            .then(() => "rate-limit" as const),
-        ]).then(result => {
-          if (result === "rate-limit") return null;
-          return result;
-        });
-        if (!ready) await throwIfChatGptRateLimitDialog(page);
-      } catch (error) {
-        lastSurfaceError = error;
-        if (error instanceof ChatGptWebAdapterError) throw error;
-        await throwIfChatGptRateLimitDialog(page);
-      } finally {
-        waitAbort.abort();
+      const deadline = Date.now() + 25_000;
+      while (!ready && Date.now() < deadline) {
+        try {
+          await throwIfChatGptSessionFailureAlert(page);
+          await throwIfChatGptRateLimitDialog(page);
+          const itemLabels = await effortChoices.allInnerTexts().catch(() => [] as string[]);
+          const surfaceSignals = await page.locator(
+            '[data-testid="composer-intelligence-picker-content"], [role="menu"], [role="group"], [role="radiogroup"]',
+          ).filter({ visible: true }).allInnerTexts().catch(() => [] as string[]);
+          const sliderVisible = await effortSlider.isVisible().catch(() => false);
+          const identity = classifyChatGptComposerControl({
+            controlSignals: await readControlSignals(),
+            surfaceSignals,
+            optionLabels: itemLabels,
+            hasReasoningSlider: sliderVisible,
+          });
+          if (identity === "model-picker") {
+            throw new ChatGptWebAdapterError(
+              `ChatGPT exposed a model picker where a reasoning-effort control was required`
+              + ` (requested=${mode.effort}; optionCount=${itemLabels.length})`,
+              { status: 502, errorType: "server_error", code: "chatgpt_effort_control_is_model_picker", retryable: true },
+            );
+          }
+          if (identity === "reasoning-effort") {
+            if (sliderVisible) ready = "slider";
+            else if (itemLabels.length > 0) ready = "effort";
+          }
+        } catch (error) {
+          lastSurfaceError = error;
+          if (error instanceof ChatGptWebAdapterError) throw error;
+        }
+        if (!ready) await new Promise(resolveSleep => setTimeout(resolveSleep, 100));
       }
 
-      if (!ready && await controlMatchesRequestedEffort()) {
-        await captureDiagnostic?.("effort-control-confirmed-after-wait");
-        await page.keyboard.press("Escape").catch(() => {});
-        return mode;
-      }
       if (!ready && attempt < 2) {
         await page.keyboard.press("Escape").catch(() => {});
         await settleChatGptUi();
@@ -1147,6 +1218,16 @@ export class ChatGptBrowserWorker {
         },
         settle: settleChatGptUi,
       });
+      const actualIndex = selection.state.value - selection.state.min;
+      const actual = (["low", "medium", "high", "xhigh", "max"] as const)[actualIndex] ?? null;
+      if (actual !== mode.effort) {
+        throw new ChatGptWebAdapterError(
+          `ChatGPT reasoning effort verification failed (requested=${mode.effort}; actual=${actual}; strategy=slider;`
+          + ` aria-valuenow=${selection.state.value})`,
+          { status: 502, errorType: "server_error", code: "reasoning_effort_verification_failed", retryable: true },
+        );
+      }
+      console.info(`[chatgpt-web] reasoning effort verified requested=${mode.effort} actual=${actual} strategy=slider ariaValueNow=${selection.state.value}`);
       await captureDiagnostic?.(selection.changed ? "effort-slider-selected" : "effort-slider-confirmed-noop");
       await page.keyboard.press("Escape");
       return mode;
@@ -1167,7 +1248,13 @@ export class ChatGptBrowserWorker {
     if (semanticMatches.length > 1) {
       throw new Error(`ChatGPT exposed ${semanticMatches.length} semantic matches for effort ${mode.effort}`);
     }
-    const effortIndex = semanticMatches[0] ?? mode.uiEffortIndex;
+    const effortIndex = semanticMatches[0];
+    if (effortIndex === undefined) {
+      throw new ChatGptWebAdapterError(
+        `ChatGPT reasoning-effort options had no semantic match for ${mode.effort}`,
+        { status: 502, errorType: "server_error", code: "chatgpt_effort_option_unavailable", retryable: true },
+      );
+    }
     if (effortIndex < 0 || effortIndex >= effortCount) {
       throw new ChatGptWebAdapterError(
         `ChatGPT reasoning-effort radio group cannot represent ${mode.effort}`
@@ -1183,6 +1270,7 @@ export class ChatGptBrowserWorker {
       throw new Error(`ChatGPT effort option for ${mode.effort} has no semantic checked state`);
     }
     if (selected === "true") {
+      console.info(`[chatgpt-web] reasoning effort verified requested=${mode.effort} actual=${mode.effort} strategy=radio ariaChecked=true`);
       await captureDiagnostic?.("effort-radio-confirmed-noop");
       await page.keyboard.press("Escape");
       return mode;
@@ -1207,6 +1295,7 @@ export class ChatGptBrowserWorker {
       }
       confirmed = await effortChoice.getAttribute("aria-checked");
       if (confirmed === "true") {
+        console.info(`[chatgpt-web] reasoning effort verified requested=${mode.effort} actual=${mode.effort} strategy=radio ariaChecked=true`);
         await captureDiagnostic?.("effort-radio-selected");
         await page.keyboard.press("Escape");
         return mode;

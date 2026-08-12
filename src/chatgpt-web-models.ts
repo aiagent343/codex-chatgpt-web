@@ -92,6 +92,12 @@ export const CHATGPT_WEB_MODEL_ROUTES: readonly ChatGptWebModelRoute[] = [
 
 const routesBySlug = new Map(CHATGPT_WEB_MODEL_ROUTES.map(route => [route.slug, route]));
 
+export function codexEffortForChatGptWebModel(modelId: string): ChatGptWebCodexEffort {
+  const route = routesBySlug.get(modelId);
+  if (!route) throw new Error(`ChatGPT web model is not enabled: ${modelId}`);
+  return route.codexEffort;
+}
+
 export function isChatGptWebModelSlug(modelId: string): boolean {
   return modelId.startsWith(CHATGPT_WEB_MODEL_PREFIX);
 }

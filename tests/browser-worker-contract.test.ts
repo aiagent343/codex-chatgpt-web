@@ -478,22 +478,27 @@ test("image attachment readiness uses exact file tiles and not localized remove-
   expect(workerSource).not.toContain('aria-label^="Remove file "');
 });
 
-test("effort selection prefers semantic no-op and adaptively confirms slider state", () => {
+test("effort selection verifies semantic identity and adaptively confirms slider state", () => {
   const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
   const sessionSource = readFileSync(new URL("../src/chatgpt-session.ts", import.meta.url), "utf8");
   const modelSource = readFileSync(new URL("../src/adapters/chatgpt-web/model.ts", import.meta.url), "utf8");
   expect(workerSource).toContain("mode.uiEffortIndex");
   expect(workerSource).toContain("chatGptEffortLabelsMatch");
-  expect(workerSource).toContain("effort-control-confirmed-noop");
+  expect(workerSource).toContain("classifyChatGptComposerControl");
+  expect(workerSource).toContain("chatgpt_effort_control_is_model_picker");
+  expect(workerSource).toContain("reasoning_effort_verification_failed");
+  expect(workerSource).toContain("reasoning effort verified requested=");
   expect(workerSource).toContain("selectChatGptEffortSliderIndex");
   expect(workerSource).toContain('getAttribute("aria-label")');
   expect(workerSource).toContain('getAttribute("data-value")');
   expect(workerSource).toContain("CHATGPT_EFFORT_MENU_SELECTOR");
   expect(workerSource).toContain("CHATGPT_EFFORT_ITEM_SELECTOR");
-  expect(workerSource).toContain('timeout: 25_000');
+  expect(workerSource).toContain("const deadline = Date.now() + 25_000");
   expect(sessionSource).toContain('[role="menu"]:has([role="menuitemradio"])');
   expect(sessionSource).toContain('[role="group"]:has([role="menuitemradio"])');
   expect(sessionSource).toContain('[role="menuitemradio"]');
+  expect(sessionSource).toContain('[role="radiogroup"]:has([role="radio"])');
+  expect(sessionSource).toContain('[role="menuitemradio"], [role="radio"]');
   expect(sessionSource).not.toContain(":popover-open");
   expect(sessionSource).not.toContain("data-radix-collection-item");
   expect(workerSource).toContain('getAttribute("aria-checked")');
@@ -596,6 +601,19 @@ test("a failed subscription fetch is retryable and does not falsely invalidate C
     name: "ChatGptWebAdapterError",
     status: 503,
     errorType: "server_error",
+    code: "chatgpt_subscription_unavailable",
+    retryable: true,
+  });
+});
+
+test("a localized failed subscription fetch is detected before effort selection", async () => {
+  const fixture = dialogPage(
+    "无法加载订阅：Something went wrong. If this issue persists please contact us through our help center at help.openai.com.",
+  );
+
+  await expect(throwIfChatGptSessionFailureAlert(fixture.page)).rejects.toMatchObject({
+    name: "ChatGptWebAdapterError",
+    status: 503,
     code: "chatgpt_subscription_unavailable",
     retryable: true,
   });
@@ -749,9 +767,9 @@ test("browser stage diagnostics preserve every critical local checkpoint", () =>
     "temporary-chat-navigation-complete",
     "composer-ready",
     "session-verified",
-    "effort-control-ready",
+    "effort-control-identified",
     "effort-menu-open-requested",
-    "effort-control-confirmed-noop",
+    "effort-control-ready",
     "effort-menu-open-retried",
     "effort-slider-selected",
     "effort-radio-selected",
@@ -773,7 +791,8 @@ test("browser stage diagnostics preserve every critical local checkpoint", () =>
   }
   expect(workerSource).toContain('join(getConfigDir(), "diagnostics", "browser-turns")');
   expect(workerSource).toContain('page.screenshot({ animations: "disabled", caret: "hide"');
-  expect(workerSource).toContain("atomicWriteFile(join(this.directory, `${stem}.png`), screenshot)");
+  expect(workerSource).toContain("screenshotResult.error");
+  expect(workerSource).toContain("atomicWriteFile(join(this.directory, `${stem}.png`), screenshotResult.bytes)");
   expect(workerSource).toContain("CHATGPT_BROWSER_DIAGNOSTIC_TRACE_LIMIT = 10");
 });
 

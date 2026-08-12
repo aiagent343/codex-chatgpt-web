@@ -40,8 +40,11 @@ const COMPOSER_SELECTOR = [
 ].join(", ");
 const EFFORT_MENU_SELECTOR = [
   '[data-testid="composer-intelligence-picker-content"]:has([role="menuitemradio"])',
+  '[data-testid="composer-intelligence-picker-content"]:has([role="radio"])',
   '[role="menu"]:has([role="menuitemradio"])',
+  '[role="radiogroup"]:has([role="radio"])',
   '[role="group"]:has([role="menuitemradio"])',
+  '[role="group"]:has([role="radio"])',
 ].join(", ");
 const EFFORT_SLIDER_ROOT_SELECTOR = [
   '[data-testid="composer-intelligence-picker-content"]:has([data-model-reasoning-effort-slider])',
@@ -1234,12 +1237,29 @@ class BrowserHost {
       const composer = ${visibleElementScript(COMPOSER_SELECTOR)};
       const form = composer?.closest('form');
       const controls = Array.from(form?.querySelectorAll(
-        'button[aria-haspopup="menu"][data-tone="neutral"]'
+        'button[aria-haspopup="menu"]'
       ) || []).filter(visible);
-      const control = controls.at(-1);
+      const effortLabels = /^(?:instant|fast|medium|high|extra high|xhigh|pro|极速|快速|中|高|超高|专业)$/i;
+      const reasoningIdentity = /reasoning (?:effort|level)|thinking (?:effort|level)|思考强度|推理强度/i;
+      const evidence = controls.map(element => ({
+        element,
+        label: normalize(element.innerText || element.textContent),
+        ariaLabel: normalize(element.getAttribute('aria-label')),
+        ariaValueText: normalize(element.getAttribute('aria-valuetext')),
+      }));
+      const matched = evidence.filter(candidate => (
+        effortLabels.test(candidate.label)
+        || reasoningIdentity.test([candidate.label, candidate.ariaLabel, candidate.ariaValueText].join(' '))
+      ));
+      const control = matched.length === 1 ? matched[0].element : null;
       if (!control) {
         return {
           found: false,
+          candidateCount: evidence.length,
+          candidates: evidence.slice(0, 10).map(candidate => ({
+            label: candidate.label,
+            ariaLabel: candidate.ariaLabel,
+          })),
           composer: Boolean(composer),
           form: Boolean(form),
           readyState: document.readyState,
@@ -1287,9 +1307,19 @@ class BrowserHost {
           return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
         };
         const composer = ${visibleElementScript(COMPOSER_SELECTOR)};
-        const control = Array.from(composer?.closest('form')?.querySelectorAll(
-          'button[aria-haspopup="menu"][data-tone="neutral"]'
-        ) || []).filter(visible).at(-1);
+        const effortLabels = /^(?:instant|fast|medium|high|extra high|xhigh|pro|极速|快速|中|高|超高|专业)$/i;
+        const reasoningIdentity = /reasoning (?:effort|level)|thinking (?:effort|level)|思考强度|推理强度/i;
+        const controls = Array.from(composer?.closest('form')?.querySelectorAll('button[aria-haspopup="menu"]') || [])
+          .filter(visible);
+        const matchedControls = controls.filter(element => {
+          const signals = [
+            normalize(element.innerText || element.textContent),
+            normalize(element.getAttribute('aria-label')),
+            normalize(element.getAttribute('aria-valuetext')),
+          ];
+          return effortLabels.test(signals[0]) || reasoningIdentity.test(signals.join(' '));
+        });
+        const control = matchedControls.length === 1 ? matchedControls[0] : null;
         const controlledId = control?.getAttribute('aria-controls');
         const controlled = controlledId ? document.getElementById(controlledId) : null;
         const roots = [
@@ -1299,8 +1329,13 @@ class BrowserHost {
         ];
         const candidates = [...new Set(roots)].filter(visible).map((menu) => ({
           menu,
-          items: Array.from(menu.querySelectorAll('[role="menuitemradio"]')).filter(visible),
-        })).filter(candidate => candidate.items.length > 0)
+          items: Array.from(menu.querySelectorAll('[role="menuitemradio"], [role="radio"]')).filter(visible),
+        })).filter(candidate => {
+          if (candidate.menu.querySelector('[data-model-reasoning-effort-slider]')) return true;
+          if (reasoningIdentity.test(normalize(candidate.menu.innerText || candidate.menu.textContent))) return true;
+          const labels = candidate.items.map(item => normalize(item.innerText || item.textContent));
+          return labels.length > 0 && labels.every(label => effortLabels.test(label));
+        }).filter(candidate => candidate.items.length > 0)
           .sort((left, right) => right.items.length - left.items.length);
         const candidate = candidates[0];
         const target = candidate?.items[targetIndex];

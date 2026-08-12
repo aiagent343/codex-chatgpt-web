@@ -6,13 +6,22 @@ export const CHATGPT_COMPOSER_SELECTOR = [
   "#prompt-textarea",
   '[contenteditable="true"][data-lexical-editor="true"]',
 ].join(", ");
-export const CHATGPT_EFFORT_CONTROL_SELECTOR = 'button[aria-haspopup="menu"][data-tone="neutral"]';
+export const CHATGPT_EFFORT_CONTROL_SELECTOR = [
+  'button[aria-haspopup="menu"][data-tone="neutral"]',
+  'button[aria-haspopup="menu"][aria-label*="reasoning" i]',
+  'button[aria-haspopup="menu"][aria-label*="thinking" i]',
+  '[role="button"][aria-haspopup="menu"][aria-label*="reasoning" i]',
+  '[role="button"][aria-haspopup="menu"][aria-label*="thinking" i]',
+].join(", ");
 export const CHATGPT_EFFORT_MENU_SELECTOR = [
   '[data-testid="composer-intelligence-picker-content"]:has([role="menuitemradio"])',
+  '[data-testid="composer-intelligence-picker-content"]:has([role="radio"])',
   '[role="menu"]:has([role="menuitemradio"])',
+  '[role="radiogroup"]:has([role="radio"])',
   '[role="group"]:has([role="menuitemradio"])',
+  '[role="group"]:has([role="radio"])',
 ].join(", ");
-export const CHATGPT_EFFORT_ITEM_SELECTOR = '[role="menuitemradio"]';
+export const CHATGPT_EFFORT_ITEM_SELECTOR = '[role="menuitemradio"], [role="radio"]';
 export const CHATGPT_EFFORT_SLIDER_SELECTOR = [
   '[data-testid="composer-intelligence-picker-content"] [data-model-reasoning-effort-slider] [role="slider"]',
   '[role="menu"] [data-model-reasoning-effort-slider] [role="slider"]',

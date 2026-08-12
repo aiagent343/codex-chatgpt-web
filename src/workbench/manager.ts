@@ -4,11 +4,10 @@ import { statSync } from "node:fs";
 import { deterministicTitle, WorkbenchDatabase } from "./database";
 import { redactWorkbenchText, WorkbenchLogger } from "./logging";
 import type { CodexJsonEvent, CodexRunner, ConversationRecord, MessageRecord } from "./types";
-import { CHATGPT_WEB_MODEL_ROUTES } from "../chatgpt-web-models";
+import { CHATGPT_WEB_MODEL_ROUTES, codexEffortForChatGptWebModel } from "../chatgpt-web-models";
 import { ArtifactService, type PreparedArtifact } from "./artifacts";
 
 const MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
-const EFFORTS = new Set(["minimal", "low", "medium", "high", "xhigh", "ultra"]);
 const MAX_PROMPT_CHARS = 64 * 1024;
 const MAX_TITLE_CHARS = 120;
 const MAX_PATH_CHARS = 2_048;
@@ -41,9 +40,8 @@ function requireModel(model: string): string {
   return model;
 }
 
-function requireEffort(effort: string): string {
-  if (!EFFORTS.has(effort)) throw new WorkbenchError("Unsupported reasoning effort", 400, "invalid_effort");
-  return effort;
+function effortForModel(model: string): string {
+  return codexEffortForChatGptWebModel(model);
 }
 
 function boundedContent(value: string): string {
@@ -79,7 +77,14 @@ export class ConversationManager {
   createConversation(input: { cwd: string; model?: string; effort?: string; title?: string }): ConversationRecord {
     const cwd = requireDirectory(input.cwd);
     const model = requireModel(input.model ?? "chatgpt-web/medium");
-    const effort = requireEffort(input.effort ?? "high");
+    const effort = effortForModel(model);
+    if (input.effort !== undefined && input.effort !== effort) {
+      throw new WorkbenchError(
+        `Reasoning effort ${input.effort} does not match ${model}; expected ${effort}`,
+        400,
+        "model_effort_mismatch",
+      );
+    }
     const title = input.title?.trim();
     if (title && title.length > MAX_TITLE_CHARS) throw new WorkbenchError("Title is too long", 400, "invalid_title");
     const conversation = this.database.createConversation({ cwd, model, effort, title: title || undefined });
@@ -99,11 +104,20 @@ export class ConversationManager {
     if (fields.title !== undefined && (!title || title.length > MAX_TITLE_CHARS)) {
       throw new WorkbenchError("Title must contain 1 to 120 characters", 400, "invalid_title");
     }
+    const model = fields.model !== undefined ? requireModel(fields.model) : conversation.model;
+    const effort = effortForModel(model);
+    if (fields.effort !== undefined && fields.effort !== effort) {
+      throw new WorkbenchError(
+        `Reasoning effort ${fields.effort} does not match ${model}; expected ${effort}`,
+        400,
+        "model_effort_mismatch",
+      );
+    }
     const updated = this.database.updateConversation(id, {
       ...(title ? { title } : {}),
       ...(fields.cwd !== undefined ? { cwd: requireDirectory(fields.cwd) } : {}),
-      ...(fields.model !== undefined ? { model: requireModel(fields.model) } : {}),
-      ...(fields.effort !== undefined ? { effort: requireEffort(fields.effort) } : {}),
+      ...(fields.model !== undefined ? { model } : {}),
+      ...((fields.model !== undefined || fields.effort !== undefined || conversation.effort !== effort) ? { effort } : {}),
       ...(fields.archived !== undefined ? { archived: fields.archived } : {}),
     });
     if (!updated) throw new WorkbenchError("Conversation not found", 404, "not_found");
@@ -135,7 +149,7 @@ export class ConversationManager {
   }
 
   async submitTurn(conversationId: string, rawPrompt: string): Promise<{ runId: string; userMessage: MessageRecord }> {
-    const conversation = this.requireConversation(conversationId);
+    let conversation = this.requireConversation(conversationId);
     if (conversation.status === "read_only" || (conversation.imported && !conversation.resumable)) {
       throw new WorkbenchError("This imported transcript cannot be resumed by Codex CLI", 409, "transcript_read_only");
     }
@@ -147,6 +161,16 @@ export class ConversationManager {
       throw new WorkbenchError(`Prompt must contain 1 to ${MAX_PROMPT_CHARS} characters`, 400, "invalid_prompt");
     }
     if (conversation.archived) throw new WorkbenchError("Unarchive this conversation before continuing", 409, "archived");
+
+    const authoritativeEffort = effortForModel(conversation.model);
+    if (conversation.effort !== authoritativeEffort) {
+      conversation = this.database.updateConversation(conversationId, { effort: authoritativeEffort })!;
+      this.logger.write("info", "conversation.model_effort_normalized", {
+        conversationId,
+        model: conversation.model,
+        effort: authoritativeEffort,
+      });
+    }
 
     const userMessage = this.database.appendMessage(conversationId, "USER", prompt, { role: "user" });
     this.publish(userMessage);

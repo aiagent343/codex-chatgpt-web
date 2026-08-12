@@ -253,7 +253,8 @@ function renderCurrent() {
   byId("conversation-title").textContent = conversationTitle(current?.title || "新建对话");
   byId("cwd").value = current?.cwd || state.bootstrap?.defaultCwd || "";
   byId("model").value = current?.model || "chatgpt-web/medium";
-  byId("effort").value = current?.effort || "high";
+  const selectedModel = state.bootstrap?.models.find((model) => model.slug === (current?.model || "chatgpt-web/medium"));
+  byId("effort").value = selectedModel?.defaultEffort || current?.effort || "medium";
   const status = current?.status || "idle";
   const pill = byId("conversation-status");
   pill.textContent = STATUS_LABELS[status] || status.replaceAll("_", " ");
@@ -322,7 +323,7 @@ async function createConversation() {
   const cwd = byId("cwd").value.trim() || state.bootstrap.defaultCwd;
   const payload = await api("/api/conversations", {
     method: "POST",
-    body: JSON.stringify({ cwd, model: byId("model").value || "chatgpt-web/medium", effort: byId("effort").value || "high" }),
+    body: JSON.stringify({ cwd, model: byId("model").value || "chatgpt-web/medium", effort: byId("effort").value || "medium" }),
   });
   state.archived = false;
   byId("list-label").textContent = "最近";
@@ -387,11 +388,13 @@ function bindSuggestions() {
 async function init() {
   try {
     state.bootstrap = await api("/api/bootstrap");
-    for (const model of state.bootstrap.models) byId("model").append(new Option(model.slug, model.slug));
-    for (const effort of state.bootstrap.efforts) byId("effort").append(new Option(effort, effort));
+    for (const model of state.bootstrap.models) {
+      const effortLabel = ({ low: "Instant", medium: "Medium", high: "High", xhigh: "Extra High", ultra: "Pro" })[model.defaultEffort] || model.defaultEffort;
+      byId("model").append(new Option(`GPT-5.6 Sol · ${effortLabel}`, model.slug));
+    }
     byId("cwd").value = state.bootstrap.defaultCwd;
     byId("model").value = "chatgpt-web/medium";
-    byId("effort").value = "high";
+    byId("effort").value = "medium";
     const healthy = state.bootstrap.health.status === "ok";
     byId("health-dot").className = `status-dot ${healthy ? "ok" : "error"}`;
     byId("health-label").textContent = healthy ? "工作台已就绪" : "AI 服务：CLI 不可用";

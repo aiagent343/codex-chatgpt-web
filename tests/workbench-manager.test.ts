@@ -55,6 +55,23 @@ function completed(threadId: string, answer: string): Script {
 }
 
 describe("ConversationManager", () => {
+  test("model route is authoritative for Workbench effort and normalizes legacy mismatches", async () => {
+    const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b09082e";
+    const runner = new ScriptedRunner([completed(threadId, "normalized")]);
+    const { database, manager } = harness(runner);
+    expect(() => manager.createConversation({
+      cwd: process.cwd(), model: "chatgpt-web/medium", effort: "high",
+    })).toThrow("expected medium");
+    const legacy = database.createConversation({
+      cwd: process.cwd(), model: "chatgpt-web/high", effort: "medium",
+    });
+    await manager.submitTurn(legacy.id, "normalize then run");
+    await waitFor(() => manager.activeTurnCount() === 0);
+    expect(runner.calls[0]).toMatchObject({ model: "chatgpt-web/high", effort: "high" });
+    expect(database.getConversation(legacy.id)?.effort).toBe("high");
+    database.close();
+  });
+
   test("resumes the true Codex thread and preserves a continuity marker", async () => {
     const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b09082e";
     const marker = "JDCLOUD_CONTINUITY_82731";

@@ -93,7 +93,7 @@ describe("Workbench HTTP server", () => {
       "content-type": "application/json",
     });
     const createdResponse = await fetch(`${handle.url}/api/conversations`, {
-      method: "POST", headers: mutation, body: JSON.stringify({ cwd: process.cwd(), model: "chatgpt-web/medium", effort: "high" }),
+      method: "POST", headers: mutation, body: JSON.stringify({ cwd: process.cwd(), model: "chatgpt-web/medium", effort: "medium" }),
     });
     expect(createdResponse.status).toBe(201);
     const created = (await createdResponse.json()).conversation;

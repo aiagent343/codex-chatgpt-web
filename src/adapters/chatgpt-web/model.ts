@@ -21,6 +21,15 @@ const CHATGPT_EFFORT_SEMANTIC_LABELS: Record<ChatGptWebModelMode["effort"], read
   max: ["pro", "专业"],
 };
 
+const CHATGPT_REASONING_IDENTITY_LABELS = [
+  "reasoning effort",
+  "reasoning level",
+  "thinking effort",
+  "thinking level",
+  "思考强度",
+  "推理强度",
+] as const;
+
 function normalizeEffortSemanticLabel(value: string): string {
   return value.normalize("NFKC").trim().toLocaleLowerCase("en-US").replace(/\s+/g, " ");
 }
@@ -47,6 +56,63 @@ export function chatGptEffortLabelsMatch(
         || normalized === `思考强度: ${expected}`;
     });
   });
+}
+
+export function detectChatGptEffortFromSignals(
+  candidates: readonly (string | null | undefined)[],
+): ChatGptWebModelMode["effort"] | null {
+  const matches = (["low", "medium", "high", "xhigh", "max"] as const)
+    .filter(effort => chatGptEffortLabelsMatch(effort, candidates));
+  return matches.length === 1 ? matches[0]! : null;
+}
+
+/** Positive semantic identity is required before a generic composer menu can be treated as effort. */
+export function hasChatGptReasoningEffortIdentity(
+  candidates: readonly (string | null | undefined)[],
+): boolean {
+  return candidates.some(candidate => {
+    if (typeof candidate !== "string") return false;
+    const normalized = normalizeEffortSemanticLabel(candidate);
+    return CHATGPT_REASONING_IDENTITY_LABELS.some(label => normalized.includes(label));
+  });
+}
+
+/** A version/model menu is useful negative evidence, never an effort-selector fallback. */
+export function looksLikeChatGptModelChoiceSet(labels: readonly string[]): boolean {
+  const normalized = labels.map(normalizeEffortSemanticLabel).filter(Boolean);
+  if (normalized.length === 0) return false;
+  return normalized.every(label => (
+    /^(?:latest\s*[•·-]?\s*)?(?:gpt[- ]?)?\d+(?:\.\d+){0,2}(?:\s+\w+)?$/i.test(label)
+  ));
+}
+
+export type ChatGptComposerControlIdentity = "reasoning-effort" | "model-picker" | "unknown";
+
+export function classifyChatGptComposerControl(options: {
+  controlSignals: readonly (string | null | undefined)[];
+  surfaceSignals?: readonly (string | null | undefined)[];
+  optionLabels?: readonly string[];
+  hasReasoningSlider?: boolean;
+}): ChatGptComposerControlIdentity {
+  if (
+    detectChatGptEffortFromSignals(options.controlSignals)
+    || hasChatGptReasoningEffortIdentity(options.controlSignals)
+    || hasChatGptReasoningEffortIdentity(options.surfaceSignals ?? [])
+    || options.hasReasoningSlider
+  ) return "reasoning-effort";
+
+  const optionLabels = options.optionLabels ?? [];
+  if (looksLikeChatGptModelChoiceSet(optionLabels)) return "model-picker";
+  const semanticEfforts = new Set(optionLabels.flatMap(label => {
+    const effort = detectChatGptEffortFromSignals([label]);
+    return effort ? [effort] : [];
+  }));
+  if (semanticEfforts.size >= 2 && semanticEfforts.size === optionLabels.length) return "reasoning-effort";
+
+  if (looksLikeChatGptModelChoiceSet(
+    options.controlSignals.filter((value): value is string => typeof value === "string" && value.trim().length > 0),
+  )) return "model-picker";
+  return "unknown";
 }
 
 export function resolveChatGptWebModelMode(
