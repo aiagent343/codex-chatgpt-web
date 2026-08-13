@@ -113,3 +113,18 @@ SHA-256：`E48C391498A09ECC5E9525BBD6A66DC3236F105BFDE268BB0B9B27A8574F0306`
 - `USER_VISIBLE_ACCEPTANCE=pending_user_confirmation`。
 
 本轮继续不 push、不 stable freeze、不 merge main、不进入 Phase 6。
+
+## 2026-08-13 fourth visible acceptance: negative requirement polarity fix
+
+真实 Mission `d41c9e32-0c79-4de0-bd30-db85253660b2`、contract `CONTRACT_AFA527769986` 证明，CWD target 同时存在三项错误的正向 requirements（`REQ_59FB35249094 FILE_EXISTS`、`REQ_D8E42E43C17F FILE_EXACT`、`REQ_B52DFA07C4C1 READBACK_CONFIRMED`）和一项正确且已 PASS 的 `REQ_4B1545B044DD FILE_ABSENT`。Desktop 的 FILE_EXISTS/FILE_EXACT/READBACK 在一次业务写入与一次 readback 后均已 PASS；最终失败仅来自同一 CWD target 的矛盾正向 requirements。
+
+根因是 path occurrence polarity 只完整覆盖“禁止/不得创建 + path”等前置形式，没有覆盖“path + 必须不存在”以及“必须确认下面错误位置不存在同名文件：\npath”；同时 exact/readback 是 prompt 级布尔值，会施加到每个先被判为正向的路径。修复后，每次路径出现先判定 `PRESENT/ABSENT/REFERENCE`，`FILE_ABSENT` 持久保存 `polarity=NEGATIVE`，正向文件 requirements 保存 `polarity=POSITIVE`；同一 canonical target 一旦存在负向 requirement，构造器会删除该 target 的 FILE_EXISTS/FILE_EXACT/READBACK，避免矛盾 contract。
+
+覆盖中文与英文的“不存在/不得存在/禁止创建/不要创建/不得写入/不能创建/must not exist/do not create”，以及 Desktop positive + CWD negative 混合目标、directory-only 同名文件禁写、polarity JSON round-trip。FILE_ABSENT 继续由程序内 filesystem verifier 直接闭合，不使用模型或 shell；真实原始 prompt 回放只生成 Desktop 三项正向 requirements 与 CWD 一项负向 requirement。
+
+- Phase 5 targeted：39 pass / 0 fail。
+- Full regression：671 pass / 1 skip / 0 fail。
+- Direct deterministic harness：1 verification round，model-assisted calls=0，shell calls=0，PASS。
+- False-final negative requirement E2E：repair rounds=1，business writes=1，wrong-path writes=0，PASS。
+- `PHASE5_FINAL_ACCEPTANCE=false`。
+- `USER_VISIBLE_ACCEPTANCE=pending_user_confirmation`。

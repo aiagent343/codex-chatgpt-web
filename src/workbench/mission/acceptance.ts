@@ -12,6 +12,7 @@ export const DETERMINISTIC_REQUIREMENT_TYPES = new Set([
 ]);
 export type VerificationMode = typeof VERIFICATION_MODES[number];
 export type AcceptanceRequirementStatus = "PENDING" | "PASS" | "FAIL" | "WAITING_USER";
+export type AcceptanceRequirementPolarity = "POSITIVE" | "NEGATIVE";
 
 export interface AcceptanceRequirement {
   requirementId: string;
@@ -19,6 +20,7 @@ export interface AcceptanceRequirement {
   type: string;
   required: boolean;
   verificationMode: VerificationMode;
+  polarity?: AcceptanceRequirementPolarity;
   evidenceRefs: string[];
   status: AcceptanceRequirementStatus;
   expected?: Record<string, unknown>;
@@ -140,7 +142,9 @@ function pathOccurrenceMode(goal: string, index: number, length: number): "PRESE
   if (/^\s*(?:不是|并非|不代表|is\s+not)\s*(?:真正的?\s*)?(?:桌面|desktop)/i.test(suffix)) {
     return "REFERENCE";
   }
-  return /(?:禁止|不得|不要|不能|不允许|must\s+not|do\s+not|never)[^。；.]{0,100}$/i.test(clause)
+  const negativeBefore = /(?:(?:(?:该|这个)?(?:文件|目标)?\s*)?(?:必须|务必)?\s*(?:不|未)存在|(?:必须确认)?[^。；.]{0,50}(?:不|未)存在(?:同名)?文件|不得存在|(?:禁止|不得|不要|不能|不允许)\s*(?:(?:在|向)\s*)?(?:(?:创建|写入|生成)\s*)?|must\s+not\s+(?:exist|create|write)|do\s+not\s+(?:exist|create|write)|never\s+(?:exist|create|write))[：:\s]*$/i;
+  const negativeAfter = /^\s*(?:(?:(?:该|这个)?(?:文件|目标)?\s*)?(?:必须|务必)?\s*(?:不|未)存在|不得存在|禁止(?:创建|写入|生成)|不要(?:创建|写入|生成)|不得(?:创建|写入|生成)|不能(?:创建|写入|生成)|不允许(?:创建|写入|生成)|must\s+not\s+(?:exist|be\s+created|be\s+written)|do\s+not\s+(?:exist|create|write)|never\s+(?:exist|be\s+created|be\s+written))/i;
+  return negativeBefore.test(clause) || negativeAfter.test(suffix)
     ? "ABSENT" : "PRESENT";
 }
 
@@ -166,16 +170,37 @@ function explicitFileRequirements(goal: string, cwd: string, requirements: Accep
       ...(target.relativePath ? { relativePath: target.relativePath } : {}) };
     if (occurrenceMode === "ABSENT") {
       addRequirement(requirements, { description: `Forbidden target must remain absent: ${path}`, type: "FILE_ABSENT",
-        required: true, verificationMode: "DETERMINISTIC", expected: { path, ...location } });
+        required: true, verificationMode: "DETERMINISTIC", polarity: "NEGATIVE", expected: { path, ...location } });
       continue;
     }
     const existsRequirement = addRequirement(requirements, { description: `Required output exists: ${path}`, type: "FILE_EXISTS",
-      required: true, verificationMode: "DETERMINISTIC", expected: { path, ...location } });
+      required: true, verificationMode: "DETERMINISTIC", polarity: "POSITIVE", expected: { path, ...location } });
     if (exact) addRequirement(requirements, { description: `Required exact content for ${path}`, type: "FILE_EXACT", required: true,
-      verificationMode: "DETERMINISTIC", expected: { path, content: exact, targetRef: existsRequirement.requirementId, ...location } });
+      verificationMode: "DETERMINISTIC", polarity: "POSITIVE",
+      expected: { path, content: exact, targetRef: existsRequirement.requirementId, ...location } });
     if (explicitReadbackRequested(goal)) addRequirement(requirements, { description: `Required readback confirmation for ${path}`,
-      type: "READBACK_CONFIRMED", required: true, verificationMode: "DETERMINISTIC",
+      type: "READBACK_CONFIRMED", required: true, verificationMode: "DETERMINISTIC", polarity: "POSITIVE",
       expected: { path, ...(exact ? { content: exact } : {}), targetRef: existsRequirement.requirementId, ...location } });
+  }
+  const relativeFilename = pathMatches.map(value => value[1]!.trim()).find(value => !isAbsolute(value));
+  if (relativeFilename) {
+    for (const match of goal.matchAll(/(?:禁止|不得|不要|不能|不允许)\s*(?:在|向)?\s*([A-Za-z]:[\\/][^\r\n“”"'`，。,;；\s]+)\s*(?:创建|写入|生成)(?:同名)?文件/gi)) {
+      const directory = resolve(match[1]!);
+      const path = join(directory, relativeFilename);
+      const targetInput: Omit<AcceptanceTarget, "canonicalTargetId"> = { locationKind: "ABSOLUTE_PATH", resolvedAbsolutePath: path };
+      const target = { ...targetInput, canonicalTargetId: canonicalTargetId(targetInput) };
+      if (!targets.some(value => value.canonicalTargetId === target.canonicalTargetId)) targets.push(target);
+      addRequirement(requirements, { description: `Forbidden target must remain absent: ${path}`, type: "FILE_ABSENT",
+        required: true, verificationMode: "DETERMINISTIC", polarity: "NEGATIVE", expected: { path,
+          canonicalTargetId: target.canonicalTargetId, locationKind: target.locationKind, resolvedAbsolutePath: path } });
+    }
+  }
+  const negativeTargets = new Set(requirements.filter(value => value.type === "FILE_ABSENT")
+    .map(value => value.expected?.canonicalTargetId).filter((value): value is string => typeof value === "string"));
+  for (let index = requirements.length - 1; index >= 0; index -= 1) {
+    const requirement = requirements[index]!;
+    if (["FILE_EXISTS", "FILE_EXACT", "READBACK_CONFIRMED"].includes(requirement.type)
+      && negativeTargets.has(String(requirement.expected?.canonicalTargetId ?? ""))) requirements.splice(index, 1);
   }
 }
 
@@ -223,7 +248,7 @@ export function acceptanceTargetForRequirement(contract: MissionAcceptanceContra
 export function acceptanceTargetIdentitySnapshot(contract: MissionAcceptanceContract): string {
   return JSON.stringify({ contractVersion: contract.contractVersion, targets: contract.targets ?? [],
     requirements: contract.requirements.map(requirement => ({ requirementId: requirement.requirementId,
-      type: requirement.type, canonicalTargetId: requirement.expected?.canonicalTargetId,
+      type: requirement.type, polarity: requirement.polarity, canonicalTargetId: requirement.expected?.canonicalTargetId,
       path: requirement.expected?.path, resolvedAbsolutePath: requirement.expected?.resolvedAbsolutePath })) });
 }
 
@@ -278,6 +303,9 @@ export function acceptanceContractFromJson(raw: string): MissionAcceptanceContra
     if ((requirement.verificationMode === "DETERMINISTIC" || requirement.verificationMode === "TOOL_EVIDENCE"
       || requirement.verificationMode === "ARTIFACT_EVIDENCE") && !DETERMINISTIC_REQUIREMENT_TYPES.has(requirement.type)) {
       throw new Error(`Acceptance Contract contains a requirement without a closure evaluator: ${requirement.type}`);
+    }
+    if (requirement.type === "FILE_ABSENT" && requirement.polarity !== undefined && requirement.polarity !== "NEGATIVE") {
+      throw new Error("Acceptance Contract contains an invalid negative requirement polarity");
     }
     seen.add(requirement.requirementId);
   }

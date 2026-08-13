@@ -302,6 +302,59 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
       && value.expected?.path === join(cwd, filename))).toBe(false);
   });
 
+  test("file negation grammar preserves polarity without deriving positive requirements", () => {
+    const cwd = "C:\\Users\\PC";
+    const cases = [
+      `C:\\x\\must_not_exist.txt 必须不存在`,
+      `不要创建 C:\\x\\do_not_create.txt`,
+      `不得在 C:\\x\\same_name.txt 创建同名文件`,
+      `禁止写入 C:\\x\\forbidden_write.txt`,
+      `C:\\x\\english_absent.txt must not exist`,
+      `do not create C:\\x\\english_create.txt`,
+      `必须确认下面错误位置不存在同名文件：\nC:\\x\\confirmed_absent.txt`,
+    ];
+    for (const [index, goal] of cases.entries()) {
+      const contract = createAcceptanceContract({ missionId: `negative-${index}`, cwd, originalUserRequest: goal });
+      const fileRequirements = contract.requirements.filter(value => value.expected?.canonicalTargetId);
+      expect(fileRequirements).toHaveLength(1);
+      expect(fileRequirements[0]).toMatchObject({ type: "FILE_ABSENT", polarity: "NEGATIVE",
+        required: true, verificationMode: "DETERMINISTIC" });
+      expect(fileRequirements.some(value => ["FILE_EXISTS", "FILE_EXACT", "READBACK_CONFIRMED"].includes(value.type))).toBe(false);
+    }
+    for (const goal of ["C:\\x\\present.txt 必须存在", "创建 C:\\x\\created.txt"]) {
+      const contract = createAcceptanceContract({ missionId: randomUUID(), cwd, originalUserRequest: goal });
+      expect(contract.requirements.find(value => value.type === "FILE_EXISTS"))
+        .toMatchObject({ polarity: "POSITIVE" });
+      expect(contract.requirements.some(value => value.type === "FILE_ABSENT")).toBe(false);
+    }
+  });
+
+  test("mixed Desktop positive and CWD negative target never cross polarity", () => {
+    const filename = "phase5_mixed_polarity.txt";
+    const desktop = "F:\\onedrive\\桌面"; const cwd = "C:\\Users\\PC";
+    const cwdPath = join(cwd, filename);
+    const contract = createAcceptanceContract({ missionId: randomUUID(), cwd, knownFolder: () => desktop,
+      originalUserRequest: `在 Windows Desktop Known Folder 创建 ${filename}。文件内容必须 byte-exact 等于：\nMIXED_OK\n创建后必须重新读取。\n${cwdPath} 必须不存在。` });
+    const desktopRequirements = contract.requirements.filter(value => value.expected?.canonicalTargetId
+      === `windows-known-folder:desktop/${filename}`);
+    expect(desktopRequirements.map(value => value.type).sort())
+      .toEqual(["FILE_EXACT", "FILE_EXISTS", "READBACK_CONFIRMED"]);
+    expect(desktopRequirements.every(value => value.polarity === "POSITIVE")).toBe(true);
+    const cwdRequirements = contract.requirements.filter(value => value.expected?.resolvedAbsolutePath === cwdPath);
+    expect(cwdRequirements).toHaveLength(1);
+    expect(cwdRequirements[0]).toMatchObject({ type: "FILE_ABSENT", polarity: "NEGATIVE" });
+    const restored = acceptanceContractFromJson(JSON.stringify(contract));
+    expect(restored.requirements.find(value => value.type === "FILE_ABSENT")?.polarity).toBe("NEGATIVE");
+  });
+
+  test("directory-only forbidden same-name wording derives one FILE_ABSENT target", () => {
+    const filename = "phase5_forbidden_sibling.txt"; const cwd = "C:\\Users\\PC";
+    const contract = createAcceptanceContract({ missionId: randomUUID(), cwd, knownFolder: () => "F:\\desktop",
+      originalUserRequest: `在 Desktop 创建 ${filename}。不得在 ${cwd} 创建同名文件。` });
+    expect(contract.requirements.filter(value => value.type === "FILE_ABSENT")).toHaveLength(1);
+    expect(contract.requirements.find(value => value.type === "FILE_ABSENT")?.expected?.path).toBe(join(cwd, filename));
+  });
+
   test("direct deterministic harness closes exact bytes, readback operation, and forbidden sibling in one round", () => {
     const item = fixture("placeholder"); const mission = item.repository.getMission(item.context.mission.id)!;
     const filename = `closure_${randomUUID()}.txt`; const desktopPath = join(item.root, filename);
