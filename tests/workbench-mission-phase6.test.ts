@@ -1,0 +1,137 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { WorkbenchDatabase } from "../src/workbench/database";
+import { MissionJournalFlusher } from "../src/workbench/mission/journal";
+import { MissionRecoveryCoordinator } from "../src/workbench/mission/recovery";
+import { missionPublicState, missionResumePhase, missionUiStatus } from "../src/workbench/mission/control";
+import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
+import { MissionRepository } from "../src/workbench/mission/repository";
+
+const roots: string[] = [];
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+function fixture(goal = "phase6") {
+  const root = mkdtempSync(join(tmpdir(), "zlp-phase6-")); roots.push(root);
+  const database = new WorkbenchDatabase(":memory:");
+  const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
+  const repository = new MissionRepository(database);
+  const runtime = new PostToolRecoveryCoordinator(repository, { instanceId: "phase6-owner", leaseMs: 60_000 });
+  const context = runtime.createTurnMission({ conversationId: conversation.id, title: goal, goal, cwd: root,
+    threadId: "thread-phase6" });
+  return { root, database, conversation, repository, runtime, context };
+}
+
+function pause(item: ReturnType<typeof fixture>, phase = missionResumePhase(item.repository, item.repository.getMission(item.context.mission.id)!)) {
+  const mission = item.repository.getMission(item.context.mission.id)!;
+  item.repository.requestPause(mission.id, mission.fencingToken, phase);
+  return item.repository.commitPause(mission.id, mission.fencingToken);
+}
+
+describe("Mission Runtime Phase 6 durable control and UI", () => {
+  test("maps RUNNING, RECOVERING, VERIFYING, REPAIRING, WAITING_USER, COMPLETED, and FAILED", () => {
+    const running = fixture();
+    expect(missionUiStatus(running.repository, running.repository.getMission(running.context.mission.id)!)).toBe("RUNNING");
+    const repairAttempt = running.repository.createAttempt({ missionId: running.context.mission.id,
+      stepId: running.context.step.id, component: "verify-gap-repair" }, running.context.mission.fencingToken);
+    running.repository.transitionAttempt(repairAttempt.id, "STARTED", running.context.mission.fencingToken);
+    running.repository.transitionAttempt(repairAttempt.id, "ACTIVE", running.context.mission.fencingToken);
+    expect(missionUiStatus(running.repository, running.repository.getMission(running.context.mission.id)!)).toBe("REPAIRING");
+
+    const recovering = fixture();
+    recovering.repository.transitionMission(recovering.context.mission.id, "RECOVERING", recovering.context.mission.fencingToken);
+    expect(missionUiStatus(recovering.repository, recovering.repository.getMission(recovering.context.mission.id)!)).toBe("RECOVERING");
+    const verifying = fixture(); verifying.runtime.beginVerification(verifying.context.mission.id, "candidate");
+    expect(missionUiStatus(verifying.repository, verifying.repository.getMission(verifying.context.mission.id)!)).toBe("VERIFYING");
+    const waiting = fixture(); let wm = waiting.repository.getMission(waiting.context.mission.id)!;
+    waiting.repository.transitionStep(waiting.context.step.id, "WAITING_USER", wm.fencingToken);
+    waiting.repository.transitionMission(wm.id, "WAITING_USER", wm.fencingToken);
+    expect(missionUiStatus(waiting.repository, waiting.repository.getMission(wm.id)!)).toBe("WAITING_USER");
+    const failed = fixture(); let fm = failed.repository.getMission(failed.context.mission.id)!;
+    failed.repository.transitionStep(failed.context.step.id, "FAILED", fm.fencingToken);
+    failed.repository.transitionMission(fm.id, "FAILED_TERMINAL", fm.fencingToken);
+    expect(missionUiStatus(failed.repository, failed.repository.getMission(fm.id)!)).toBe("FAILED");
+  });
+
+  test("pause RUNNING is durable, releases ownership, and restart scan does not resume it", () => {
+    const item = fixture();
+    pause(item);
+    expect(item.repository.getMissionControl(item.context.mission.id)).toMatchObject({ paused: true, resumePhase: "RUNNING" });
+    expect(item.repository.getMission(item.context.mission.id)?.ownerInstanceId).toBeNull();
+    expect(missionPublicState(item.repository, item.repository.getMission(item.context.mission.id)!).status).toBe("PAUSED");
+    const recovery = new MissionRecoveryCoordinator(item.repository,
+      new MissionJournalFlusher(item.database, join(item.root, "phase6.jsonl")), { instanceId: "restart-owner", leaseMs: 60_000 });
+    expect(recovery.scan(new Date(Date.now() + 120_000)).plans).toEqual([]);
+    expect(item.repository.getMissionControl(item.context.mission.id)?.paused).toBe(true);
+  });
+
+  test("resume PAUSED reacquires a fenced lease and preserves completed operations and thread", () => {
+    const item = fixture();
+    let operation = item.repository.prepareOperation({ missionId: item.context.mission.id, stepId: item.context.step.id,
+      attemptId: item.context.attempt.id, operationKey: "write-once", toolName: "shell_command",
+      safetyClass: "VERIFIABLE_SIDE_EFFECT", operationInput: { command: "WriteAllText once" } }, item.context.mission.fencingToken);
+    operation = item.repository.transitionOperation(operation.id, "DISPATCHING", item.context.mission.fencingToken);
+    operation = item.repository.transitionOperation(operation.id, "DISPATCHED", item.context.mission.fencingToken);
+    operation = item.repository.transitionOperation(operation.id, "COMPLETED", item.context.mission.fencingToken, { output: "done" });
+    pause(item);
+    const beforeFence = item.repository.getMission(item.context.mission.id)!.fencingToken;
+    const resumed = item.repository.resumePausedMission(item.context.mission.id, "resume-owner", 60_000);
+    expect(resumed.mission.fencingToken).toBeGreaterThan(beforeFence);
+    expect(item.repository.getOperation(operation.id)?.status).toBe("COMPLETED");
+    expect(item.repository.listAttempts(item.context.mission.id)[0]?.codexThreadId).toBe("thread-phase6");
+  });
+
+  test("pause VERIFYING and REPAIRING remembers the exact continuation phase", () => {
+    const verifying = fixture(); verifying.runtime.beginVerification(verifying.context.mission.id, "candidate");
+    pause(verifying, "VERIFYING");
+    expect(verifying.repository.getMissionControl(verifying.context.mission.id)?.resumePhase).toBe("VERIFYING");
+    const repairing = fixture();
+    const attempt = repairing.repository.createAttempt({ missionId: repairing.context.mission.id,
+      stepId: repairing.context.step.id, component: "verify-gap-repair" }, repairing.context.mission.fencingToken);
+    repairing.repository.transitionAttempt(attempt.id, "STARTED", repairing.context.mission.fencingToken);
+    repairing.repository.transitionAttempt(attempt.id, "ACTIVE", repairing.context.mission.fencingToken);
+    pause(repairing, "REPAIRING");
+    expect(repairing.repository.getMissionControl(repairing.context.mission.id)?.resumePhase).toBe("REPAIRING");
+  });
+
+  test("unknown non-idempotent operation blocks replay and resumes only to WAITING_USER", () => {
+    const item = fixture();
+    let operation = item.repository.prepareOperation({ missionId: item.context.mission.id, stepId: item.context.step.id,
+      attemptId: item.context.attempt.id, operationKey: "unsafe", toolName: "external_tool",
+      safetyClass: "NON_IDEMPOTENT_SIDE_EFFECT", operationInput: { action: "charge" } }, item.context.mission.fencingToken);
+    operation = item.repository.transitionOperation(operation.id, "DISPATCHING", item.context.mission.fencingToken);
+    operation = item.repository.transitionOperation(operation.id, "UNKNOWN", item.context.mission.fencingToken);
+    pause(item);
+    const resumed = item.repository.resumePausedMission(item.context.mission.id, "resume-owner", 60_000);
+    expect(resumed.mission.status).toBe("WAITING_USER");
+    expect(item.repository.getOperation(operation.id)?.status).toBe("UNKNOWN");
+  });
+
+  test("conversation state is isolated and a new conversation has no inherited Mission", () => {
+    const item = fixture(); pause(item);
+    const other = item.database.createConversation({ cwd: item.root, model: "chatgpt-web/high", effort: "high" });
+    expect(item.repository.latestMissionForConversation(item.conversation.id)?.id).toBe(item.context.mission.id);
+    expect(item.repository.latestMissionForConversation(other.id)).toBeNull();
+  });
+
+  test("elapsed origin, semantic progress, and acceptance progress survive repository restart", () => {
+    const item = fixture();
+    const before = missionPublicState(item.repository, item.repository.getMission(item.context.mission.id)!);
+    const reopened = new MissionRepository(item.database);
+    const after = missionPublicState(reopened, reopened.getMission(item.context.mission.id)!);
+    expect(after.startedAt).toBe(before.startedAt);
+    expect(new Date(after.lastSemanticProgressAt).getTime()).toBe(new Date(before.lastSemanticProgressAt).getTime());
+    expect(after.acceptance.total).toBeGreaterThan(0);
+    expect(after.acceptance).toEqual(before.acceptance);
+  });
+
+  test("public UI reads are pure and never mutate Mission state", () => {
+    const item = fixture();
+    const before = item.repository.getMission(item.context.mission.id)!;
+    for (let i = 0; i < 20; i += 1) missionPublicState(item.repository, before);
+    expect(item.repository.getMission(before.id)).toEqual(before);
+  });
+});

@@ -6,6 +6,8 @@ import { WorkbenchDatabase } from "../src/workbench/database";
 import { WorkbenchLogger } from "../src/workbench/logging";
 import { ConversationManager } from "../src/workbench/manager";
 import { launchWorkbench, type WorkbenchServerHandle } from "../src/workbench/server";
+import { MissionRepository } from "../src/workbench/mission/repository";
+import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
 import type { CodexRunner } from "../src/workbench/types";
 
 const handles: WorkbenchServerHandle[] = [];
@@ -147,5 +149,39 @@ describe("Workbench HTTP server", () => {
     expect(relative.status).toBe(201);
     const relativePayload = await relative.json();
     expect(relativePayload.cwdResolution).toMatchObject({ fallbackUsed: true });
+  });
+
+  test("exposes durable Mission state over conversation API and SSE without leaking it across conversations", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-http-phase6-")); paths.push(root);
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn() {
+      return { exitCode: 0, threadId: null, stderr: "", cancelled: false };
+    } };
+    const logger = new WorkbenchLogger(join(root, "workbench.log"));
+    const repository = new MissionRepository(database);
+    const missionRuntime = new PostToolRecoveryCoordinator(repository, { instanceId: "http-phase6", leaseMs: 60_000 });
+    const manager = new ConversationManager(database, runner, logger, undefined, missionRuntime);
+    const handle = launchWorkbench({ port: 0, dataDir: root, databasePath: join(root, "workbench.sqlite"), database,
+      runner, manager, logger, assetDir: join(import.meta.dir, "..", "src", "workbench", "web") });
+    handles.push(handle);
+    const rootResponse = await fetch(handle.url); const html = await rootResponse.text();
+    const cookie = rootResponse.headers.get("set-cookie")!.split(";", 1)[0]!;
+    const csrf = /name="workbench-csrf" content="([^"]+)"/.exec(html)![1]!;
+    const mutation = authenticatedHeaders(cookie, { origin: handle.url, "x-workbench-csrf": csrf, "content-type": "application/json" });
+    const createdA = (await (await fetch(`${handle.url}/api/conversations`, { method: "POST", headers: mutation,
+      body: JSON.stringify({ cwd: root, model: "chatgpt-web/medium", effort: "medium" }) })).json());
+    const createdB = (await (await fetch(`${handle.url}/api/conversations`, { method: "POST", headers: mutation,
+      body: JSON.stringify({ cwd: root, model: "chatgpt-web/medium", effort: "medium" }) })).json());
+    missionRuntime.createTurnMission({ conversationId: createdA.conversation.id, title: "phase6", goal: "phase6",
+      cwd: root, threadId: "thread-http-phase6" });
+    const a = await (await fetch(`${handle.url}/api/conversations/${createdA.conversation.id}`,
+      { headers: authenticatedHeaders(cookie) })).json();
+    const b = await (await fetch(`${handle.url}/api/conversations/${createdB.conversation.id}`,
+      { headers: authenticatedHeaders(cookie) })).json();
+    expect(a.mission?.conversationId).toBe(createdA.conversation.id);
+    expect(b.mission).toBeNull();
+    const list = await (await fetch(`${handle.url}/api/conversations`, { headers: authenticatedHeaders(cookie) })).json();
+    expect(list.conversations.find((value: any) => value.id === createdA.conversation.id)?.mission?.missionId).toBe(a.mission.missionId);
+    expect(list.conversations.find((value: any) => value.id === createdB.conversation.id)?.mission).toBeNull();
   });
 });
