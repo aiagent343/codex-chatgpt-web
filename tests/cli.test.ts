@@ -45,6 +45,29 @@ test("setup validates the port before performing runtime work", async () => {
   }
 });
 
+test("route status exposes the classified Codex config path", async () => {
+  const root = mkdtempSync(join(tmpdir(), "codex-chatgpt-web-cli-route-status-"));
+  const codexHome = join(root, "codex-cli");
+  const journalPath = join(codexHome, "integration-journal.json");
+  try {
+    mkdirSync(codexHome, { recursive: true });
+    const result = await runCli(["route", "status"], {
+      ...process.env,
+      CODEX_HOME: codexHome,
+      CODEX_CHATGPT_WEB_CODEX_JOURNAL: journalPath,
+    });
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      installed: false,
+      active: false,
+      configPath: join(codexHome, "config.toml"),
+      errors: [],
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("terminal uninstall refuses to race a launcher-owned runtime", async () => {
   const root = mkdtempSync(join(tmpdir(), "codex-chatgpt-web-cli-uninstall-"));
   const appHome = join(root, "app");

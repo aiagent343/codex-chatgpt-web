@@ -17,7 +17,12 @@ sandboxRepairModule.repairCodexWindowsSandbox = (options) => {
     smokeOk: true,
   };
 };
-const { RuntimeHost } = require("../electron/runtime.cjs");
+const {
+  RuntimeHost,
+  classifyIntegrationJournalFile,
+  classifyIntegrationJournalTarget,
+  desktopConfigUsesOfficialOpenAi,
+} = require("../electron/runtime.cjs");
 
 function hostFor(existingConfig) {
   const root = path.join(os.tmpdir(), "codex-web-gpt-runtime-host-test");
@@ -121,7 +126,7 @@ test("legacy Desktop routing is restored once before isolated CLI ownership begi
   };
 
   const result = await fixture.host.ensureDesktopRouteIsOfficial();
-  assert.deepEqual(result, { changed: true, installed: true });
+  assert.deepEqual(result, { changed: true, installed: true, classification: "desktop" });
   assert.equal(calls[0].env.CODEX_HOME, fixture.host.desktopCodexHome);
   assert.equal(calls[0].env.CODEX_CHATGPT_WEB_CODEX_JOURNAL,
     path.join(path.dirname(fixture.host.codexHome), "codex", "integration-journal.json"));
@@ -154,8 +159,204 @@ test("legacy Desktop migration refuses a journal for any other config", async ()
   }) });
   await assert.rejects(
     fixture.host.ensureDesktopRouteIsOfficial(),
-    /does not target the expected Codex Desktop config/,
+    /target is foreign; refusing Codex Desktop migration/,
   );
+});
+
+test("journal target classification distinguishes Desktop, isolated CLI, and foreign configs", () => {
+  const desktopConfigPath = path.join(os.tmpdir(), "desktop", "config.toml");
+  const isolatedCliConfigPath = path.join(os.tmpdir(), "isolated", "config.toml");
+  const classify = (configPath) => classifyIntegrationJournalTarget({
+    configPath,
+    desktopConfigPath,
+    isolatedCliConfigPath,
+    platform: "win32",
+  });
+  assert.equal(classify(desktopConfigPath.toUpperCase()), "desktop");
+  assert.equal(classify(isolatedCliConfigPath.toUpperCase()), "isolated-cli");
+  assert.equal(classify(path.join(os.tmpdir(), "foreign", "config.toml")), "foreign");
+  assert.equal(classify(undefined), "unknown");
+});
+
+test("isolated CLI journal file is detected from its config target", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "journal-classification-"));
+  try {
+    const journalPath = path.join(root, "codex-cli", "integration-journal.json");
+    const isolatedCliConfigPath = path.join(root, "codex-cli", "config.toml");
+    fs.mkdirSync(path.dirname(journalPath), { recursive: true });
+    fs.writeFileSync(journalPath, JSON.stringify({ version: 8, configPath: isolatedCliConfigPath }));
+    assert.equal(classifyIntegrationJournalFile(journalPath, {
+      desktopConfigPath: path.join(root, "desktop", "config.toml"),
+      isolatedCliConfigPath,
+      platform: "win32",
+    }), "isolated-cli");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Desktop journal file is detected from its config target", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "desktop-journal-classification-"));
+  try {
+    const journalPath = path.join(root, "integration-journal.json");
+    const desktopConfigPath = path.join(root, "desktop", "config.toml");
+    fs.writeFileSync(journalPath, JSON.stringify({ version: 8, configPath: desktopConfigPath }));
+    assert.equal(classifyIntegrationJournalFile(journalPath, {
+      desktopConfigPath,
+      isolatedCliConfigPath: path.join(root, "isolated", "config.toml"),
+      platform: "win32",
+    }), "desktop");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("missing journal file is classified as absent", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "absent-journal-classification-"));
+  try {
+    assert.equal(classifyIntegrationJournalFile(path.join(root, "missing.json"), {
+      desktopConfigPath: path.join(root, "desktop", "config.toml"),
+      isolatedCliConfigPath: path.join(root, "isolated", "config.toml"),
+      platform: "win32",
+    }), "absent");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("isolated CLI journal is accepted without Desktop migration or route disconnect", async () => {
+  const fixture = hostFor(null);
+  fs.mkdirSync(path.dirname(fixture.host.codexJournalPath), { recursive: true });
+  fs.writeFileSync(fixture.host.codexJournalPath, JSON.stringify({
+    version: 8,
+    configPath: path.join(fixture.host.codexHome, "config.toml"),
+  }));
+  const calls = [];
+  fixture.host.supervisor.stopForSetup = async () => { calls.push("runtime:stop"); };
+  fixture.host.run = async (_name, args) => {
+    calls.push(args.join(" "));
+    return { stdout: JSON.stringify({ installed: false, active: false, errors: [] }) };
+  };
+  const result = await fixture.host.ensureDesktopRouteIsOfficial();
+  assert.deepEqual(result, { changed: false, installed: false });
+  assert.deepEqual(calls, ["route status"]);
+  fs.rmSync(path.dirname(fixture.host.codexJournalPath), { recursive: true, force: true });
+});
+
+test("launcher restart keeps isolated CLI journal classification idempotent", async () => {
+  const fixture = hostFor(null);
+  fs.mkdirSync(path.dirname(fixture.host.codexJournalPath), { recursive: true });
+  fs.writeFileSync(fixture.host.codexJournalPath, JSON.stringify({
+    version: 8,
+    configPath: path.join(fixture.host.codexHome, "config.toml"),
+  }));
+  const calls = [];
+  fixture.host.run = async (_name, args) => {
+    calls.push(args.join(" "));
+    return { stdout: JSON.stringify({ installed: false, active: false, errors: [] }) };
+  };
+  assert.deepEqual(await fixture.host.ensureDesktopRouteIsOfficial(), { changed: false, installed: false });
+  assert.deepEqual(await fixture.host.ensureDesktopRouteIsOfficial(), { changed: false, installed: false });
+  assert.deepEqual(calls, ["route status", "route status"]);
+  fs.rmSync(path.dirname(fixture.host.codexJournalPath), { recursive: true, force: true });
+});
+
+test("foreign isolated CLI journal fails closed before any route command", async () => {
+  const fixture = hostFor(null);
+  fs.mkdirSync(path.dirname(fixture.host.codexJournalPath), { recursive: true });
+  fs.writeFileSync(fixture.host.codexJournalPath, JSON.stringify({
+    version: 8,
+    configPath: path.join(os.tmpdir(), "foreign", "config.toml"),
+  }));
+  let ran = false;
+  fixture.host.run = async () => { ran = true; };
+  await assert.rejects(fixture.host.ensureDesktopRouteIsOfficial(), /target is foreign; refusing startup/);
+  assert.equal(ran, false);
+  fs.rmSync(path.dirname(fixture.host.codexJournalPath), { recursive: true, force: true });
+});
+
+test("malformed isolated CLI journal fails closed before any route command", async () => {
+  const fixture = hostFor(null);
+  fs.mkdirSync(path.dirname(fixture.host.codexJournalPath), { recursive: true });
+  fs.writeFileSync(fixture.host.codexJournalPath, "not-json");
+  let ran = false;
+  fixture.host.run = async () => { ran = true; };
+  await assert.rejects(fixture.host.ensureDesktopRouteIsOfficial(), /target is unknown; refusing startup/);
+  assert.equal(ran, false);
+  fs.rmSync(path.dirname(fixture.host.codexJournalPath), { recursive: true, force: true });
+});
+
+test("stale Desktop journal is skipped when Desktop already uses official OpenAI", async () => {
+  const fixture = hostFor(null);
+  fs.mkdirSync(fixture.host.desktopCodexHome, { recursive: true });
+  fs.writeFileSync(path.join(fixture.host.desktopCodexHome, "config.toml"),
+    'model = "gpt-5.6-sol"\nmodel_provider = "openai"\n');
+  const calls = [];
+  fixture.host.supervisor.stopForSetup = async () => { calls.push("runtime:stop"); };
+  fixture.host.run = async (_name, args) => {
+    calls.push(args.join(" "));
+    return { stdout: JSON.stringify({
+      installed: true,
+      active: true,
+      configPath: path.join(fixture.host.desktopCodexHome, "config.toml"),
+      errors: ["Codex openai_base_url changed after setup"],
+    }) };
+  };
+  const result = await fixture.host.ensureDesktopRouteIsOfficial();
+  assert.deepEqual(result, {
+    changed: false,
+    installed: true,
+    classification: "desktop",
+    stale: true,
+  });
+  assert.deepEqual(calls, ["route status"]);
+  fs.rmSync(fixture.host.desktopCodexHome, { recursive: true, force: true });
+});
+
+test("skipping a stale Desktop journal preserves the official config byte for byte", async () => {
+  const fixture = hostFor(null);
+  const configPath = path.join(fixture.host.desktopCodexHome, "config.toml");
+  const official = '# official route\r\nmodel = "gpt-5.6-sol"\r\nmodel_provider = "openai"\r\n';
+  fs.mkdirSync(fixture.host.desktopCodexHome, { recursive: true });
+  fs.writeFileSync(configPath, official);
+  fixture.host.run = async () => ({ stdout: JSON.stringify({
+    installed: true,
+    active: true,
+    configPath,
+    errors: ["stale journal"],
+  }) });
+  await fixture.host.ensureDesktopRouteIsOfficial();
+  assert.equal(fs.readFileSync(configPath, "utf8"), official);
+  fs.rmSync(fixture.host.desktopCodexHome, { recursive: true, force: true });
+});
+
+test("inconsistent Desktop journal remains fatal when Desktop is not official OpenAI", async () => {
+  const fixture = hostFor(null);
+  fs.mkdirSync(fixture.host.desktopCodexHome, { recursive: true });
+  fs.writeFileSync(path.join(fixture.host.desktopCodexHome, "config.toml"),
+    'model = "chatgpt-web/high"\nopenai_base_url = "http://127.0.0.1:17841/v1"\n');
+  fixture.host.run = async () => ({ stdout: JSON.stringify({
+    installed: true,
+    active: true,
+    configPath: path.join(fixture.host.desktopCodexHome, "config.toml"),
+    errors: ["synthetic mismatch"],
+  }) });
+  await assert.rejects(fixture.host.ensureDesktopRouteIsOfficial(), /route is inconsistent/);
+  fs.rmSync(fixture.host.desktopCodexHome, { recursive: true, force: true });
+});
+
+test("official Desktop config detector rejects a localhost route", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "desktop-config-"));
+  const configPath = path.join(root, "config.toml");
+  try {
+    fs.writeFileSync(configPath, 'model_provider = "openai"\n');
+    assert.equal(desktopConfigUsesOfficialOpenAi(configPath), true);
+    fs.writeFileSync(configPath,
+      'model_provider = "openai"\nopenai_base_url = "http://127.0.0.1:17841/v1"\n');
+    assert.equal(desktopConfigUsesOfficialOpenAi(configPath), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("launcher update transaction upgrades its owned full runtime with saved configuration", async () => {

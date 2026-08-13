@@ -96,7 +96,11 @@ function regularFileChanged(snapshot, platform = process.platform) {
   return !fs.readFileSync(snapshot.path).equals(snapshot.data);
 }
 
-function parseBridgeRouteResult(stdout, { expectedActive, requireInstalled = false } = {}) {
+function parseBridgeRouteResult(stdout, {
+  expectedActive,
+  requireInstalled = false,
+  allowErrors = false,
+} = {}) {
   let result;
   try {
     result = JSON.parse(stdout);
@@ -109,13 +113,64 @@ function parseBridgeRouteResult(stdout, { expectedActive, requireInstalled = fal
   if (requireInstalled && typeof result.installed !== "boolean") {
     throw new Error("Codex bridge route status did not report whether the integration is installed");
   }
-  if (Array.isArray(result.errors) && result.errors.length > 0) {
+  if (!allowErrors && Array.isArray(result.errors) && result.errors.length > 0) {
     throw new Error(`Codex bridge route is inconsistent: ${result.errors.join("; ")}`);
   }
   if (typeof expectedActive === "boolean" && result.active !== expectedActive) {
     throw new Error(`Codex bridge route remained ${result.active ? "connected" : "disconnected"}`);
   }
   return result;
+}
+
+function pathIdentity(value, platform = process.platform) {
+  const resolved = path.resolve(value);
+  return platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function classifyIntegrationJournalTarget({
+  configPath,
+  desktopConfigPath,
+  isolatedCliConfigPath,
+  platform = process.platform,
+}) {
+  if (typeof configPath !== "string" || configPath.trim() === "") return "unknown";
+  const target = pathIdentity(configPath, platform);
+  if (target === pathIdentity(desktopConfigPath, platform)) return "desktop";
+  if (target === pathIdentity(isolatedCliConfigPath, platform)) return "isolated-cli";
+  return "foreign";
+}
+
+function desktopConfigUsesOfficialOpenAi(configPath) {
+  let text;
+  try {
+    text = fs.readFileSync(configPath, "utf8");
+  } catch {
+    return false;
+  }
+  const assignments = new Map();
+  for (const line of text.split(/\r?\n/)) {
+    if (/^\s/.test(line) || /^\s*(?:#|$|\[)/.test(line)) continue;
+    const match = /^([A-Za-z0-9_]+)\s*=\s*(.*?)\s*(?:#.*)?$/.exec(line);
+    if (match) assignments.set(match[1], match[2]);
+  }
+  const provider = assignments.get("model_provider");
+  const baseUrl = assignments.get("openai_base_url");
+  return provider === '"openai"'
+    && !(typeof baseUrl === "string" && /127\.0\.0\.1:17841\/v1/i.test(baseUrl));
+}
+
+function classifyIntegrationJournalFile(journalPath, targets) {
+  if (!fs.existsSync(journalPath)) return "absent";
+  let journal;
+  try {
+    journal = JSON.parse(fs.readFileSync(journalPath, "utf8"));
+  } catch {
+    return "unknown";
+  }
+  return classifyIntegrationJournalTarget({
+    ...targets,
+    configPath: journal?.configPath,
+  });
 }
 
 class RuntimeHost {
@@ -543,12 +598,26 @@ class RuntimeHost {
 
   async ensureDesktopRouteIsOfficial() {
     if (!this.codexJournalPath) return { changed: false, installed: false };
-    const pathIdentity = (value) => {
-      const resolved = path.resolve(value);
-      return this.platform === "win32" ? resolved.toLowerCase() : resolved;
-    };
-    if (pathIdentity(this.codexHome) === pathIdentity(this.desktopCodexHome)) {
+    if (pathIdentity(this.codexHome, this.platform) === pathIdentity(this.desktopCodexHome, this.platform)) {
       throw new Error("The isolated Codex CLI home must differ from the Codex Desktop home");
+    }
+    const desktopConfigPath = path.join(this.desktopCodexHome, "config.toml");
+    const isolatedCliConfigPath = path.join(this.codexHome, "config.toml");
+    const isolatedJournalClassification = classifyIntegrationJournalFile(this.codexJournalPath, {
+      desktopConfigPath,
+      isolatedCliConfigPath,
+      platform: this.platform,
+    });
+    if (isolatedJournalClassification !== "absent"
+      && isolatedJournalClassification !== "isolated-cli") {
+      throw new Error(
+        `The isolated CLI integration journal target is ${isolatedJournalClassification}; refusing startup`,
+      );
+    }
+    if (isolatedJournalClassification === "isolated-cli") {
+      this.logger.info("desktop_route_migration.isolated_cli_journal_detected", {
+        classification: isolatedJournalClassification,
+      });
     }
     const legacyDesktopJournalPath = path.join(
       path.dirname(this.codexHome), "codex", "integration-journal.json",
@@ -564,12 +633,37 @@ class RuntimeHost {
       successMessage: "Legacy Codex Desktop route checked",
       timeoutMs: 15_000,
     });
-    const status = parseBridgeRouteResult(statusResult.stdout, { requireInstalled: true });
+    const status = parseBridgeRouteResult(statusResult.stdout, {
+      requireInstalled: true,
+      allowErrors: true,
+    });
     if (!status.installed) return { changed: false, installed: false };
-    const expectedConfigPath = path.join(this.desktopCodexHome, "config.toml");
-    if (typeof status.configPath !== "string"
-      || pathIdentity(status.configPath) !== pathIdentity(expectedConfigPath)) {
-      throw new Error("The legacy integration journal does not target the expected Codex Desktop config");
+    const classification = classifyIntegrationJournalTarget({
+      configPath: status.configPath,
+      desktopConfigPath,
+      isolatedCliConfigPath,
+      platform: this.platform,
+    });
+    if (classification === "isolated-cli") {
+      this.logger.info("desktop_route_migration.isolated_cli_journal_skipped", {
+        classification,
+      });
+      return { changed: false, installed: true, classification };
+    }
+    if (classification !== "desktop") {
+      throw new Error(
+        `The legacy integration journal target is ${classification}; refusing Codex Desktop migration`,
+      );
+    }
+    if (Array.isArray(status.errors) && status.errors.length > 0) {
+      if (desktopConfigUsesOfficialOpenAi(desktopConfigPath)) {
+        this.logger.warn("desktop_route_migration.stale_journal_skipped", {
+          classification,
+          errorCount: status.errors.length,
+        });
+        return { changed: false, installed: true, classification, stale: true };
+      }
+      throw new Error(`Legacy Codex Desktop route is inconsistent: ${status.errors.join("; ")}`);
     }
     await this.supervisor.stopForSetup("desktop-route-migration");
     await this.run("desktop-route-migration", ["uninstall", "--yes", "--keep-data", "--launcher-control"], {
@@ -579,7 +673,7 @@ class RuntimeHost {
       successMessage: "Codex Desktop now uses its official OpenAI route",
       timeoutMs: UNINSTALL_TIMEOUT_MS,
     });
-    return { changed: true, installed: true };
+    return { changed: true, installed: true, classification };
   }
 
   async launchCodexCli() {
@@ -954,4 +1048,9 @@ class RuntimeHost {
   }
 }
 
-module.exports = { RuntimeHost };
+module.exports = {
+  RuntimeHost,
+  classifyIntegrationJournalTarget,
+  classifyIntegrationJournalFile,
+  desktopConfigUsesOfficialOpenAi,
+};

@@ -210,6 +210,7 @@ async function routeCommand(args: string[]): Promise<void> {
           installed: status.installed,
           active: status.active,
           catalogActive: status.catalogActive,
+          configPath: status.configPath,
           ...(status.routeUrl ? { routeUrl: status.routeUrl } : {}),
           errors: status.errors,
         };
