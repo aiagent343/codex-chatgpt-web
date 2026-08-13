@@ -78,3 +78,15 @@ Regression coverage includes the real terminal-output sequence, no continuation 
 `USER_VISIBLE_ACCEPTANCE=pending_user_confirmation`
 
 The bugfix is ready for a new installed-build user retest; it is not a Phase 6 stable freeze and does not start Phase 7.
+
+## Final visible acceptance operation-resolution regression (2026-08-14)
+
+The next installed-build user retest passed the pause checkpoint itself: the write, first read, and sleep were not replayed, and the second read ran only after Resume. Completion nevertheless failed because two client-side `tool_search` capability lookups had been admitted to `mission_operations` as `NON_IDEMPOTENT_SIDE_EFFECT` and remained `DISPATCHED`.
+
+`tool_search` is an internal Codex protocol operation that loads deferred tool definitions. Its result arrives as `tool_search_output`, not as the `function_call_output` consumed by durable business operations. It therefore must not participate in `OPERATION_RESOLUTION` or block Mission completion.
+
+The fix excludes all new `tool_search` requests at the durable admission boundary. For rows admitted by older installed builds, verifier, paused-Mission resume, and startup recovery reconcile non-terminal `tool_search` rows to a documented safe `CANCELLED` terminal state. Each verification round then reads current authoritative SQLite state. Genuine unknown non-idempotent business operations continue to require `WAITING_USER`, and the verifier no-progress circuit breaker remains unchanged.
+
+`PHASE6_FINAL_ACCEPTANCE=false`
+
+`USER_VISIBLE_ACCEPTANCE=pending_user_confirmation`

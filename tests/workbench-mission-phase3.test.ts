@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WorkbenchDatabase } from "../src/workbench/database";
 import { MissionRepository } from "../src/workbench/mission/repository";
-import { PostToolRecoveryCoordinator, classifyOperationSafety, postToolRecoveryBackoffMs } from "../src/workbench/mission/post-tool-recovery";
+import { PostToolRecoveryCoordinator, classifyOperationSafety, isInternalProtocolTool,
+  postToolRecoveryBackoffMs } from "../src/workbench/mission/post-tool-recovery";
 import type { BrokerToolRequest } from "../src/adapters/chatgpt-web/turn-broker";
 import type { CodexParsedRequest } from "../src/types";
 
@@ -41,6 +42,32 @@ function parsed(input: unknown[]): CodexParsedRequest {
 }
 
 describe("Mission Runtime Phase 3 durable operations", () => {
+  test("tool_search is an internal protocol call and never becomes a durable business operation", () => {
+    const { database, repository, coordinator, context } = fixture();
+    const request: BrokerToolRequest = { callId: "call-search", wireName: "tool_search", freeform: false,
+      arguments: { query: "Completion Verifier" } };
+    expect(isInternalProtocolTool(request.wireName)).toBe(true);
+    const batch = coordinator.prepareToolBatch(parsed([]), [request], "browser-search")!;
+    expect(batch.operations).toEqual([]);
+    expect(batch.replayedCompleted).toEqual([]);
+    coordinator.markBatchDispatched(batch);
+    expect(repository.listOperations(context.mission.id)).toEqual([]);
+    database.close();
+  });
+
+  test("duplicate and distinct tool_search identities create zero durable rows", () => {
+    const { database, repository, coordinator, context } = fixture();
+    const searches: BrokerToolRequest[] = [
+      { callId: "call-search-a", wireName: "tool_search", freeform: false, arguments: { query: "verifier" } },
+      { callId: "call-search-duplicate", wireName: "tool_search", freeform: false, arguments: { query: "verifier" } },
+      { callId: "call-search-b", wireName: "tool_search", freeform: false, arguments: { query: "mission completion" } },
+    ];
+    const batch = coordinator.prepareToolBatch(parsed([]), searches, "browser-searches")!;
+    coordinator.markBatchDispatched(batch);
+    expect(repository.listOperations(context.mission.id)).toHaveLength(0);
+    database.close();
+  });
+
   test("completed operation is returned from durable state and never prepared for replay", () => {
     const { database, repository, coordinator, context } = fixture();
     const tool = request("Get-Date", "call-date");

@@ -160,6 +160,22 @@ describe("Mission Runtime Phase 4 process recovery", () => {
     value.database.close();
   });
 
+  test("startup recovery safely reconciles legacy dispatched tool_search", () => {
+    const value = fixture();
+    const mission = value.repository.getMission(value.context.mission.id)!;
+    const operation = value.repository.prepareOperation({ missionId: mission.id, stepId: value.context.step.id,
+      attemptId: value.context.attempt.id, operationKey: "legacy-search", toolName: "tool_search",
+      safetyClass: "NON_IDEMPOTENT_SIDE_EFFECT", operationInput: { query: "mission verifier" } }, mission.fencingToken);
+    value.repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
+    value.repository.transitionOperation(operation.id, "DISPATCHED", mission.fencingToken);
+    const scan = value.recovery.scan(new Date(Date.now() + 120_000));
+    expect(scan.plans).toHaveLength(1);
+    expect(value.repository.getOperation(operation.id)?.status).toBe("CANCELLED");
+    expect(scan.plans[0]?.unknownOperations).toEqual([]);
+    expect(scan.plans[0]?.recommendedAction).toBe("RESUME_SAFE");
+    value.database.close();
+  });
+
   test("all Phase 4 failure domains generate the documented recovery ladder", () => {
     const domains = [
       "BROWSER_PAGE_CRASH", "BROWSER_WORKER_CRASH", "BROWSER_PROCESS_CRASH", "CODEX_CHILD_CRASH",

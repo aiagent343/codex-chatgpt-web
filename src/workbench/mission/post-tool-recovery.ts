@@ -148,6 +148,11 @@ export function classifyOperationSafety(request: BrokerToolRequest): OperationSa
   return "NON_IDEMPOTENT_SIDE_EFFECT";
 }
 
+/** Client-side protocol helpers do not represent durable user/business effects. */
+export function isInternalProtocolTool(toolName: string): boolean {
+  return toolName.trim().toLowerCase() === "tool_search";
+}
+
 function boundedOutput(output: unknown): unknown {
   const encoded = JSON.stringify(output ?? null);
   if (encoded.length <= MAX_RECOVERY_OUTPUT_CHARS) return output ?? null;
@@ -581,6 +586,10 @@ export class PostToolRecoveryCoordinator {
     const operations: MissionOperationRecord[] = [];
     const replayedCompleted: MissionOperationRecord[] = [];
     for (const request of requests) {
+      // tool_search only asks Codex to load deferred tool definitions. Codex returns a
+      // tool_search_output (not a function_call_output), so it must never enter the
+      // durable business-operation registry or OPERATION_RESOLUTION completion gate.
+      if (isInternalProtocolTool(request.wireName)) continue;
       if (context.attempt.component === "verify-gap-repair") {
         assertRepairToolTargets(currentGapTargets(this.repository, context.mission.id), request);
       }

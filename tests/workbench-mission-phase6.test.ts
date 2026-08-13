@@ -209,6 +209,23 @@ describe("Mission Runtime Phase 6 durable control and UI", () => {
     expect(item.repository.getMissionControl(item.context.mission.id)).toMatchObject({ paused: true, pauseRequested: false });
   });
 
+  test("resume reconciles legacy tool_search but preserves the same Mission and thread", () => {
+    const item = fixture();
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    item.repository.requestPause(mission.id, mission.fencingToken, "RUNNING");
+    item.repository.commitPause(mission.id, mission.fencingToken);
+    // Simulate a row admitted by an older runtime after the durable pause checkpoint.
+    const search = item.repository.prepareOperation({ missionId: mission.id, stepId: item.context.step.id,
+      attemptId: item.context.attempt.id, operationKey: "search-before-pause", toolName: "tool_search",
+      safetyClass: "NON_IDEMPOTENT_SIDE_EFFECT", operationInput: { query: "Completion Verifier" } }, mission.fencingToken);
+    item.repository.transitionOperation(search.id, "DISPATCHING", mission.fencingToken);
+    item.repository.transitionOperation(search.id, "DISPATCHED", mission.fencingToken);
+    const resumed = item.repository.resumePausedMission(mission.id, "resume-owner", 60_000);
+    expect(resumed.mission.id).toBe(mission.id);
+    expect(item.repository.listAttempts(mission.id)[0]?.codexThreadId).toBe("thread-phase6");
+    expect(item.repository.getOperation(search.id)?.status).toBe("CANCELLED");
+  });
+
   test("pause request wins component recovery and resume keeps the same Mission and thread", () => {
     const item = fixture();
     item.repository.transitionStep(item.context.step.id, "RECOVERING", item.context.mission.fencingToken);

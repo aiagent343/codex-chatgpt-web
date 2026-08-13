@@ -98,6 +98,9 @@ export class MissionVerifier {
     const mission = this.repository.getMission(missionId);
     if (!mission) throw new Error(`Mission not found: ${missionId}`);
     const contract = this.ensureContract(missionId, cwd);
+    // Read authoritative current state every round. Legacy builds could admit
+    // client-only tool_search calls, which never have a function output.
+    this.repository.reconcileInternalProtocolOperations(missionId, mission.fencingToken);
     const operations = this.repository.listOperations(missionId);
     const steps = this.repository.listSteps(missionId);
     const artifacts = this.listArtifacts(mission.conversationId);

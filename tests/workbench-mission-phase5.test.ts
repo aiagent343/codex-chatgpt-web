@@ -139,6 +139,42 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     expect(item.verifier.verifyDeterministic(mission.id, item.root).status).toBe("PASS");
   });
 
+  test("OPERATION_RESOLUTION reconciles legacy tool_search from current SQLite state", () => {
+    const item = fixture("load a capability then finish");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = item.repository.getAcceptanceContract(mission.id)!;
+    contract.requirements = [requirement("REQ_OP", "OPERATION_RESOLUTION")];
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    const legacy = item.repository.prepareOperation({ missionId: mission.id, stepId: item.context.step.id,
+      attemptId: item.context.attempt.id, operationKey: "legacy-search", toolName: "tool_search",
+      safetyClass: "NON_IDEMPOTENT_SIDE_EFFECT", operationInput: { query: "Completion Verifier" } }, mission.fencingToken);
+    item.repository.transitionOperation(legacy.id, "DISPATCHING", mission.fencingToken);
+    item.repository.transitionOperation(legacy.id, "DISPATCHED", mission.fencingToken);
+    expect(item.verifier.verifyDeterministic(mission.id, item.root).status).toBe("PASS");
+    expect(item.repository.getOperation(legacy.id)?.status).toBe("CANCELLED");
+    expect(item.repository.getOperation(legacy.id)?.output).toEqual({
+      reconciled: true, reason: "internal_protocol_tool_not_business_operation",
+    });
+  });
+
+  test("real dispatched business operation still fails resolution and no-progress protection remains", () => {
+    const item = fixture("perform a real external action");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = item.repository.getAcceptanceContract(mission.id)!;
+    contract.requirements = [requirement("REQ_OP", "OPERATION_RESOLUTION")];
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    const external = item.repository.prepareOperation({ missionId: mission.id, stepId: item.context.step.id,
+      attemptId: item.context.attempt.id, operationKey: "external", toolName: "send_email",
+      safetyClass: "NON_IDEMPOTENT_SIDE_EFFECT", operationInput: { message: "once" } }, mission.fencingToken);
+    item.repository.transitionOperation(external.id, "DISPATCHING", mission.fencingToken);
+    item.repository.transitionOperation(external.id, "DISPATCHED", mission.fencingToken);
+    const first = item.verifier.verifyDeterministic(mission.id, item.root);
+    const second = item.verifier.verifyDeterministic(mission.id, item.root);
+    expect(first.status).toBe("FAIL_RECOVERABLE");
+    expect(second.gaps).toEqual(first.gaps);
+    expect(item.repository.getOperation(external.id)?.status).toBe("DISPATCHED");
+  });
+
   test("artifact requires ready registry, readable file, matching SHA, and PPTX signature", () => {
     const item = fixture("生成 PPTX");
     expect(item.verifier.verifyDeterministic(item.context.mission.id, item.root).status).toBe("FAIL_RECOVERABLE");

@@ -209,9 +209,10 @@ export class MissionRepository {
     const before = this.requireMission(missionId);
     const control = this.getMissionControl(missionId);
     if (!control?.paused || !control.resumePhase) throw new MissionRuntimeError("Mission is not paused", "mission_not_paused");
+    const owned = this.acquireMissionLease(missionId, instanceId, leaseMs, at);
+    this.reconcileInternalProtocolOperations(missionId, owned.fencingToken);
     const unknown = this.listOperations(missionId).filter(value => value.status === "UNKNOWN"
       && value.safetyClass === "NON_IDEMPOTENT_SIDE_EFFECT");
-    const owned = this.acquireMissionLease(missionId, instanceId, leaseMs, at);
     const timestamp = at.toISOString();
     if (unknown.length) {
       const step = owned.currentStepId ? this.listSteps(missionId).find(value => value.id === owned.currentStepId) : null;
@@ -349,6 +350,13 @@ export class MissionRepository {
   getOperation(id: string): MissionOperationRecord | null {
     const row = this.database.sqlite.query("SELECT * FROM mission_operations WHERE id = ?").get(id) as any;
     return row ? operationFromRow(row) : null;
+  }
+  reconcileInternalProtocolOperations(missionId: string, expectedFencingToken: number): MissionOperationRecord[] {
+    const stale = this.listOperations(missionId).filter(operation => operation.toolName.toLowerCase() === "tool_search"
+      && ["PREPARED", "DISPATCHING", "DISPATCHED"].includes(operation.status));
+    return stale.map(operation => this.transitionOperation(operation.id, "CANCELLED", expectedFencingToken, {
+      output: { reconciled: true, reason: "internal_protocol_tool_not_business_operation" },
+    }));
   }
   listCheckpoints(missionId: string): MissionCheckpointRecord[] {
     return (this.database.sqlite.query("SELECT * FROM mission_checkpoints WHERE mission_id = ? ORDER BY sequence")
@@ -707,6 +715,7 @@ export class MissionRepository {
     if (!ACTIVE_MISSION_STATUSES.includes(before.status as any)) return null;
     if (before.leaseExpiresAt && before.leaseExpiresAt > at.toISOString()) return null;
     const owned = this.takeoverExpiredMission(missionId, instanceId, leaseMs, at);
+    this.reconcileInternalProtocolOperations(missionId, owned.fencingToken);
     const operations = this.listOperations(missionId);
     const completed: string[] = [], retryable: string[] = [], verify: string[] = [], unknown: string[] = [];
     for (const operation of operations) {
