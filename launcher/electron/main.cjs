@@ -35,6 +35,7 @@ const {
   bridgeRouteStartupPlan,
   createStateStore,
   nextSessionRefreshReminderAt,
+  shouldRepairRouteAfterFailedStartup,
   validateSidebarState,
 } = require("./state.cjs");
 const {
@@ -885,6 +886,13 @@ async function start() {
     }
     try {
       let route = await runtimeHost.bridgeStatus();
+      if (shouldRepairRouteAfterFailedStartup(stateStore.read(), route)) {
+        const repaired = await runtimeHost.setBridgeEnabled(true);
+        route = { ...route, ...repaired, installed: true, catalogActive: true };
+        logger.warn("bridge.route_repaired_after_failed_startup", {
+          isolatedCodexHome: ISOLATED_CODEX.codexHome,
+        });
+      }
       if (route.installed && route.active && route.catalogActive === false) {
         const connected = await runtimeHost.setBridgeEnabled(true);
         route = { ...route, ...connected, installed: true, catalogActive: true };

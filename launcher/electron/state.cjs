@@ -125,6 +125,17 @@ function bridgeRouteStartupPlan(current, route) {
   };
 }
 
+function shouldRepairRouteAfterFailedStartup(current, route) {
+  return Boolean(
+    current
+    && route?.installed === true
+    && route.active === false
+    && current.bridgeEnabled === false
+    && current.coreSetupComplete === false
+    && current.codexRestartRequired === true,
+  );
+}
+
 function createStateStore(filePath) {
   let state = readState(filePath);
   return {
@@ -147,5 +158,6 @@ module.exports = {
   bridgeRouteStartupPlan,
   createStateStore,
   nextSessionRefreshReminderAt,
+  shouldRepairRouteAfterFailedStartup,
   validateSidebarState,
 };

@@ -8,6 +8,7 @@ const {
   bridgeRouteStartupPlan,
   createStateStore,
   nextSessionRefreshReminderAt,
+  shouldRepairRouteAfterFailedStartup,
   validateSidebarState,
 } = require("../electron/state.cjs");
 
@@ -172,4 +173,28 @@ test("startup follows an installed route and starts the runtime only while it is
     },
     shouldStartRuntime: true,
   });
+});
+
+test("startup repairs only the disconnected route left by a recorded startup failure", () => {
+  const disconnected = { installed: true, active: false };
+  assert.equal(shouldRepairRouteAfterFailedStartup({
+    bridgeEnabled: false,
+    coreSetupComplete: false,
+    codexRestartRequired: true,
+  }, disconnected), true);
+  assert.equal(shouldRepairRouteAfterFailedStartup({
+    bridgeEnabled: false,
+    coreSetupComplete: true,
+    codexRestartRequired: false,
+  }, disconnected), false);
+  assert.equal(shouldRepairRouteAfterFailedStartup({
+    bridgeEnabled: true,
+    coreSetupComplete: false,
+    codexRestartRequired: true,
+  }, disconnected), false);
+  assert.equal(shouldRepairRouteAfterFailedStartup({
+    bridgeEnabled: false,
+    coreSetupComplete: false,
+    codexRestartRequired: true,
+  }, { installed: true, active: true }), false);
 });
