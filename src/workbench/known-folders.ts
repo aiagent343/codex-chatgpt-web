@@ -11,6 +11,11 @@ export const resolveWindowsKnownFolder: KnownFolderResolver = name => {
   if (process.platform !== "win32") {
     throw new Error(`Windows Known Folder ${name} is unavailable on ${process.platform}`);
   }
+  const injected = process.env[`CODEX_WEB_GPT_KNOWN_FOLDER_${name.toUpperCase()}`]?.trim();
+  if (injected) {
+    cache.set(name, injected);
+    return injected;
+  }
   const value = execFileSync("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
     `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); [Environment]::GetFolderPath('${name}')`], {
     encoding: "utf8", timeout: 10_000, windowsHide: true,

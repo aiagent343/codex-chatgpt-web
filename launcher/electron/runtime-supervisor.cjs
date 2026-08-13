@@ -419,6 +419,8 @@ class RuntimeSupervisor {
         ...(this.codexJournalPath
           ? { CODEX_CHATGPT_WEB_CODEX_JOURNAL: this.codexJournalPath }
           : {}),
+        ...(process.platform === "win32" && typeof this.app?.getPath === "function"
+          ? { CODEX_WEB_GPT_KNOWN_FOLDER_DESKTOP: this.app.getPath("desktop") } : {}),
         CODEX_CHATGPT_WEB_BROWSER_HOST_DESCRIPTOR: this.browserDescriptorPath,
       },
       stdio: ["ignore", "pipe", "pipe"],

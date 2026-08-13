@@ -5,6 +5,11 @@ import { resolveWindowsKnownFolder, type KnownFolderResolver } from "../known-fo
 export const VERIFICATION_MODES = [
   "DETERMINISTIC", "TOOL_EVIDENCE", "ARTIFACT_EVIDENCE", "MODEL_ASSISTED", "USER_CONFIRMATION",
 ] as const;
+export const DETERMINISTIC_REQUIREMENT_TYPES = new Set([
+  "UNSAFE_OPERATION_GATE", "OPERATION_RESOLUTION", "DIRECTORY_EXISTS", "FILE_EXISTS", "FILE_EXACT",
+  "FILE_ABSENT", "READBACK_CONFIRMED", "FILE_SHA256", "FILE_COUNT", "TOOL_OUTPUT_PATTERN",
+  "GIT_HEAD", "GIT_COMMIT", "ARTIFACT_READY",
+]);
 export type VerificationMode = typeof VERIFICATION_MODES[number];
 export type AcceptanceRequirementStatus = "PENDING" | "PASS" | "FAIL" | "WAITING_USER";
 
@@ -44,6 +49,9 @@ export type VerificationStatus = "PASS" | "FAIL_RECOVERABLE" | "WAITING_USER" | 
 export interface VerificationGap {
   gapId: string;
   requirementId: string;
+  requirementType?: string;
+  target?: string;
+  reason?: string;
   expected: string;
   actual: string;
   repairInstruction: string;
@@ -60,6 +68,10 @@ export interface VerificationEvidence {
   actualTextSha256?: string;
   exact?: boolean;
   canonicalTargetId?: string;
+  actualLength?: number;
+  expectedLength?: number;
+  expectedSha256?: string;
+  exists?: boolean;
 }
 
 export interface VerificationRequirementResult extends AcceptanceRequirement {
@@ -107,7 +119,8 @@ function addRequirement(target: AcceptanceRequirement[], input: Omit<AcceptanceR
 }
 
 function exactContent(goal: string): string | undefined {
-  const match = /(?:文件(?:最终)?内容|内容)\s*(?:必须\s*)?(?:完全\s*)?(?:等于|为|是)\s*[：:\s“”"']*([^\r\n“”"'，。,;；]{1,500})/i.exec(goal)
+  const modifiers = "(?:(?:byte[- ]?exact|字节(?:完全|精确)?一致|完全|严格|精确)\\s*)*";
+  const match = new RegExp(`(?:文件(?:最终)?内容|内容)\\s*(?:必须\\s*)?${modifiers}(?:等于|为|是)\\s*[：:\\s“”"']*([^\\r\\n“”"'，。,;；]{1,500})`, "i").exec(goal)
     ?? /content\s*(?:must\s*)?(?:exactly\s*)?(?:equal|be|is)\s*[：:\s“”"']*([^\r\n“”"'，。,;；]{1,500})/i.exec(goal);
   return match?.[1]?.trim().replace(/[，。,;；]\s*$/, "") || undefined;
 }
@@ -120,12 +133,25 @@ function explicitReadbackRequested(goal: string): boolean {
   return /(?:重新)?读取|读回|read\s*back|re-?read/i.test(goal);
 }
 
+function pathOccurrenceMode(goal: string, index: number, length: number): "PRESENT" | "ABSENT" | "REFERENCE" {
+  const prefix = goal.slice(Math.max(0, index - 120), index);
+  const clause = prefix.slice(Math.max(prefix.lastIndexOf("。"), prefix.lastIndexOf("；")) + 1);
+  const suffix = goal.slice(index + length, index + length + 40);
+  if (/^\s*(?:不是|并非|不代表|is\s+not)\s*(?:真正的?\s*)?(?:桌面|desktop)/i.test(suffix)) {
+    return "REFERENCE";
+  }
+  return /(?:禁止|不得|不要|不能|不允许|must\s+not|do\s+not|never)[^。；.]{0,100}$/i.test(clause)
+    ? "ABSENT" : "PRESENT";
+}
+
 function explicitFileRequirements(goal: string, cwd: string, requirements: AcceptanceRequirement[], targets: AcceptanceTarget[],
   knownFolder: KnownFolderResolver): void {
-  const pathMatches = [...goal.matchAll(/(?:^|[\s“”"'`：:])([A-Za-z]:[\\/][^\r\n“”"'`]+?\.[A-Za-z0-9]{1,8}|[\w\-.\u4e00-\u9fff]+\.(?:txt|json|csv|md|pptx|zip))(?:[\s“”"'`，。,;；]|$)/g)];
+  const pathMatches = [...goal.matchAll(/(?:^|[\s“”"'`：:])([A-Za-z]:[\\/][^\r\n“”"'`，。,;；]+?\.[A-Za-z0-9]{1,8}|[\w\-.\u4e00-\u9fff]+\.(?:txt|json|csv|md|pptx|zip))(?:[\s“”"'`，。,;；]|$)/g)];
   const exact = exactContent(goal);
   for (const match of pathMatches) {
     const raw = match[1]!.trim();
+    const occurrenceMode = pathOccurrenceMode(goal, match.index ?? 0, match[0].length);
+    if (occurrenceMode === "REFERENCE") continue;
     const semanticLocation = !isAbsolute(raw) && desktopRequested(goal) ? "DESKTOP" : undefined;
     const path = isAbsolute(raw) ? resolve(raw)
       : semanticLocation === "DESKTOP" ? join(knownFolder("Desktop"), raw) : resolve(cwd, raw);
@@ -138,6 +164,11 @@ function explicitFileRequirements(goal: string, cwd: string, requirements: Accep
     const location = { canonicalTargetId: target.canonicalTargetId, locationKind: target.locationKind,
       resolvedAbsolutePath: path, ...(target.knownFolder ? { knownFolder: target.knownFolder } : {}),
       ...(target.relativePath ? { relativePath: target.relativePath } : {}) };
+    if (occurrenceMode === "ABSENT") {
+      addRequirement(requirements, { description: `Forbidden target must remain absent: ${path}`, type: "FILE_ABSENT",
+        required: true, verificationMode: "DETERMINISTIC", expected: { path, ...location } });
+      continue;
+    }
     const existsRequirement = addRequirement(requirements, { description: `Required output exists: ${path}`, type: "FILE_EXISTS",
       required: true, verificationMode: "DETERMINISTIC", expected: { path, ...location } });
     if (exact) addRequirement(requirements, { description: `Required exact content for ${path}`, type: "FILE_EXACT", required: true,
@@ -243,6 +274,10 @@ export function acceptanceContractFromJson(raw: string): MissionAcceptanceContra
     if (!requirement.requirementId || seen.has(requirement.requirementId) || !requirement.description
       || typeof requirement.required !== "boolean" || !VERIFICATION_MODES.includes(requirement.verificationMode)) {
       throw new Error("Acceptance Contract contains an invalid requirement");
+    }
+    if ((requirement.verificationMode === "DETERMINISTIC" || requirement.verificationMode === "TOOL_EVIDENCE"
+      || requirement.verificationMode === "ARTIFACT_EVIDENCE") && !DETERMINISTIC_REQUIREMENT_TYPES.has(requirement.type)) {
+      throw new Error(`Acceptance Contract contains a requirement without a closure evaluator: ${requirement.type}`);
     }
     seen.add(requirement.requirementId);
   }

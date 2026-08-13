@@ -9,7 +9,7 @@ import type { MissionRecoveryCoordinator } from "./mission/recovery";
 import { classifyMissionFailure } from "./mission/phase4-recovery";
 import { existingAbsoluteDirectory } from "./cwd";
 import { MissionCompletionCoordinator, type CompletionGateOutcome } from "./mission/completion";
-import { parseModelVerifierDecision } from "./mission/acceptance";
+import { parseModelVerifierDecision, type VerificationGap } from "./mission/acceptance";
 
 const MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
 const MAX_PROMPT_CHARS = 64 * 1024;
@@ -49,6 +49,11 @@ function effortForModel(model: string): string {
 function boundedContent(value: string): string {
   if (value.length <= MAX_EVENT_CONTENT_CHARS) return value;
   return `${value.slice(0, MAX_EVENT_CONTENT_CHARS)}\n[Workbench display truncated at ${MAX_EVENT_CONTENT_CHARS} characters]`;
+}
+
+export function formatVerificationGap(value: VerificationGap): string {
+  const target = value.target ? ` target=${value.target}` : "";
+  return `- ${value.requirementId} ${value.requirementType ?? "UNKNOWN"}${target}: ${value.reason ?? value.actual}; actual=${value.actual}`;
 }
 
 export class ConversationManager {
@@ -190,13 +195,19 @@ export class ConversationManager {
       ? this.artifacts.prepare(conversationId, runId)
       : null;
     const controller = new AbortController();
-    const missionContext = this.missionRecovery?.createTurnMission({
-      conversationId: conversation.id,
-      title: deterministicTitle(prompt),
-      goal: prompt,
-      cwd: conversation.cwd,
-      ...(conversation.codexThreadId ? { threadId: conversation.codexThreadId } : {}),
-    });
+    let missionContext;
+    try {
+      missionContext = this.missionRecovery?.createTurnMission({
+        conversationId: conversation.id,
+        title: deterministicTitle(prompt),
+        goal: prompt,
+        cwd: conversation.cwd,
+        ...(conversation.codexThreadId ? { threadId: conversation.codexThreadId } : {}),
+      });
+    } catch (error) {
+      throw new WorkbenchError(`Acceptance target resolution failed: ${error instanceof Error ? error.message : String(error)}`,
+        503, "acceptance_target_resolution_failed");
+    }
     this.active = { conversationId, controller, runId, artifact,
       ...(missionContext ? { missionId: missionContext.mission.id, attemptId: missionContext.attempt.id } : {}) };
     this.database.updateConversation(conversationId, { status: "running", lastTurnAt: new Date().toISOString() });
@@ -562,19 +573,19 @@ export class ConversationManager {
     }
     if (outcome.action === "WAITING_USER") {
       this.database.updateConversation(conversation.id, { status: "idle" });
-      this.publishStatus(conversation.id, `任务需要用户确认：\n${outcome.result.gaps.map(value => `- ${value.actual}`).join("\n")}`,
+      this.publishStatus(conversation.id, `任务需要用户确认：\n${outcome.result.gaps.map(formatVerificationGap).join("\n")}`,
         "mission_waiting_user", { runId, verificationId: outcome.result.verificationId });
       return false;
     }
     if (outcome.action === "TERMINAL") {
       this.database.updateConversation(conversation.id, { status: "error" });
-      this.publishStatus(conversation.id, `任务未能通过确定性完成验证：\n${outcome.result.gaps.map(value => `- ${value.actual}`).join("\n")}`,
+      this.publishStatus(conversation.id, `任务未能通过确定性完成验证：\n${outcome.result.gaps.map(formatVerificationGap).join("\n")}`,
         "mission_verification_terminal", { runId, verificationId: outcome.result.verificationId,
           reasonCode: outcome.result.reasonCode });
       return false;
     }
     if (outcome.action === "REPAIR") {
-      this.publishStatus(conversation.id, `发现未完成项，继续处理：\n${outcome.result.gaps.map(value => `- ${value.actual}`).join("\n")}`,
+      this.publishStatus(conversation.id, `发现未完成项，继续处理：\n${outcome.result.gaps.map(formatVerificationGap).join("\n")}`,
         "mission_gap_repair", { runId, verificationId: outcome.result.verificationId });
       const nextRunId = randomUUID();
       const nextController = new AbortController();

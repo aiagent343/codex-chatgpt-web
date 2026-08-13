@@ -13,6 +13,11 @@ export type CompletionGateOutcome =
 
 function sha256(value: string): string { return createHash("sha256").update(value).digest("hex"); }
 
+function verificationProgressFingerprint(result: VerificationResult): string {
+  return sha256(JSON.stringify({ gaps: result.gaps.map(value => ({ requirementId: value.requirementId,
+    expected: value.expected, actual: value.actual })), evidence: result.evidence.map(value => value.evidenceId).sort() }));
+}
+
 export class MissionCompletionCoordinator {
   constructor(readonly recovery: PostToolRecoveryCoordinator,
     readonly verifier = new MissionVerifier(recovery.repository),
@@ -65,6 +70,13 @@ export class MissionCompletionCoordinator {
       return { action: "COMPLETE", result, candidateFinal };
     }
     if (result.status === "FAIL_RECOVERABLE" && result.repairAttempt < this.repairBudget) {
+      const previous = this.recovery.repository.latestVerificationResult(missionId);
+      if (previous && verificationProgressFingerprint(previous) === verificationProgressFingerprint(result)) {
+        result = { ...result, status: "FAIL_TERMINAL", reasonCode: "verification_no_progress",
+          recommendedNextAction: "TERMINAL" };
+        this.recovery.verificationFailedTerminal(missionId, result);
+        return { action: "TERMINAL", result };
+      }
       const repair = this.recovery.prepareVerificationGapRepair(missionId, result);
       return { action: "REPAIR", result, prompt: repair.prompt, context: repair.context };
     }

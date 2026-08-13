@@ -316,8 +316,9 @@ export class MissionRepository {
     return attemptFromRow(this.database.sqlite.query("SELECT * FROM mission_attempts WHERE id=?").get(id));
   }
 
-  createMission(input: { conversationId: string; title: string; goal: string; acceptanceCriteria?: unknown; id?: string }): MissionRecord {
-    const id = input.id ?? randomUUID(); const timestamp = now();
+  createMission(input: { conversationId: string; title: string; goal: string; acceptanceCriteria?: unknown; id?: string;
+    createdAt?: string }): MissionRecord {
+    const id = input.id ?? randomUUID(); const timestamp = input.createdAt ?? now();
     this.database.sqlite.transaction(() => {
       this.database.sqlite.query(`INSERT INTO missions(
         id,conversation_id,title,goal,acceptance_criteria_json,status,created_at,updated_at

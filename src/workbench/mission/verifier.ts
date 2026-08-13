@@ -9,6 +9,11 @@ import type { MissionRepository } from "./repository";
 import { resolveWindowsKnownFolder, type KnownFolderResolver } from "../known-folders";
 
 export const PHASE5_VERIFICATION_REPAIR_BUDGET = 3;
+export const MISSION_VERIFIER_CLOSURE_TYPES = new Set([
+  "UNSAFE_OPERATION_GATE", "OPERATION_RESOLUTION", "DIRECTORY_EXISTS", "FILE_EXISTS", "FILE_EXACT",
+  "FILE_ABSENT", "READBACK_CONFIRMED", "FILE_SHA256", "FILE_COUNT", "TOOL_OUTPUT_PATTERN",
+  "GIT_HEAD", "GIT_COMMIT", "ARTIFACT_READY",
+]);
 
 function sha256(value: string | Uint8Array): string { return createHash("sha256").update(value).digest("hex"); }
 function bounded(value: unknown, limit = 1_000): string {
@@ -34,8 +39,33 @@ function resultFor(requirement: AcceptanceRequirement, status: VerificationRequi
 
 function gap(index: number, requirement: AcceptanceRequirement, expected: string, actual: string): VerificationGap {
   return { gapId: `GAP_${String(index).padStart(3, "0")}_${requirement.requirementId}`,
-    requirementId: requirement.requirementId, expected, actual,
+    requirementId: requirement.requirementId, requirementType: requirement.type,
+    ...(typeof requirement.expected?.resolvedAbsolutePath === "string"
+      ? { target: requirement.expected.resolvedAbsolutePath } : {}),
+    reason: `${requirement.type} is not satisfied`, expected, actual,
     repairInstruction: `Satisfy only this missing requirement: ${requirement.description}. Expected ${expected}; observed ${actual}.` };
+}
+
+function operationCommand(input: unknown): string {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return "";
+  const record = input as Record<string, unknown>;
+  return typeof record.command === "string" ? record.command : typeof record.input === "string" ? record.input : "";
+}
+
+function pathIdentity(path: string): string {
+  const normalized = path.replaceAll("/", "\\");
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function successfulReadbackOperation(operations: ReturnType<MissionRepository["listOperations"]>, path: string) {
+  const expectedPath = pathIdentity(path);
+  return operations.find(operation => {
+    if (operation.status !== "COMPLETED" || operationExitCode(operation.output) !== 0) return false;
+    const command = operationCommand(operation.input);
+    if (/^\s*node(?:\.exe)?\b/i.test(command)) return false;
+    if (!/\b(?:ReadAllBytes|ReadAllText|Get-Content|gc\s+-(?:LiteralPath|Path)|type\s+)/i.test(command)) return false;
+    return pathIdentity(command).includes(expectedPath);
+  });
 }
 
 export interface DeterministicVerification {
@@ -120,7 +150,7 @@ export class MissionVerifier {
           current = resultFor(requirement, "FAIL", "Required directory is missing");
           gaps.push(gap(gaps.length + 1, requirement, `${path} is a directory`, "missing"));
         } else current = resultFor(requirement, "PASS", "Directory exists");
-      } else if (["FILE_EXISTS", "FILE_EXACT", "READBACK_CONFIRMED"].includes(requirement.type)) {
+      } else if (["FILE_EXISTS", "FILE_EXACT", "FILE_ABSENT", "READBACK_CONFIRMED"].includes(requirement.type)) {
         const target = acceptanceTargetForRequirement(contract, requirement);
         const path = target?.resolvedAbsolutePath ?? String(requirement.expected?.path ?? "");
         if (target && (requirement.expected?.resolvedAbsolutePath !== path || requirement.expected?.path !== path)) {
@@ -129,26 +159,54 @@ export class MissionVerifier {
           requirements.push(current);
           continue;
         }
-        if (!path || !existsSync(path) || !statSync(path).isFile()) {
+        const fileExists = Boolean(path && existsSync(path) && statSync(path).isFile());
+        if (requirement.type === "FILE_ABSENT") {
+          const id = `file_absent:${requirement.requirementId}:${sha256(path)}`;
+          evidence.push({ evidenceId: id, kind: "FORBIDDEN_TARGET_ABSENT", requirementId: requirement.requirementId,
+            path, summary: `${path}; exists=${fileExists}`, exists: fileExists,
+            ...(target ? { canonicalTargetId: target.canonicalTargetId } : {}) });
+          evidenceRefs.push(id);
+          if (fileExists) {
+            waitingUser = true;
+            current = resultFor(requirement, "FAIL", "Forbidden file exists", evidenceRefs);
+            gaps.push(gap(gaps.length + 1, requirement, `${path} absent`, "forbidden file exists"));
+          } else current = resultFor(requirement, "PASS", "Forbidden target is absent", evidenceRefs);
+        } else if (!fileExists) {
           current = resultFor(requirement, "FAIL", "Required file is missing");
           gaps.push(gap(gaps.length + 1, requirement, `${path} exists`, "missing"));
+        } else if (requirement.type === "READBACK_CONFIRMED") {
+          const operation = successfulReadbackOperation(operations, path);
+          if (!operation) {
+            current = resultFor(requirement, "FAIL", "No successful durable read operation targets the canonical file");
+            gaps.push(gap(gaps.length + 1, requirement, `successful read operation for ${path}`, "no matching successful ToolOutput"));
+          } else {
+            const id = `file_readback:${requirement.requirementId}:${operation.id}`;
+            evidence.push({ evidenceId: id, kind: "FILE_READBACK_OPERATION", sourceId: operation.id,
+              requirementId: requirement.requirementId, path, summary: `${path}; successfulOperation=${operation.id}`,
+              ...(operation.outputHash ? { sha256: operation.outputHash } : {}),
+              ...(target ? { canonicalTargetId: target.canonicalTargetId } : {}) });
+            current = resultFor(requirement, "PASS", "Successful durable read operation targets the canonical file", [id]);
+          }
         } else {
           const bytes = readFileSync(path);
           const actualHash = sha256(bytes);
           const expectedContent = requirement.expected?.content;
           const exact = expectedContent === undefined || bytes.equals(Buffer.from(String(expectedContent), "utf8"));
-          const kind = requirement.type === "READBACK_CONFIRMED" ? "FILE_READBACK" : "FILE";
+          const expectedBytes = expectedContent === undefined ? undefined : Buffer.from(String(expectedContent), "utf8");
+          const kind = requirement.type === "FILE_EXACT" ? "FILE_CONTENT_EXACT" : "FILESYSTEM_EXISTS";
           const id = `${kind.toLowerCase()}:${requirement.requirementId}:${sha256(path)}:${actualHash}`;
           evidence.push({ evidenceId: id, kind, requirementId: requirement.requirementId, path,
             summary: `${path}; bytes=${bytes.byteLength}; exact=${exact}`, sha256: actualHash,
             actualTextSha256: sha256(bytes.toString("utf8")), exact,
+            actualLength: bytes.byteLength, ...(expectedBytes ? { expectedLength: expectedBytes.byteLength,
+              expectedSha256: sha256(expectedBytes) } : {}), exists: true,
             ...(target ? { canonicalTargetId: target.canonicalTargetId } : {}) });
           evidenceRefs.push(id);
-          if ((requirement.type === "FILE_EXACT" || requirement.type === "READBACK_CONFIRMED") && !exact) {
+          if (requirement.type === "FILE_EXACT" && !exact) {
             current = resultFor(requirement, "FAIL", "File content does not exactly match", evidenceRefs);
             gaps.push(gap(gaps.length + 1, requirement, JSON.stringify(requirement.expected?.content), JSON.stringify(bytes.toString("utf8"))));
-          } else current = resultFor(requirement, "PASS",
-            requirement.type === "READBACK_CONFIRMED" ? "Deterministic file readback passed" : "Filesystem evidence passed", evidenceRefs);
+          } else current = resultFor(requirement, "PASS", requirement.type === "FILE_EXACT"
+            ? "Direct byte-exact filesystem evidence passed" : "Direct filesystem existence evidence passed", evidenceRefs);
         }
       } else if (requirement.type === "FILE_SHA256") {
         const path = String(requirement.expected?.path ?? "");

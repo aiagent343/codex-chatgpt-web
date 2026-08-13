@@ -5,6 +5,7 @@ import type { BrokerToolRequest } from "../../adapters/chatgpt-web/turn-broker";
 import type { MissionRepository } from "./repository";
 import type { MissionAttemptRecord, MissionOperationRecord, MissionRecord, MissionStepRecord, OperationSafetyClass } from "./types";
 import { createAcceptanceContract, type AcceptanceTarget, type VerificationResult } from "./acceptance";
+import type { KnownFolderResolver } from "../known-folders";
 
 const MAX_RECOVERY_OUTPUT_CHARS = 2 * 1024 * 1024;
 const DEFAULT_OVERALL_RECOVERY_BUDGET = 6;
@@ -100,6 +101,9 @@ function repairTargetAllowlist(targets: AcceptanceTarget[] | undefined): Set<str
 function assertRepairToolTargets(targets: AcceptanceTarget[] | undefined, request: BrokerToolRequest): void {
   const allowed = repairTargetAllowlist(targets);
   const command = commandText(request);
+  if (/^\s*node(?:\.exe)?\b/i.test(command)) {
+    throw new Error("Verification repair cannot depend on an external node command");
+  }
   const knownWrite = /\b(?:WriteAllBytes|WriteAllText|Set-Content|Add-Content|Out-File|New-Item)\b/i.test(command);
   if (!knownWrite) return;
   const writes = explicitPowerShellWriteTargets(command);
@@ -115,7 +119,8 @@ function currentGapTargets(repository: MissionRepository, missionId: string): Ac
   const latest = repository.latestVerificationResult(missionId);
   if (!contract || !latest) return [];
   const gapRequirementIds = new Set(latest.gaps.map(gap => gap.requirementId));
-  const targetIds = new Set(contract.requirements.filter(requirement => gapRequirementIds.has(requirement.requirementId))
+  const targetIds = new Set(contract.requirements.filter(requirement => gapRequirementIds.has(requirement.requirementId)
+      && (requirement.type === "FILE_EXISTS" || requirement.type === "FILE_EXACT"))
     .map(requirement => requirement.expected?.canonicalTargetId)
     .filter((value): value is string => typeof value === "string"));
   return (contract.targets ?? []).filter(target => targetIds.has(target.canonicalTargetId));
@@ -158,7 +163,8 @@ function rawInputItems(parsed: CodexParsedRequest): Array<Record<string, unknown
 }
 
 export class PostToolRecoveryCoordinator {
-  readonly options: { sleep?: (milliseconds: number) => Promise<void>; leaseMs?: number; instanceId?: string };
+  readonly options: { sleep?: (milliseconds: number) => Promise<void>; leaseMs?: number; instanceId?: string;
+    knownFolder?: KnownFolderResolver };
   readonly instanceId: string;
   readonly leaseMs: number;
 
@@ -166,6 +172,7 @@ export class PostToolRecoveryCoordinator {
     sleep?: (milliseconds: number) => Promise<void>;
     leaseMs?: number;
     instanceId?: string;
+    knownFolder?: KnownFolderResolver;
   }) {
     this.options = options ?? {};
     this.instanceId = this.options.instanceId ?? phase3RuntimeInstanceId;
@@ -173,16 +180,22 @@ export class PostToolRecoveryCoordinator {
   }
 
   createTurnMission(input: { conversationId: string; title: string; goal: string; cwd?: string; threadId?: string }): MissionContext {
+    const missionId = randomUUID();
+    const createdAt = new Date().toISOString();
+    const acceptance = createAcceptanceContract({ missionId, originalUserRequest: input.goal,
+      cwd: input.cwd ?? process.cwd(), createdAt, ...(this.options.knownFolder ? { knownFolder: this.options.knownFolder } : {}) });
     const mission = this.repository.createMission({
+      id: missionId,
       conversationId: input.conversationId,
       title: input.title,
       goal: input.goal,
-      acceptanceCriteria: ["Codex final answer persisted", "all tool operations durably resolved"],
+      acceptanceCriteria: acceptance,
+      createdAt,
     });
     const owned = this.repository.acquireMissionLease(mission.id, this.instanceId, this.leaseMs);
-    this.repository.setAcceptanceContract(owned.id, createAcceptanceContract({
-      missionId: owned.id, originalUserRequest: input.goal, cwd: input.cwd ?? process.cwd(), createdAt: owned.createdAt,
-    }), owned.fencingToken);
+    this.repository.checkpoint({ missionId: owned.id, eventType: "PLAN_CREATED",
+      state: { missionEvent: "ACCEPTANCE_CONTRACT_CREATED", contractVersion: acceptance.contractVersion,
+        requirementIds: acceptance.requirements.map(value => value.requirementId) } }, owned.fencingToken);
     this.repository.transitionMission(owned.id, "PLANNING", owned.fencingToken);
     const step = this.repository.addStep({
       missionId: owned.id, ordinal: 1, kind: "CODEX_TURN", title: input.title,
@@ -409,9 +422,15 @@ export class PostToolRecoveryCoordinator {
     const gapTargetIds = new Set(contract.requirements.filter(value => gapRequirementIds.has(value.requirementId))
       .map(value => value.expected?.canonicalTargetId).filter((value): value is string => typeof value === "string"));
     const canonicalTargets = (contract.targets ?? []).filter(target => gapTargetIds.has(target.canonicalTargetId));
+    const writableTargetIds = new Set(contract.requirements.filter(value => gapRequirementIds.has(value.requirementId)
+        && (value.type === "FILE_EXISTS" || value.type === "FILE_EXACT"))
+      .map(value => value.expected?.canonicalTargetId).filter((value): value is string => typeof value === "string"));
+    const allowedWriteTargets = (contract.targets ?? [])
+      .filter(target => writableTargetIds.has(target.canonicalTargetId))
+      .map(target => target.resolvedAbsolutePath);
     const envelope = { schemaVersion: 2, missionId, attemptId: activeAttempt.id, originalGoal: mission.goal,
       contractId: contract.contractId, contractVersion: contract.contractVersion, canonicalTargets,
-      allowedWriteTargets: canonicalTargets.map(target => target.resolvedAbsolutePath),
+      allowedWriteTargets,
       gaps: result.gaps, completedEvidence, repairAttempt: result.repairAttempt + 1 };
     this.repository.checkpoint({ missionId, stepId: step.id, attemptId: activeAttempt.id, eventType: "MODEL_CONTINUATION",
       state: { missionEvent: "VERIFY_GAP_REPAIR_STARTED", envelope } }, mission.fencingToken);
@@ -420,7 +439,8 @@ export class PostToolRecoveryCoordinator {
       prompt: [
         "The completion verifier found specific unmet requirements. Continue the same Mission and repair only these gaps.",
         "Canonical targets in the envelope are immutable and authoritative. Use resolvedAbsolutePath exactly; never reinterpret a Known Folder or fall back to CWD.",
-        "For deterministic byte verification, the runtime uses Node Buffer/crypto. Do not use Convert.ToHexString; PowerShell 5.1 may not provide it.",
+        "The Workbench verifier performs existence and byte-exact checks inside its own runtime. Do not invoke node, node.exe, Convert.ToHexString, or an extra shell command to prove deterministic filesystem state.",
+        "Only perform a successful readback of a canonical target when a READBACK_CONFIRMED gap explicitly requests it; use Windows PowerShell 5.1-compatible ReadAllBytes, ReadAllText, or Get-Content.",
         "Any write outside allowedWriteTargets will be rejected before dispatch.",
         "Do not repeat completed operations. The runtime independently blocks duplicate operation identities.",
         "After resolving the gaps, provide a complete corrected final answer.",

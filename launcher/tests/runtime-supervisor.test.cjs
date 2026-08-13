@@ -95,7 +95,7 @@ test("Provider children inherit the isolated Codex home and route journal", () =
   child.stdout = new PassThrough();
   child.stderr = new PassThrough();
   const supervisor = new RuntimeSupervisor({
-    app: {},
+    app: { getPath(name) { assert.equal(name, "desktop"); return "F:\\onedrive\\桌面"; } },
     logger: { info() {}, warn() {}, error() {} },
     lifecycle: {
       info(event, detail) { lifecycleEvents.push({ level: "info", event, detail }); },
@@ -119,6 +119,9 @@ test("Provider children inherit the isolated Codex home and route journal", () =
     invocation.options.env.CODEX_CHATGPT_WEB_CODEX_JOURNAL,
     path.join(root, "codex-cli", "integration-journal.json"),
   );
+  if (process.platform === "win32") {
+    assert.equal(invocation.options.env.CODEX_WEB_GPT_KNOWN_FOLDER_DESKTOP, "F:\\onedrive\\桌面");
+  }
   assert.notEqual(invocation.options.env.CODEX_HOME, path.join(os.homedir(), ".codex"));
   child.stdout.end();
   child.stderr.end();

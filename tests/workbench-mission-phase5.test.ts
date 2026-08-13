@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { WorkbenchDatabase } from "../src/workbench/database";
 import { WorkbenchLogger } from "../src/workbench/logging";
 import { resolveWindowsKnownFolder } from "../src/workbench/known-folders";
-import { ConversationManager } from "../src/workbench/manager";
+import { ConversationManager, WorkbenchError } from "../src/workbench/manager";
 import { acceptanceContractFromJson, createAcceptanceContract, mergeModelAcceptanceContract,
   modelAcceptanceContractPrompt, parseModelVerifierDecision, verifierNonce,
   type MissionAcceptanceContract } from "../src/workbench/mission/acceptance";
@@ -15,7 +15,9 @@ import { MissionCompletionCoordinator } from "../src/workbench/mission/completio
 import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
 import type { BrokerToolRequest } from "../src/adapters/chatgpt-web/turn-broker";
 import { MissionRepository } from "../src/workbench/mission/repository";
-import { MissionVerifier } from "../src/workbench/mission/verifier";
+import { MISSION_VERIFIER_CLOSURE_TYPES, MissionVerifier } from "../src/workbench/mission/verifier";
+import { DETERMINISTIC_REQUIREMENT_TYPES } from "../src/workbench/mission/acceptance";
+import { formatVerificationGap } from "../src/workbench/manager";
 import type { CodexJsonEvent, CodexRunner, RunTurnOptions } from "../src/workbench/types";
 import type { CodexParsedRequest } from "../src/types";
 
@@ -60,6 +62,19 @@ function parsedForThread(threadId = "thread-phase5"): CodexParsedRequest {
       parameters: { type: "object" } }] },
     _rawBody: { model: "gpt-5.6-sol", client_metadata: { "x-codex-turn-metadata": JSON.stringify({
       thread_id: threadId, turn_id: "turn-phase5-repair" }) }, input: [] } } as unknown as CodexParsedRequest;
+}
+
+function completedOperation(item: ReturnType<typeof fixture>, command: string, exitCode = 0) {
+  const mission = item.repository.getMission(item.context.mission.id)!;
+  const step = item.repository.listSteps(mission.id).find(value => value.id === mission.currentStepId)!;
+  const attempt = item.repository.listAttempts(mission.id).find(value => value.id === step.currentAttemptId)
+    ?? item.repository.listAttempts(mission.id).at(-1)!;
+  let operation = item.repository.prepareOperation({ missionId: mission.id, stepId: step.id, attemptId: attempt.id,
+    operationKey: randomUUID(), toolName: "shell_command", safetyClass: "READ_ONLY", operationInput: { command } }, mission.fencingToken);
+  operation = item.repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
+  operation = item.repository.transitionOperation(operation.id, "DISPATCHED", mission.fencingToken);
+  return item.repository.transitionOperation(operation.id, "COMPLETED", mission.fencingToken,
+    { output: { exitCode, output: exitCode === 0 ? "read" : "failed" } });
 }
 
 describe("Mission Runtime Phase 5 evidence completion gate", () => {
@@ -218,7 +233,7 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     expect(item.repository.getMission(item.context.mission.id)?.status).toBe("FAILED_TERMINAL");
     if (outcome.action === "TERMINAL") {
       expect(outcome.result.requirements.some(value => value.status === "WAITING_USER")).toBe(false);
-      expect(outcome.result.reasonCode).toBe("deterministic_verification_repair_budget_exhausted");
+      expect(outcome.result.reasonCode).toBe("verification_no_progress");
     }
   });
 
@@ -274,6 +289,102 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     expect(contract.requirements.some(value => value.expected?.path === join(cwd, "phase5_user_retest.txt"))).toBe(false);
   });
 
+  test("negative absolute path becomes FILE_ABSENT instead of an impossible positive requirement", () => {
+    const filename = "phase5_canonical.txt"; const desktop = "F:\\onedrive\\桌面"; const cwd = "C:\\Users\\PC";
+    const contract = createAcceptanceContract({ missionId: randomUUID(), cwd,
+      originalUserRequest: `在真正 Windows Desktop Known Folder 创建 ${filename}。\n当前工作目录 ${cwd} 不是桌面。\n不得在 ${cwd}\\${filename} 创建同名文件。\n文件内容必须 byte-exact 等于：\n\nPASS\n\n禁止创建：\n\n${cwd}\\${filename}`,
+      knownFolder: () => desktop });
+    expect(contract.requirements.filter(value => value.type === "FILE_EXISTS")).toHaveLength(1);
+    expect(contract.requirements.find(value => value.type === "FILE_EXISTS")?.expected?.path).toBe(join(desktop, filename));
+    expect(contract.requirements.find(value => value.type === "FILE_EXACT")?.expected?.content).toBe("PASS");
+    expect(contract.requirements.find(value => value.type === "FILE_ABSENT")?.expected?.path).toBe(join(cwd, filename));
+    expect(contract.requirements.some(value => value.type === "READBACK_CONFIRMED"
+      && value.expected?.path === join(cwd, filename))).toBe(false);
+  });
+
+  test("direct deterministic harness closes exact bytes, readback operation, and forbidden sibling in one round", () => {
+    const item = fixture("placeholder"); const mission = item.repository.getMission(item.context.mission.id)!;
+    const filename = `closure_${randomUUID()}.txt`; const desktopPath = join(item.root, filename);
+    const cwdPath = join("C:\\Users\\PC", filename);
+    const goal = `在真正 Windows Desktop Known Folder 创建 ${filename}，内容必须 byte-exact 等于：\nDIRECT_PASS\n必须重新读取。禁止在 ${cwdPath} 创建同名文件。`;
+    const contract = createAcceptanceContract({ missionId: mission.id, originalUserRequest: goal,
+      cwd: "C:\\Users\\PC", knownFolder: () => item.root });
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    writeFileSync(desktopPath, "DIRECT_PASS");
+    completedOperation(item, `[System.IO.File]::ReadAllBytes('${desktopPath}')`);
+    const verified = item.verifier.verifyDeterministic(mission.id, "C:\\Users\\PC");
+    expect(verified.status).toBe("PASS");
+    expect(verified.gaps).toHaveLength(0);
+    expect(item.repository.listVerificationResults(mission.id)).toHaveLength(0);
+    for (const type of ["FILE_EXISTS", "FILE_EXACT", "READBACK_CONFIRMED", "FILE_ABSENT"]) {
+      expect(verified.requirements.find(value => value.type === type)?.status).toBe("PASS");
+    }
+    const exactEvidence = verified.evidence.find(value => value.kind === "FILE_CONTENT_EXACT")!;
+    expect(exactEvidence).toMatchObject({ exact: true, actualLength: 11, expectedLength: 11,
+      sha256: exactEvidence.expectedSha256 });
+    expect(verified.evidence.find(value => value.kind === "FILE_READBACK_OPERATION")?.sourceId).toBeTruthy();
+    expect(verified.evidence.find(value => value.kind === "FORBIDDEN_TARGET_ABSENT")?.exists).toBe(false);
+    expect(existsSync(cwdPath)).toBe(false);
+  });
+
+  test("an existing forbidden target waits for the user instead of being auto-deleted", () => {
+    const item = fixture("placeholder"); const mission = item.repository.getMission(item.context.mission.id)!;
+    const path = join(item.root, "forbidden.txt"); writeFileSync(path, "user data");
+    const contract = deterministicContract(mission.id, "forbidden target", [requirement("REQ_ABSENT", "FILE_ABSENT", { path })]);
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    const verified = item.verifier.verifyDeterministic(mission.id, item.root);
+    expect(verified.status).toBe("WAITING_USER");
+    expect(readFileSync(path, "utf8")).toBe("user data");
+    expect(item.repository.listOperations(mission.id)).toHaveLength(0);
+  });
+
+  test("READBACK requires one successful canonical read operation and rejects failed or node commands", () => {
+    const item = fixture("placeholder"); const mission = item.repository.getMission(item.context.mission.id)!;
+    const path = join(item.root, "readback.txt");
+    const contract = createAcceptanceContract({ missionId: mission.id, originalUserRequest:
+      "在桌面创建 readback.txt，内容必须完全等于 OK，必须重新读取", cwd: item.root, knownFolder: () => item.root });
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken); writeFileSync(path, "OK");
+    expect(item.verifier.verifyDeterministic(mission.id, item.root).requirements
+      .find(value => value.type === "READBACK_CONFIRMED")?.status).toBe("FAIL");
+    completedOperation(item, `node -e "require('fs').readFileSync('${path}')"`, 0);
+    completedOperation(item, `[IO.File]::ReadAllBytes('${path}')`, 1);
+    expect(item.verifier.verifyDeterministic(mission.id, item.root).requirements
+      .find(value => value.type === "READBACK_CONFIRMED")?.status).toBe("FAIL");
+    completedOperation(item, `[IO.File]::ReadAllBytes('${path}')`, 0);
+    expect(item.verifier.verifyDeterministic(mission.id, item.root).requirements
+      .find(value => value.type === "READBACK_CONFIRMED")?.status).toBe("PASS");
+  });
+
+  test("every required deterministic requirement type has a closure evaluator", () => {
+    expect(MISSION_VERIFIER_CLOSURE_TYPES).toEqual(DETERMINISTIC_REQUIREMENT_TYPES);
+    const contract = deterministicContract(randomUUID(), "unsupported", [requirement("REQ_DEAD", "DEAD_REQUIREMENT")]);
+    expect(() => acceptanceContractFromJson(JSON.stringify(contract))).toThrow("without a closure evaluator");
+  });
+
+  test("verification gaps expose requirement identity, type, target, and reason", () => {
+    const item = fixture("create missing.txt");
+    const outcome = item.completion.begin(item.context.mission.id, "done", item.root);
+    expect(outcome.action).toBe("REPAIR");
+    if (outcome.action !== "REPAIR") throw new Error("expected repair");
+    const rendered = formatVerificationGap(outcome.result.gaps[0]!);
+    expect(rendered).toContain(outcome.result.gaps[0]!.requirementId);
+    expect(rendered).toContain("FILE_EXISTS");
+    expect(rendered).toContain(join(item.root, "missing.txt"));
+    expect(rendered).not.toBe("- missing");
+  });
+
+  test("same gaps without new evidence terminate legally without a verification spin", () => {
+    const item = fixture("create spin.txt");
+    const first = item.completion.begin(item.context.mission.id, "done", item.root);
+    expect(first.action).toBe("REPAIR");
+    const second = item.completion.begin(item.context.mission.id, "still done", item.root);
+    expect(second.action).toBe("TERMINAL");
+    if (second.action === "TERMINAL") expect(second.result.reasonCode).toBe("verification_no_progress");
+    expect(item.repository.listAttempts(item.context.mission.id).filter(value => value.component === "verify-gap-repair"))
+      .toHaveLength(1);
+    expect(item.repository.getMission(item.context.mission.id)?.status).toBe("FAILED_TERMINAL");
+  });
+
   test("explicit user-profile path is not rewritten to Desktop", () => {
     const path = "C:\\Users\\PC\\phase5.txt";
     const contract = createAcceptanceContract({ missionId: randomUUID(), cwd: process.cwd(),
@@ -289,6 +400,7 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
       knownFolder: () => item.root });
     item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
     writeFileSync(path, "BYTE_OK");
+    completedOperation(item, `[IO.File]::ReadAllBytes('${path}')`);
     const first = new MissionVerifier(item.repository, undefined, () => item.root).verifyDeterministic(mission.id, item.root);
     expect(first.status).toBe("PASS");
     for (const type of ["FILE_EXISTS", "FILE_EXACT", "READBACK_CONFIRMED"]) {
@@ -352,15 +464,40 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     expect(repair.action).toBe("REPAIR");
     if (repair.action !== "REPAIR") throw new Error("expected repair");
     expect(repair.prompt).toContain(`\"allowedWriteTargets\":[${JSON.stringify(desktopPath)}]`);
-    expect(repair.prompt).toContain("Do not use Convert.ToHexString");
+    expect(repair.prompt).toContain("Do not invoke node, node.exe, Convert.ToHexString");
     expect(() => item.recovery.prepareToolBatch(parsedForThread(), [repairRequest(
       `[IO.File]::WriteAllBytes('${cwdPath}', [Text.Encoding]::UTF8.GetBytes('OK'))`)], "wrong-path"))
       .toThrow("outside the Acceptance Contract");
+    expect(item.repository.listOperations(mission.id)).toHaveLength(0);
+    expect(() => item.recovery.prepareToolBatch(parsedForThread(), [repairRequest(
+      `node -e "require('fs').readFileSync('${desktopPath}')"`)], "external-node"))
+      .toThrow("cannot depend on an external node command");
     expect(item.repository.listOperations(mission.id)).toHaveLength(0);
     const allowed = item.recovery.prepareToolBatch(parsedForThread(), [repairRequest(
       `[IO.File]::WriteAllBytes('${desktopPath}', [Text.Encoding]::UTF8.GetBytes('OK'))`)], "desktop-path");
     expect(allowed?.operations).toHaveLength(1);
     expect(allowed?.operations[0]?.status).toBe("DISPATCHING");
+  });
+
+  test("Known Folder resolution failure is structured and leaves no queued Mission", async () => {
+    const root = mkdtempSync(join(tmpdir(), "zlp-phase5-known-folder-failure-")); roots.push(root);
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite")); databases.push(database);
+    const repository = new MissionRepository(database);
+    const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "phase5-known-folder-failure",
+      knownFolder: () => { throw new Error("known-folder resolver unavailable"); } });
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn() {
+      throw new Error("runner must not start");
+    } };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(root, "workbench.log")),
+      undefined, recovery);
+    const conversation = manager.createConversation({ cwd: root, model: "chatgpt-web/high" });
+    let failure: unknown;
+    try { await manager.submitTurn(conversation.id, "在桌面创建 resolver.txt"); } catch (error) { failure = error; }
+    expect(failure).toBeInstanceOf(WorkbenchError);
+    expect((failure as WorkbenchError).status).toBe(503);
+    expect((failure as WorkbenchError).code).toBe("acceptance_target_resolution_failed");
+    expect(repository.database.sqlite.query("SELECT COUNT(*) AS count FROM missions").get()).toEqual({ count: 0 });
+    expect(manager.activeTurnCount()).toBe(0);
   });
 
   test("PowerShell 5.1-compatible Base64 readback works without Convert.ToHexString", () => {
@@ -390,6 +527,7 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
 
     const target = join(item.root, filename);
     writeFileSync(target, "PHASE5_RETEST_OK");
+    completedOperation(item, `[IO.File]::ReadAllBytes('${target}')`);
     const completed = item.completion.begin(mission.id, "已创建、重新读取并精确验证文件。", "C:\\Users\\PC");
     expect(completed.action).toBe("COMPLETE");
     expect(item.repository.getMission(mission.id)?.status).toBe("COMPLETED");
@@ -425,6 +563,12 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
         await emit({ type: "item.started", item: { id: "write-desktop", type: "command_execution", command } });
         await emit({ type: "item.completed", item: { id: "write-desktop", type: "command_execution", command,
           aggregated_output: "written", status: "completed", exit_code: 0 } });
+        const readCommand = `[IO.File]::ReadAllBytes('${desktopPath}')`;
+        recovery.prepareToolBatch(parsedForThread("thread-phase5-real-desktop"),
+          [repairRequest(readCommand)], "readback-batch");
+        await emit({ type: "item.started", item: { id: "read-desktop", type: "command_execution", command: readCommand } });
+        await emit({ type: "item.completed", item: { id: "read-desktop", type: "command_execution", command: readCommand,
+          aggregated_output: "read", status: "completed", exit_code: 0 } });
         await emit({ type: "item.completed", item: { id: "final", type: "agent_message", text: "已完成桌面文件写入与读取验证。" } });
       }
       await emit({ type: "turn.completed" });
@@ -435,7 +579,7 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
         undefined, recovery);
       const conversation = manager.createConversation({ cwd: "C:\\Users\\PC", model: "chatgpt-web/high" });
       await manager.submitTurn(conversation.id,
-        `在真正的 Windows“桌面”创建 ${filename}，内容必须完全等于 PHASE5_CANONICAL_OK，必须重新读取并 exact verify`);
+        `在真正的 Windows“桌面”创建 ${filename}，内容必须 byte-exact 等于 PHASE5_CANONICAL_OK，必须重新读取并 exact verify。禁止在 ${cwdPath} 创建同名文件`);
       const started = Date.now();
       while (manager.activeTurnCount() > 0) {
         if (Date.now() - started > 5_000) throw new Error("real Desktop Phase 5 E2E timed out");
@@ -449,11 +593,47 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
       const results = repository.listVerificationResults(mission.id);
       expect(results.map(value => value.status)).toEqual(["FAIL_RECOVERABLE", "PASS"]);
       expect(results.at(-1)?.repairAttempt).toBe(1);
-      expect(results.at(-1)?.evidence.filter(value => value.canonicalTargetId)
+      expect(results.at(-1)?.evidence.filter(value => value.canonicalTargetId
+        === `windows-known-folder:desktop/${filename.toLowerCase()}`)
         .every(value => value.path === desktopPath)).toBe(true);
+      expect(results.at(-1)?.requirements.find(value => value.type === "FILE_ABSENT")?.status).toBe("PASS");
+      expect(repository.listOperations(mission.id).filter(value => /^\s*node(?:\.exe)?\b/i.test(
+        String((value.input as Record<string, unknown>)?.command ?? "")))).toHaveLength(0);
     } finally {
       rmSync(desktopPath, { force: true });
     }
+  });
+
+  test("no-progress verification failure publishes a structured terminal state without internal error", async () => {
+    const root = mkdtempSync(join(tmpdir(), "zlp-phase5-terminal-")); roots.push(root);
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite")); databases.push(database);
+    const repository = new MissionRepository(database);
+    const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "phase5-terminal", leaseMs: 60_000 });
+    let calls = 0;
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn(_options: RunTurnOptions,
+      emit: (event: CodexJsonEvent) => void | Promise<void>) {
+      calls += 1; await emit({ type: "thread.started", thread_id: "thread-phase5-terminal" });
+      await emit({ type: "item.completed", item: { id: `final-${calls}`, type: "agent_message", text: "任务已经完成。" } });
+      await emit({ type: "turn.completed" });
+      return { exitCode: 0, threadId: "thread-phase5-terminal", stderr: "", cancelled: false };
+    } };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(root, "workbench.log")),
+      undefined, recovery);
+    const conversation = manager.createConversation({ cwd: root, model: "chatgpt-web/high" });
+    await manager.submitTurn(conversation.id, "创建 terminal.txt");
+    const started = Date.now();
+    while (manager.activeTurnCount() > 0) {
+      if (Date.now() - started > 3_000) throw new Error("Phase 5 terminal E2E timed out");
+      await Bun.sleep(10);
+    }
+    const messages = database.listMessages(conversation.id);
+    expect(calls).toBe(2);
+    expect(messages.filter(value => value.metadata.code === "mission_verification_terminal")).toHaveLength(1);
+    expect(messages.some(value => value.eventType === "ERROR" || value.content.includes("internal error"))).toBe(false);
+    expect(messages.find(value => value.metadata.code === "mission_verification_terminal")?.content)
+      .toContain("FILE_EXISTS target=");
+    const mission = repository.database.sqlite.query("SELECT id FROM missions").get() as { id: string };
+    expect(repository.getMission(mission.id)?.status).toBe("FAILED_TERMINAL");
   });
 
   test("false completion is withheld, repairs only the gap, then publishes one verified final", async () => {

@@ -92,3 +92,24 @@ SHA-256：`E48C391498A09ECC5E9525BBD6A66DC3236F105BFDE268BB0B9B27A8574F0306`
 - `USER_VISIBLE_ACCEPTANCE=pending_user_confirmation`。
 
 本修复只进入独立本地 bugfix commit；不 push、不 stable freeze、不 merge main、不进入 Phase 6。
+
+## 2026-08-13 third visible acceptance: requirement closure fix
+
+真实 Mission `b5c6b04c-d6ce-428e-b6cf-5d0435f124ba`、contract `CONTRACT_FA21AE46EE08` 的四轮 verification 为 `FAIL_RECOVERABLE(0)`、`FAIL_RECOVERABLE(1)`、`FAIL_RECOVERABLE(2)`、`FAIL_TERMINAL(3)`。桌面 `REQ_2A870714ACD2 FILE_EXISTS` 与 `REQ_8B368EDE5626 READBACK_CONFIRMED` 在第一次 repair 后已 PASS；持续 missing 的两个 requirements 实际是 `REQ_1DAFB426413C FILE_EXISTS` 与 `REQ_44CADD9814E6 READBACK_CONFIRMED`，目标均为用户明确禁止创建的 `C:\Users\PC\phase5_canonical_user_retest_20260813_1135.txt`。根因是绝对路径提取没有识别否定句极性，把 `不得/禁止创建` 错建为正向 requirements；同时 `byte-exact 等于` 未进入 exact-content grammar，导致 contract 缺失 `FILE_EXACT`。
+
+第一次 repair 唯一业务写入正确指向 Desktop，后续 `node -e` 因系统 PATH 无 Node 失败，PowerShell 5.1 `ReadAllBytes` fallback 成功。Verifier 本来已使用进程内 `fs/readFile/Buffer/crypto` 闭合文件状态，但旧 `READBACK_CONFIRMED` 只按文件当前存在判断，未绑定成功 read operation。第二、第三 repair 没有新 operation/evidence，仍重复相同 gaps，最后虽 durable 转入合法 `FAILED_TERMINAL`，UI 却只显示 `missing`。另一个独立 500 来自同一任务最初提交时 Known Folder resolver 的 `spawnSync powershell.exe ETIMEDOUT`，并留下一个 QUEUED Mission。
+
+修复后 parser 将 `当前工作目录 ... 不是桌面` 识别为 reference，将 `不得/禁止创建 <path>` 生成 `FILE_ABSENT`，并识别 `byte-exact 等于` 为 `FILE_EXACT`。Verifier 对 `FILE_EXISTS`、`FILE_EXACT`、`FILE_ABSENT` 直接使用进程内 filesystem/Buffer/SHA-256；`READBACK_CONFIRMED` 必须绑定同一 canonical path 的成功 completed read operation，不接受失败 ToolOutput 或外部 `node` 命令。所有 deterministic/tool/artifact requirement type 都必须属于显式 closure evaluator registry，否则 contract validation fail closed。
+
+相同 gap fingerprint 且无新 evidence 时不再创建下一 repair attempt，而是以 `verification_no_progress` 合法进入 `FAILED_TERMINAL`。UI gap 文本包含 requirementId、type、target、reason 与 actual，不再只显示 `missing`；terminal E2E 证明不会产生 ERROR/internal-error 消息。Repair prompt 明确禁止调用 node/node.exe/Convert.ToHexString，只在 READBACK gap 存在时执行一次 PowerShell 5.1-compatible read。安装版 launcher 从 Electron `app.getPath("desktop")` 向 Provider 注入 Known Folder；Mission contract 在 durable Mission row 写入前完成构造，resolver 失败不再留下半创建 Mission。
+
+- Phase 5 targeted：36 pass / 0 fail。
+- Cross-phase + launcher targeted：130 pass / 0 fail。
+- Full regression：668 pass / 1 skip / 0 fail。
+- Direct deterministic harness：1 verification round，model-assisted calls=0，shell calls=0，PASS。
+- False-final repair E2E：repair rounds=1，business writes=1，wrong-path writes=0，external node commands=0，PASS。
+- Verification failure UI E2E：legal `FAILED_TERMINAL`，no internal error，PASS。
+- `PHASE5_FINAL_ACCEPTANCE=false`。
+- `USER_VISIBLE_ACCEPTANCE=pending_user_confirmation`。
+
+本轮继续不 push、不 stable freeze、不 merge main、不进入 Phase 6。

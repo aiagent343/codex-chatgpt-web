@@ -407,7 +407,8 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
           code,
           message,
         });
-        return json({ error: { code, message: status >= 500 ? "Workbench encountered an internal error." : message } }, status);
+        return json({ error: { code, message: error instanceof WorkbenchError
+          ? message : status >= 500 ? "Workbench encountered an internal error." : message } }, status);
       }
     },
   });
