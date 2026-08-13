@@ -248,6 +248,7 @@ describe("Workbench HTTP server", () => {
     const app = readFileSync(join(import.meta.dir, "..", "src", "workbench", "web", "app.js"), "utf8");
     expect(css).toContain("@media (max-width: 1380px)");
     expect(css).toContain(".workspace { position: relative; display: grid; grid-template-columns: minmax(0, 1fr);");
+    expect(css).toContain("grid-template-rows: auto auto auto minmax(0, 1fr) auto");
     expect(css).toContain("grid-template-columns: minmax(0, 1fr) auto");
     expect(css).toContain(".mission-control { width: auto; max-width: none; min-width: 0;");
     expect(css).toContain("align-self: stretch; justify-self: stretch;");
