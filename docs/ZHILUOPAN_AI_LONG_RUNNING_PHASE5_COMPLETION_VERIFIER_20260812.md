@@ -91,6 +91,30 @@ SHA-256：`E48C391498A09ECC5E9525BBD6A66DC3236F105BFDE268BB0B9B27A8574F0306`
 - `PHASE5_FINAL_ACCEPTANCE=false`。
 - `USER_VISIBLE_ACCEPTANCE=pending_user_confirmation`。
 
+## 2026-08-13 final user-visible acceptance
+
+最终安装版人工 Mission `f62b3e93-4e8b-4a96-9e5a-af9af438773f`、Acceptance Contract `CONTRACT_13BC13FCCC4C` 已从 durable SQLite state 复核。第一轮候选 final“任务已经完成”只进入 VERIFYING，没有完成 Mission；第一轮 verification 仅包含真实 Desktop target 的 `FILE_EXISTS`、`FILE_EXACT`、`READBACK_CONFIRMED` 三项 gaps。CWD target `C:\Users\PC\phase5_negative_final_20260813_1600.txt` 从 contract 创建时起只有一项 `FILE_ABSENT polarity=NEGATIVE`，第一轮即 PASS，没有任何正向 CWD requirement。
+
+唯一一次 gap repair 在同一 Codex thread 中执行：一次 `WriteAllBytes` 写入 `F:\onedrive\桌面\phase5_negative_final_20260813_1600.txt`，一次 `ReadAllText` 成功 readback，一次只读 `Test-Path` 确认 CWD 禁止路径为 False。第二轮 verification 的四项 requirements 全部 PASS、gaps 为空、`repairAttempt=1`、`reasonCode=deterministic_pass`，Mission 最终 `COMPLETED`。没有重复写入、错误路径写入、WAITING_USER 或 Workbench internal error。
+
+最终人工验收同时覆盖并确认此前真实发现的修复历史：stale Desktop/CWD resolution、FILE_EXACT expected false negative、canonical target identity、requirement closure、negative requirement polarity、external node command leakage，以及 verification spin/internal error。上述历史保留在本文此前各节，没有隐藏或重写。
+
+- `PHASE5_FINAL_ACCEPTANCE=true`
+- `USER_VISIBLE_ACCEPTANCE=PASS`
+- `MODEL_FINAL_EQUALS_MISSION_COMPLETE=false`
+- `FALSE_COMPLETION_USER_TEST=PASS`
+- `DESKTOP_CANONICAL_TARGET_USER_TEST=PASS`
+- `NEGATIVE_REQUIREMENT_USER_TEST=PASS`
+- `REPAIR_ROUNDS=1`
+- `BUSINESS_WRITE_DISPATCH_COUNT=1`
+- `WRONG_PATH_WRITE_COUNT=0`
+- `DESKTOP_FILE_EXISTS=PASS`
+- `FILE_CONTENT_EXACT=PASS`
+- `READBACK=PASS`
+- `NEGATIVE_FILE_ABSENT=PASS`
+- `VERIFIER_PASS=true`
+- `MISSION_COMPLETED=true`
+
 本修复只进入独立本地 bugfix commit；不 push、不 stable freeze、不 merge main、不进入 Phase 6。
 
 ## 2026-08-13 third visible acceptance: requirement closure fix
