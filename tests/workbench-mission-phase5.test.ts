@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { WorkbenchDatabase } from "../src/workbench/database";
 import { WorkbenchLogger } from "../src/workbench/logging";
-import { resolveWindowsKnownFolder } from "../src/workbench/known-folders";
+import { resolveWindowsKnownFolderAsync } from "../src/workbench/known-folders";
 import { ConversationManager, WorkbenchError } from "../src/workbench/manager";
 import { acceptanceContractFromJson, createAcceptanceContract, mergeModelAcceptanceContract,
   modelAcceptanceContractPrompt, parseModelVerifierDecision, verifierNonce,
@@ -548,7 +548,8 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     try { await manager.submitTurn(conversation.id, "在桌面创建 resolver.txt"); } catch (error) { failure = error; }
     expect(failure).toBeInstanceOf(WorkbenchError);
     expect((failure as WorkbenchError).status).toBe(503);
-    expect((failure as WorkbenchError).code).toBe("acceptance_target_resolution_failed");
+    expect((failure as WorkbenchError).code).toBe("KNOWN_FOLDER_RESOLUTION_FAILED");
+    expect((failure as WorkbenchError).message).toContain("Windows 桌面");
     expect(repository.database.sqlite.query("SELECT COUNT(*) AS count FROM missions").get()).toEqual({ count: 0 });
     expect(manager.activeTurnCount()).toBe(0);
   });
@@ -594,7 +595,7 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
 
   test("real redirected Desktop manager E2E writes once and never creates cwd sibling", async () => {
     if (process.platform !== "win32") return;
-    const desktop = resolveWindowsKnownFolder("Desktop");
+    const desktop = (await resolveWindowsKnownFolderAsync("Desktop")).path;
     const filename = `phase5_verifier_retest_${randomUUID()}.txt`;
     const desktopPath = join(desktop, filename); const cwdPath = join("C:\\Users\\PC", filename);
     let writes = 0;

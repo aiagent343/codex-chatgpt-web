@@ -57,6 +57,34 @@ function authenticatedHeaders(cookie: string, extra: Record<string, string> = {}
 }
 
 describe("Workbench HTTP server", () => {
+  test("Known Folder failure is a structured 503 and never leaks an active turn", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-known-folder-http-")); paths.push(root);
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const logger = new WorkbenchLogger(join(root, "workbench.log"));
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn() { throw new Error("must not run"); } };
+    const repository = new MissionRepository(database);
+    const runtime = new PostToolRecoveryCoordinator(repository, { knownFolder: () => { throw new Error("unavailable"); } });
+    const manager = new ConversationManager(database, runner, logger, undefined, runtime);
+    const handle = launchWorkbench({ port: 0, dataDir: root, databasePath: join(root, "workbench.sqlite"), database,
+      runner, manager, logger, assetDir: join(import.meta.dir, "..", "src", "workbench", "web") });
+    handles.push(handle);
+    const page = await fetch(handle.url); const html = await page.text();
+    const cookie = page.headers.get("set-cookie")!.split(";", 1)[0]!;
+    const csrf = /name="workbench-csrf" content="([^"]+)"/.exec(html)![1]!;
+    const mutation = authenticatedHeaders(cookie, { origin: handle.url, "x-workbench-csrf": csrf, "content-type": "application/json" });
+    const created = await (await fetch(`${handle.url}/api/conversations`, { method: "POST", headers: mutation,
+      body: JSON.stringify({ cwd: root, model: "chatgpt-web/high" }) })).json();
+    const response = await fetch(`${handle.url}/api/conversations/${created.conversation.id}/turns`, { method: "POST", headers: mutation,
+      body: JSON.stringify({ prompt: "在桌面创建 failure.txt" }) });
+    const payload = await response.json();
+    expect(response.status).toBe(503);
+    expect(payload.error.code).toBe("KNOWN_FOLDER_RESOLUTION_FAILED");
+    expect(payload.error.message).toContain("Windows 桌面");
+    expect(payload.error.details).toMatchObject({ folder: "Desktop", attemptedSources: ["CONFIGURED_RESOLVER"] });
+    expect(manager.activeTurnCount()).toBe(0);
+    expect(repository.listMissionsForConversation(created.conversation.id)).toHaveLength(0);
+  });
+
   test("serves a local-only CSP page and authenticated bootstrap without exposing the session secret", async () => {
     const { handle, cookie, html } = await startHarness();
     expect(html).toContain("智罗盘AI");

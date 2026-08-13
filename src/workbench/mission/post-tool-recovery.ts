@@ -180,11 +180,13 @@ export class PostToolRecoveryCoordinator {
     this.leaseMs = this.options.leaseMs ?? 60_000;
   }
 
-  createTurnMission(input: { conversationId: string; title: string; goal: string; cwd?: string; threadId?: string }): MissionContext {
+  createTurnMission(input: { conversationId: string; title: string; goal: string; cwd?: string; threadId?: string;
+    knownFolder?: KnownFolderResolver }): MissionContext {
     const missionId = randomUUID();
     const createdAt = new Date().toISOString();
     const acceptance = createAcceptanceContract({ missionId, originalUserRequest: input.goal,
-      cwd: input.cwd ?? process.cwd(), createdAt, ...(this.options.knownFolder ? { knownFolder: this.options.knownFolder } : {}) });
+      cwd: input.cwd ?? process.cwd(), createdAt,
+      ...(input.knownFolder ?? this.options.knownFolder ? { knownFolder: input.knownFolder ?? this.options.knownFolder } : {}) });
     const mission = this.repository.createMission({
       id: missionId,
       conversationId: input.conversationId,

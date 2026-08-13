@@ -17,6 +17,7 @@ import { MissionRecoveryCoordinator } from "./mission/recovery";
 import { MissionRepository } from "./mission/repository";
 import { installPostToolRecoveryCoordinator, phase3RuntimeInstanceId, PostToolRecoveryCoordinator } from "./mission/post-tool-recovery";
 import { existingAbsoluteDirectory, resolveNewConversationCwd } from "./cwd";
+import { resolveWindowsKnownFolderAsync } from "./known-folders";
 
 const MAX_JSON_BODY_BYTES = 128 * 1024;
 const SESSION_COOKIE = "cww_session";
@@ -149,6 +150,18 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
     homeDirectory,
   }).cwd;
   const logger = options.logger ?? new WorkbenchLogger(join(dataDir, "workbench.log"));
+  let stopped = false;
+  void resolveWindowsKnownFolderAsync("Desktop").then(result => {
+    if (stopped) return;
+    logger.write("info", "known_folder.prewarmed", {
+      folder: result.name, source: result.source, resolvedAt: result.resolvedAt,
+    });
+  }).catch(error => {
+    if (stopped) return;
+    logger.write("warn", "known_folder.prewarm_failed", {
+      folder: "Desktop", message: error instanceof Error ? error.message : String(error),
+    });
+  });
   const runner = options.runner ?? new ProcessCodexRunner({ codexHome: options.codexHome ?? isolatedCodexHome() });
   const artifacts = options.artifactService ?? new ArtifactService(database, join(dataDir, "artifacts"));
   const missionRepository = new MissionRepository(database);
@@ -204,7 +217,6 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
   const csrfSecret = randomBytes(32).toString("base64url");
   const sessionSecret = randomBytes(32).toString("base64url");
   let cliError: string | null = null;
-  let stopped = false;
   let actualPort = requestedPort;
 
   if (runner instanceof ProcessCodexRunner) {
@@ -426,7 +438,8 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
           message,
         });
         return json({ error: { code, message: error instanceof WorkbenchError
-          ? message : status >= 500 ? "Workbench encountered an internal error." : message } }, status);
+          ? message : status >= 500 ? "Workbench encountered an internal error." : message,
+          ...(error instanceof WorkbenchError && error.details ? { details: error.details } : {}) } }, status);
       }
     },
   });

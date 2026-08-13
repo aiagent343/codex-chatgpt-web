@@ -12,6 +12,7 @@ import { MissionCompletionCoordinator, type CompletionGateOutcome } from "./miss
 import { parseModelVerifierDecision, type VerificationGap } from "./mission/acceptance";
 import { missionPublicState, missionResumePhase } from "./mission/control";
 import type { MissionPublicState } from "./mission/types";
+import { KnownFolderResolutionError, resolveWindowsKnownFolderAsync } from "./known-folders";
 
 const MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
 const MAX_PROMPT_CHARS = 64 * 1024;
@@ -22,7 +23,8 @@ const MAX_EVENT_CONTENT_CHARS = 2 * 1024 * 1024;
 type Subscriber = (message: MessageRecord) => void;
 
 export class WorkbenchError extends Error {
-  constructor(message: string, readonly status = 400, readonly code = "workbench_error") {
+  constructor(message: string, readonly status = 400, readonly code = "workbench_error",
+    readonly details?: Record<string, unknown>) {
     super(message);
   }
 }
@@ -305,6 +307,29 @@ export class ConversationManager {
       ? this.artifacts.prepare(conversationId, runId)
       : null;
     const controller = new AbortController();
+    let desktop: { path: string } | undefined;
+    try {
+      const desktopRequested = /妗岄潰|桌面|\bdesktop\b/i.test(prompt);
+      const configuredKnownFolder = this.missionRecovery?.options.knownFolder;
+      desktop = this.missionRecovery && desktopRequested
+        ? configuredKnownFolder
+          ? { path: configuredKnownFolder("Desktop") }
+          : await resolveWindowsKnownFolderAsync("Desktop")
+        : undefined;
+    } catch (error) {
+      const resolutionError = error instanceof KnownFolderResolutionError ? error : undefined;
+      this.logger.write("error", "known_folder.resolution_failed", {
+        conversationId, folder: resolutionError?.folder ?? "Desktop",
+        attemptedSources: resolutionError?.attemptedSources ?? ["CONFIGURED_RESOLVER"],
+        lastError: resolutionError?.lastError ?? (error instanceof Error ? error.message : String(error)),
+      });
+      throw new WorkbenchError("无法解析 Windows 桌面位置，请检查系统环境。", 503,
+        "KNOWN_FOLDER_RESOLUTION_FAILED", {
+          folder: resolutionError?.folder ?? "Desktop",
+          attemptedSources: resolutionError?.attemptedSources ?? ["CONFIGURED_RESOLVER"],
+          lastError: resolutionError?.lastError ?? (error instanceof Error ? error.message : String(error)),
+        });
+    }
     let missionContext;
     try {
       missionContext = this.missionRecovery?.createTurnMission({
@@ -313,6 +338,7 @@ export class ConversationManager {
         goal: prompt,
         cwd: conversation.cwd,
         ...(conversation.codexThreadId ? { threadId: conversation.codexThreadId } : {}),
+        ...(desktop ? { knownFolder: () => desktop.path } : {}),
       });
     } catch (error) {
       throw new WorkbenchError(`Acceptance target resolution failed: ${error instanceof Error ? error.message : String(error)}`,
