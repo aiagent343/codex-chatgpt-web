@@ -16,7 +16,7 @@ Phase 5 前，`item.completed(agent_message)` 会立即写入 Workbench `ASSISTA
 
 验证采用 deterministic-first：文件/目录、exact bytes、SHA-256、文件数量、Artifact registry/file/SHA/PPTX signature、git identity、durable Operation、ToolOutput exit code、Step dependency 和 unsafe UNKNOWN 优先由程序判断。无法确定的语义完整性才使用 nonce-framed verifier envelope，并复用现有 Browser ChatGPT Adapter 发起独立 inference；verifier 不允许执行工具，也不接受候选答案自我声明作为 evidence。
 
-仓储层 `VERIFYING -> COMPLETED` 有硬门禁：只有最新 `VerificationResult=PASS`、contract version 匹配且 candidate-final hash 匹配时才能完成。`FAIL_RECOVERABLE` 创建 `verify-gap-repair` Attempt，只携带 gaps 与已完成 operation identities；总修复预算为 3，耗尽后进入 `WAITING_USER`。`NON_IDEMPOTENT_SIDE_EFFECT/UNKNOWN` 继续禁止自动重放。
+仓储层 `VERIFYING -> COMPLETED` 有硬门禁：只有最新 `VerificationResult=PASS`、contract version 匹配且 candidate-final hash 匹配时才能完成。`FAIL_RECOVERABLE` 创建 `verify-gap-repair` Attempt，只携带 gaps 与已完成 operation identities；总修复预算为 3。真正的 `USER_CONFIRMATION` 或未知非幂等副作用才进入 `WAITING_USER`；纯 deterministic gap 耗尽预算后明确 `FAIL_TERMINAL`，不会伪装成人工确认。
 
 VERIFYING 重启保留 `fromStatus=VERIFYING` 和 durable candidate，启动扫描恢复验证而非重做业务工具；verifier BrowserTurn 的 capacity/stall/crash/disconnect 继续交给 Phase 2/4 有界 component recovery。repair Attempt 崩溃继续由 Phase 4 durable continuation 接管。
 
@@ -48,6 +48,20 @@ SHA-256：`E48C391498A09ECC5E9525BBD6A66DC3236F105BFDE268BB0B9B27A8574F0306`
 最终运行状态：Provider 17841 ready，Workbench 17842 ready，HTTP/browser/native relay active=0，activeTurns=0，SQLite integrity=ok，outbox pending=0，active Missions=0，orphan Attempts=0，Codex CLI 0.146.1。
 
 ## Acceptance state
+
+## 2026-08-13 visible acceptance bugfix audit
+
+人工 Mission `2926688b-6ca0-4d59-b635-4d4a95809874` durable 审计确认两个独立问题。原 contract 将相对文件名直接 `resolve(cwd, filename)`，而当时 CWD 为 `C:\Users\PC`，因此“桌面”语义丢失；同时 exact-content 正则从“文件最终内容必须完全等于”错误捕获了 `完全等于`，而不是下一行的 `PHASE5_VERIFIER_USER_ACCEPTANCE_OK`。四个 verification results 的 contract version 与 requirement IDs 始终稳定，但正确的 34-byte 文件/SHA evidence 被绑定到错误 expected，第三轮 repair budget 耗尽后通用分支又把 deterministic FAIL 错升为 `WAITING_USER`。
+
+修复后，Windows Desktop 通过 `[Environment]::GetFolderPath('Desktop')` 运行时解析，支持 OneDrive Known Folder 重定向；contract 同时保存 `semanticLocation=DESKTOP`、`resolvedPath` 和稳定 `targetRef`。`FILE_EXISTS`、`FILE_EXACT`、`READBACK_CONFIRMED` 分别生成 requirement-scoped evidence，保存实际 byte/text SHA 与 ordinal exact 结果，并把 PASS/evidenceRefs durable 回写 contract；重启后重新读取真实文件，requirement IDs 不变。模型输出中的 `EXACT_MATCH` 等字符串不作为完成证据。
+
+- Phase 5 targeted：20 pass / 0 fail。
+- Phase 1–5/CWD/recovery/idempotency targeted：69 pass / 0 fail。
+- Full regression：652 pass / 1 skip / 0 fail。
+- Redirected Desktop test：PASS。
+- Deterministic evidence binding + restart test：PASS。
+- Random filename false-completion E2E：首次 missing，1 次 repair，第二轮唯一 PASS，Mission COMPLETED，USER_CONFIRMATION=false。
+- `PHASE5_FINAL_ACCEPTANCE=false`：等待本人重新执行可见安装版验收。
 
 `PHASE5_IMPLEMENTATION=COMPLETE`  
 `AUTOMATED_TESTS=PASS`  

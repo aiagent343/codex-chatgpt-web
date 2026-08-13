@@ -6,6 +6,7 @@ import { createAcceptanceContract, type AcceptanceRequirement, type MissionAccep
   type VerificationResult, type VerificationStatus } from "./acceptance";
 import type { ArtifactRecord } from "../types";
 import type { MissionRepository } from "./repository";
+import { resolveWindowsKnownFolder, type KnownFolderResolver } from "../known-folders";
 
 export const PHASE5_VERIFICATION_REPAIR_BUDGET = 3;
 
@@ -49,14 +50,16 @@ export interface DeterministicVerification {
 
 export class MissionVerifier {
   constructor(readonly repository: MissionRepository,
-    readonly listArtifacts: (conversationId: string) => ArtifactRecord[] = conversationId => repository.database.listArtifacts(conversationId)) {}
+    readonly listArtifacts: (conversationId: string) => ArtifactRecord[] = conversationId => repository.database.listArtifacts(conversationId),
+    readonly knownFolder: KnownFolderResolver = resolveWindowsKnownFolder) {}
 
   ensureContract(missionId: string, cwd: string): MissionAcceptanceContract {
     let mission = this.repository.getMission(missionId);
     if (!mission) throw new Error(`Mission not found: ${missionId}`);
     const existing = this.repository.getAcceptanceContract(missionId);
     if (existing) return existing;
-    const contract = createAcceptanceContract({ missionId, originalUserRequest: mission.goal, cwd, createdAt: mission.createdAt });
+    const contract = createAcceptanceContract({ missionId, originalUserRequest: mission.goal, cwd,
+      createdAt: mission.createdAt, knownFolder: this.knownFolder });
     mission = this.repository.setAcceptanceContract(missionId, contract, mission.fencingToken);
     return this.repository.getAcceptanceContract(mission.id)!;
   }
@@ -117,20 +120,27 @@ export class MissionVerifier {
           current = resultFor(requirement, "FAIL", "Required directory is missing");
           gaps.push(gap(gaps.length + 1, requirement, `${path} is a directory`, "missing"));
         } else current = resultFor(requirement, "PASS", "Directory exists");
-      } else if (requirement.type === "FILE_EXISTS" || requirement.type === "FILE_EXACT") {
+      } else if (["FILE_EXISTS", "FILE_EXACT", "READBACK_CONFIRMED"].includes(requirement.type)) {
         const path = String(requirement.expected?.path ?? "");
         if (!path || !existsSync(path) || !statSync(path).isFile()) {
           current = resultFor(requirement, "FAIL", "Required file is missing");
           gaps.push(gap(gaps.length + 1, requirement, `${path} exists`, "missing"));
         } else {
           const bytes = readFileSync(path);
-          const id = `file:${sha256(path)}`;
-          evidence.push({ evidenceId: id, kind: "FILE", summary: `${path}; bytes=${bytes.byteLength}`, sha256: sha256(bytes) });
+          const actualHash = sha256(bytes);
+          const expectedContent = requirement.expected?.content;
+          const exact = expectedContent === undefined || bytes.equals(Buffer.from(String(expectedContent), "utf8"));
+          const kind = requirement.type === "READBACK_CONFIRMED" ? "FILE_READBACK" : "FILE";
+          const id = `${kind.toLowerCase()}:${requirement.requirementId}:${sha256(path)}:${actualHash}`;
+          evidence.push({ evidenceId: id, kind, requirementId: requirement.requirementId, path,
+            summary: `${path}; bytes=${bytes.byteLength}; exact=${exact}`, sha256: actualHash,
+            actualTextSha256: sha256(bytes.toString("utf8")), exact });
           evidenceRefs.push(id);
-          if (requirement.type === "FILE_EXACT" && bytes.toString("utf8") !== String(requirement.expected?.content ?? "")) {
+          if ((requirement.type === "FILE_EXACT" || requirement.type === "READBACK_CONFIRMED") && !exact) {
             current = resultFor(requirement, "FAIL", "File content does not exactly match", evidenceRefs);
             gaps.push(gap(gaps.length + 1, requirement, JSON.stringify(requirement.expected?.content), JSON.stringify(bytes.toString("utf8"))));
-          } else current = resultFor(requirement, "PASS", "Filesystem evidence passed", evidenceRefs);
+          } else current = resultFor(requirement, "PASS",
+            requirement.type === "READBACK_CONFIRMED" ? "Deterministic file readback passed" : "Filesystem evidence passed", evidenceRefs);
         }
       } else if (requirement.type === "FILE_SHA256") {
         const path = String(requirement.expected?.path ?? "");
@@ -207,7 +217,12 @@ export class MissionVerifier {
     }
     const status: VerificationStatus = waitingUser ? "WAITING_USER" : gaps.length ? "FAIL_RECOVERABLE"
       : modelAssistedPending.length ? "FAIL_RECOVERABLE" : "PASS";
-    return { contract, requirements, evidence, gaps, modelAssistedPending, status,
+    const durableContract = { ...contract, requirements: contract.requirements.map(requirement => {
+      const verified = requirements.find(value => value.requirementId === requirement.requirementId);
+      return verified ? { ...requirement, status: verified.status, evidenceRefs: [...verified.evidenceRefs] } : requirement;
+    }) };
+    this.repository.updateAcceptanceContractVerification(missionId, durableContract, mission.fencingToken);
+    return { contract: durableContract, requirements, evidence, gaps, modelAssistedPending, status,
       reasonCode: waitingUser ? "user_confirmation_or_unsafe_unknown" : gaps.length ? "deterministic_gaps"
         : modelAssistedPending.length ? "model_assisted_pending" : "deterministic_pass" };
   }

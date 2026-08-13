@@ -8,7 +8,8 @@ export type CompletionGateOutcome =
       candidateFinal: string; candidateFinalHash: string; context: MissionContext }
   | { action: "COMPLETE"; result: VerificationResult; candidateFinal: string }
   | { action: "REPAIR"; result: VerificationResult; prompt: string; context: MissionContext }
-  | { action: "WAITING_USER"; result: VerificationResult };
+  | { action: "WAITING_USER"; result: VerificationResult }
+  | { action: "TERMINAL"; result: VerificationResult };
 
 function sha256(value: string): string { return createHash("sha256").update(value).digest("hex"); }
 
@@ -68,9 +69,14 @@ export class MissionCompletionCoordinator {
       return { action: "REPAIR", result, prompt: repair.prompt, context: repair.context };
     }
     if (result.status === "FAIL_RECOVERABLE") {
-      result = { ...result, status: "WAITING_USER", reasonCode: "verification_repair_budget_exhausted",
-        recommendedNextAction: "ASK_USER",
-        requirements: result.requirements.map(value => value.status === "FAIL" ? { ...value, status: "WAITING_USER" } : value) };
+      result = { ...result, status: "FAIL_TERMINAL", reasonCode: "deterministic_verification_repair_budget_exhausted",
+        recommendedNextAction: "TERMINAL" };
+      this.recovery.verificationFailedTerminal(missionId, result);
+      return { action: "TERMINAL", result };
+    }
+    if (result.status === "FAIL_TERMINAL") {
+      this.recovery.verificationFailedTerminal(missionId, result);
+      return { action: "TERMINAL", result };
     }
     this.recovery.verificationWaitingUser(missionId, result);
     return { action: "WAITING_USER", result };

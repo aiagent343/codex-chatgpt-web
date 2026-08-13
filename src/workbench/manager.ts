@@ -566,6 +566,13 @@ export class ConversationManager {
         "mission_waiting_user", { runId, verificationId: outcome.result.verificationId });
       return false;
     }
+    if (outcome.action === "TERMINAL") {
+      this.database.updateConversation(conversation.id, { status: "error" });
+      this.publishStatus(conversation.id, `任务未能通过确定性完成验证：\n${outcome.result.gaps.map(value => `- ${value.actual}`).join("\n")}`,
+        "mission_verification_terminal", { runId, verificationId: outcome.result.verificationId,
+          reasonCode: outcome.result.reasonCode });
+      return false;
+    }
     if (outcome.action === "REPAIR") {
       this.publishStatus(conversation.id, `发现未完成项，继续处理：\n${outcome.result.gaps.map(value => `- ${value.actual}`).join("\n")}`,
         "mission_gap_repair", { runId, verificationId: outcome.result.verificationId });

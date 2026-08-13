@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { WorkbenchDatabase } from "../src/workbench/database";
@@ -192,14 +192,18 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     expect(item.repository.listOperations(mission.id)).toHaveLength(0);
   });
 
-  test("repair budget exhaustion becomes WAITING_USER instead of an infinite loop", () => {
+  test("deterministic repair budget exhaustion becomes terminal instead of USER_CONFIRMATION", () => {
     const item = fixture("create never.txt");
     let outcome = item.completion.begin(item.context.mission.id, "done", item.root);
     for (let index = 0; index < 3 && outcome.action === "REPAIR"; index += 1) {
       outcome = item.completion.begin(item.context.mission.id, "still done", item.root);
     }
-    expect(outcome.action).toBe("WAITING_USER");
-    expect(item.repository.getMission(item.context.mission.id)?.status).toBe("WAITING_USER");
+    expect(outcome.action).toBe("TERMINAL");
+    expect(item.repository.getMission(item.context.mission.id)?.status).toBe("FAILED_TERMINAL");
+    if (outcome.action === "TERMINAL") {
+      expect(outcome.result.requirements.some(value => value.status === "WAITING_USER")).toBe(false);
+      expect(outcome.result.reasonCode).toBe("deterministic_verification_repair_budget_exhausted");
+    }
   });
 
   test("contract generator is deterministic for identical Mission identity", () => {
@@ -212,6 +216,94 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     const contract = createAcceptanceContract({ missionId: randomUUID(),
       originalUserRequest: "创建 result.txt，内容必须为 VERIFY_ME_20260812，并读回确认", cwd: process.cwd() });
     expect(contract.requirements.find(value => value.type === "FILE_EXACT")?.expected?.content).toBe("VERIFY_ME_20260812");
+  });
+
+  test("redirected Desktop Known Folder is resolved instead of USERPROFILE or cwd", () => {
+    const redirected = join("F:\\onedrive", "桌面");
+    const contract = createAcceptanceContract({ missionId: randomUUID(), cwd: "C:\\Users\\PC",
+      originalUserRequest: "在桌面创建 phase5.txt，文件内容必须完全等于 DESKTOP_OK，必须重新读取确认",
+      knownFolder: name => { expect(name).toBe("Desktop"); return redirected; } });
+    const file = contract.requirements.find(value => value.type === "FILE_EXISTS")!;
+    const exact = contract.requirements.find(value => value.type === "FILE_EXACT")!;
+    const readback = contract.requirements.find(value => value.type === "READBACK_CONFIRMED")!;
+    expect(file.expected).toMatchObject({ semanticLocation: "DESKTOP", resolvedPath: join(redirected, "phase5.txt") });
+    expect(exact.expected).toMatchObject({ path: join(redirected, "phase5.txt"), content: "DESKTOP_OK",
+      targetRef: file.requirementId });
+    expect(readback.expected).toMatchObject({ path: join(redirected, "phase5.txt"), content: "DESKTOP_OK",
+      targetRef: file.requirementId });
+  });
+
+  test("quoted Desktop and multiline exact value preserve the intended content", () => {
+    const redirected = join("F:\\onedrive", "桌面");
+    const contract = createAcceptanceContract({ missionId: randomUUID(), cwd: "C:\\Users\\PC",
+      originalUserRequest: "在“桌面”创建 phase5.txt\n\n文件最终内容必须完全等于：\n\nPHASE5_VERIFIER_USER_ACCEPTANCE_OK\n\n必须重新读取。",
+      knownFolder: () => redirected });
+    expect(contract.requirements.find(value => value.type === "FILE_EXACT")?.expected)
+      .toMatchObject({ path: join(redirected, "phase5.txt"), content: "PHASE5_VERIFIER_USER_ACCEPTANCE_OK" });
+  });
+
+  test("explicit user-profile path is not rewritten to Desktop", () => {
+    const path = "C:\\Users\\PC\\phase5.txt";
+    const contract = createAcceptanceContract({ missionId: randomUUID(), cwd: process.cwd(),
+      originalUserRequest: `在 ${path} 创建文件`, knownFolder: () => { throw new Error("must not resolve Desktop"); } });
+    expect(contract.requirements.find(value => value.type === "FILE_EXISTS")?.expected?.path).toBe(path);
+  });
+
+  test("FILE_EXISTS, FILE_EXACT, and READBACK bind deterministic evidence and survive restart", () => {
+    const item = fixture("placeholder"); const mission = item.repository.getMission(item.context.mission.id)!;
+    const path = join(item.root, "desktop-file.txt");
+    const contract = createAcceptanceContract({ missionId: mission.id, cwd: item.root,
+      originalUserRequest: "在桌面创建 desktop-file.txt，文件内容必须完全等于 BYTE_OK，必须重新读取确认",
+      knownFolder: () => item.root });
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    writeFileSync(path, "BYTE_OK");
+    const first = new MissionVerifier(item.repository, undefined, () => item.root).verifyDeterministic(mission.id, item.root);
+    expect(first.status).toBe("PASS");
+    for (const type of ["FILE_EXISTS", "FILE_EXACT", "READBACK_CONFIRMED"]) {
+      const verified = first.requirements.find(value => value.type === type)!;
+      expect(verified.status).toBe("PASS");
+      expect(verified.evidenceRefs).toHaveLength(1);
+      expect(first.evidence.find(value => value.evidenceId === verified.evidenceRefs[0])?.requirementId)
+        .toBe(verified.requirementId);
+    }
+    const ids = contract.requirements.map(value => value.requirementId);
+    const reopened = new MissionVerifier(new MissionRepository(item.database), undefined, () => item.root)
+      .verifyDeterministic(mission.id, item.root);
+    expect(reopened.status).toBe("PASS");
+    expect(reopened.contract.requirements.map(value => value.requirementId)).toEqual(ids);
+    expect(reopened.contract.requirements.filter(value => ["FILE_EXISTS", "FILE_EXACT", "READBACK_CONFIRMED"].includes(value.type))
+      .every(value => value.status === "PASS" && value.evidenceRefs.length === 1)).toBe(true);
+    expect(readFileSync(path, "utf8")).toBe("BYTE_OK");
+  });
+
+  test("redirected Desktop false completion repairs once then deterministically completes", () => {
+    const filename = `phase5_verifier_retest_${randomUUID()}.txt`;
+    const item = fixture("placeholder");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const goal = `在桌面创建 ${filename}，文件内容必须完全等于 PHASE5_RETEST_OK，必须重新读取并 exact verify`;
+    const contract = createAcceptanceContract({ missionId: mission.id, originalUserRequest: goal, cwd: "C:\\Users\\PC",
+      createdAt: mission.createdAt, knownFolder: () => item.root });
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+
+    const falseCompletion = item.completion.begin(mission.id, "任务已经完成。", "C:\\Users\\PC");
+    expect(falseCompletion.action).toBe("REPAIR");
+    if (falseCompletion.action !== "REPAIR") throw new Error("expected one gap repair");
+    expect(falseCompletion.result.repairAttempt).toBe(0);
+    expect(falseCompletion.result.gaps.map(value => value.requirementId)).toEqual(
+      contract.requirements.filter(value => ["FILE_EXISTS", "FILE_EXACT", "READBACK_CONFIRMED"].includes(value.type))
+        .map(value => value.requirementId));
+
+    const target = join(item.root, filename);
+    writeFileSync(target, "PHASE5_RETEST_OK");
+    const completed = item.completion.begin(mission.id, "已创建、重新读取并精确验证文件。", "C:\\Users\\PC");
+    expect(completed.action).toBe("COMPLETE");
+    expect(item.repository.getMission(mission.id)?.status).toBe("COMPLETED");
+    const results = item.repository.listVerificationResults(mission.id);
+    expect(results).toHaveLength(2);
+    expect(results.filter(value => value.status === "PASS")).toHaveLength(1);
+    expect(results.some(value => value.status === "WAITING_USER")).toBe(false);
+    expect(results.at(-1)?.repairAttempt).toBe(1);
+    expect(item.repository.getAcceptanceContract(mission.id)?.requirements.every(value => value.status === "PASS")).toBe(true);
   });
 
   test("false completion is withheld, repairs only the gap, then publishes one verified final", async () => {

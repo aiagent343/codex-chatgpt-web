@@ -328,6 +328,20 @@ export class PostToolRecoveryCoordinator {
     }
   }
 
+  verificationFailedTerminal(missionId: string, result: VerificationResult): void {
+    let mission = this.ensureLease(missionId);
+    if (!mission || !mission.currentStepId) throw new Error(`Mission unavailable for terminal verification failure: ${missionId}`);
+    this.repository.recordVerificationResult(result, mission.currentStepId, mission.fencingToken);
+    const step = this.repository.listSteps(missionId).find(value => value.id === mission!.currentStepId)!;
+    if (["RUNNING", "RECOVERING", "VERIFYING"].includes(step.status)) {
+      this.repository.transitionStep(step.id, "FAILED", mission.fencingToken);
+    }
+    mission = this.repository.getMission(missionId)!;
+    if (["RUNNING", "RECOVERING", "VERIFYING"].includes(mission.status)) {
+      this.repository.transitionMission(missionId, "FAILED_TERMINAL", mission.fencingToken);
+    }
+  }
+
   prepareVerificationGapRepair(missionId: string, result: VerificationResult): { context: MissionContext; prompt: string } {
     let mission = this.ensureLease(missionId);
     if (!mission || mission.status !== "VERIFYING" || !mission.currentStepId || result.status !== "FAIL_RECOVERABLE") {

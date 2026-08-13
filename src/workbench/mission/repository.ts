@@ -145,6 +145,16 @@ export class MissionRepository {
     })();
     return this.requireMission(missionId);
   }
+  updateAcceptanceContractVerification(missionId: string, contract: MissionAcceptanceContract,
+    expectedFencingToken: number): MissionRecord {
+    const timestamp = now();
+    this.database.sqlite.transaction(() => {
+      this.assertFence(missionId, expectedFencingToken);
+      this.database.sqlite.query("UPDATE missions SET acceptance_criteria_json=?,updated_at=?,version=version+1 WHERE id=? AND fencing_token=?")
+        .run(json(contract), timestamp, missionId, expectedFencingToken);
+    })();
+    return this.requireMission(missionId);
+  }
   listVerificationResults(missionId: string): VerificationResult[] {
     return (this.database.sqlite.query("SELECT criteria_json FROM mission_verification_results WHERE mission_id=? ORDER BY created_at,rowid")
       .all(missionId) as Array<{ criteria_json: string }>).map(row => parseJson(row.criteria_json) as VerificationResult);

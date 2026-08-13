@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
-import { isAbsolute, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
+import { resolveWindowsKnownFolder, type KnownFolderResolver } from "../known-folders";
 
 export const VERIFICATION_MODES = [
   "DETERMINISTIC", "TOOL_EVIDENCE", "ARTIFACT_EVIDENCE", "MODEL_ASSISTED", "USER_CONFIRMATION",
@@ -44,6 +45,10 @@ export interface VerificationEvidence {
   sourceId?: string;
   summary: string;
   sha256?: string;
+  requirementId?: string;
+  path?: string;
+  actualTextSha256?: string;
+  exact?: boolean;
 }
 
 export interface VerificationRequirementResult extends AcceptanceRequirement {
@@ -70,28 +75,52 @@ function requirementId(seed: string): string {
   return `REQ_${createHash("sha256").update(seed).digest("hex").slice(0, 12).toUpperCase()}`;
 }
 
-function addRequirement(target: AcceptanceRequirement[], input: Omit<AcceptanceRequirement, "requirementId" | "status" | "evidenceRefs">): void {
+function addRequirement(target: AcceptanceRequirement[], input: Omit<AcceptanceRequirement, "requirementId" | "status" | "evidenceRefs">): AcceptanceRequirement {
   const id = requirementId(`${input.type}:${input.description}:${JSON.stringify(input.expected ?? {})}`);
-  if (target.some(value => value.requirementId === id)) return;
-  target.push({ ...input, requirementId: id, evidenceRefs: [], status: "PENDING" });
+  const existing = target.find(value => value.requirementId === id);
+  if (existing) return existing;
+  const requirement = { ...input, requirementId: id, evidenceRefs: [], status: "PENDING" as const };
+  target.push(requirement);
+  return requirement;
 }
 
-function explicitFileRequirements(goal: string, cwd: string, target: AcceptanceRequirement[]): void {
+function exactContent(goal: string): string | undefined {
+  const match = /(?:文件(?:最终)?内容|内容)\s*(?:必须\s*)?(?:完全\s*)?(?:等于|为|是)\s*[：:\s“”"']*([^\r\n“”"'，。,;；]{1,500})/i.exec(goal)
+    ?? /content\s*(?:must\s*)?(?:exactly\s*)?(?:equal|be|is)\s*[：:\s“”"']*([^\r\n“”"'，。,;；]{1,500})/i.exec(goal);
+  return match?.[1]?.trim().replace(/[，。,;；]\s*$/, "") || undefined;
+}
+
+function desktopRequested(goal: string): boolean {
+  return /(?:在|到|放到?|保存到?|创建到?)\s*[“”"']?(?:用户)?桌面[“”"']?|(?:on|to|in)\s+(?:the\s+)?(?:user\s+)?desktop\b/i.test(goal);
+}
+
+function explicitReadbackRequested(goal: string): boolean {
+  return /(?:重新)?读取|读回|read\s*back|re-?read/i.test(goal);
+}
+
+function explicitFileRequirements(goal: string, cwd: string, target: AcceptanceRequirement[],
+  knownFolder: KnownFolderResolver): void {
   const pathMatches = [...goal.matchAll(/(?:^|[\s“”"'`：:])([A-Za-z]:[\\/][^\r\n“”"'`]+?\.[A-Za-z0-9]{1,8}|[\w\-.\u4e00-\u9fff]+\.(?:txt|json|csv|md|pptx|zip))(?:[\s“”"'`，。,;；]|$)/g)];
+  const exact = exactContent(goal);
+  const useDesktop = desktopRequested(goal);
   for (const match of pathMatches) {
     const raw = match[1]!.trim();
-    const path = isAbsolute(raw) ? resolve(raw) : resolve(cwd, raw);
-    addRequirement(target, { description: `Required output exists: ${path}`, type: "FILE_EXISTS", required: true,
-      verificationMode: "DETERMINISTIC", expected: { path } });
-    const escaped = raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const exact = new RegExp(`${escaped}[\\s\\S]{0,240}?(?:内容(?:必须)?(?:为|是)?|content(?: must be| is)?)[：:\\s“”"']*([A-Za-z0-9_.\\-\\u4e00-\\u9fff ]{3,160})`, "i").exec(goal)?.[1]?.trim();
+    const semanticLocation = !isAbsolute(raw) && useDesktop ? "DESKTOP" : undefined;
+    const path = isAbsolute(raw) ? resolve(raw)
+      : semanticLocation === "DESKTOP" ? join(knownFolder("Desktop"), raw) : resolve(cwd, raw);
+    const location = semanticLocation ? { semanticLocation, resolvedPath: path, relativePath: raw } : {};
+    const existsRequirement = addRequirement(target, { description: `Required output exists: ${path}`, type: "FILE_EXISTS",
+      required: true, verificationMode: "DETERMINISTIC", expected: { path, ...location } });
     if (exact) addRequirement(target, { description: `Required exact content for ${path}`, type: "FILE_EXACT", required: true,
-      verificationMode: "DETERMINISTIC", expected: { path, content: exact } });
+      verificationMode: "DETERMINISTIC", expected: { path, content: exact, targetRef: existsRequirement.requirementId, ...location } });
+    if (explicitReadbackRequested(goal)) addRequirement(target, { description: `Required readback confirmation for ${path}`,
+      type: "READBACK_CONFIRMED", required: true, verificationMode: "DETERMINISTIC",
+      expected: { path, ...(exact ? { content: exact } : {}), targetRef: existsRequirement.requirementId, ...location } });
   }
 }
 
 export function createAcceptanceContract(input: {
-  missionId: string; originalUserRequest: string; cwd: string; createdAt?: string;
+  missionId: string; originalUserRequest: string; cwd: string; createdAt?: string; knownFolder?: KnownFolderResolver;
 }): MissionAcceptanceContract {
   const goal = normalized(input.originalUserRequest);
   const requirements: AcceptanceRequirement[] = [];
@@ -99,7 +128,7 @@ export function createAcceptanceContract(input: {
     required: true, verificationMode: "DETERMINISTIC" });
   addRequirement(requirements, { description: "All dispatched operations are durably resolved", type: "OPERATION_RESOLUTION",
     required: true, verificationMode: "TOOL_EVIDENCE" });
-  explicitFileRequirements(input.originalUserRequest, input.cwd, requirements);
+  explicitFileRequirements(input.originalUserRequest, input.cwd, requirements, input.knownFolder ?? resolveWindowsKnownFolder);
   if (/\b(pptx|powerpoint|slide deck)\b|PPT|幻灯片|演示文稿/i.test(goal)) {
     addRequirement(requirements, { description: "Requested presentation artifact is registered, present, and valid",
       type: "ARTIFACT_READY", required: true, verificationMode: "ARTIFACT_EVIDENCE" });
