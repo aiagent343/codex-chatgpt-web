@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { WorkbenchDatabase } from "../src/workbench/database";
@@ -183,5 +183,75 @@ describe("Workbench HTTP server", () => {
     const list = await (await fetch(`${handle.url}/api/conversations`, { headers: authenticatedHeaders(cookie) })).json();
     expect(list.conversations.find((value: any) => value.id === createdA.conversation.id)?.mission?.missionId).toBe(a.mission.missionId);
     expect(list.conversations.find((value: any) => value.id === createdB.conversation.id)?.mission).toBeNull();
+  });
+
+  test("pause API durably accepts the displayed Mission and never returns a silent no-op", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-http-phase6-pause-")); paths.push(root);
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn() {
+      return { exitCode: 0, threadId: null, stderr: "", cancelled: false };
+    } };
+    const logger = new WorkbenchLogger(join(root, "workbench.log"));
+    const repository = new MissionRepository(database);
+    const missionRuntime = new PostToolRecoveryCoordinator(repository, { instanceId: "http-phase6-pause", leaseMs: 60_000 });
+    const manager = new ConversationManager(database, runner, logger, undefined, missionRuntime);
+    const handle = launchWorkbench({ port: 0, dataDir: root, databasePath: join(root, "workbench.sqlite"), database,
+      runner, manager, logger, assetDir: join(import.meta.dir, "..", "src", "workbench", "web") });
+    handles.push(handle);
+    const rootResponse = await fetch(handle.url); const html = await rootResponse.text();
+    const cookie = rootResponse.headers.get("set-cookie")!.split(";", 1)[0]!;
+    const csrf = /name="workbench-csrf" content="([^"]+)"/.exec(html)![1]!;
+    const mutation = authenticatedHeaders(cookie, { origin: handle.url, "x-workbench-csrf": csrf, "content-type": "application/json" });
+    const created = (await (await fetch(`${handle.url}/api/conversations`, { method: "POST", headers: mutation,
+      body: JSON.stringify({ cwd: root, model: "chatgpt-web/high", effort: "high" }) })).json()).conversation;
+    const context = missionRuntime.createTurnMission({ conversationId: created.id, title: "pause pending", goal: "pause pending",
+      cwd: root });
+    let operation = repository.prepareOperation({ missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id, operationKey: "sleep-active", toolName: "shell_command", safetyClass: "READ_ONLY",
+      operationInput: { command: "Start-Sleep -Seconds 30" } }, context.mission.fencingToken);
+    operation = repository.transitionOperation(operation.id, "DISPATCHING", context.mission.fencingToken);
+
+    const response = await fetch(`${handle.url}/api/conversations/${created.id}/mission/pause`, {
+      method: "POST", headers: mutation, body: "{}",
+    });
+    expect(response.status).toBe(202);
+    const payload = await response.json();
+    expect(payload).toMatchObject({ accepted: true, missionId: context.mission.id, pauseRequested: true,
+      currentStatus: "RUNNING", expectedTransition: "PAUSE_PENDING_TO_PAUSED" });
+    expect(payload.mission).toMatchObject({ missionId: context.mission.id, pauseRequested: true });
+    expect(repository.getMissionControl(context.mission.id)).toMatchObject({ pauseRequested: true, paused: false });
+    const requested = database.sqlite.query("SELECT state_json FROM mission_checkpoints WHERE mission_id=? ORDER BY sequence DESC")
+      .all(context.mission.id) as Array<{ state_json: string }>;
+    expect(requested.some(row => row.state_json.includes("MISSION_PAUSE_REQUESTED"))).toBe(true);
+
+    repository.transitionOperation(operation.id, "DISPATCHED", context.mission.fencingToken);
+    repository.transitionOperation(operation.id, "COMPLETED", context.mission.fencingToken, { output: "sleep finished" });
+    const latest = repository.getMission(context.mission.id)!;
+    repository.commitPause(latest.id, latest.fencingToken);
+    expect(repository.getMissionControl(latest.id)).toMatchObject({ pauseRequested: false, paused: true });
+  });
+
+  test("pause endpoint fails clearly when Mission runtime is unavailable", async () => {
+    const { handle, cookie, csrf } = await startHarness();
+    const mutation = authenticatedHeaders(cookie, { origin: handle.url, "x-workbench-csrf": csrf, "content-type": "application/json" });
+    const created = (await (await fetch(`${handle.url}/api/conversations`, { method: "POST", headers: mutation,
+      body: JSON.stringify({ cwd: process.cwd(), model: "chatgpt-web/high", effort: "high" }) })).json()).conversation;
+    const response = await fetch(`${handle.url}/api/conversations/${created.id}/mission/pause`, {
+      method: "POST", headers: mutation, body: "{}",
+    });
+    expect(response.status).toBe(503);
+    expect((await response.json()).error.code).toBe("mission_runtime_unavailable");
+  });
+
+  test("Mission Control keeps Pause inside a 1280px viewport and exposes pending/error feedback", () => {
+    const css = readFileSync(join(import.meta.dir, "..", "src", "workbench", "web", "styles.css"), "utf8");
+    const app = readFileSync(join(import.meta.dir, "..", "src", "workbench", "web", "app.js"), "utf8");
+    expect(css).toContain("@media (max-width: 1380px)");
+    expect(css).toContain("grid-template-columns: minmax(0, 1fr) auto");
+    expect(css).toContain(".mission-status.pause-pending");
+    expect(app).toContain('button.textContent = "正在提交…"');
+    expect(app).toContain('payload.accepted !== true || payload.missionId !== state.mission?.missionId');
+    expect(app).toContain("暂停请求已提交，等待当前操作到达安全检查点");
+    expect(app).toContain("暂停任务失败：");
   });
 });

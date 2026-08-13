@@ -81,8 +81,10 @@ function renderMission() {
   const status = MISSION_LABELS[mission.status] || mission.status;
   const badge = byId("mission-status");
   badge.textContent = mission.pauseRequested && mission.status !== "PAUSED" ? "暂停等待安全边界" : status;
-  badge.className = `mission-status ${mission.status.toLowerCase()}`;
-  byId("mission-action").textContent = mission.currentAction || status;
+  badge.className = `mission-status ${mission.pauseRequested && mission.status !== "PAUSED" ? "pause-pending" : mission.status.toLowerCase()}`;
+  byId("mission-action").textContent = mission.pauseRequested && mission.status !== "PAUSED"
+    ? "暂停请求已提交，等待当前操作到达安全检查点"
+    : mission.currentAction || status;
   const reason = mission.waitingReason || (mission.status === "FAILED" ? `${mission.failureReasonCode || "mission_failed"}：${mission.failureSummary || "任务未能完成"}` : "");
   byId("mission-reason").textContent = reason;
   byId("mission-reason").classList.toggle("hidden", !reason);
@@ -94,6 +96,7 @@ function renderMission() {
   const pauseable = ["RUNNING", "RECOVERING", "VERIFYING", "REPAIRING"].includes(mission.status);
   byId("pause-mission").classList.toggle("hidden", !pauseable);
   byId("pause-mission").disabled = Boolean(mission.pauseRequested);
+  byId("pause-mission").textContent = mission.pauseRequested ? "正在暂停…" : "暂停任务";
   byId("resume-mission").classList.toggle("hidden", mission.status !== "PAUSED");
   const acceptance = mission.acceptance || { satisfied: 0, total: 0, requirements: [] };
   byId("acceptance-summary").textContent = `${acceptance.satisfied} / ${acceptance.total} 条件已满足`;
@@ -505,10 +508,24 @@ byId("prompt").addEventListener("keydown", (event) => {
 byId("save-settings").addEventListener("click", () => void saveSettings());
 byId("pause-mission").addEventListener("click", async () => {
   if (!state.current) return;
+  const button = byId("pause-mission");
+  button.disabled = true;
+  button.textContent = "正在提交…";
   try {
     const payload = await api(`/api/conversations/${state.current.id}/mission/pause`, { method: "POST", body: "{}" });
-    state.mission = payload.mission; renderMission();
-  } catch (error) { showToast(error.message, true); }
+    if (payload.accepted !== true || payload.missionId !== state.mission?.missionId) {
+      throw new Error("暂停请求未被当前 Mission 接受");
+    }
+    state.mission = payload.mission;
+    renderMission();
+    showToast(payload.expectedTransition === "PAUSED"
+      ? "任务已在安全检查点暂停。"
+      : "暂停请求已提交，等待当前操作到达安全检查点。");
+  } catch (error) {
+    showToast(`暂停任务失败：${error.message}`, true);
+    button.disabled = false;
+    button.textContent = "暂停任务";
+  }
 });
 byId("resume-mission").addEventListener("click", async () => {
   if (!state.current) return;

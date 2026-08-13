@@ -342,7 +342,7 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
         }
         const pauseConversationId = requestConversationId(url.pathname, "mission/pause");
         if (pauseConversationId && req.method === "POST") {
-          return json({ mission: manager.requestMissionPause(pauseConversationId) }, 202);
+          return json(manager.requestMissionPause(pauseConversationId), 202);
         }
         const resumeConversationId = requestConversationId(url.pathname, "mission/resume");
         if (resumeConversationId && req.method === "POST") {

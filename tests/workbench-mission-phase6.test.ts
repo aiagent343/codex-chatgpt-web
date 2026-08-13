@@ -134,4 +134,21 @@ describe("Mission Runtime Phase 6 durable control and UI", () => {
     for (let i = 0; i < 20; i += 1) missionPublicState(item.repository, before);
     expect(item.repository.getMission(before.id)).toEqual(before);
   });
+
+  test("pause requested during an active shell operation is durable and blocks the next tool batch", () => {
+    const item = fixture();
+    let operation = item.repository.prepareOperation({ missionId: item.context.mission.id, stepId: item.context.step.id,
+      attemptId: item.context.attempt.id, operationKey: "sleep-30", toolName: "shell_command", safetyClass: "READ_ONLY",
+      operationInput: { command: "Start-Sleep -Seconds 30" } }, item.context.mission.fencingToken);
+    operation = item.repository.transitionOperation(operation.id, "DISPATCHING", item.context.mission.fencingToken);
+    item.repository.requestPause(item.context.mission.id, item.context.mission.fencingToken, "RUNNING");
+    expect(item.repository.getMissionControl(item.context.mission.id)).toMatchObject({ pauseRequested: true, paused: false });
+    expect(missionPublicState(item.repository, item.repository.getMission(item.context.mission.id)!)).toMatchObject({
+      status: "RUNNING", pauseRequested: true,
+    });
+    operation = item.repository.transitionOperation(operation.id, "DISPATCHED", item.context.mission.fencingToken);
+    item.repository.transitionOperation(operation.id, "COMPLETED", item.context.mission.fencingToken, { output: "sleep complete" });
+    item.repository.commitPause(item.context.mission.id, item.context.mission.fencingToken);
+    expect(item.repository.getMissionControl(item.context.mission.id)).toMatchObject({ pauseRequested: false, paused: true });
+  });
 });

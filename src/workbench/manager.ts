@@ -89,21 +89,34 @@ export class ConversationManager {
     return mission && this.missionRecovery ? missionPublicState(this.missionRecovery.repository, mission) : null;
   }
 
-  requestMissionPause(conversationId: string): MissionPublicState {
+  requestMissionPause(conversationId: string): {
+    accepted: true;
+    missionId: string;
+    pauseRequested: boolean;
+    currentStatus: MissionPublicState["status"];
+    expectedTransition: "PAUSED" | "PAUSE_PENDING_TO_PAUSED";
+    mission: MissionPublicState;
+  } {
     this.requireConversation(conversationId);
     if (!this.missionRecovery) throw new WorkbenchError("Mission runtime is unavailable", 503, "mission_runtime_unavailable");
     const repository = this.missionRecovery.repository;
     const mission = repository.latestMissionForConversation(conversationId);
     if (!mission) throw new WorkbenchError("This conversation has no Mission", 409, "mission_unavailable");
-    if (repository.isMissionPaused(mission.id)) return missionPublicState(repository, mission);
+    if (repository.isMissionPaused(mission.id)) {
+      const state = missionPublicState(repository, mission);
+      return { accepted: true, missionId: mission.id, pauseRequested: false,
+        currentStatus: state.status, expectedTransition: "PAUSED", mission: state };
+    }
     const owned = this.missionRecovery.ensureMissionLease(mission.id);
     if (!owned) throw new WorkbenchError("Mission lease is owned by another runtime", 409, "mission_lease_conflict");
     repository.requestPause(owned.id, owned.fencingToken, missionResumePhase(repository, owned));
     const unsafeBoundary = repository.listOperations(owned.id)
       .some(value => value.status === "DISPATCHING" || value.status === "DISPATCHED");
     const resumableBoundary = repository.listAttempts(owned.id).some(value => Boolean(value.codexThreadId));
+    let expectedTransition: "PAUSED" | "PAUSE_PENDING_TO_PAUSED" = "PAUSE_PENDING_TO_PAUSED";
     if (!unsafeBoundary && resumableBoundary) {
       repository.commitPause(owned.id, owned.fencingToken);
+      expectedTransition = "PAUSED";
       if (this.active?.missionId === owned.id) this.active.controller.abort();
       this.database.updateConversation(conversationId, { status: "idle" });
       this.publishStatus(conversationId, "任务已在安全检查点暂停。", "mission_paused", { missionId: owned.id });
@@ -111,7 +124,9 @@ export class ConversationManager {
       this.publishStatus(conversationId, "暂停请求已记录；获得可继续的线程检查点且当前操作安全结束后将暂停。",
         "mission_pause_pending", { missionId: owned.id });
     }
-    return missionPublicState(repository, repository.getMission(owned.id)!);
+    const state = missionPublicState(repository, repository.getMission(owned.id)!);
+    return { accepted: true, missionId: owned.id, pauseRequested: state.pauseRequested,
+      currentStatus: state.status, expectedTransition, mission: state };
   }
 
   resumePausedMissionForConversation(conversationId: string): MissionPublicState {
