@@ -254,6 +254,7 @@ export function compileChatGptWebPrompt(
       `When no Codex tool is needed, use ${relayMarkers!.begin}[[[DECISION_FINAL]]]${relayMarkers!.finalBegin}THE COMPLETE USER-FACING ANSWER${relayMarkers!.finalEnd}${relayMarkers!.end}`,
       "Do not use Markdown fences. Do not add commentary, explanations, indentation, or line breaks outside raw STRING/FINAL bodies.",
       "For multi-step Windows inspection through a shell tool, prefer one simple read-only command per tool call. Do not pack unrelated reads, pipes, semicolons, variables, loops, conditionals, or synthetic success text into one command merely to reduce tool rounds.",
+      "Commands run in Windows PowerShell 5.1. Do not use APIs introduced only in newer .NET runtimes, including [Convert]::ToHexString; use BitConverter, ReadAllBytes, ReadAllText, or Get-Content when needed.",
       "Preserve command syntax exactly, including $_ and underscores. Every tool_result is authoritative, including an error, invalid-arguments message, empty result, declined action, timeout, or unavailable capability.",
       "After any tool_result, never repeat the identical tool name and arguments. Use a materially different valid tool or corrected argument set when the evidence supports one; otherwise return a truthful final answer that reports the exact blocker. Do not loop on a failed call.",
       "A tool call ends this browser response. Codex will execute it locally and the next browser request will contain the matching tool_result; continue from that real result instead of assuming success.",

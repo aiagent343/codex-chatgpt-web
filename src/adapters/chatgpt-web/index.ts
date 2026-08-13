@@ -359,7 +359,14 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
             const identity = extractChatGptTurnIdentity(parsed);
             const completedToolOutputs = countNativeToolOutputs(parsed._rawBody, identity.turnId);
             const missionRecovery = postToolRecoveryCoordinator();
-            const missionContext = completedToolOutputs > 0 ? missionRecovery?.persistToolOutputs(parsed) : null;
+            const persistedToolOutputs = completedToolOutputs > 0 ? missionRecovery?.persistToolOutputs(parsed) : null;
+            const missionContext = persistedToolOutputs?.context ?? null;
+            if (persistedToolOutputs?.pausedAtSafeCheckpoint) {
+              throw new ChatGptWebAdapterError("Mission paused at the completed-tool safe checkpoint", {
+                status: 409, errorType: "invalid_request_error", code: "mission_paused", retryable: false,
+                metadata: { traceId, missionId: missionContext?.mission.id ?? null, completedToolOutputs },
+              });
+            }
             const relayState = new NativeRelayStateMachine({
               traceId,
               ...(incoming.requestId ? { requestId: incoming.requestId } : {}),
@@ -705,6 +712,8 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
               metadata: { traceId, completedOperations: durableBatch.replayedCompleted.length },
             });
         }
+
+        if (durableBatch) postToolRecoveryCoordinator()?.markBatchDispatched(durableBatch);
 
         relayResult.state.dispatched();
 

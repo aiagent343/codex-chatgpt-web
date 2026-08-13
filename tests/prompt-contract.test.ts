@@ -291,6 +291,24 @@ test("uses the public Instant name without leaking the browser menu alias into t
   expect(compiled.text).not.toContain("Instant 5.5");
 });
 
+test("native Windows tool prompt requires PowerShell 5.1-compatible commands", () => {
+  const native = request("high");
+  native.context.tools = [{ name: "shell_command", description: "shell",
+    parameters: { type: "object", properties: { command: { type: "string" } } } }];
+  const compiled = compileChatGptWebPrompt(
+    native,
+    { localToolsEnabled: false, proAvailable: true },
+    undefined,
+    true,
+    "0123456789abcdef0123456789abcdef",
+  );
+
+  expect(compiled.text).toContain("Windows PowerShell 5.1");
+  expect(compiled.text).toContain("Do not use APIs introduced only in newer .NET runtimes");
+  expect(compiled.text).toContain("[Convert]::ToHexString");
+  expect(compiled.text).toContain("BitConverter");
+});
+
 test("keeps large contexts intact in the inline text envelope", () => {
   const token = "turn_12345678901234567890123456789012";
   const largeContent = "x".repeat(600_000);

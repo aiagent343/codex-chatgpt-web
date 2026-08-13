@@ -22,17 +22,21 @@ const originalRun = (worker as unknown as { run: (turn: BrowserTurn) => Promise<
 const roots: string[] = [];
 const databases: WorkbenchDatabase[] = [];
 
-afterEach(() => {
+afterEach(async () => {
   chatGptNativeRelayRuns.clear();
   installPostToolRecoveryCoordinator(undefined);
   (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
-  for (const database of databases.splice(0)) { try { database.close(); } catch {} }
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const database of databases.splice(0)) {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try { database.close(); break; } catch { await Bun.sleep(25); }
+    }
+  }
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 
 function harness() {
   const root = mkdtempSync(join(tmpdir(), "cww-phase3-adapter-")); roots.push(root);
-  const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+  const database = new WorkbenchDatabase(":memory:");
   databases.push(database);
   const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
   const repository = new MissionRepository(database);
@@ -146,7 +150,6 @@ describe("Phase 3 native relay post-tool recovery", () => {
       const missionEvents = checkpoints.map(row => JSON.parse(row.state_json).missionEvent).filter(Boolean);
       expect(missionEvents).toContain("POST_TOOL_RECOVERY_STARTED");
       expect(missionEvents).toContain("POST_TOOL_RECOVERY_SUCCEEDED");
-      database.close();
     });
   }
 
@@ -160,6 +163,32 @@ describe("Phase 3 native relay post-tool recovery", () => {
     const replay = coordinator.prepareToolBatch(parsed, [{ ...tool, callId: "call-duplicate" }], "browser-two")!;
     expect(replay.operations).toHaveLength(0);
     expect(replay.replayedCompleted).toHaveLength(1);
+    database.close();
+  });
+
+  test("completed tool pause checkpoint stops Browser continuation and next dispatch", async () => {
+    const { database, repository, context } = harness();
+    let browserTurns = 0;
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+      browserTurns += 1;
+      const prepared = await turn.prepare();
+      const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V1_BEGIN:([a-f0-9]{32})\]\]\]/.exec(prepared.text)?.[1];
+      if (!nonce) throw new Error("nonce missing");
+      return encodeNativeToolRelayFrame({ decision: "tool_call", calls: [{
+        name: "shell_command", arguments: { command: browserTurns === 1 ? "Start-Sleep -Seconds 5" : "Get-Content phase6.txt" },
+      }] }, nonce);
+    };
+    const first = await run(request([user]));
+    const call = first.find(event => event.type === "tool_call_start") as Extract<AdapterEvent, { type: "tool_call_start" }>;
+    repository.requestPause(context.mission.id, context.mission.fencingToken, "RUNNING");
+    const paused = await run(request([user, {
+      type: "function_call_output", call_id: call.id, output: "Process exited with code 0",
+    }], [{ role: "toolResult", toolCallId: call.id, toolName: "shell_command", isError: false,
+      content: [{ type: "text", text: "Process exited with code 0" }], timestamp: Date.now() }]));
+    expect(paused.find(event => event.type === "error")).toMatchObject({ code: "mission_paused" });
+    expect(browserTurns).toBe(1);
+    expect(repository.listOperations(context.mission.id)).toHaveLength(1);
+    expect(repository.getMissionControl(context.mission.id)).toMatchObject({ paused: true, pauseRequested: false });
     database.close();
   });
 });

@@ -8,6 +8,8 @@ import { MissionRecoveryCoordinator } from "../src/workbench/mission/recovery";
 import { missionPublicState, missionResumePhase, missionUiStatus } from "../src/workbench/mission/control";
 import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
 import { MissionRepository } from "../src/workbench/mission/repository";
+import type { BrokerToolRequest } from "../src/adapters/chatgpt-web/turn-broker";
+import type { CodexParsedRequest } from "../src/types";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -29,6 +31,20 @@ function pause(item: ReturnType<typeof fixture>, phase = missionResumePhase(item
   const mission = item.repository.getMission(item.context.mission.id)!;
   item.repository.requestPause(mission.id, mission.fencingToken, phase);
   return item.repository.commitPause(mission.id, mission.fencingToken);
+}
+
+function parsed(input: unknown[] = []): CodexParsedRequest {
+  return {
+    modelId: "gpt-5.6-sol", stream: true, options: { reasoning: "high" },
+    context: { messages: [], tools: [] },
+    _rawBody: { model: "gpt-5.6-sol",
+      client_metadata: { "x-codex-turn-metadata": JSON.stringify({ thread_id: "thread-phase6", turn_id: "turn-phase6" }) },
+      input },
+  } as unknown as CodexParsedRequest;
+}
+
+function tool(command: string, callId: string): BrokerToolRequest {
+  return { callId, wireName: "shell_command", freeform: false, arguments: { command } };
 }
 
 describe("Mission Runtime Phase 6 durable control and UI", () => {
@@ -150,5 +166,58 @@ describe("Mission Runtime Phase 6 durable control and UI", () => {
     item.repository.transitionOperation(operation.id, "COMPLETED", item.context.mission.fencingToken, { output: "sleep complete" });
     item.repository.commitPause(item.context.mission.id, item.context.mission.fencingToken);
     expect(item.repository.getMissionControl(item.context.mission.id)).toMatchObject({ pauseRequested: false, paused: true });
+  });
+
+  test("tool output terminal persistence commits PAUSED before any continuation", () => {
+    const item = fixture();
+    const batch = item.runtime.prepareToolBatch(parsed(), [tool("Start-Sleep -Seconds 5", "call-sleep")], "sleep-turn")!;
+    item.runtime.markBatchDispatched(batch);
+    item.repository.requestPause(item.context.mission.id, item.context.mission.fencingToken, "RUNNING");
+    const result = item.runtime.persistToolOutputs(parsed([{
+      type: "function_call_output", call_id: "call-sleep", output: "Process exited with code 0",
+    }]));
+    expect(result?.pausedAtSafeCheckpoint).toBe(true);
+    expect(item.repository.getMissionControl(item.context.mission.id)).toMatchObject({ pauseRequested: false, paused: true });
+    expect(item.repository.getOperation(batch.operations[0]!.id)?.status).toBe("COMPLETED");
+  });
+
+  for (const [label, command] of [
+    ["read-only", "Get-Content phase6.txt"],
+    ["idempotent", "New-Item -ItemType Directory phase6 -Force"],
+    ["verifiable side effect", "Set-Content phase6.txt once"],
+    ["non-idempotent side effect", "Invoke-RestMethod -Method Post https://example.invalid"],
+  ] as const) {
+    test(`final dispatch gate blocks a prepared ${label} operation after pause`, () => {
+      const item = fixture();
+      const batch = item.runtime.prepareToolBatch(parsed(), [tool(command, `call-${label}`)], "prepared-turn")!;
+      expect(batch.operations[0]?.status).toBe("PREPARED");
+      item.repository.requestPause(item.context.mission.id, item.context.mission.fencingToken, "RUNNING");
+      expect(() => item.runtime.markBatchDispatched(batch)).toThrow("final tool dispatch gate");
+      expect(item.repository.getOperation(batch.operations[0]!.id)?.status).toBe("PREPARED");
+      expect(item.repository.getMissionControl(item.context.mission.id)).toMatchObject({ paused: true, pauseRequested: false });
+    });
+  }
+
+  test("restart commits a pending safe pause before recovery can resume the Mission", () => {
+    const item = fixture();
+    item.repository.requestPause(item.context.mission.id, item.context.mission.fencingToken, "RUNNING");
+    const recovery = new MissionRecoveryCoordinator(item.repository,
+      new MissionJournalFlusher(item.database, join(item.root, "phase6-restart.jsonl")),
+      { instanceId: "restart-owner", leaseMs: 60_000 });
+    const result = recovery.scan(new Date(Date.now() + 120_000));
+    expect(result.plans).toEqual([]);
+    expect(item.repository.getMissionControl(item.context.mission.id)).toMatchObject({ paused: true, pauseRequested: false });
+  });
+
+  test("pause request wins component recovery and resume keeps the same Mission and thread", () => {
+    const item = fixture();
+    item.repository.transitionStep(item.context.step.id, "RECOVERING", item.context.mission.fencingToken);
+    item.repository.transitionMission(item.context.mission.id, "RECOVERING", item.context.mission.fencingToken);
+    item.repository.requestPause(item.context.mission.id, item.context.mission.fencingToken, "RECOVERING");
+    expect(item.runtime.resumeAfterComponentFailure(item.context.mission.id, "CODEX_CHILD_CRASH")).toBeNull();
+    expect(item.repository.getMissionControl(item.context.mission.id)?.paused).toBe(true);
+    const resumed = item.repository.resumePausedMission(item.context.mission.id, "resume-owner", 60_000);
+    expect(resumed.mission.id).toBe(item.context.mission.id);
+    expect(item.repository.listAttempts(item.context.mission.id).at(-1)?.codexThreadId).toBe("thread-phase6");
   });
 });

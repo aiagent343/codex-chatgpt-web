@@ -65,6 +65,9 @@ export class MissionRecoveryCoordinator {
       throw new Error("Workbench SQLite integrity check failed before Mission recovery scan");
     }
     const initialJournal = this.journal.flush();
+    // A durable pause request wins the restart race once all dispatched work is terminal.
+    // Commit it before lease takeover or component recovery can schedule continuation.
+    this.repository.commitPendingSafePauses();
     const plans: RecoveryPlan[] = [];
     const skippedLiveLeases: string[] = [];
     for (const mission of this.repository.listRecoverableMissions()) {

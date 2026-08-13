@@ -529,7 +529,7 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     const allowed = item.recovery.prepareToolBatch(parsedForThread(), [repairRequest(
       `[IO.File]::WriteAllBytes('${desktopPath}', [Text.Encoding]::UTF8.GetBytes('OK'))`)], "desktop-path");
     expect(allowed?.operations).toHaveLength(1);
-    expect(allowed?.operations[0]?.status).toBe("DISPATCHING");
+    expect(allowed?.operations[0]?.status).toBe("PREPARED");
   });
 
   test("Known Folder resolution failure is structured and leaves no queued Mission", async () => {

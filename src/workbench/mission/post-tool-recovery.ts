@@ -57,6 +57,11 @@ interface PreparedBatch {
   replayedCompleted: MissionOperationRecord[];
 }
 
+export interface PersistToolOutputsResult {
+  context: MissionContext;
+  pausedAtSafeCheckpoint: boolean;
+}
+
 function stableJson(value: unknown): string {
   const normalize = (current: unknown): unknown => {
     if (Array.isArray(current)) return current.map(normalize);
@@ -487,6 +492,13 @@ export class PostToolRecoveryCoordinator {
     allowNoOperations = true, attemptComponent = "phase4-component-recovery"): { context: MissionContext; prompt: string } | null {
     let mission = this.ensureLease(missionId);
     if (!mission || mission.status !== "RECOVERING" || !mission.currentStepId) return null;
+    const control = this.repository.getMissionControl(missionId);
+    if (control?.pauseRequested && !control.paused
+      && !this.repository.listOperations(missionId).some(operation => operation.status === "DISPATCHING" || operation.status === "DISPATCHED")) {
+      this.repository.commitPause(missionId, mission.fencingToken);
+      return null;
+    }
+    if (control?.paused || control?.pauseRequested) return null;
     const currentStepId = mission.currentStepId;
     const step = this.repository.listSteps(mission.id).find(candidate => candidate.id === currentStepId);
     if (!step || step.status !== "RECOVERING") return null;
@@ -545,7 +557,7 @@ export class PostToolRecoveryCoordinator {
   }
 
   prepareToolBatch(parsed: CodexParsedRequest, requests: BrokerToolRequest[], traceId: string): PreparedBatch | null {
-    let context = this.resolve(parsed);
+    let context = this.resolve(parsed, true);
     if (!context) return null;
     const control = this.repository.getMissionControl(context.mission.id);
     if (control?.pauseRequested && !control.paused) {
@@ -586,30 +598,45 @@ export class PostToolRecoveryCoordinator {
         if (operations.some(candidate => candidate.id === operation.id)) {
           throw new Error(`Duplicate Mission operation in one tool batch: ${operation.id}`);
         }
-        const dispatching = operation.status === "FAILED"
+        const prepared = operation.status === "FAILED"
           && (operation.safetyClass === "READ_ONLY" || operation.safetyClass === "IDEMPOTENT")
           ? this.repository.reopenSafeOperation(operation.id, context.mission.fencingToken)
-          : operation.status === "PREPARED"
-          ? this.repository.transitionOperation(operation.id, "DISPATCHING", context.mission.fencingToken)
           : operation;
-        operations.push(dispatching);
+        operations.push(prepared);
       }
     }
     return { context, operations, replayedCompleted };
   }
 
   markBatchDispatched(batch: PreparedBatch): void {
+    const control = this.repository.getMissionControl(batch.context.mission.id);
+    if (control?.pauseRequested && !control.paused) {
+      const current = this.repository.getMission(batch.context.mission.id)!;
+      const unsafeBoundary = this.repository.listOperations(current.id)
+        .some(value => value.status === "DISPATCHING" || value.status === "DISPATCHED");
+      if (!unsafeBoundary) this.repository.commitPause(current.id, current.fencingToken);
+    }
+    if (this.repository.getMissionControl(batch.context.mission.id)?.paused
+      || this.repository.getMissionControl(batch.context.mission.id)?.pauseRequested) {
+      throw new MissionRuntimeError("Mission is paused at the final tool dispatch gate", "mission_paused");
+    }
     for (const operation of batch.operations) {
       const current = this.repository.getOperation(operation.id);
-      if (current?.status === "DISPATCHING") {
-        this.repository.transitionOperation(operation.id, "DISPATCHED", batch.context.mission.fencingToken);
+      if (current?.status === "PREPARED") {
+        this.repository.transitionOperation(operation.id, "DISPATCHING", batch.context.mission.fencingToken);
       }
+      const dispatching = this.repository.getOperation(operation.id);
+      if (dispatching?.status === "DISPATCHING") this.repository.transitionOperation(
+        operation.id, "DISPATCHED", batch.context.mission.fencingToken);
     }
   }
 
-  persistToolOutputs(parsed: CodexParsedRequest): MissionContext | null {
-    let context = this.resolve(parsed);
+  persistToolOutputs(parsed: CodexParsedRequest): PersistToolOutputsResult | null {
+    let context = this.resolve(parsed, true);
     if (!context) return null;
+    if (this.repository.getMissionControl(context.mission.id)?.paused) {
+      return { context, pausedAtSafeCheckpoint: true };
+    }
     const leased = this.ensureLease(context.mission.id);
     if (!leased) return null;
     context = { ...context, mission: leased };
@@ -627,7 +654,15 @@ export class PostToolRecoveryCoordinator {
       const output = { callId, type: item.type, output: item.output ?? null, status: item.status ?? null };
       this.repository.transitionOperation(operation.id, "COMPLETED", context.mission.fencingToken, { output });
     }
-    return context;
+    const control = this.repository.getMissionControl(context.mission.id);
+    let pausedAtSafeCheckpoint = Boolean(control?.paused);
+    if (control?.pauseRequested && !control.paused
+      && !this.repository.listOperations(context.mission.id)
+        .some(operation => operation.status === "DISPATCHING" || operation.status === "DISPATCHED")) {
+      this.repository.commitPause(context.mission.id, context.mission.fencingToken);
+      pausedAtSafeCheckpoint = true;
+    }
+    return { context, pausedAtSafeCheckpoint };
   }
 
   hasCompletedSideEffect(missionId: string): boolean {
@@ -714,11 +749,11 @@ export class PostToolRecoveryCoordinator {
     if (success && mission.status === "RECOVERING") this.repository.transitionMission(mission.id, "RUNNING", mission.fencingToken);
   }
 
-  private resolve(parsed: CodexParsedRequest): MissionContext | null {
+  private resolve(parsed: CodexParsedRequest, includePaused = false): MissionContext | null {
     const identity = extractChatGptTurnIdentity(parsed);
     let cwd: string | undefined;
     try { cwd = extractChatGptTurnEnvironment(parsed).cwd; } catch {}
-    return this.repository.findActiveMissionContext({ threadId: identity.threadId, cwd });
+    return this.repository.findActiveMissionContext({ threadId: identity.threadId, cwd }, { includePaused });
   }
 
   async waitBeforeRecovery(errorClass: PostToolRecoveryErrorClass, attempt: number): Promise<void> {

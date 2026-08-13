@@ -148,6 +148,21 @@ export class MissionRepository {
     const row = this.database.sqlite.query("SELECT paused FROM mission_controls WHERE mission_id=?").get(missionId) as { paused: number } | null;
     return row?.paused === 1;
   }
+  commitPendingSafePauses(): string[] {
+    const rows = this.database.sqlite.query(`SELECT m.id,m.fencing_token FROM missions m
+      JOIN mission_controls mc ON mc.mission_id=m.id
+      WHERE m.status IN ('RUNNING','RECOVERING','VERIFYING')
+        AND mc.pause_requested=1 AND mc.paused=0
+        AND EXISTS(SELECT 1 FROM mission_attempts a WHERE a.mission_id=m.id AND a.codex_thread_id IS NOT NULL)
+        AND NOT EXISTS(SELECT 1 FROM mission_operations o WHERE o.mission_id=m.id AND o.status IN ('DISPATCHING','DISPATCHED'))
+      ORDER BY m.updated_at`).all() as Array<{ id: string; fencing_token: number }>;
+    const committed: string[] = [];
+    for (const row of rows) {
+      this.commitPause(row.id, row.fencing_token);
+      committed.push(row.id);
+    }
+    return committed;
+  }
   requestPause(missionId: string, expectedFencingToken: number, resumePhase: import("./types").MissionResumePhase,
     reason = "User requested a safe pause"): MissionControlRecord {
     const mission = this.requireMission(missionId);
@@ -339,7 +354,7 @@ export class MissionRepository {
     return (this.database.sqlite.query("SELECT * FROM mission_checkpoints WHERE mission_id = ? ORDER BY sequence")
       .all(missionId) as any[]).map(checkpointFromRow);
   }
-  findActiveMissionContext(input: { threadId?: string; cwd?: string }): {
+  findActiveMissionContext(input: { threadId?: string; cwd?: string }, options: { includePaused?: boolean } = {}): {
     mission: MissionRecord; step: MissionStepRecord; attempt: MissionAttemptRecord;
   } | null {
     const find = (condition: string, value: string, requireUnique = false) => this.database.sqlite.query(`SELECT m.id AS mission_id,s.id AS step_id,a.id AS attempt_id
@@ -348,7 +363,8 @@ export class MissionRepository {
       JOIN mission_steps s ON s.id=m.current_step_id
       JOIN mission_attempts a ON a.id=s.current_attempt_id
       LEFT JOIN mission_controls mc ON mc.mission_id=m.id
-      WHERE m.status IN ('RUNNING','RECOVERING','VERIFYING') AND COALESCE(mc.paused,0)=0
+      WHERE m.status IN ('RUNNING','RECOVERING','VERIFYING')
+        ${options.includePaused ? "" : "AND COALESCE(mc.paused,0)=0"}
         AND s.status IN ('RUNNING','RECOVERING','VERIFYING')
         AND (${condition})
       ORDER BY m.updated_at DESC LIMIT ${requireUnique ? 2 : 1}`).all(value) as Array<{
@@ -628,11 +644,11 @@ export class MissionRepository {
     const timestamp = now();
     this.database.sqlite.transaction(() => {
       this.assertFence(current.missionId, expectedFencingToken);
-      this.database.sqlite.query(`UPDATE mission_operations SET status='DISPATCHING',dispatch_started_at=?,updated_at=?,
-        version=version+1 WHERE id=? AND status='FAILED'`).run(timestamp, timestamp, id);
+      this.database.sqlite.query(`UPDATE mission_operations SET status='PREPARED',dispatch_started_at=NULL,updated_at=?,
+        version=version+1 WHERE id=? AND status='FAILED'`).run(timestamp, id);
       this.insertCheckpoint({ missionId: current.missionId, stepId: current.stepId, attemptId: current.attemptId,
         operationId: current.id, eventType: "MODEL_CONTINUATION",
-        state: { missionEvent: "SAFE_OPERATION_RETRY_STARTED", operationId: current.id,
+        state: { missionEvent: "SAFE_OPERATION_RETRY_PREPARED", operationId: current.id,
           safetyClass: current.safetyClass } }, expectedFencingToken, timestamp);
     })();
     return this.getOperation(id)!;

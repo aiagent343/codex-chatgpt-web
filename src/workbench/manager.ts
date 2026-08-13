@@ -634,6 +634,9 @@ export class ConversationManager {
       const activeMissionId = this.active?.runId === runId ? this.active.missionId : undefined;
       if (activeMissionId && this.missionRecovery?.repository.isMissionPaused(activeMissionId)) {
         this.database.updateConversation(conversation.id, { status: "idle" });
+        this.publishStatus(conversation.id, "当前操作已完成，任务已在安全检查点暂停。", "mission_paused", {
+          missionId: activeMissionId, runId,
+        });
         this.logger.write("info", "turn.suspended_at_mission_pause", { conversationId: conversation.id, runId, missionId: activeMissionId });
         return;
       }

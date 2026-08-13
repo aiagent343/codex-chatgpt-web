@@ -59,3 +59,22 @@ Updates reuse Workbench SSE. Mission snapshots are sent on state messages and th
 `USER_VISIBLE_ACCEPTANCE=pending_user_confirmation`
 
 No Phase 6 stable freeze is permitted until the installed visible build is confirmed by the user.
+
+## Final visible acceptance pause-checkpoint regression (2026-08-13)
+
+The installed-build acceptance Mission exposed a real ordering race while `Start-Sleep -Seconds 120` was active. The durable pause request was recorded at `2026-08-13T13:59:38.854Z`; the sleep operation became terminal at `2026-08-13T14:01:23.600Z`, but PAUSED was not committed until `2026-08-13T14:02:32.415Z`. A second read was emitted at `2026-08-13T14:02:32.692Z` before user Resume.
+
+Root cause had two layers:
+
+- native tool output persistence started Browser continuation before consuming a safe `pauseRequested` checkpoint;
+- a later generated tool decision could lose active Mission binding after PAUSED and fall through to non-durable relay dispatch without a final pause gate.
+
+The fix makes terminal tool-output persistence commit PAUSED before Browser continuation, prepares operations without dispatching them, and makes the final durable dispatch authorization check `paused`/`pauseRequested`. Startup and component recovery also commit a pending safe pause before recovery scheduling. The gate applies equally to read-only, idempotent, verifiable-side-effect, and non-idempotent operations.
+
+Regression coverage includes the real terminal-output sequence, no continuation before PAUSED, final dispatch rejection for every safety class, restart between terminal persistence and pause commit, recovery/pause priority, same-Mission/same-thread resume, and native relay behavior. The native Windows tool prompt also explicitly requires PowerShell 5.1-compatible commands and forbids `[Convert]::ToHexString`.
+
+`PHASE6_FINAL_ACCEPTANCE=false`
+
+`USER_VISIBLE_ACCEPTANCE=pending_user_confirmation`
+
+The bugfix is ready for a new installed-build user retest; it is not a Phase 6 stable freeze and does not start Phase 7.

@@ -46,7 +46,7 @@ describe("Mission Runtime Phase 3 durable operations", () => {
     const tool = request("Get-Date", "call-date");
     const batch = coordinator.prepareToolBatch(parsed([]), [tool], "browser-a")!;
     expect(batch.operations).toHaveLength(1);
-    expect(batch.operations[0]?.status).toBe("DISPATCHING");
+    expect(batch.operations[0]?.status).toBe("PREPARED");
     coordinator.markBatchDispatched(batch);
     expect(repository.getOperation(batch.operations[0]!.id)?.status).toBe("DISPATCHED");
     coordinator.persistToolOutputs(parsed([{ type: "function_call_output", call_id: "call-date", output: "Tuesday" }]));

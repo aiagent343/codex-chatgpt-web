@@ -497,7 +497,18 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
       try { missionJournal.flush(); } catch (error) {
         logger.write("error", "mission.journal_final_flush_failed", { message: error instanceof Error ? error.message : String(error) });
       }
-      database.close();
+      let closeError: unknown;
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        try {
+          database.close();
+          closeError = undefined;
+          break;
+        } catch (error) {
+          closeError = error;
+          if (attempt < 4) await Bun.sleep(25);
+        }
+      }
+      if (closeError) throw closeError;
       logger.write("info", "workbench.stopped", { port: actualPort });
     },
   };
