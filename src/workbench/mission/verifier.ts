@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { createAcceptanceContract, type AcceptanceRequirement, type MissionAcceptanceContract,
+import { acceptanceTargetForRequirement, createAcceptanceContract, type AcceptanceRequirement, type MissionAcceptanceContract,
   type VerificationEvidence, type VerificationGap, type VerificationRequirementResult,
   type VerificationResult, type VerificationStatus } from "./acceptance";
 import type { ArtifactRecord } from "../types";
@@ -121,7 +121,14 @@ export class MissionVerifier {
           gaps.push(gap(gaps.length + 1, requirement, `${path} is a directory`, "missing"));
         } else current = resultFor(requirement, "PASS", "Directory exists");
       } else if (["FILE_EXISTS", "FILE_EXACT", "READBACK_CONFIRMED"].includes(requirement.type)) {
-        const path = String(requirement.expected?.path ?? "");
+        const target = acceptanceTargetForRequirement(contract, requirement);
+        const path = target?.resolvedAbsolutePath ?? String(requirement.expected?.path ?? "");
+        if (target && (requirement.expected?.resolvedAbsolutePath !== path || requirement.expected?.path !== path)) {
+          current = resultFor(requirement, "FAIL", "Canonical requirement target identity is inconsistent");
+          gaps.push(gap(gaps.length + 1, requirement, path, String(requirement.expected?.path ?? "missing")));
+          requirements.push(current);
+          continue;
+        }
         if (!path || !existsSync(path) || !statSync(path).isFile()) {
           current = resultFor(requirement, "FAIL", "Required file is missing");
           gaps.push(gap(gaps.length + 1, requirement, `${path} exists`, "missing"));
@@ -134,7 +141,8 @@ export class MissionVerifier {
           const id = `${kind.toLowerCase()}:${requirement.requirementId}:${sha256(path)}:${actualHash}`;
           evidence.push({ evidenceId: id, kind, requirementId: requirement.requirementId, path,
             summary: `${path}; bytes=${bytes.byteLength}; exact=${exact}`, sha256: actualHash,
-            actualTextSha256: sha256(bytes.toString("utf8")), exact });
+            actualTextSha256: sha256(bytes.toString("utf8")), exact,
+            ...(target ? { canonicalTargetId: target.canonicalTargetId } : {}) });
           evidenceRefs.push(id);
           if ((requirement.type === "FILE_EXACT" || requirement.type === "READBACK_CONFIRMED") && !exact) {
             current = resultFor(requirement, "FAIL", "File content does not exactly match", evidenceRefs);

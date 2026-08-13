@@ -19,13 +19,23 @@ export interface AcceptanceRequirement {
   expected?: Record<string, unknown>;
 }
 
+export interface AcceptanceTarget {
+  canonicalTargetId: string;
+  locationKind: "WINDOWS_KNOWN_FOLDER" | "ABSOLUTE_PATH" | "CWD_RELATIVE";
+  knownFolder?: "DESKTOP";
+  relativePath?: string;
+  resolvedAbsolutePath: string;
+}
+
 export interface MissionAcceptanceContract {
   schemaVersion: 1;
   contractVersion: number;
+  contractId?: string;
   missionId: string;
   originalUserRequest: string;
   normalizedGoal: string;
   requirements: AcceptanceRequirement[];
+  targets?: AcceptanceTarget[];
   createdAt: string;
 }
 
@@ -49,6 +59,7 @@ export interface VerificationEvidence {
   path?: string;
   actualTextSha256?: string;
   exact?: boolean;
+  canonicalTargetId?: string;
 }
 
 export interface VerificationRequirementResult extends AcceptanceRequirement {
@@ -75,6 +86,17 @@ function requirementId(seed: string): string {
   return `REQ_${createHash("sha256").update(seed).digest("hex").slice(0, 12).toUpperCase()}`;
 }
 
+function targetIdentity(value: string): string {
+  return process.platform === "win32" ? value.replaceAll("\\", "/").toLowerCase() : value;
+}
+
+function canonicalTargetId(input: Omit<AcceptanceTarget, "canonicalTargetId">): string {
+  if (input.locationKind === "WINDOWS_KNOWN_FOLDER") {
+    return `windows-known-folder:${input.knownFolder!.toLowerCase()}/${targetIdentity(input.relativePath!)}`;
+  }
+  return `${input.locationKind === "ABSOLUTE_PATH" ? "absolute-path" : "cwd-relative"}:${targetIdentity(input.resolvedAbsolutePath)}`;
+}
+
 function addRequirement(target: AcceptanceRequirement[], input: Omit<AcceptanceRequirement, "requirementId" | "status" | "evidenceRefs">): AcceptanceRequirement {
   const id = requirementId(`${input.type}:${input.description}:${JSON.stringify(input.expected ?? {})}`);
   const existing = target.find(value => value.requirementId === id);
@@ -91,29 +113,36 @@ function exactContent(goal: string): string | undefined {
 }
 
 function desktopRequested(goal: string): boolean {
-  return /(?:在|到|放到?|保存到?|创建到?)\s*[“”"']?(?:用户)?桌面[“”"']?|(?:on|to|in)\s+(?:the\s+)?(?:user\s+)?desktop\b/i.test(goal);
+  return /桌面|\bdesktop\b/i.test(goal);
 }
 
 function explicitReadbackRequested(goal: string): boolean {
   return /(?:重新)?读取|读回|read\s*back|re-?read/i.test(goal);
 }
 
-function explicitFileRequirements(goal: string, cwd: string, target: AcceptanceRequirement[],
+function explicitFileRequirements(goal: string, cwd: string, requirements: AcceptanceRequirement[], targets: AcceptanceTarget[],
   knownFolder: KnownFolderResolver): void {
   const pathMatches = [...goal.matchAll(/(?:^|[\s“”"'`：:])([A-Za-z]:[\\/][^\r\n“”"'`]+?\.[A-Za-z0-9]{1,8}|[\w\-.\u4e00-\u9fff]+\.(?:txt|json|csv|md|pptx|zip))(?:[\s“”"'`，。,;；]|$)/g)];
   const exact = exactContent(goal);
-  const useDesktop = desktopRequested(goal);
   for (const match of pathMatches) {
     const raw = match[1]!.trim();
-    const semanticLocation = !isAbsolute(raw) && useDesktop ? "DESKTOP" : undefined;
+    const semanticLocation = !isAbsolute(raw) && desktopRequested(goal) ? "DESKTOP" : undefined;
     const path = isAbsolute(raw) ? resolve(raw)
       : semanticLocation === "DESKTOP" ? join(knownFolder("Desktop"), raw) : resolve(cwd, raw);
-    const location = semanticLocation ? { semanticLocation, resolvedPath: path, relativePath: raw } : {};
-    const existsRequirement = addRequirement(target, { description: `Required output exists: ${path}`, type: "FILE_EXISTS",
+    const targetInput: Omit<AcceptanceTarget, "canonicalTargetId"> = semanticLocation === "DESKTOP"
+      ? { locationKind: "WINDOWS_KNOWN_FOLDER", knownFolder: "DESKTOP", relativePath: raw, resolvedAbsolutePath: path }
+      : isAbsolute(raw) ? { locationKind: "ABSOLUTE_PATH", resolvedAbsolutePath: path }
+      : { locationKind: "CWD_RELATIVE", relativePath: raw, resolvedAbsolutePath: path };
+    const target = { ...targetInput, canonicalTargetId: canonicalTargetId(targetInput) };
+    if (!targets.some(value => value.canonicalTargetId === target.canonicalTargetId)) targets.push(target);
+    const location = { canonicalTargetId: target.canonicalTargetId, locationKind: target.locationKind,
+      resolvedAbsolutePath: path, ...(target.knownFolder ? { knownFolder: target.knownFolder } : {}),
+      ...(target.relativePath ? { relativePath: target.relativePath } : {}) };
+    const existsRequirement = addRequirement(requirements, { description: `Required output exists: ${path}`, type: "FILE_EXISTS",
       required: true, verificationMode: "DETERMINISTIC", expected: { path, ...location } });
-    if (exact) addRequirement(target, { description: `Required exact content for ${path}`, type: "FILE_EXACT", required: true,
+    if (exact) addRequirement(requirements, { description: `Required exact content for ${path}`, type: "FILE_EXACT", required: true,
       verificationMode: "DETERMINISTIC", expected: { path, content: exact, targetRef: existsRequirement.requirementId, ...location } });
-    if (explicitReadbackRequested(goal)) addRequirement(target, { description: `Required readback confirmation for ${path}`,
+    if (explicitReadbackRequested(goal)) addRequirement(requirements, { description: `Required readback confirmation for ${path}`,
       type: "READBACK_CONFIRMED", required: true, verificationMode: "DETERMINISTIC",
       expected: { path, ...(exact ? { content: exact } : {}), targetRef: existsRequirement.requirementId, ...location } });
   }
@@ -124,11 +153,13 @@ export function createAcceptanceContract(input: {
 }): MissionAcceptanceContract {
   const goal = normalized(input.originalUserRequest);
   const requirements: AcceptanceRequirement[] = [];
+  const targets: AcceptanceTarget[] = [];
   addRequirement(requirements, { description: "No unresolved unsafe operation", type: "UNSAFE_OPERATION_GATE",
     required: true, verificationMode: "DETERMINISTIC" });
   addRequirement(requirements, { description: "All dispatched operations are durably resolved", type: "OPERATION_RESOLUTION",
     required: true, verificationMode: "TOOL_EVIDENCE" });
-  explicitFileRequirements(input.originalUserRequest, input.cwd, requirements, input.knownFolder ?? resolveWindowsKnownFolder);
+  explicitFileRequirements(input.originalUserRequest, input.cwd, requirements, targets,
+    input.knownFolder ?? resolveWindowsKnownFolder);
   if (/\b(pptx|powerpoint|slide deck)\b|PPT|幻灯片|演示文稿/i.test(goal)) {
     addRequirement(requirements, { description: "Requested presentation artifact is registered, present, and valid",
       type: "ARTIFACT_READY", required: true, verificationMode: "ARTIFACT_EVIDENCE" });
@@ -145,9 +176,24 @@ export function createAcceptanceContract(input: {
     addRequirement(requirements, { description: `The final answer substantively satisfies the user request: ${goal}`,
       type: "SEMANTIC_COMPLETENESS", required: true, verificationMode: "MODEL_ASSISTED" });
   }
-  return { schemaVersion: 1, contractVersion: 1, missionId: input.missionId,
+  return { schemaVersion: 1, contractVersion: 1, contractId: `CONTRACT_${requirementId(input.missionId).slice(4)}`,
+    missionId: input.missionId,
     originalUserRequest: input.originalUserRequest, normalizedGoal: goal, requirements,
+    ...(targets.length ? { targets } : {}),
     createdAt: input.createdAt ?? new Date().toISOString() };
+}
+
+export function acceptanceTargetForRequirement(contract: MissionAcceptanceContract,
+  requirement: AcceptanceRequirement): AcceptanceTarget | undefined {
+  const id = typeof requirement.expected?.canonicalTargetId === "string" ? requirement.expected.canonicalTargetId : undefined;
+  return id ? contract.targets?.find(target => target.canonicalTargetId === id) : undefined;
+}
+
+export function acceptanceTargetIdentitySnapshot(contract: MissionAcceptanceContract): string {
+  return JSON.stringify({ contractVersion: contract.contractVersion, targets: contract.targets ?? [],
+    requirements: contract.requirements.map(requirement => ({ requirementId: requirement.requirementId,
+      type: requirement.type, canonicalTargetId: requirement.expected?.canonicalTargetId,
+      path: requirement.expected?.path, resolvedAbsolutePath: requirement.expected?.resolvedAbsolutePath })) });
 }
 
 export function verifierNonce(): string { return randomBytes(16).toString("hex"); }
@@ -199,6 +245,19 @@ export function acceptanceContractFromJson(raw: string): MissionAcceptanceContra
       throw new Error("Acceptance Contract contains an invalid requirement");
     }
     seen.add(requirement.requirementId);
+  }
+  const targetIds = new Set<string>();
+  for (const target of value.targets ?? []) {
+    if (!target.canonicalTargetId || targetIds.has(target.canonicalTargetId) || !isAbsolute(target.resolvedAbsolutePath)) {
+      throw new Error("Acceptance Contract contains an invalid canonical target");
+    }
+    targetIds.add(target.canonicalTargetId);
+  }
+  for (const requirement of value.requirements) {
+    const targetId = requirement.expected?.canonicalTargetId;
+    if (targetId !== undefined && (typeof targetId !== "string" || !targetIds.has(targetId))) {
+      throw new Error("Acceptance requirement references an unknown canonical target");
+    }
   }
   return value;
 }

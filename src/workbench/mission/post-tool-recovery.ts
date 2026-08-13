@@ -4,7 +4,7 @@ import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity } from "../..
 import type { BrokerToolRequest } from "../../adapters/chatgpt-web/turn-broker";
 import type { MissionRepository } from "./repository";
 import type { MissionAttemptRecord, MissionOperationRecord, MissionRecord, MissionStepRecord, OperationSafetyClass } from "./types";
-import { createAcceptanceContract, type VerificationResult } from "./acceptance";
+import { createAcceptanceContract, type AcceptanceTarget, type VerificationResult } from "./acceptance";
 
 const MAX_RECOVERY_OUTPUT_CHARS = 2 * 1024 * 1024;
 const DEFAULT_OVERALL_RECOVERY_BUDGET = 6;
@@ -76,6 +76,49 @@ function operationInput(request: BrokerToolRequest): Record<string, unknown> {
 function commandText(request: BrokerToolRequest): string {
   const input = operationInput(request);
   return typeof input.command === "string" ? input.command : typeof input.input === "string" ? input.input : "";
+}
+
+function pathIdentity(value: string): string {
+  const normalized = value.replaceAll("/", "\\").replace(/\\+$/, "");
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+export function explicitPowerShellWriteTargets(command: string): string[] {
+  const targets: string[] = [];
+  const patterns = [
+    /\bWriteAll(?:Bytes|Text)\s*\(\s*(['"])([A-Za-z]:[\\/][^'"]+)\1/gi,
+    /\b(?:Set-Content|Add-Content|Out-File|New-Item)\b[^\r\n]*?-(?:LiteralPath|Path)\s+(['"])([A-Za-z]:[\\/][^'"]+)\1/gi,
+  ];
+  for (const pattern of patterns) for (const match of command.matchAll(pattern)) targets.push(match[2]!);
+  return targets;
+}
+
+function repairTargetAllowlist(targets: AcceptanceTarget[] | undefined): Set<string> {
+  return new Set((targets ?? []).map(target => pathIdentity(target.resolvedAbsolutePath)));
+}
+
+function assertRepairToolTargets(targets: AcceptanceTarget[] | undefined, request: BrokerToolRequest): void {
+  const allowed = repairTargetAllowlist(targets);
+  const command = commandText(request);
+  const knownWrite = /\b(?:WriteAllBytes|WriteAllText|Set-Content|Add-Content|Out-File|New-Item)\b/i.test(command);
+  if (!knownWrite) return;
+  const writes = explicitPowerShellWriteTargets(command);
+  if (!allowed.size || !writes.length) {
+    throw new Error("Verification repair file write lacks an explicit supported absolute canonical target");
+  }
+  const outside = writes.filter(path => !allowed.has(pathIdentity(path)));
+  if (outside.length) throw new Error(`Verification repair write target is outside the Acceptance Contract: ${outside.join(", ")}`);
+}
+
+function currentGapTargets(repository: MissionRepository, missionId: string): AcceptanceTarget[] {
+  const contract = repository.getAcceptanceContract(missionId);
+  const latest = repository.latestVerificationResult(missionId);
+  if (!contract || !latest) return [];
+  const gapRequirementIds = new Set(latest.gaps.map(gap => gap.requirementId));
+  const targetIds = new Set(contract.requirements.filter(requirement => gapRequirementIds.has(requirement.requirementId))
+    .map(requirement => requirement.expected?.canonicalTargetId)
+    .filter((value): value is string => typeof value === "string"));
+  return (contract.targets ?? []).filter(target => targetIds.has(target.canonicalTargetId));
 }
 
 export function classifyOperationSafety(request: BrokerToolRequest): OperationSafetyClass {
@@ -361,7 +404,14 @@ export class PostToolRecoveryCoordinator {
     const completedEvidence = this.repository.listOperations(missionId).filter(value => value.status === "COMPLETED").map(value => ({
       operationId: value.id, toolName: value.toolName, inputHash: value.canonicalInputHash, outputHash: value.outputHash,
     }));
-    const envelope = { schemaVersion: 1, missionId, attemptId: activeAttempt.id, originalGoal: mission.goal,
+    const contract = this.repository.getAcceptanceContract(missionId)!;
+    const gapRequirementIds = new Set(result.gaps.map(value => value.requirementId));
+    const gapTargetIds = new Set(contract.requirements.filter(value => gapRequirementIds.has(value.requirementId))
+      .map(value => value.expected?.canonicalTargetId).filter((value): value is string => typeof value === "string"));
+    const canonicalTargets = (contract.targets ?? []).filter(target => gapTargetIds.has(target.canonicalTargetId));
+    const envelope = { schemaVersion: 2, missionId, attemptId: activeAttempt.id, originalGoal: mission.goal,
+      contractId: contract.contractId, contractVersion: contract.contractVersion, canonicalTargets,
+      allowedWriteTargets: canonicalTargets.map(target => target.resolvedAbsolutePath),
       gaps: result.gaps, completedEvidence, repairAttempt: result.repairAttempt + 1 };
     this.repository.checkpoint({ missionId, stepId: step.id, attemptId: activeAttempt.id, eventType: "MODEL_CONTINUATION",
       state: { missionEvent: "VERIFY_GAP_REPAIR_STARTED", envelope } }, mission.fencingToken);
@@ -369,6 +419,9 @@ export class PostToolRecoveryCoordinator {
       step: this.repository.listSteps(missionId).find(value => value.id === step.id)!, attempt: activeAttempt },
       prompt: [
         "The completion verifier found specific unmet requirements. Continue the same Mission and repair only these gaps.",
+        "Canonical targets in the envelope are immutable and authoritative. Use resolvedAbsolutePath exactly; never reinterpret a Known Folder or fall back to CWD.",
+        "For deterministic byte verification, the runtime uses Node Buffer/crypto. Do not use Convert.ToHexString; PowerShell 5.1 may not provide it.",
+        "Any write outside allowedWriteTargets will be rejected before dispatch.",
         "Do not repeat completed operations. The runtime independently blocks duplicate operation identities.",
         "After resolving the gaps, provide a complete corrected final answer.",
         `<verification_gap_repair>${JSON.stringify(envelope)}</verification_gap_repair>`,
@@ -481,6 +534,9 @@ export class PostToolRecoveryCoordinator {
     const operations: MissionOperationRecord[] = [];
     const replayedCompleted: MissionOperationRecord[] = [];
     for (const request of requests) {
+      if (context.attempt.component === "verify-gap-repair") {
+        assertRepairToolTargets(currentGapTargets(this.repository, context.mission.id), request);
+      }
       const input = operationInput(request);
       const canonicalInputHash = sha256(input);
       const operationKey = `${context.step.id}:${request.wireName}:${canonicalInputHash}`;

@@ -23,7 +23,7 @@ import {
   type RecoveryPlan,
 } from "./types";
 import { recoveryLadderStep } from "./phase4-recovery";
-import type { MissionAcceptanceContract, VerificationResult } from "./acceptance";
+import { acceptanceTargetIdentitySnapshot, type MissionAcceptanceContract, type VerificationResult } from "./acceptance";
 
 const ACTIVE_MISSION_STATUSES = ["RUNNING", "RECOVERING", "VERIFYING"] as const;
 const NON_TERMINAL_ATTEMPTS = ["CREATED", "STARTED", "ACTIVE"] as const;
@@ -150,6 +150,10 @@ export class MissionRepository {
     const timestamp = now();
     this.database.sqlite.transaction(() => {
       this.assertFence(missionId, expectedFencingToken);
+      const existing = this.getAcceptanceContract(missionId);
+      if (!existing || acceptanceTargetIdentitySnapshot(existing) !== acceptanceTargetIdentitySnapshot(contract)) {
+        throw new Error(`Acceptance Contract target identity changed during verification: ${missionId}`);
+      }
       this.database.sqlite.query("UPDATE missions SET acceptance_criteria_json=?,updated_at=?,version=version+1 WHERE id=? AND fencing_token=?")
         .run(json(contract), timestamp, missionId, expectedFencingToken);
     })();

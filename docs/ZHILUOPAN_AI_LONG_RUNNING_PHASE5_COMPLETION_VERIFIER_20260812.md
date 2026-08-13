@@ -70,3 +70,25 @@ SHA-256：`E48C391498A09ECC5E9525BBD6A66DC3236F105BFDE268BB0B9B27A8574F0306`
 `USER_VISIBLE_ACCEPTANCE=pending_user_confirmation`
 
 在本人可见人工验收前不 push、不创建 stable tag/branch/bundle、不 merge main、不进入 Phase 6。
+
+## 2026-08-13 second visible acceptance: canonical target identity fix
+
+真实失败 Mission `714e5203-4c8c-4864-8490-d025c391594d`（Conversation `5d9a1285-4d2c-4a9e-8e2b-9c256faade37`，Thread `019ff901-06bf-7723-a598-5cf5bd302696`）的 durable state 证明：旧 schema v1 / contract version 1 没有 `contractId` 或独立 target registry；contract 创建时就把三个文件 requirements 全部固定为 `C:\Users\PC\phase5_user_retest_20260813_1045.txt`。这不是 verifier round 或重启之后发生的 target 漂移，而是 `desktopRequested()` 没有识别“在真正的 Windows‘桌面’创建”这一合法语义变体，随后 verifier 与 repair 一致地服从了已经错误的 contract target。
+
+三个 verification results 依次为 `FAIL_RECOVERABLE(repairAttempt=0)`、`FAIL_RECOVERABLE(repairAttempt=1)`、`PASS(repairAttempt=2)`。第一轮 repair 依据原始目标自行解析 Known Folder 并在 `F:\onedrive\桌面` 写入、Base64 读回正确文件，但旧 contract 的 `FILE_EXISTS`、`FILE_EXACT`、`READBACK_CONFIRMED` 仍检查 `C:\Users\PC`，所以再次产生相同三个 gaps；第二轮 repair 按错误 gap 写入 CWD 同名文件后才 PASS。期间 `[Convert]::ToHexString` 在当前 PowerShell/.NET 环境失败，随后 Base64 readback 成功。两份人工证据文件本轮保留，未自动删除。
+
+修复建立 durable `AcceptanceTarget` registry。桌面文件保存为 `locationKind=WINDOWS_KNOWN_FOLDER`、`knownFolder=DESKTOP`、`relativePath=<filename>`、Known Folder resolver 得出的 `resolvedAbsolutePath`，并产生稳定 `canonicalTargetId=windows-known-folder:desktop/<filename>`。`FILE_EXISTS`、`FILE_EXACT` 和 `READBACK_CONFIRMED` 都引用同一个 canonical target；repository 允许 requirement status/evidence 更新，但拒绝同一 contract version 的 target identity、resolved path 或 requirement-target binding 变化。Verifier 只读取 contract target，evidence 同时保存 `canonicalTargetId`。Gap-repair envelope v2 只携带未满足 requirements 对应的 canonical targets 与 `allowedWriteTargets`，明确禁止重新解释 Known Folder 或 fallback 到 CWD；受支持的显式 PowerShell 文件写入在 durable operation 建立和工具派发前执行 allowlist 校验，越界写入被拒绝。
+
+自动 E2E 使用随机 UUID 文件名，并故意保持 `CWD=C:\Users\PC` 与真实重定向 Desktop `F:\onedrive\桌面` 不同。状态链为 candidate false final → VERIFYING → 三个 missing → repair round 1 → 仅写 canonical Desktop target 一次 → deterministic verifier 直接读取相同 target → 三项 requirements PASS → Mission COMPLETED。结果：`REPAIR_ROUNDS=1`、`BUSINESS_WRITE_DISPATCH_COUNT=1`、`WRONG_PATH_WRITE_COUNT=0`、`UNNECESSARY_REPAIR=false`、`WAITING_USER=false`。PowerShell 5.1 兼容测试使用 Base64 readback；程序层 byte-exact 校验继续由 Node `Buffer`/`crypto` 完成，不依赖 `Convert.ToHexString`。
+
+- Canonical/known-folder/repair/restart targeted：76 pass / 0 fail。
+- Full regression：659 pass / 1 skip / 0 fail。
+- `FALSE_COMPLETION_TEST=PASS`。
+- `CANONICAL_TARGET_TEST=PASS`。
+- `DESKTOP_REDIRECTION_TEST=PASS`。
+- `RESTART_TARGET_PERSISTENCE_TEST=PASS`。
+- `POWERSHELL_5_1_COMPAT_TEST=PASS`。
+- `PHASE5_FINAL_ACCEPTANCE=false`。
+- `USER_VISIBLE_ACCEPTANCE=pending_user_confirmation`。
+
+本修复只进入独立本地 bugfix commit；不 push、不 stable freeze、不 merge main、不进入 Phase 6。

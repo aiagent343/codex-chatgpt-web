@@ -12,7 +12,7 @@ export const resolveWindowsKnownFolder: KnownFolderResolver = name => {
     throw new Error(`Windows Known Folder ${name} is unavailable on ${process.platform}`);
   }
   const value = execFileSync("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-    `[Environment]::GetFolderPath('${name}')`], {
+    `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); [Environment]::GetFolderPath('${name}')`], {
     encoding: "utf8", timeout: 10_000, windowsHide: true,
   }).trim();
   if (!value) throw new Error(`Windows Known Folder ${name} resolved to an empty path`);

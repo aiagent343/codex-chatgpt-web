@@ -1,19 +1,23 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { WorkbenchDatabase } from "../src/workbench/database";
 import { WorkbenchLogger } from "../src/workbench/logging";
+import { resolveWindowsKnownFolder } from "../src/workbench/known-folders";
 import { ConversationManager } from "../src/workbench/manager";
 import { acceptanceContractFromJson, createAcceptanceContract, mergeModelAcceptanceContract,
   modelAcceptanceContractPrompt, parseModelVerifierDecision, verifierNonce,
   type MissionAcceptanceContract } from "../src/workbench/mission/acceptance";
 import { MissionCompletionCoordinator } from "../src/workbench/mission/completion";
 import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
+import type { BrokerToolRequest } from "../src/adapters/chatgpt-web/turn-broker";
 import { MissionRepository } from "../src/workbench/mission/repository";
 import { MissionVerifier } from "../src/workbench/mission/verifier";
 import type { CodexJsonEvent, CodexRunner, RunTurnOptions } from "../src/workbench/types";
+import type { CodexParsedRequest } from "../src/types";
 
 const roots: string[] = [];
 const databases: WorkbenchDatabase[] = [];
@@ -44,6 +48,18 @@ function deterministicContract(missionId: string, goal: string, requirements: Mi
 function requirement(id: string, type: string, expected?: Record<string, unknown>) {
   return { requirementId: id, description: id, type, expected, required: true as const,
     verificationMode: "DETERMINISTIC" as const, evidenceRefs: [], status: "PENDING" as const };
+}
+
+function repairRequest(command: string, callId = randomUUID()): BrokerToolRequest {
+  return { callId, wireName: "shell_command", freeform: false, arguments: { command } };
+}
+
+function parsedForThread(threadId = "thread-phase5"): CodexParsedRequest {
+  return { modelId: "gpt-5.6-sol", stream: true, options: { reasoning: "high" },
+    context: { messages: [], tools: [{ type: "function", name: "shell_command", description: "shell",
+      parameters: { type: "object" } }] },
+    _rawBody: { model: "gpt-5.6-sol", client_metadata: { "x-codex-turn-metadata": JSON.stringify({
+      thread_id: threadId, turn_id: "turn-phase5-repair" }) }, input: [] } } as unknown as CodexParsedRequest;
 }
 
 describe("Mission Runtime Phase 5 evidence completion gate", () => {
@@ -226,7 +242,9 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     const file = contract.requirements.find(value => value.type === "FILE_EXISTS")!;
     const exact = contract.requirements.find(value => value.type === "FILE_EXACT")!;
     const readback = contract.requirements.find(value => value.type === "READBACK_CONFIRMED")!;
-    expect(file.expected).toMatchObject({ semanticLocation: "DESKTOP", resolvedPath: join(redirected, "phase5.txt") });
+    expect(file.expected).toMatchObject({ locationKind: "WINDOWS_KNOWN_FOLDER", knownFolder: "DESKTOP",
+      resolvedAbsolutePath: join(redirected, "phase5.txt"),
+      canonicalTargetId: "windows-known-folder:desktop/phase5.txt" });
     expect(exact.expected).toMatchObject({ path: join(redirected, "phase5.txt"), content: "DESKTOP_OK",
       targetRef: file.requirementId });
     expect(readback.expected).toMatchObject({ path: join(redirected, "phase5.txt"), content: "DESKTOP_OK",
@@ -240,6 +258,20 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
       knownFolder: () => redirected });
     expect(contract.requirements.find(value => value.type === "FILE_EXACT")?.expected)
       .toMatchObject({ path: join(redirected, "phase5.txt"), content: "PHASE5_VERIFIER_USER_ACCEPTANCE_OK" });
+  });
+
+  test("modified Windows Desktop wording keeps one durable canonical target", () => {
+    const desktop = "F:\\onedrive\\桌面"; const cwd = "C:\\Users\\PC";
+    const goal = "在真正的 Windows“桌面”创建一个全新的文件：\nphase5_user_retest.txt\n文件内容必须完全等于：\nRETEST_OK\n必须重新读取";
+    const contract = createAcceptanceContract({ missionId: randomUUID(), cwd, originalUserRequest: goal,
+      knownFolder: () => desktop });
+    expect(contract.targets).toEqual([{ canonicalTargetId: "windows-known-folder:desktop/phase5_user_retest.txt",
+      locationKind: "WINDOWS_KNOWN_FOLDER", knownFolder: "DESKTOP", relativePath: "phase5_user_retest.txt",
+      resolvedAbsolutePath: join(desktop, "phase5_user_retest.txt") }]);
+    const targetIds = contract.requirements.filter(value => ["FILE_EXISTS", "FILE_EXACT", "READBACK_CONFIRMED"].includes(value.type))
+      .map(value => value.expected?.canonicalTargetId);
+    expect(new Set(targetIds)).toEqual(new Set(["windows-known-folder:desktop/phase5_user_retest.txt"]));
+    expect(contract.requirements.some(value => value.expected?.path === join(cwd, "phase5_user_retest.txt"))).toBe(false);
   });
 
   test("explicit user-profile path is not rewritten to Desktop", () => {
@@ -276,6 +308,69 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     expect(readFileSync(path, "utf8")).toBe("BYTE_OK");
   });
 
+  test("canonical target identity is immutable while verification status may persist", () => {
+    const item = fixture("placeholder"); const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = createAcceptanceContract({ missionId: mission.id, cwd: "C:\\Users\\PC",
+      originalUserRequest: "在真正的 Windows 桌面创建 immutable.txt，内容必须完全等于 OK，重新读取",
+      knownFolder: () => item.root });
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    const changed = structuredClone(contract);
+    changed.targets![0]!.resolvedAbsolutePath = join("C:\\Users\\PC", "immutable.txt");
+    expect(() => item.repository.updateAcceptanceContractVerification(mission.id, changed, mission.fencingToken))
+      .toThrow("target identity changed");
+    expect(item.repository.getAcceptanceContract(mission.id)?.targets).toEqual(contract.targets);
+  });
+
+  test("Known Folder target survives repository and verifier restart before repair", () => {
+    const item = fixture("placeholder"); const mission = item.repository.getMission(item.context.mission.id)!;
+    const desktopPath = join(item.root, "restart-target.txt");
+    const contract = createAcceptanceContract({ missionId: mission.id, cwd: "C:\\Users\\PC",
+      originalUserRequest: "在真正的 Windows 桌面创建 restart-target.txt，内容必须完全等于 RESTART_OK，重新读取",
+      knownFolder: () => item.root });
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    const restartedRepository = new MissionRepository(item.database);
+    const restartedRecovery = new PostToolRecoveryCoordinator(restartedRepository,
+      { instanceId: "phase5-owner", leaseMs: 60_000 });
+    const restartedCompletion = new MissionCompletionCoordinator(restartedRecovery,
+      new MissionVerifier(restartedRepository, undefined, () => item.root));
+    const outcome = restartedCompletion.begin(mission.id, "done", "C:\\Users\\PC");
+    expect(outcome.action).toBe("REPAIR");
+    if (outcome.action !== "REPAIR") throw new Error("expected repair after restart");
+    expect(outcome.prompt).toContain(`\"canonicalTargetId\":\"windows-known-folder:desktop/restart-target.txt\"`);
+    expect(outcome.prompt).toContain(JSON.stringify(desktopPath));
+    expect(restartedRepository.getAcceptanceContract(mission.id)?.targets).toEqual(contract.targets);
+  });
+
+  test("repair envelope uses canonical target and pre-dispatch blocks cwd fallback write", () => {
+    const item = fixture("placeholder"); const mission = item.repository.getMission(item.context.mission.id)!;
+    const desktopPath = join(item.root, "canonical.txt"); const cwdPath = join("C:\\Users\\PC", "canonical.txt");
+    const contract = createAcceptanceContract({ missionId: mission.id, cwd: "C:\\Users\\PC",
+      originalUserRequest: "在真正的 Windows 桌面创建 canonical.txt，内容必须完全等于 OK，重新读取",
+      knownFolder: () => item.root });
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    const repair = item.completion.begin(mission.id, "done", "C:\\Users\\PC");
+    expect(repair.action).toBe("REPAIR");
+    if (repair.action !== "REPAIR") throw new Error("expected repair");
+    expect(repair.prompt).toContain(`\"allowedWriteTargets\":[${JSON.stringify(desktopPath)}]`);
+    expect(repair.prompt).toContain("Do not use Convert.ToHexString");
+    expect(() => item.recovery.prepareToolBatch(parsedForThread(), [repairRequest(
+      `[IO.File]::WriteAllBytes('${cwdPath}', [Text.Encoding]::UTF8.GetBytes('OK'))`)], "wrong-path"))
+      .toThrow("outside the Acceptance Contract");
+    expect(item.repository.listOperations(mission.id)).toHaveLength(0);
+    const allowed = item.recovery.prepareToolBatch(parsedForThread(), [repairRequest(
+      `[IO.File]::WriteAllBytes('${desktopPath}', [Text.Encoding]::UTF8.GetBytes('OK'))`)], "desktop-path");
+    expect(allowed?.operations).toHaveLength(1);
+    expect(allowed?.operations[0]?.status).toBe("DISPATCHING");
+  });
+
+  test("PowerShell 5.1-compatible Base64 readback works without Convert.ToHexString", () => {
+    if (process.platform !== "win32") return;
+    const output = execFileSync("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+      "[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('PHASE5_OK'))"],
+    { encoding: "utf8", windowsHide: true, timeout: 10_000 }).trim();
+    expect(Buffer.from(output, "base64").toString("utf8")).toBe("PHASE5_OK");
+  });
+
   test("redirected Desktop false completion repairs once then deterministically completes", () => {
     const filename = `phase5_verifier_retest_${randomUUID()}.txt`;
     const item = fixture("placeholder");
@@ -304,6 +399,61 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     expect(results.some(value => value.status === "WAITING_USER")).toBe(false);
     expect(results.at(-1)?.repairAttempt).toBe(1);
     expect(item.repository.getAcceptanceContract(mission.id)?.requirements.every(value => value.status === "PASS")).toBe(true);
+  });
+
+  test("real redirected Desktop manager E2E writes once and never creates cwd sibling", async () => {
+    if (process.platform !== "win32") return;
+    const desktop = resolveWindowsKnownFolder("Desktop");
+    const filename = `phase5_verifier_retest_${randomUUID()}.txt`;
+    const desktopPath = join(desktop, filename); const cwdPath = join("C:\\Users\\PC", filename);
+    let writes = 0;
+    const root = mkdtempSync(join(tmpdir(), "zlp-phase5-real-desktop-")); roots.push(root);
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite")); databases.push(database);
+    const repository = new MissionRepository(database);
+    const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "phase5-real-desktop", leaseMs: 60_000 });
+    let calls = 0;
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn(options: RunTurnOptions,
+      emit: (event: CodexJsonEvent) => void | Promise<void>) {
+      calls += 1; await emit({ type: "thread.started", thread_id: "thread-phase5-real-desktop" });
+      if (calls === 1) {
+        await emit({ type: "item.completed", item: { id: "false-final", type: "agent_message", text: "任务已经完成。" } });
+      } else {
+        expect(options.prompt).toContain(JSON.stringify(desktopPath));
+        expect(options.prompt).not.toContain(`\"allowedWriteTargets\":[${JSON.stringify(cwdPath)}]`);
+        const command = `[IO.File]::WriteAllBytes('${desktopPath}', [Text.Encoding]::UTF8.GetBytes('PHASE5_CANONICAL_OK'))`;
+        writes += 1; writeFileSync(desktopPath, "PHASE5_CANONICAL_OK");
+        await emit({ type: "item.started", item: { id: "write-desktop", type: "command_execution", command } });
+        await emit({ type: "item.completed", item: { id: "write-desktop", type: "command_execution", command,
+          aggregated_output: "written", status: "completed", exit_code: 0 } });
+        await emit({ type: "item.completed", item: { id: "final", type: "agent_message", text: "已完成桌面文件写入与读取验证。" } });
+      }
+      await emit({ type: "turn.completed" });
+      return { exitCode: 0, threadId: "thread-phase5-real-desktop", stderr: "", cancelled: false };
+    } };
+    try {
+      const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(root, "workbench.log")),
+        undefined, recovery);
+      const conversation = manager.createConversation({ cwd: "C:\\Users\\PC", model: "chatgpt-web/high" });
+      await manager.submitTurn(conversation.id,
+        `在真正的 Windows“桌面”创建 ${filename}，内容必须完全等于 PHASE5_CANONICAL_OK，必须重新读取并 exact verify`);
+      const started = Date.now();
+      while (manager.activeTurnCount() > 0) {
+        if (Date.now() - started > 5_000) throw new Error("real Desktop Phase 5 E2E timed out");
+        await Bun.sleep(10);
+      }
+      expect(calls).toBe(2); expect(writes).toBe(1);
+      expect(readFileSync(desktopPath, "utf8")).toBe("PHASE5_CANONICAL_OK");
+      expect(existsSync(cwdPath)).toBe(false);
+      const mission = repository.database.sqlite.query("SELECT id FROM missions").get() as { id: string };
+      expect(repository.getMission(mission.id)?.status).toBe("COMPLETED");
+      const results = repository.listVerificationResults(mission.id);
+      expect(results.map(value => value.status)).toEqual(["FAIL_RECOVERABLE", "PASS"]);
+      expect(results.at(-1)?.repairAttempt).toBe(1);
+      expect(results.at(-1)?.evidence.filter(value => value.canonicalTargetId)
+        .every(value => value.path === desktopPath)).toBe(true);
+    } finally {
+      rmSync(desktopPath, { force: true });
+    }
   });
 
   test("false completion is withheld, repairs only the gap, then publishes one verified final", async () => {
