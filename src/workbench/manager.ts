@@ -10,6 +10,8 @@ import { classifyMissionFailure } from "./mission/phase4-recovery";
 import { existingAbsoluteDirectory } from "./cwd";
 import { MissionCompletionCoordinator, type CompletionGateOutcome } from "./mission/completion";
 import { parseModelVerifierDecision, type VerificationGap } from "./mission/acceptance";
+import { missionPublicState, missionResumePhase } from "./mission/control";
+import type { MissionPublicState } from "./mission/types";
 
 const MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
 const MAX_PROMPT_CHARS = 64 * 1024;
@@ -79,6 +81,99 @@ export class ConversationManager {
 
   activeConversationId(): string | null {
     return this.active?.conversationId ?? null;
+  }
+
+  missionState(conversationId: string): MissionPublicState | null {
+    this.requireConversation(conversationId);
+    const mission = this.missionRecovery?.repository.latestMissionForConversation(conversationId);
+    return mission && this.missionRecovery ? missionPublicState(this.missionRecovery.repository, mission) : null;
+  }
+
+  requestMissionPause(conversationId: string): MissionPublicState {
+    this.requireConversation(conversationId);
+    if (!this.missionRecovery) throw new WorkbenchError("Mission runtime is unavailable", 503, "mission_runtime_unavailable");
+    const repository = this.missionRecovery.repository;
+    const mission = repository.latestMissionForConversation(conversationId);
+    if (!mission) throw new WorkbenchError("This conversation has no Mission", 409, "mission_unavailable");
+    if (repository.isMissionPaused(mission.id)) return missionPublicState(repository, mission);
+    const owned = this.missionRecovery.ensureMissionLease(mission.id);
+    if (!owned) throw new WorkbenchError("Mission lease is owned by another runtime", 409, "mission_lease_conflict");
+    repository.requestPause(owned.id, owned.fencingToken, missionResumePhase(repository, owned));
+    const unsafeBoundary = repository.listOperations(owned.id)
+      .some(value => value.status === "DISPATCHING" || value.status === "DISPATCHED");
+    const resumableBoundary = repository.listAttempts(owned.id).some(value => Boolean(value.codexThreadId));
+    if (!unsafeBoundary && resumableBoundary) {
+      repository.commitPause(owned.id, owned.fencingToken);
+      if (this.active?.missionId === owned.id) this.active.controller.abort();
+      this.database.updateConversation(conversationId, { status: "idle" });
+      this.publishStatus(conversationId, "任务已在安全检查点暂停。", "mission_paused", { missionId: owned.id });
+    } else {
+      this.publishStatus(conversationId, "暂停请求已记录；获得可继续的线程检查点且当前操作安全结束后将暂停。",
+        "mission_pause_pending", { missionId: owned.id });
+    }
+    return missionPublicState(repository, repository.getMission(owned.id)!);
+  }
+
+  resumePausedMissionForConversation(conversationId: string): MissionPublicState {
+    this.requireConversation(conversationId);
+    if (this.active) throw new WorkbenchError("Workbench currently allows one active Codex turn", 409, "another_turn_active");
+    if (!this.missionRecovery) throw new WorkbenchError("Mission runtime is unavailable", 503, "mission_runtime_unavailable");
+    const repository = this.missionRecovery.repository;
+    const mission = repository.latestMissionForConversation(conversationId);
+    const control = mission ? repository.getMissionControl(mission.id) : null;
+    if (!mission || !control?.paused) throw new WorkbenchError("This conversation has no paused Mission", 409, "mission_not_paused");
+    let resumed;
+    try {
+      resumed = repository.resumePausedMission(mission.id, this.missionRecovery.instanceId, this.missionRecovery.leaseMs);
+    } catch (error) {
+      const code = error && typeof error === "object" && "code" in error ? String(error.code) : "mission_resume_failed";
+      throw new WorkbenchError(error instanceof Error ? error.message : String(error), 409, code);
+    }
+    if (resumed.mission.status === "WAITING_USER") {
+      this.publishStatus(conversationId, "检测到状态未知的非幂等操作；为防止重复副作用，需要你的确认。",
+        "mission_waiting_user", { missionId: mission.id, reasonCode: "unsafe_operation_replay" });
+      return missionPublicState(repository, resumed.mission);
+    }
+    let scheduled = false;
+    if (control.resumePhase === "VERIFYING") scheduled = this.resumeVerification(mission.id);
+    else if (control.resumePhase === "REPAIRING") scheduled = this.resumeGapRepair(mission.id);
+    else {
+      let current = repository.getMission(mission.id)!;
+      const step = current.currentStepId ? repository.listSteps(current.id).find(value => value.id === current.currentStepId) : null;
+      if (step?.status === "RUNNING") repository.transitionStep(step.id, "RECOVERING", current.fencingToken);
+      current = repository.getMission(current.id)!;
+      if (current.status === "RUNNING") repository.transitionMission(current.id, "RECOVERING", current.fencingToken);
+      scheduled = this.resumePhase4Mission(current.id, "USER_RESUME_FROM_PAUSE");
+    }
+    if (!scheduled) throw new WorkbenchError("Mission could not resume from its durable checkpoint", 409, "mission_resume_not_scheduled");
+    this.publishStatus(conversationId, "正在从持久检查点继续任务。", "mission_resumed",
+      { missionId: mission.id, resumePhase: control.resumePhase });
+    return missionPublicState(repository, repository.getMission(mission.id)!);
+  }
+
+  private resumeGapRepair(missionId: string): boolean {
+    if (this.active || !this.missionRecovery) return false;
+    const repository = this.missionRecovery.repository;
+    let mission = repository.getMission(missionId);
+    const conversation = mission ? this.database.getConversation(mission.conversationId) : null;
+    const result = mission ? repository.latestVerificationResult(mission.id) : null;
+    if (!mission || !conversation || !result || result.status !== "FAIL_RECOVERABLE" || !mission.currentStepId) return false;
+    const step = repository.listSteps(mission.id).find(value => value.id === mission!.currentStepId);
+    if (!step) return false;
+    if (step.status === "RUNNING") repository.transitionStep(step.id, "VERIFYING", mission.fencingToken);
+    mission = repository.getMission(mission.id)!;
+    if (mission.status === "RUNNING") mission = repository.transitionMission(mission.id, "VERIFYING", mission.fencingToken);
+    const repair = this.missionRecovery.prepareVerificationGapRepair(mission.id, result);
+    const runId = randomUUID();
+    const controller = new AbortController();
+    const artifact = this.artifacts?.isPresentationRequest(mission.goal) ? this.artifacts.prepare(conversation.id, runId) : null;
+    this.active = { conversationId: conversation.id, controller, runId, artifact,
+      missionId: mission.id, attemptId: repair.context.attempt.id };
+    this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
+    const threadId = repair.context.attempt.codexThreadId ?? conversation.codexThreadId;
+    void this.executeTurn({ ...conversation, ...(threadId ? { codexThreadId: threadId } : {}) },
+      repair.prompt, runId, controller, artifact);
+    return true;
   }
 
   subscriberCount(): number {
@@ -291,6 +386,7 @@ export class ConversationManager {
         this.logger.write("error", "mission.verification_restart_failed", { missionId,
           message: error instanceof Error ? error.message : String(error) });
         if (this.active?.runId === runId) this.active = null;
+        if (this.missionRecovery?.repository.isMissionPaused(missionId)) return;
         const failureDomain = classifyMissionFailure(error);
         if (this.processRecovery) {
           try {
@@ -338,6 +434,7 @@ export class ConversationManager {
         if (event.type === "thread.started" && typeof event.thread_id === "string") {
           if (this.active?.runId === runId && this.active.missionId && this.active.attemptId) {
             this.missionRecovery?.bindThread(this.active.missionId, this.active.attemptId, event.thread_id);
+            this.pauseAtSafeBoundary(this.active.missionId, conversation.id, runId);
           }
           this.database.upsertSessionLink({
             conversationId: conversation.id,
@@ -375,6 +472,7 @@ export class ConversationManager {
                 status: typeof event.item.status === "string" ? event.item.status : "completed",
                 exitCode: typeof event.item.exit_code === "number" ? event.item.exit_code : null,
               });
+              this.pauseAtSafeBoundary(this.active.missionId, conversation.id, runId);
             }
             if (artifact && this.artifacts) {
               const completedArtifact = this.artifacts.finishFromToolOutput(artifact, rawOutput);
@@ -456,11 +554,13 @@ export class ConversationManager {
       if (result.cancelled) {
         if (artifact && this.artifacts) this.artifacts.failIfPending(artifact, "Artifact generation was stopped by the user.");
         this.database.updateConversation(conversation.id, { status: "idle" });
-        const message = this.database.appendMessage(conversation.id, "SYSTEM_STATUS", "Turn stopped by user.", {
-          role: "system",
-          metadata: { code: "turn_stopped" },
-        });
-        this.publish(message);
+        const paused = this.active?.missionId && this.missionRecovery?.repository.isMissionPaused(this.active.missionId);
+        if (!paused) {
+          const message = this.database.appendMessage(conversation.id, "SYSTEM_STATUS", "Turn stopped by user.", {
+            role: "system", metadata: { code: "turn_stopped" },
+          });
+          this.publish(message);
+        }
       } else if (result.exitCode !== 0 || terminalEventError) {
         throw new Error(terminalEventError || redactWorkbenchText(result.stderr || `Codex CLI exited with code ${result.exitCode}`));
       } else if (!candidateFinal) {
@@ -491,6 +591,11 @@ export class ConversationManager {
     } catch (error) {
       const content = redactWorkbenchText(error instanceof Error ? error.message : String(error));
       const activeMissionId = this.active?.runId === runId ? this.active.missionId : undefined;
+      if (activeMissionId && this.missionRecovery?.repository.isMissionPaused(activeMissionId)) {
+        this.database.updateConversation(conversation.id, { status: "idle" });
+        this.logger.write("info", "turn.suspended_at_mission_pause", { conversationId: conversation.id, runId, missionId: activeMissionId });
+        return;
+      }
       const failureDomain = classifyMissionFailure(error);
       if (activeMissionId && this.missionRecovery && this.processRecovery) {
         try {
@@ -605,6 +710,21 @@ export class ConversationManager {
   private publishAssistant(conversationId: string, text: string, itemId: string | null): void {
     const message = this.database.appendMessage(conversationId, "ASSISTANT", text, { role: "assistant", itemId });
     this.publish(message);
+  }
+
+  private pauseAtSafeBoundary(missionId: string, conversationId: string, runId: string): boolean {
+    if (!this.missionRecovery) return false;
+    const repository = this.missionRecovery.repository;
+    const mission = repository.getMission(missionId);
+    const control = repository.getMissionControl(missionId);
+    if (!mission || !control?.pauseRequested || control.paused) return false;
+    if (repository.listOperations(missionId).some(value => value.status === "DISPATCHING" || value.status === "DISPATCHED")) return false;
+    if (!repository.listAttempts(missionId).some(value => Boolean(value.codexThreadId))) return false;
+    repository.commitPause(missionId, mission.fencingToken);
+    this.database.updateConversation(conversationId, { status: "idle" });
+    this.publishStatus(conversationId, "当前操作已完成，任务已在安全检查点暂停。", "mission_paused", { missionId, runId });
+    if (this.active?.runId === runId) this.active.controller.abort();
+    return true;
   }
 
   private publishStatus(conversationId: string, content: string, code: string, metadata: Record<string, unknown> = {}): void {

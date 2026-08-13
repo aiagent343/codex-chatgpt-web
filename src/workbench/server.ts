@@ -278,7 +278,9 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
         if (req.method === "GET" && url.pathname === "/api/conversations") {
           const archived = url.searchParams.get("archived") === "true";
           const search = url.searchParams.get("q") ?? undefined;
-          return json({ conversations: database.listConversations({ archived, search }) });
+          return json({ conversations: database.listConversations({ archived, search }).map(conversation => ({
+            ...conversation, mission: manager.missionState(conversation.id),
+          })) });
         }
         if (req.method === "POST" && url.pathname === "/api/conversations") {
           const body = await readJsonBody(req);
@@ -304,7 +306,8 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
         if (conversationId && req.method === "GET") {
           const conversation = database.getConversation(conversationId);
           if (!conversation) throw new WorkbenchError("Conversation not found", 404, "not_found");
-          return json({ conversation, cwdExists: existingAbsoluteDirectory(conversation.cwd) !== null,
+          return json({ conversation, mission: manager.missionState(conversationId),
+            cwdExists: existingAbsoluteDirectory(conversation.cwd) !== null,
             messages: database.listMessages(conversationId), artifacts: artifacts.listPublic(conversationId) });
         }
         if (conversationId && req.method === "PATCH") {
@@ -337,6 +340,14 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
           if (!stoppedTurn) throw new WorkbenchError("This conversation has no active turn", 409, "no_active_turn");
           return json({ status: "stopping" }, 202);
         }
+        const pauseConversationId = requestConversationId(url.pathname, "mission/pause");
+        if (pauseConversationId && req.method === "POST") {
+          return json({ mission: manager.requestMissionPause(pauseConversationId) }, 202);
+        }
+        const resumeConversationId = requestConversationId(url.pathname, "mission/resume");
+        if (resumeConversationId && req.method === "POST") {
+          return json({ mission: manager.resumePausedMissionForConversation(resumeConversationId) }, 202);
+        }
         const eventsConversationId = requestConversationId(url.pathname, "events");
         if (eventsConversationId && req.method === "GET") {
           const after = Math.max(0, Number(url.searchParams.get("after") ?? "0") || 0);
@@ -352,8 +363,15 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
               for (const message of database.listMessages(eventsConversationId, after)) {
                 send("message", publicMessage(message), message.seq);
               }
-              unsubscribe = manager.subscribe(eventsConversationId, message => send("message", publicMessage(message), message.seq));
-              heartbeat = setInterval(() => send("heartbeat", { at: new Date().toISOString() }), 15_000);
+              unsubscribe = manager.subscribe(eventsConversationId, message => {
+                send("message", publicMessage(message), message.seq);
+                send("mission", manager.missionState(eventsConversationId));
+              });
+              heartbeat = setInterval(() => {
+                send("heartbeat", { at: new Date().toISOString() });
+                send("mission", manager.missionState(eventsConversationId));
+              }, 15_000);
+              send("mission", manager.missionState(eventsConversationId));
               send("ready", { conversationId: eventsConversationId });
             },
             cancel() {

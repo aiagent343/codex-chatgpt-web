@@ -10,6 +10,7 @@ import {
   MissionRuntimeError,
   type MissionAttemptRecord,
   type MissionAttemptStatus,
+  type MissionControlRecord,
   type MissionCheckpointEvent,
   type MissionCheckpointRecord,
   type MissionOperationRecord,
@@ -119,6 +120,11 @@ function checkpointFromRow(row: any): MissionCheckpointRecord {
     eventType: row.event_type, state: parseJson(row.state_json), stateHash: row.state_hash,
     createdAt: row.created_at, fencingToken: row.fencing_token };
 }
+function controlFromRow(row: any): MissionControlRecord {
+  return { missionId: row.mission_id, pauseRequested: Boolean(row.pause_requested), paused: Boolean(row.paused),
+    resumePhase: row.resume_phase, reason: row.reason, requestedAt: row.requested_at,
+    pausedAt: row.paused_at, resumedAt: row.resumed_at, updatedAt: row.updated_at, version: row.version };
+}
 
 export class MissionRepository {
   constructor(readonly database: WorkbenchDatabase) {}
@@ -126,6 +132,95 @@ export class MissionRepository {
   getMission(id: string): MissionRecord | null {
     const row = this.database.sqlite.query("SELECT * FROM missions WHERE id = ?").get(id) as any;
     return row ? missionFromRow(row) : null;
+  }
+  listMissionsForConversation(conversationId: string): MissionRecord[] {
+    return (this.database.sqlite.query("SELECT * FROM missions WHERE conversation_id=? ORDER BY created_at")
+      .all(conversationId) as any[]).map(missionFromRow);
+  }
+  latestMissionForConversation(conversationId: string): MissionRecord | null {
+    return this.listMissionsForConversation(conversationId).at(-1) ?? null;
+  }
+  getMissionControl(missionId: string): MissionControlRecord | null {
+    const row = this.database.sqlite.query("SELECT * FROM mission_controls WHERE mission_id=?").get(missionId) as any;
+    return row ? controlFromRow(row) : null;
+  }
+  isMissionPaused(missionId: string): boolean {
+    const row = this.database.sqlite.query("SELECT paused FROM mission_controls WHERE mission_id=?").get(missionId) as { paused: number } | null;
+    return row?.paused === 1;
+  }
+  requestPause(missionId: string, expectedFencingToken: number, resumePhase: import("./types").MissionResumePhase,
+    reason = "User requested a safe pause"): MissionControlRecord {
+    const mission = this.requireMission(missionId);
+    if (!["RUNNING", "RECOVERING", "VERIFYING"].includes(mission.status)) {
+      throw new MissionRuntimeError(`Mission cannot be paused from ${mission.status}`, "mission_not_pauseable");
+    }
+    const timestamp = now();
+    this.database.sqlite.transaction(() => {
+      this.assertFence(missionId, expectedFencingToken);
+      this.database.sqlite.query(`INSERT INTO mission_controls(
+        mission_id,pause_requested,paused,resume_phase,reason,requested_at,updated_at
+      ) VALUES(?,1,0,?,?,?,?) ON CONFLICT(mission_id) DO UPDATE SET
+        pause_requested=1,resume_phase=excluded.resume_phase,reason=excluded.reason,
+        requested_at=excluded.requested_at,updated_at=excluded.updated_at,version=mission_controls.version+1`)
+        .run(missionId, resumePhase, reason, timestamp, timestamp);
+      this.insertCheckpoint({ missionId, stepId: mission.currentStepId ?? undefined, eventType: "MODEL_CONTINUATION",
+        state: { missionEvent: "MISSION_PAUSE_REQUESTED", resumePhase, reason } }, expectedFencingToken, timestamp);
+    })();
+    return this.getMissionControl(missionId)!;
+  }
+  commitPause(missionId: string, expectedFencingToken: number): MissionControlRecord {
+    const mission = this.requireMission(missionId);
+    const control = this.getMissionControl(missionId);
+    if (!control?.pauseRequested) throw new MissionRuntimeError("Mission pause was not requested", "pause_not_requested");
+    const unresolved = this.listOperations(missionId).filter(value => value.status === "DISPATCHING" || value.status === "DISPATCHED");
+    if (unresolved.length) throw new MissionRuntimeError("Mission has an operation that has not reached a safe checkpoint", "pause_boundary_pending");
+    const timestamp = now();
+    this.database.sqlite.transaction(() => {
+      this.assertFence(missionId, expectedFencingToken);
+      this.database.sqlite.query(`UPDATE mission_controls SET pause_requested=0,paused=1,paused_at=?,updated_at=?,version=version+1
+        WHERE mission_id=? AND pause_requested=1`).run(timestamp, timestamp, missionId);
+      this.database.sqlite.query(`UPDATE mission_attempts SET status='INTERRUPTED',ended_at=?,last_progress_at=?,version=version+1
+        WHERE mission_id=? AND status IN ('CREATED','STARTED','ACTIVE')`).run(timestamp, timestamp, missionId);
+      this.database.sqlite.query("UPDATE missions SET owner_instance_id=NULL,lease_expires_at=NULL,updated_at=?,version=version+1 WHERE id=?")
+        .run(timestamp, missionId);
+      this.insertCheckpoint({ missionId, stepId: mission.currentStepId ?? undefined, eventType: "MODEL_CONTINUATION",
+        state: { missionEvent: "MISSION_PAUSED", resumePhase: control.resumePhase } }, expectedFencingToken, timestamp);
+    })();
+    return this.getMissionControl(missionId)!;
+  }
+  resumePausedMission(missionId: string, instanceId: string, leaseMs: number, at = new Date()): {
+    mission: MissionRecord; control: MissionControlRecord;
+  } {
+    const before = this.requireMission(missionId);
+    const control = this.getMissionControl(missionId);
+    if (!control?.paused || !control.resumePhase) throw new MissionRuntimeError("Mission is not paused", "mission_not_paused");
+    const unknown = this.listOperations(missionId).filter(value => value.status === "UNKNOWN"
+      && value.safetyClass === "NON_IDEMPOTENT_SIDE_EFFECT");
+    const owned = this.acquireMissionLease(missionId, instanceId, leaseMs, at);
+    const timestamp = at.toISOString();
+    if (unknown.length) {
+      const step = owned.currentStepId ? this.listSteps(missionId).find(value => value.id === owned.currentStepId) : null;
+      if (step && ["RUNNING", "RECOVERING", "VERIFYING"].includes(step.status)) {
+        this.transitionStep(step.id, "WAITING_USER", owned.fencingToken);
+      }
+      let current = this.requireMission(missionId);
+      if (current.status === "RUNNING") current = this.transitionMission(missionId, "RECOVERING", current.fencingToken);
+      if (current.status === "RECOVERING" || current.status === "VERIFYING") {
+        current = this.transitionMission(missionId, "WAITING_USER", current.fencingToken);
+      }
+      this.database.sqlite.query(`UPDATE mission_controls SET paused=0,pause_requested=0,resumed_at=?,updated_at=?,
+        reason='Unknown non-idempotent operation requires user confirmation',version=version+1 WHERE mission_id=?`)
+        .run(timestamp, timestamp, missionId);
+      return { mission: current, control: this.getMissionControl(missionId)! };
+    }
+    this.database.sqlite.transaction(() => {
+      this.assertFence(missionId, owned.fencingToken);
+      this.database.sqlite.query(`UPDATE mission_controls SET paused=0,pause_requested=0,resumed_at=?,updated_at=?,version=version+1
+        WHERE mission_id=? AND paused=1`).run(timestamp, timestamp, missionId);
+      this.insertCheckpoint({ missionId, stepId: before.currentStepId ?? undefined, eventType: "MODEL_CONTINUATION",
+        state: { missionEvent: "MISSION_RESUMED", resumePhase: control.resumePhase } }, owned.fencingToken, timestamp);
+    })();
+    return { mission: this.requireMission(missionId), control: this.getMissionControl(missionId)! };
   }
   getAcceptanceContract(missionId: string): MissionAcceptanceContract | null {
     const mission = this.getMission(missionId);
@@ -201,18 +296,22 @@ export class MissionRepository {
   }
   listRecoverableMissions(): MissionRecord[] {
     const placeholders = ACTIVE_MISSION_STATUSES.map(() => "?").join(",");
-    return (this.database.sqlite.query(`SELECT * FROM missions WHERE status IN (${placeholders}) ORDER BY created_at`)
+    return (this.database.sqlite.query(`SELECT m.* FROM missions m LEFT JOIN mission_controls mc ON mc.mission_id=m.id
+      WHERE m.status IN (${placeholders}) AND COALESCE(mc.paused,0)=0 ORDER BY m.created_at`)
       .all(...ACTIVE_MISSION_STATUSES) as any[]).map(missionFromRow);
   }
   recoveryHealth(at = new Date()): { activeMissions: number; staleLeases: number; orphanAttempts: number } {
     const timestamp = at.toISOString();
     const activeMissions = (this.database.sqlite.query(`SELECT COUNT(*) AS count FROM missions
-      WHERE status IN ('RUNNING','RECOVERING','VERIFYING')`).get() as { count: number }).count;
+      WHERE status IN ('RUNNING','RECOVERING','VERIFYING')
+        AND id NOT IN (SELECT mission_id FROM mission_controls WHERE paused=1)`).get() as { count: number }).count;
     const staleLeases = (this.database.sqlite.query(`SELECT COUNT(*) AS count FROM missions
-      WHERE status IN ('RUNNING','RECOVERING','VERIFYING') AND (lease_expires_at IS NULL OR lease_expires_at<=?)`).get(timestamp) as { count: number }).count;
+      WHERE status IN ('RUNNING','RECOVERING','VERIFYING') AND (lease_expires_at IS NULL OR lease_expires_at<=?)
+        AND id NOT IN (SELECT mission_id FROM mission_controls WHERE paused=1)`).get(timestamp) as { count: number }).count;
     const orphanAttempts = (this.database.sqlite.query(`SELECT COUNT(*) AS count FROM mission_attempts a
       JOIN missions m ON m.id=a.mission_id WHERE a.status IN ('CREATED','STARTED','ACTIVE')
-      AND m.status NOT IN ('RUNNING','RECOVERING','VERIFYING')`).get() as { count: number }).count;
+      AND (m.status NOT IN ('RUNNING','RECOVERING','VERIFYING')
+        OR m.id IN (SELECT mission_id FROM mission_controls WHERE paused=1))`).get() as { count: number }).count;
     return { activeMissions, staleLeases, orphanAttempts };
   }
   listSteps(missionId: string): MissionStepRecord[] {
@@ -248,7 +347,8 @@ export class MissionRepository {
       JOIN conversations c ON c.id=m.conversation_id
       JOIN mission_steps s ON s.id=m.current_step_id
       JOIN mission_attempts a ON a.id=s.current_attempt_id
-      WHERE m.status IN ('RUNNING','RECOVERING','VERIFYING')
+      LEFT JOIN mission_controls mc ON mc.mission_id=m.id
+      WHERE m.status IN ('RUNNING','RECOVERING','VERIFYING') AND COALESCE(mc.paused,0)=0
         AND s.status IN ('RUNNING','RECOVERING','VERIFYING')
         AND (${condition})
       ORDER BY m.updated_at DESC LIMIT ${requireUnique ? 2 : 1}`).all(value) as Array<{

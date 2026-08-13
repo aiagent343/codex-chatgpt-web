@@ -9,6 +9,7 @@ const state = {
   current: null,
   messages: [],
   artifacts: [],
+  mission: null,
   archived: false,
   query: "",
   stream: null,
@@ -53,6 +54,64 @@ const STATUS_LABELS = {
   interrupted: "已中断", read_only: "只读",
 };
 
+const MISSION_LABELS = {
+  IDLE: "空闲", RUNNING: "正在运行", RECOVERING: "正在恢复", VERIFYING: "正在验证",
+  REPAIRING: "正在修复未完成项", PAUSED: "已暂停", WAITING_USER: "等待你的确认",
+  COMPLETED: "已完成", FAILED: "失败",
+};
+
+function duration(value) {
+  const seconds = Math.max(0, Math.floor(value / 1000));
+  const hours = String(Math.floor(seconds / 3600)).padStart(2, "0");
+  const minutes = String(Math.floor((seconds % 3600) / 60)).padStart(2, "0");
+  return `${hours}:${minutes}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+function progressAgo(value) {
+  if (!value) return "—";
+  const seconds = Math.max(0, Math.floor((Date.now() - new Date(value).getTime()) / 1000));
+  return seconds < 60 ? `${seconds} 秒前` : seconds < 3600 ? `${Math.floor(seconds / 60)} 分钟前` : `${Math.floor(seconds / 3600)} 小时前`;
+}
+
+function renderMission() {
+  const mission = state.mission;
+  const panel = byId("mission-control");
+  panel.classList.toggle("hidden", !mission);
+  if (!mission) return;
+  const status = MISSION_LABELS[mission.status] || mission.status;
+  const badge = byId("mission-status");
+  badge.textContent = mission.pauseRequested && mission.status !== "PAUSED" ? "暂停等待安全边界" : status;
+  badge.className = `mission-status ${mission.status.toLowerCase()}`;
+  byId("mission-action").textContent = mission.currentAction || status;
+  const reason = mission.waitingReason || (mission.status === "FAILED" ? `${mission.failureReasonCode || "mission_failed"}：${mission.failureSummary || "任务未能完成"}` : "");
+  byId("mission-reason").textContent = reason;
+  byId("mission-reason").classList.toggle("hidden", !reason);
+  const end = mission.completedAt ? new Date(mission.completedAt).getTime() : Date.now();
+  byId("mission-elapsed").textContent = mission.startedAt ? duration(end - new Date(mission.startedAt).getTime()) : "00:00:00";
+  byId("mission-progress").textContent = progressAgo(mission.lastSemanticProgressAt);
+  byId("mission-recoveries").textContent = String(mission.recoveryCount);
+  byId("mission-verifications").textContent = String(mission.verificationRound);
+  const pauseable = ["RUNNING", "RECOVERING", "VERIFYING", "REPAIRING"].includes(mission.status);
+  byId("pause-mission").classList.toggle("hidden", !pauseable);
+  byId("pause-mission").disabled = Boolean(mission.pauseRequested);
+  byId("resume-mission").classList.toggle("hidden", mission.status !== "PAUSED");
+  const acceptance = mission.acceptance || { satisfied: 0, total: 0, requirements: [] };
+  byId("acceptance-summary").textContent = `${acceptance.satisfied} / ${acceptance.total} 条件已满足`;
+  const list = byId("acceptance-list");
+  list.replaceChildren(...acceptance.requirements.map((requirement) => {
+    const row = document.createElement("div");
+    row.className = `acceptance-item ${String(requirement.status).toLowerCase()}`;
+    row.textContent = `${requirement.status === "PASS" ? "✓" : requirement.status === "WAITING_USER" ? "!" : "○"} ${requirement.label}`;
+    return row;
+  }));
+  const timeline = byId("mission-timeline");
+  timeline.textContent = (mission.timeline || []).map((item) => MISSION_LABELS[item.status] || item.status).join(" → ");
+  const ids = mission.details || {};
+  byId("mission-identifiers").innerHTML = [
+    ["Mission", mission.missionId], ["Step", ids.stepId], ["Attempt", ids.attemptId], ["Thread", ids.threadId],
+  ].filter(([, value]) => value).map(([label, value]) => `<div><dt>${label}</dt><dd>${escapeHtml(value)}</dd></div>`).join("");
+}
+
 function conversationTitle(title) {
   return title === "New conversation" ? "新建对话" : title;
 }
@@ -86,6 +145,12 @@ function renderConversationList() {
     meta.className = "conversation-item-meta";
     meta.textContent = `${relativeTime(conversation.updatedAt)} · ${conversation.model}${conversation.resumable ? " · 可继续" : conversation.imported ? " · 已导入" : ""}`;
     button.append(title, meta);
+    if (conversation.mission && !["IDLE"].includes(conversation.mission.status)) {
+      const marker = document.createElement("span");
+      marker.className = `conversation-mission ${conversation.mission.status.toLowerCase()}`;
+      marker.textContent = MISSION_LABELS[conversation.mission.status] || conversation.mission.status;
+      button.append(marker);
+    }
     button.addEventListener("click", () => openConversation(conversation.id));
     list.append(button);
   }
@@ -266,6 +331,7 @@ function renderCurrent() {
   byId("prompt").disabled = !current || current.status === "read_only";
   byId("archive-conversation").title = current?.archived ? "取消归档" : "归档";
   renderConversationList();
+  renderMission();
   renderTimeline();
 }
 
@@ -284,6 +350,7 @@ async function openConversation(id) {
   state.current = payload.conversation;
   state.messages = payload.messages;
   state.artifacts = payload.artifacts || [];
+  state.mission = payload.mission || null;
   state.cwdExplicitlyEdited = false;
   renderCurrent();
   if (payload.cwdExists === false) showToast("原工作目录已不存在；新建对话时将自动选择有效目录。", false);
@@ -307,6 +374,12 @@ function openStream(id) {
     renderTimeline();
     void refreshCurrent(id);
   });
+  stream.addEventListener("mission", (event) => {
+    if (state.current?.id !== id) return;
+    state.mission = JSON.parse(event.data);
+    renderMission();
+    void loadConversations();
+  });
   stream.addEventListener("error", () => {
     if (state.current?.id === id) byId("health-label").textContent = "正在重新连接";
   });
@@ -318,6 +391,7 @@ async function refreshCurrent(id) {
   state.current = payload.conversation;
   state.messages = payload.messages;
   state.artifacts = payload.artifacts || [];
+  state.mission = payload.mission || null;
   renderCurrent();
   await loadConversations();
 }
@@ -429,6 +503,25 @@ byId("prompt").addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); void sendTurn(); }
 });
 byId("save-settings").addEventListener("click", () => void saveSettings());
+byId("pause-mission").addEventListener("click", async () => {
+  if (!state.current) return;
+  try {
+    const payload = await api(`/api/conversations/${state.current.id}/mission/pause`, { method: "POST", body: "{}" });
+    state.mission = payload.mission; renderMission();
+  } catch (error) { showToast(error.message, true); }
+});
+byId("resume-mission").addEventListener("click", async () => {
+  if (!state.current) return;
+  try {
+    const payload = await api(`/api/conversations/${state.current.id}/mission/resume`, { method: "POST", body: "{}" });
+    state.mission = payload.mission; renderMission();
+  } catch (error) { showToast(error.message, true); }
+});
+byId("mission-details-toggle").addEventListener("click", () => {
+  const details = byId("mission-details");
+  details.classList.toggle("hidden");
+  byId("mission-details-toggle").textContent = details.classList.contains("hidden") ? "详情" : "收起";
+});
 byId("cwd").addEventListener("input", () => { state.cwdExplicitlyEdited = true; });
 byId("model").addEventListener("change", () => {
   const selected = state.bootstrap?.models.find((model) => model.slug === byId("model").value);
@@ -455,14 +548,14 @@ byId("archive-conversation").addEventListener("click", async () => {
   if (!state.current) return;
   try {
     await api(`/api/conversations/${state.current.id}`, { method: "PATCH", body: JSON.stringify({ archived: !state.current.archived }) });
-    closeStream(); state.current = null; state.messages = []; state.artifacts = []; renderCurrent(); await loadConversations(true);
+    closeStream(); state.current = null; state.messages = []; state.artifacts = []; state.mission = null; renderCurrent(); await loadConversations(true);
   } catch (error) { showToast(error.message, true); }
 });
 byId("delete-conversation").addEventListener("click", async () => {
   if (!state.current || !window.confirm(`删除“${state.current.title}”？这会删除本地历史副本，但不会删除 Codex rollout。`)) return;
   try {
     await api(`/api/conversations/${state.current.id}`, { method: "DELETE", body: "{}" });
-    closeStream(); state.current = null; state.messages = []; state.artifacts = []; renderCurrent(); await loadConversations(true);
+    closeStream(); state.current = null; state.messages = []; state.artifacts = []; state.mission = null; renderCurrent(); await loadConversations(true);
   } catch (error) { showToast(error.message, true); }
 });
 let searchTimer;
@@ -473,7 +566,7 @@ byId("search").addEventListener("input", (event) => {
 });
 byId("archive-toggle").addEventListener("click", async () => {
   state.archived = !state.archived;
-  state.current = null; state.messages = []; state.artifacts = []; closeStream();
+  state.current = null; state.messages = []; state.artifacts = []; state.mission = null; closeStream();
   byId("list-label").textContent = state.archived ? "已归档" : "最近";
   byId("archive-toggle").textContent = state.archived ? "最近" : "已归档";
   renderCurrent(); await loadConversations(true);
@@ -488,5 +581,6 @@ byId("import-history").addEventListener("click", async () => {
 byId("open-sidebar").addEventListener("click", () => document.querySelector(".sidebar").classList.add("open"));
 byId("sidebar-toggle").addEventListener("click", () => document.querySelector(".sidebar").classList.remove("open"));
 window.addEventListener("beforeunload", closeStream);
+setInterval(() => { if (state.mission) renderMission(); }, 1_000);
 
 void init();

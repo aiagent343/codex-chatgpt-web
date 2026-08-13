@@ -3,7 +3,8 @@ import type { CodexParsedRequest } from "../../types";
 import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity } from "../../adapters/chatgpt-web/environment";
 import type { BrokerToolRequest } from "../../adapters/chatgpt-web/turn-broker";
 import type { MissionRepository } from "./repository";
-import type { MissionAttemptRecord, MissionOperationRecord, MissionRecord, MissionStepRecord, OperationSafetyClass } from "./types";
+import { MissionRuntimeError, type MissionAttemptRecord, type MissionOperationRecord, type MissionRecord,
+  type MissionStepRecord, type OperationSafetyClass } from "./types";
 import { createAcceptanceContract, type AcceptanceTarget, type VerificationResult } from "./acceptance";
 import type { KnownFolderResolver } from "../known-folders";
 
@@ -544,6 +545,18 @@ export class PostToolRecoveryCoordinator {
   prepareToolBatch(parsed: CodexParsedRequest, requests: BrokerToolRequest[], traceId: string): PreparedBatch | null {
     let context = this.resolve(parsed);
     if (!context) return null;
+    const control = this.repository.getMissionControl(context.mission.id);
+    if (control?.pauseRequested && !control.paused) {
+      const current = this.repository.getMission(context.mission.id)!;
+      const unsafeBoundary = this.repository.listOperations(current.id)
+        .some(value => value.status === "DISPATCHING" || value.status === "DISPATCHED");
+      const resumableBoundary = this.repository.listAttempts(current.id).some(value => Boolean(value.codexThreadId));
+      if (!unsafeBoundary && resumableBoundary) this.repository.commitPause(current.id, current.fencingToken);
+    }
+    if (this.repository.getMissionControl(context.mission.id)?.paused
+      || this.repository.getMissionControl(context.mission.id)?.pauseRequested) {
+      throw new MissionRuntimeError("Mission is paused before tool dispatch", "mission_paused");
+    }
     const leased = this.ensureLease(context.mission.id);
     if (!leased) return null;
     context = { ...context, mission: leased };
@@ -744,6 +757,10 @@ export class PostToolRecoveryCoordinator {
       } catch {}
     }
     return renewed;
+  }
+
+  ensureMissionLease(missionId: string): MissionRecord | null {
+    return this.ensureLease(missionId);
   }
 
   private ensureLease(missionId: string): MissionRecord | null {

@@ -1,4 +1,4 @@
-export const MISSION_SCHEMA_VERSION = 3;
+export const MISSION_SCHEMA_VERSION = 4;
 
 export const MISSION_SCHEMA = `
 CREATE TABLE IF NOT EXISTS missions (
@@ -124,6 +124,18 @@ CREATE TABLE IF NOT EXISTS mission_journal_outbox (
   created_at TEXT NOT NULL,
   flushed_at TEXT
 );
+CREATE TABLE IF NOT EXISTS mission_controls (
+  mission_id TEXT PRIMARY KEY REFERENCES missions(id) ON DELETE CASCADE,
+  pause_requested INTEGER NOT NULL DEFAULT 0 CHECK (pause_requested IN (0,1)),
+  paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0,1)),
+  resume_phase TEXT CHECK (resume_phase IS NULL OR resume_phase IN ('RUNNING','RECOVERING','VERIFYING','REPAIRING')),
+  reason TEXT,
+  requested_at TEXT,
+  paused_at TEXT,
+  resumed_at TEXT,
+  updated_at TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1
+);
 CREATE INDEX IF NOT EXISTS idx_missions_recovery ON missions(status, lease_expires_at);
 CREATE INDEX IF NOT EXISTS idx_missions_conversation ON missions(conversation_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_mission_steps_status ON mission_steps(mission_id, status, ordinal);
@@ -132,4 +144,5 @@ CREATE INDEX IF NOT EXISTS idx_mission_operations_status ON mission_operations(m
 CREATE INDEX IF NOT EXISTS idx_mission_checkpoints_mission ON mission_checkpoints(mission_id, sequence);
 CREATE INDEX IF NOT EXISTS idx_mission_recovery_events_mission ON mission_recovery_events(mission_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_mission_journal_pending ON mission_journal_outbox(flushed_at, sequence);
+CREATE INDEX IF NOT EXISTS idx_mission_controls_paused ON mission_controls(paused, pause_requested, updated_at);
 `;

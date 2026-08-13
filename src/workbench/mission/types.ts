@@ -4,6 +4,13 @@ export const MISSION_STATUSES = [
 ] as const;
 export type MissionStatus = typeof MISSION_STATUSES[number];
 
+export const MISSION_UI_STATUSES = [
+  "IDLE", "RUNNING", "RECOVERING", "VERIFYING", "REPAIRING", "PAUSED",
+  "WAITING_USER", "COMPLETED", "FAILED",
+] as const;
+export type MissionUiStatus = typeof MISSION_UI_STATUSES[number];
+export type MissionResumePhase = "RUNNING" | "RECOVERING" | "VERIFYING" | "REPAIRING";
+
 export const STEP_STATUSES = [
   "PENDING", "READY", "RUNNING", "RECOVERING", "VERIFYING", "COMPLETED",
   "WAITING_USER", "FAILED", "CANCELLED",
@@ -74,6 +81,59 @@ export interface MissionRecord {
   updatedAt: string;
   completedAt: string | null;
   version: number;
+}
+
+export interface MissionControlRecord {
+  missionId: string;
+  pauseRequested: boolean;
+  paused: boolean;
+  resumePhase: MissionResumePhase | null;
+  reason: string | null;
+  requestedAt: string | null;
+  pausedAt: string | null;
+  resumedAt: string | null;
+  updatedAt: string;
+  version: number;
+}
+
+export interface MissionAcceptanceProgress {
+  satisfied: number;
+  total: number;
+  waitingUser: number;
+  requirements: Array<{
+    id: string;
+    label: string;
+    status: string;
+    polarity: string | null;
+  }>;
+}
+
+export interface MissionPublicState {
+  missionId: string;
+  conversationId: string;
+  status: MissionUiStatus;
+  durableStatus: MissionStatus;
+  stepStatus: MissionStepStatus | null;
+  currentAction: string;
+  startedAt: string | null;
+  completedAt: string | null;
+  lastSemanticProgressAt: string;
+  recoveryCount: number;
+  verificationRound: number;
+  pauseRequested: boolean;
+  pausedAt: string | null;
+  resumePhase: MissionResumePhase | null;
+  waitingReason: string | null;
+  failureReasonCode: string | null;
+  failureSummary: string | null;
+  acceptance: MissionAcceptanceProgress;
+  timeline: Array<{ status: MissionUiStatus; at: string; detail: string | null }>;
+  details: {
+    stepId: string | null;
+    attemptId: string | null;
+    threadId: string | null;
+    ownerInstanceId: string | null;
+  };
 }
 
 export interface MissionStepRecord {

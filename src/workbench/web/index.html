@@ -81,6 +81,36 @@
           <button id="save-settings" class="secondary-button">应用</button>
         </section>
 
+        <section id="mission-control" class="mission-control hidden" aria-live="polite">
+          <div class="mission-primary">
+            <span id="mission-status" class="mission-status">空闲</span>
+            <div>
+              <strong id="mission-action">等待任务</strong>
+              <div id="mission-reason" class="mission-reason hidden"></div>
+            </div>
+          </div>
+          <div class="mission-metrics">
+            <span>运行时间 <strong id="mission-elapsed">00:00:00</strong></span>
+            <span>最后进展 <strong id="mission-progress">—</strong></span>
+            <span>恢复 <strong id="mission-recoveries">0</strong></span>
+            <span>验收轮次 <strong id="mission-verifications">0</strong></span>
+          </div>
+          <div class="mission-actions">
+            <button id="pause-mission" class="secondary-button" type="button">暂停任务</button>
+            <button id="resume-mission" class="secondary-button hidden" type="button">继续</button>
+            <button id="mission-details-toggle" class="text-button" type="button">详情</button>
+          </div>
+          <div id="mission-details" class="mission-details hidden">
+            <div class="acceptance-heading">
+              <strong>验收进度</strong>
+              <span id="acceptance-summary">0 / 0 条件已满足</span>
+            </div>
+            <div id="acceptance-list" class="acceptance-list"></div>
+            <div id="mission-timeline" class="mission-state-timeline"></div>
+            <dl id="mission-identifiers" class="mission-identifiers"></dl>
+          </div>
+        </section>
+
         <section id="timeline" class="timeline" aria-live="polite">
           <div id="empty-state" class="empty-state">
             <div class="empty-glyph" aria-hidden="true">›_</div>
