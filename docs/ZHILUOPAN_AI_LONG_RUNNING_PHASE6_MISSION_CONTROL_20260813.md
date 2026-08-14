@@ -90,3 +90,34 @@ The fix excludes all new `tool_search` requests at the durable admission boundar
 `PHASE6_FINAL_ACCEPTANCE=false`
 
 `USER_VISIBLE_ACCEPTANCE=pending_user_confirmation`
+
+## Completion Verifier authoritative-bytes regression (2026-08-14)
+
+The final verifier audit found two independent false-positive paths and fixed both before stable freeze:
+
+- the earlier repair path could preserve the wrong prose label instead of the user-request literal, so repair and final verification now carry integrity-checked authoritative bytes (`expectedBytesBase64`, SHA-256, byte length, encoding, and `USER_REQUEST_LITERAL` source);
+- the final human prompt used modifier-first wording (`唯一正确的 byte-exact ASCII 内容：`). The initial line parser recognized content-first wording only, so that historical contract contained `FILE_EXISTS` and `READBACK_CONFIRMED` but omitted `FILE_EXACT`. The parser now recognizes both content-first and modifier-first labels and persists `PHASE6_HUMAN_FINAL_PASS` as the authoritative 23-byte literal.
+
+Completion re-runs the deterministic verifier against current filesystem bytes immediately before the irreversible `COMPLETED` transition. A model final, exit code zero, or a `PASS` token in tool output cannot substitute for `FILE_EXACT`. Wrong or missing authoritative bytes fail closed, and a repair write must use the exact authoritative Base64 payload.
+
+Regression coverage includes the original and final-human prompt wording, hash/length tampering, Desktop Known Folder readback binding, wrong repair bytes, post-check overwrite, and false `VERIFIER=PASS` claims.
+
+## Final user-visible acceptance (2026-08-14)
+
+The user personally confirmed the installed Phase 6 pause/reopen/resume workflow:
+
+- Mission `fcbc4fd6-88d7-4e22-807d-dae2e5ce6511`, conversation `371b3b7b-bebd-4b8c-9b69-ac24b97e15ec`, Codex thread `019ffe13-88f5-73a2-b114-b5c0e891b8b5`;
+- pause requested at `2026-08-14T02:26:45.020Z`, safe PAUSED checkpoint committed at `2026-08-14T02:26:50.845Z`, manual resume at `2026-08-14T02:27:22.050Z`;
+- the same Mission and Codex thread resumed; no second business read occurred before Resume;
+- one business write, zero repair writes, zero duplicate side-effect dispatch, and no overlapping Mission owner;
+- final Desktop file is exactly 23 ASCII bytes, `PHASE6_HUMAN_FINAL_PASS`, hex `50-48-41-53-45-36-5F-48-55-4D-41-4E-5F-46-49-4E-41-4C-5F-50-41-53-53`; no CWD duplicate exists;
+- SQLite integrity is `ok`, journal outbox pending is zero, stale leases and orphan attempts are zero, and Provider/Workbench active counters returned to zero;
+- final regression is `741 pass / 1 skip / 0 fail`; typecheck, build, package, and packaged smoke pass.
+
+`RESTART_WHILE_PAUSED=PASS`
+
+`MANUAL_RESUME=PASS`
+
+`PHASE6_FINAL_ACCEPTANCE=true`
+
+`USER_VISIBLE_ACCEPTANCE=PASS`

@@ -124,7 +124,9 @@ function exactContent(goal: string): string | undefined {
   const lines = goal.split(/\r?\n/);
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index]!.trim();
-    if (!/(?:文件(?:最终)?内容|内容).*(?:byte[- ]?exact|字节(?:完全|精确)?一致|完全|严格|精确).*[：:]\s*$/i.test(line)) continue;
+    const contentFirst = /(?:文件(?:最终)?内容|内容).*(?:byte[- ]?exact|字节(?:完全|精确)?一致|完全|严格|精确)/i.test(line);
+    const modifierFirst = /(?:byte[- ]?exact|字节(?:完全|精确)?一致|完全|严格|精确).*(?:内容|写入|content|write)/i.test(line);
+    if (!(contentFirst || modifierFirst) || !/[：:]\s*$/.test(line)) continue;
     const literal = lines.slice(index + 1).map(value => value.trim()).find(Boolean);
     if (literal) return literal;
   }

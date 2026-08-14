@@ -584,6 +584,22 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
       expectedBytesSource: "USER_REQUEST_LITERAL" });
   });
 
+  test("Phase 6 final human wording keeps modifier-first content as authoritative bytes", () => {
+    const desktop = join("F:\\onedrive", "桌面");
+    const contract = createAcceptanceContract({ missionId: randomUUID(), cwd: "C:\\Users\\PC", knownFolder: () => desktop,
+      originalUserRequest: [
+        "目标文件必须位于 Windows Desktop Known Folder：", "phase6_human_final_20260814_1020.txt", "",
+        "唯一正确的 byte-exact ASCII 内容：", "", "PHASE6_HUMAN_FINAL_PASS", "",
+        "必须使用 byte-exact ASCII 写入：", "", "PHASE6_HUMAN_FINAL_PASS", "", "写入完成后必须重新读取。",
+      ].join("\n") });
+    const exact = contract.requirements.find(value => value.type === "FILE_EXACT")!;
+    expect(exact.expected?.content).toBe("PHASE6_HUMAN_FINAL_PASS");
+    expect(Buffer.from(String(exact.expected?.expectedBytesBase64), "base64").toString("ascii"))
+      .toBe("PHASE6_HUMAN_FINAL_PASS");
+    expect(exact.expected).toMatchObject({ expectedByteLength: 23, expectedBytesEncoding: "utf8",
+      expectedBytesSource: "USER_REQUEST_LITERAL" });
+  });
+
   test("authoritative expected bytes fail closed when hash or length is tampered", () => {
     const contract = createAcceptanceContract({ missionId: randomUUID(), cwd: process.cwd(),
       originalUserRequest: "创建 integrity.txt，文件内容必须严格为：\nRIGHT" });
