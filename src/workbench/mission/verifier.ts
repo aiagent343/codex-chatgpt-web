@@ -67,7 +67,7 @@ function successfulReadbackOperation(operations: ReturnType<MissionRepository["l
     if (!/\b(?:ReadAllBytes|ReadAllText|Get-Content|gc\s+-(?:LiteralPath|Path)|type\s+)/i.test(command)) return false;
     if (pathIdentity(command).includes(expectedPath)) return true;
     const knownFolderBinding = filename && command.toLowerCase().includes(filename)
-      && /GetFolderPath\s*\(\s*['"]?Desktop['"]?\s*\)/i.test(command);
+      && /GetFolderPath\s*\(\s*(?:['"]?Desktop['"]?|\[Environment\+SpecialFolder\]::Desktop)\s*\)/i.test(command);
     if (knownFolderBinding) return true;
     return false;
   });

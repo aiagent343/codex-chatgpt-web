@@ -598,7 +598,7 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     const contract = createAcceptanceContract({ missionId: mission.id, cwd: "C:\\Users\\PC", knownFolder: () => item.root,
       originalUserRequest: `在 Desktop 创建 ${filename}，文件内容必须严格为：\nPHASE6_OK\n必须重新读取。` });
     item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken); writeFileSync(path, "PHASE6_OK");
-    completedOperation(item, `$path=Join-Path ([Environment]::GetFolderPath('Desktop')) '${filename}'; `
+    completedOperation(item, `$path=Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::Desktop)) '${filename}'; `
       + `$bytes=[IO.File]::ReadAllBytes($path); 'PATH='+$path; 'HEX='+[BitConverter]::ToString($bytes)`, 0,
     `PATH=${path}\nHEX=50-48-41-53-45-36-5F-4F-4B\nCWD_DUPLICATE=False\nVERIFIER=PASS`);
     const verified = item.verifier.verifyDeterministic(mission.id, "C:\\Users\\PC");
