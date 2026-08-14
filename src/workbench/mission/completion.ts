@@ -5,7 +5,7 @@ import { MissionVerifier, PHASE5_VERIFICATION_REPAIR_BUDGET, type DeterministicV
 
 export type CompletionGateOutcome =
   | { action: "MODEL_VERIFY"; nonce: string; prompt: string; deterministic: DeterministicVerification;
-      candidateFinal: string; candidateFinalHash: string; context: MissionContext }
+      candidateFinal: string; candidateFinalHash: string; cwd: string; context: MissionContext }
   | { action: "COMPLETE"; result: VerificationResult; candidateFinal: string }
   | { action: "REPAIR"; result: VerificationResult; prompt: string; context: MissionContext }
   | { action: "WAITING_USER"; result: VerificationResult }
@@ -31,11 +31,11 @@ export class MissionCompletionCoordinator {
       && deterministic.modelAssistedPending.length) {
       const nonce = verifierNonce();
       const context = this.recovery.beginModelVerifierAttempt(missionId);
-      return { action: "MODEL_VERIFY", nonce, candidateFinal, candidateFinalHash, deterministic, context,
+      return { action: "MODEL_VERIFY", nonce, candidateFinal, candidateFinalHash, deterministic, cwd, context,
         prompt: modelVerifierPrompt({ nonce, contract: deterministic.contract, candidateFinal,
           evidence: deterministic.evidence, requirements: deterministic.modelAssistedPending }) };
     }
-    return this.finish(missionId, candidateFinal, candidateFinalHash, deterministic);
+    return this.finish(missionId, candidateFinal, candidateFinalHash, deterministic, cwd);
   }
 
   resume(missionId: string, cwd: string): CompletionGateOutcome {
@@ -48,23 +48,29 @@ export class MissionCompletionCoordinator {
       && deterministic.modelAssistedPending.length) {
       const nonce = verifierNonce();
       const context = this.recovery.beginModelVerifierAttempt(missionId, "mission-verifier-restart");
-      return { action: "MODEL_VERIFY", nonce, candidateFinal: candidate.text, candidateFinalHash: candidate.hash,
+      return { action: "MODEL_VERIFY", nonce, candidateFinal: candidate.text, candidateFinalHash: candidate.hash, cwd,
         deterministic, context, prompt: modelVerifierPrompt({ nonce, contract: deterministic.contract,
           candidateFinal: candidate.text, evidence: deterministic.evidence,
           requirements: deterministic.modelAssistedPending }) };
     }
-    return this.finish(missionId, candidate.text, candidate.hash, deterministic);
+    return this.finish(missionId, candidate.text, candidate.hash, deterministic, cwd);
   }
 
   finishModel(missionId: string, input: Extract<CompletionGateOutcome, { action: "MODEL_VERIFY" }>,
     decision: ModelVerifierDecision): CompletionGateOutcome {
     this.recovery.finishModelVerifierAttempt(missionId, input.context.attempt.id);
-    return this.finish(missionId, input.candidateFinal, input.candidateFinalHash, input.deterministic, decision);
+    return this.finish(missionId, input.candidateFinal, input.candidateFinalHash, input.deterministic, input.cwd, decision);
   }
 
   private finish(missionId: string, candidateFinal: string, candidateFinalHash: string,
-    deterministic: DeterministicVerification, modelDecision?: ModelVerifierDecision): CompletionGateOutcome {
+    deterministic: DeterministicVerification, cwd: string, modelDecision?: ModelVerifierDecision): CompletionGateOutcome {
     let result = this.verifier.createResult(missionId, deterministic, candidateFinalHash, modelDecision);
+    if (result.status === "PASS") {
+      // A candidate final, successful ToolOutput, or completed repair is never authoritative.
+      // Re-read the real filesystem immediately before the irreversible COMPLETED transition.
+      deterministic = this.verifier.verifyDeterministic(missionId, cwd);
+      result = this.verifier.createResult(missionId, deterministic, candidateFinalHash, modelDecision);
+    }
     if (result.status === "PASS") {
       this.recovery.verificationPassed(missionId, result);
       return { action: "COMPLETE", result, candidateFinal };

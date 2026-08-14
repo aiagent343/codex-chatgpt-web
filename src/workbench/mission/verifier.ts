@@ -59,13 +59,33 @@ function pathIdentity(path: string): string {
 
 function successfulReadbackOperation(operations: ReturnType<MissionRepository["listOperations"]>, path: string) {
   const expectedPath = pathIdentity(path);
+  const filename = path.split(/[\\/]/).at(-1)?.toLowerCase() ?? "";
   return operations.find(operation => {
     if (operation.status !== "COMPLETED" || operationExitCode(operation.output) !== 0) return false;
     const command = operationCommand(operation.input);
     if (/^\s*node(?:\.exe)?\b/i.test(command)) return false;
     if (!/\b(?:ReadAllBytes|ReadAllText|Get-Content|gc\s+-(?:LiteralPath|Path)|type\s+)/i.test(command)) return false;
-    return pathIdentity(command).includes(expectedPath);
+    if (pathIdentity(command).includes(expectedPath)) return true;
+    const knownFolderBinding = filename && command.toLowerCase().includes(filename)
+      && /GetFolderPath\s*\(\s*['"]?Desktop['"]?\s*\)/i.test(command);
+    if (knownFolderBinding) return true;
+    return false;
   });
+}
+
+function expectedBytes(requirement: AcceptanceRequirement): Buffer | undefined {
+  const encoded = requirement.expected?.expectedBytesBase64;
+  if (typeof encoded === "string") {
+    const bytes = Buffer.from(encoded, "base64");
+    if (bytes.toString("base64") !== encoded) return undefined;
+    const expectedHash = requirement.expected?.expectedBytesSha256;
+    const expectedLength = requirement.expected?.expectedByteLength;
+    if (typeof expectedHash === "string" && sha256(bytes) !== expectedHash) return undefined;
+    if (typeof expectedLength === "number" && bytes.byteLength !== expectedLength) return undefined;
+    return bytes;
+  }
+  const content = requirement.expected?.content;
+  return content === undefined ? undefined : Buffer.from(String(content), "utf8");
 }
 
 export interface DeterministicVerification {
@@ -193,16 +213,15 @@ export class MissionVerifier {
         } else {
           const bytes = readFileSync(path);
           const actualHash = sha256(bytes);
-          const expectedContent = requirement.expected?.content;
-          const exact = expectedContent === undefined || bytes.equals(Buffer.from(String(expectedContent), "utf8"));
-          const expectedBytes = expectedContent === undefined ? undefined : Buffer.from(String(expectedContent), "utf8");
+          const authoritative = expectedBytes(requirement);
+          const exact = authoritative === undefined ? requirement.type !== "FILE_EXACT" : bytes.equals(authoritative);
           const kind = requirement.type === "FILE_EXACT" ? "FILE_CONTENT_EXACT" : "FILESYSTEM_EXISTS";
           const id = `${kind.toLowerCase()}:${requirement.requirementId}:${sha256(path)}:${actualHash}`;
           evidence.push({ evidenceId: id, kind, requirementId: requirement.requirementId, path,
             summary: `${path}; bytes=${bytes.byteLength}; exact=${exact}`, sha256: actualHash,
             actualTextSha256: sha256(bytes.toString("utf8")), exact,
-            actualLength: bytes.byteLength, ...(expectedBytes ? { expectedLength: expectedBytes.byteLength,
-              expectedSha256: sha256(expectedBytes) } : {}), exists: true,
+            actualLength: bytes.byteLength, ...(authoritative ? { expectedLength: authoritative.byteLength,
+              expectedSha256: sha256(authoritative) } : {}), exists: true,
             ...(target ? { canonicalTargetId: target.canonicalTargetId } : {}) });
           evidenceRefs.push(id);
           if (requirement.type === "FILE_EXACT" && !exact) {

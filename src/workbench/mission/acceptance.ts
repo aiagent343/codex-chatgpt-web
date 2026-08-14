@@ -121,10 +121,23 @@ function addRequirement(target: AcceptanceRequirement[], input: Omit<AcceptanceR
 }
 
 function exactContent(goal: string): string | undefined {
+  const lines = goal.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!.trim();
+    if (!/(?:文件(?:最终)?内容|内容).*(?:byte[- ]?exact|字节(?:完全|精确)?一致|完全|严格|精确).*[：:]\s*$/i.test(line)) continue;
+    const literal = lines.slice(index + 1).map(value => value.trim()).find(Boolean);
+    if (literal) return literal;
+  }
   const modifiers = "(?:(?:byte[- ]?exact|字节(?:完全|精确)?一致|完全|严格|精确)\\s*)*";
   const match = new RegExp(`(?:文件(?:最终)?内容|内容)\\s*(?:必须\\s*)?${modifiers}(?:等于|为|是)\\s*[：:\\s“”"']*([^\\r\\n“”"'，。,;；]{1,500})`, "i").exec(goal)
     ?? /content\s*(?:must\s*)?(?:exactly\s*)?(?:equal|be|is)\s*[：:\s“”"']*([^\r\n“”"'，。,;；]{1,500})/i.exec(goal);
   return match?.[1]?.trim().replace(/[，。,;；]\s*$/, "") || undefined;
+}
+
+function authoritativeBytes(content: string): Record<string, unknown> {
+  const bytes = Buffer.from(content, "utf8");
+  return { expectedBytesBase64: bytes.toString("base64"), expectedBytesSha256: createHash("sha256").update(bytes).digest("hex"),
+    expectedByteLength: bytes.byteLength, expectedBytesEncoding: "utf8", expectedBytesSource: "USER_REQUEST_LITERAL" };
 }
 
 function desktopRequested(goal: string): boolean {
@@ -177,10 +190,11 @@ function explicitFileRequirements(goal: string, cwd: string, requirements: Accep
       required: true, verificationMode: "DETERMINISTIC", polarity: "POSITIVE", expected: { path, ...location } });
     if (exact) addRequirement(requirements, { description: `Required exact content for ${path}`, type: "FILE_EXACT", required: true,
       verificationMode: "DETERMINISTIC", polarity: "POSITIVE",
-      expected: { path, content: exact, targetRef: existsRequirement.requirementId, ...location } });
+      expected: { path, content: exact, ...authoritativeBytes(exact), targetRef: existsRequirement.requirementId, ...location } });
     if (explicitReadbackRequested(goal)) addRequirement(requirements, { description: `Required readback confirmation for ${path}`,
       type: "READBACK_CONFIRMED", required: true, verificationMode: "DETERMINISTIC", polarity: "POSITIVE",
-      expected: { path, ...(exact ? { content: exact } : {}), targetRef: existsRequirement.requirementId, ...location } });
+      expected: { path, ...(exact ? { content: exact, ...authoritativeBytes(exact) } : {}),
+        targetRef: existsRequirement.requirementId, ...location } });
   }
   const relativeFilename = pathMatches.map(value => value[1]!.trim()).find(value => !isAbsolute(value));
   if (relativeFilename) {
@@ -249,7 +263,9 @@ export function acceptanceTargetIdentitySnapshot(contract: MissionAcceptanceCont
   return JSON.stringify({ contractVersion: contract.contractVersion, targets: contract.targets ?? [],
     requirements: contract.requirements.map(requirement => ({ requirementId: requirement.requirementId,
       type: requirement.type, polarity: requirement.polarity, canonicalTargetId: requirement.expected?.canonicalTargetId,
-      path: requirement.expected?.path, resolvedAbsolutePath: requirement.expected?.resolvedAbsolutePath })) });
+      path: requirement.expected?.path, resolvedAbsolutePath: requirement.expected?.resolvedAbsolutePath,
+      content: requirement.expected?.content, expectedBytesBase64: requirement.expected?.expectedBytesBase64,
+      expectedBytesSha256: requirement.expected?.expectedBytesSha256 })) });
 }
 
 export function verifierNonce(): string { return randomBytes(16).toString("hex"); }
@@ -306,6 +322,19 @@ export function acceptanceContractFromJson(raw: string): MissionAcceptanceContra
     }
     if (requirement.type === "FILE_ABSENT" && requirement.polarity !== undefined && requirement.polarity !== "NEGATIVE") {
       throw new Error("Acceptance Contract contains an invalid negative requirement polarity");
+    }
+    if (requirement.type === "FILE_EXACT" && requirement.expected?.expectedBytesBase64 !== undefined) {
+      const encoded = requirement.expected.expectedBytesBase64;
+      const expectedHash = requirement.expected.expectedBytesSha256;
+      const expectedLength = requirement.expected.expectedByteLength;
+      if (typeof encoded !== "string" || typeof expectedHash !== "string" || typeof expectedLength !== "number") {
+        throw new Error("Acceptance Contract contains invalid authoritative expected bytes");
+      }
+      const bytes = Buffer.from(encoded, "base64");
+      if (bytes.toString("base64") !== encoded || bytes.byteLength !== expectedLength
+        || createHash("sha256").update(bytes).digest("hex") !== expectedHash) {
+        throw new Error("Acceptance Contract authoritative expected bytes failed integrity validation");
+      }
     }
     seen.add(requirement.requirementId);
   }

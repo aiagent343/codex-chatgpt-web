@@ -104,7 +104,15 @@ function repairTargetAllowlist(targets: AcceptanceTarget[] | undefined): Set<str
   return new Set((targets ?? []).map(target => pathIdentity(target.resolvedAbsolutePath)));
 }
 
-function assertRepairToolTargets(targets: AcceptanceTarget[] | undefined, request: BrokerToolRequest): void {
+interface RepairPolicy { targets: AcceptanceTarget[]; exactTargets: Set<string>; expectedBytes: Map<string, Buffer> }
+
+function repairWriteBytes(command: string): Buffer | null {
+  const base64 = /FromBase64String\s*\(\s*(['"])([A-Za-z0-9+/=]+)\1\s*\)/i.exec(command)?.[2];
+  return base64 ? Buffer.from(base64, "base64") : null;
+}
+
+function assertRepairToolTargets(policy: RepairPolicy, request: BrokerToolRequest): void {
+  const { targets } = policy;
   const allowed = repairTargetAllowlist(targets);
   const command = commandText(request);
   if (/^\s*node(?:\.exe)?\b/i.test(command)) {
@@ -118,18 +126,43 @@ function assertRepairToolTargets(targets: AcceptanceTarget[] | undefined, reques
   }
   const outside = writes.filter(path => !allowed.has(pathIdentity(path)));
   if (outside.length) throw new Error(`Verification repair write target is outside the Acceptance Contract: ${outside.join(", ")}`);
+  for (const path of writes) {
+    const identity = pathIdentity(path);
+    if (!policy.exactTargets.has(identity)) continue;
+    const authoritative = policy.expectedBytes.get(identity);
+    if (!authoritative) {
+      throw new MissionRuntimeError("Verification repair FILE_EXACT target has no authoritative expected bytes",
+        "verification_repair_authoritative_bytes_missing");
+    }
+    const proposed = repairWriteBytes(command);
+    if (!proposed || !proposed.equals(authoritative)) {
+      throw new MissionRuntimeError("Verification repair write bytes do not equal authoritative Acceptance Contract expected bytes",
+        "verification_repair_bytes_mismatch");
+    }
+  }
 }
 
-function currentGapTargets(repository: MissionRepository, missionId: string): AcceptanceTarget[] {
+function currentGapRepairPolicy(repository: MissionRepository, missionId: string): RepairPolicy {
   const contract = repository.getAcceptanceContract(missionId);
   const latest = repository.latestVerificationResult(missionId);
-  if (!contract || !latest) return [];
+  if (!contract || !latest) return { targets: [], exactTargets: new Set(), expectedBytes: new Map() };
   const gapRequirementIds = new Set(latest.gaps.map(gap => gap.requirementId));
   const targetIds = new Set(contract.requirements.filter(requirement => gapRequirementIds.has(requirement.requirementId)
       && (requirement.type === "FILE_EXISTS" || requirement.type === "FILE_EXACT"))
     .map(requirement => requirement.expected?.canonicalTargetId)
     .filter((value): value is string => typeof value === "string"));
-  return (contract.targets ?? []).filter(target => targetIds.has(target.canonicalTargetId));
+  const targets = (contract.targets ?? []).filter(target => targetIds.has(target.canonicalTargetId));
+  const exactTargets = new Set<string>();
+  const expectedBytes = new Map<string, Buffer>();
+  for (const requirement of contract.requirements) {
+    if (!gapRequirementIds.has(requirement.requirementId) || requirement.type !== "FILE_EXACT") continue;
+    const path = requirement.expected?.resolvedAbsolutePath;
+    const encoded = requirement.expected?.expectedBytesBase64;
+    if (typeof path !== "string") continue;
+    const identity = pathIdentity(path); exactTargets.add(identity);
+    if (typeof encoded === "string") expectedBytes.set(identity, Buffer.from(encoded, "base64"));
+  }
+  return { targets, exactTargets, expectedBytes };
 }
 
 export function classifyOperationSafety(request: BrokerToolRequest): OperationSafetyClass {
@@ -441,9 +474,15 @@ export class PostToolRecoveryCoordinator {
     const allowedWriteTargets = (contract.targets ?? [])
       .filter(target => writableTargetIds.has(target.canonicalTargetId))
       .map(target => target.resolvedAbsolutePath);
+    const authoritativeExpectedBytes = contract.requirements.filter(value => gapRequirementIds.has(value.requirementId)
+        && value.type === "FILE_EXACT" && typeof value.expected?.expectedBytesBase64 === "string")
+      .map(value => ({ requirementId: value.requirementId, canonicalTargetId: value.expected!.canonicalTargetId,
+        resolvedAbsolutePath: value.expected!.resolvedAbsolutePath, encoding: "base64",
+        bytesBase64: value.expected!.expectedBytesBase64, sha256: value.expected!.expectedBytesSha256,
+        byteLength: value.expected!.expectedByteLength, source: value.expected!.expectedBytesSource }));
     const envelope = { schemaVersion: 2, missionId, attemptId: activeAttempt.id, originalGoal: mission.goal,
       contractId: contract.contractId, contractVersion: contract.contractVersion, canonicalTargets,
-      allowedWriteTargets,
+      allowedWriteTargets, authoritativeExpectedBytes,
       gaps: result.gaps, completedEvidence, repairAttempt: result.repairAttempt + 1 };
     this.repository.checkpoint({ missionId, stepId: step.id, attemptId: activeAttempt.id, eventType: "MODEL_CONTINUATION",
       state: { missionEvent: "VERIFY_GAP_REPAIR_STARTED", envelope } }, mission.fencingToken);
@@ -455,6 +494,7 @@ export class PostToolRecoveryCoordinator {
         "The Workbench verifier performs existence and byte-exact checks inside its own runtime. Do not invoke node, node.exe, Convert.ToHexString, or an extra shell command to prove deterministic filesystem state.",
         "Only perform a successful readback of a canonical target when a READBACK_CONFIRMED gap explicitly requests it; use Windows PowerShell 5.1-compatible ReadAllBytes, ReadAllText, or Get-Content.",
         "Any write outside allowedWriteTargets will be rejected before dispatch.",
+        "For each FILE_EXACT repair, authoritativeExpectedBytes is the only permitted byte source. Write its bytesBase64 with Convert.FromBase64String; prose and requirement labels are never file content.",
         "Do not repeat completed operations. The runtime independently blocks duplicate operation identities.",
         "After resolving the gaps, provide a complete corrected final answer.",
         `<verification_gap_repair>${JSON.stringify(envelope)}</verification_gap_repair>`,
@@ -591,7 +631,7 @@ export class PostToolRecoveryCoordinator {
       // durable business-operation registry or OPERATION_RESOLUTION completion gate.
       if (isInternalProtocolTool(request.wireName)) continue;
       if (context.attempt.component === "verify-gap-repair") {
-        assertRepairToolTargets(currentGapTargets(this.repository, context.mission.id), request);
+        assertRepairToolTargets(currentGapRepairPolicy(this.repository, context.mission.id), request);
       }
       const input = operationInput(request);
       const canonicalInputHash = sha256(input);

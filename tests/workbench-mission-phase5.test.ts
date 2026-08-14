@@ -64,7 +64,7 @@ function parsedForThread(threadId = "thread-phase5"): CodexParsedRequest {
       thread_id: threadId, turn_id: "turn-phase5-repair" }) }, input: [] } } as unknown as CodexParsedRequest;
 }
 
-function completedOperation(item: ReturnType<typeof fixture>, command: string, exitCode = 0) {
+function completedOperation(item: ReturnType<typeof fixture>, command: string, exitCode = 0, output?: string) {
   const mission = item.repository.getMission(item.context.mission.id)!;
   const step = item.repository.listSteps(mission.id).find(value => value.id === mission.currentStepId)!;
   const attempt = item.repository.listAttempts(mission.id).find(value => value.id === step.currentAttemptId)
@@ -74,7 +74,7 @@ function completedOperation(item: ReturnType<typeof fixture>, command: string, e
   operation = item.repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
   operation = item.repository.transitionOperation(operation.id, "DISPATCHED", mission.fencingToken);
   return item.repository.transitionOperation(operation.id, "COMPLETED", mission.fencingToken,
-    { output: { exitCode, output: exitCode === 0 ? "read" : "failed" } });
+    { output: { exitCode, output: output ?? (exitCode === 0 ? "read" : "failed") } });
 }
 
 describe("Mission Runtime Phase 5 evidence completion gate", () => {
@@ -563,9 +563,103 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
       .toThrow("cannot depend on an external node command");
     expect(item.repository.listOperations(mission.id)).toHaveLength(0);
     const allowed = item.recovery.prepareToolBatch(parsedForThread(), [repairRequest(
-      `[IO.File]::WriteAllBytes('${desktopPath}', [Text.Encoding]::UTF8.GetBytes('OK'))`)], "desktop-path");
+      `[IO.File]::WriteAllBytes('${desktopPath}', [Convert]::FromBase64String('T0s='))`)], "desktop-path");
     expect(allowed?.operations).toHaveLength(1);
     expect(allowed?.operations[0]?.status).toBe("PREPARED");
+  });
+
+  test("Phase 6 acceptance prose keeps the following ASCII literal as authoritative bytes", () => {
+    const desktop = join("F:\\onedrive", "桌面");
+    const contract = createAcceptanceContract({ missionId: randomUUID(), cwd: "C:\\Users\\PC", knownFolder: () => desktop,
+      originalUserRequest: [
+        "目标文件必须是 Windows Desktop Known Folder：", "phase6_final_user_acceptance_20260814_0132.txt", "",
+        "文件内容必须是 byte-exact ASCII：", "", "PHASE6_FINAL_USER_ACCEPTANCE_PASS", "", "创建完成后必须重新读取。",
+      ].join("\n") });
+    const exact = contract.requirements.find(value => value.type === "FILE_EXACT")!;
+    expect(exact.expected?.content).toBe("PHASE6_FINAL_USER_ACCEPTANCE_PASS");
+    expect(exact.expected?.content).not.toBe("byte-exact ASCII：");
+    expect(Buffer.from(String(exact.expected?.expectedBytesBase64), "base64").toString("ascii"))
+      .toBe("PHASE6_FINAL_USER_ACCEPTANCE_PASS");
+    expect(exact.expected).toMatchObject({ expectedByteLength: 33, expectedBytesEncoding: "utf8",
+      expectedBytesSource: "USER_REQUEST_LITERAL" });
+  });
+
+  test("authoritative expected bytes fail closed when hash or length is tampered", () => {
+    const contract = createAcceptanceContract({ missionId: randomUUID(), cwd: process.cwd(),
+      originalUserRequest: "创建 integrity.txt，文件内容必须严格为：\nRIGHT" });
+    const exact = contract.requirements.find(value => value.type === "FILE_EXACT")!;
+    exact.expected!.expectedBytesSha256 = "0".repeat(64);
+    expect(() => acceptanceContractFromJson(JSON.stringify(contract))).toThrow("failed integrity validation");
+  });
+
+  test("Desktop Known Folder ReadAllBytes commands bind readback through Join-Path and a variable", () => {
+    const item = fixture("placeholder"); const mission = item.repository.getMission(item.context.mission.id)!;
+    const filename = "phase6_readback.txt"; const path = join(item.root, filename);
+    const contract = createAcceptanceContract({ missionId: mission.id, cwd: "C:\\Users\\PC", knownFolder: () => item.root,
+      originalUserRequest: `在 Desktop 创建 ${filename}，文件内容必须严格为：\nPHASE6_OK\n必须重新读取。` });
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken); writeFileSync(path, "PHASE6_OK");
+    completedOperation(item, `$path=Join-Path ([Environment]::GetFolderPath('Desktop')) '${filename}'; `
+      + `$bytes=[IO.File]::ReadAllBytes($path); 'PATH='+$path; 'HEX='+[BitConverter]::ToString($bytes)`, 0,
+    `PATH=${path}\nHEX=50-48-41-53-45-36-5F-4F-4B\nCWD_DUPLICATE=False\nVERIFIER=PASS`);
+    const verified = item.verifier.verifyDeterministic(mission.id, "C:\\Users\\PC");
+    expect(verified.requirements.find(value => value.type === "READBACK_CONFIRMED")?.status).toBe("PASS");
+  });
+
+  test("verification repair exposes authoritative bytes and rejects prose bytes before dispatch", () => {
+    const item = fixture("placeholder"); const mission = item.repository.getMission(item.context.mission.id)!;
+    const filename = "phase6_repair.txt"; const target = join(item.root, filename);
+    const contract = createAcceptanceContract({ missionId: mission.id, cwd: "C:\\Users\\PC", knownFolder: () => item.root,
+      originalUserRequest: `在 Desktop 创建 ${filename}，文件内容必须是 byte-exact ASCII：\n\nPHASE6_FINAL_USER_ACCEPTANCE_PASS` });
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    const repair = item.completion.begin(mission.id, "PHASE6_FINAL_USER_ACCEPTANCE_PASS", "C:\\Users\\PC");
+    expect(repair.action).toBe("REPAIR");
+    if (repair.action !== "REPAIR") throw new Error("expected repair");
+    const base64 = Buffer.from("PHASE6_FINAL_USER_ACCEPTANCE_PASS", "ascii").toString("base64");
+    expect(repair.prompt).toContain(`\"bytesBase64\":\"${base64}\"`);
+    expect(repair.prompt).not.toContain(`\"content\":\"byte-exact ASCII：\"`);
+    expect(() => item.recovery.prepareToolBatch(parsedForThread(), [repairRequest(
+      `[IO.File]::WriteAllBytes('${target}', [Text.Encoding]::UTF8.GetBytes('byte-exact ASCII：'))`)], "prose-write"))
+      .toThrow("do not equal authoritative Acceptance Contract expected bytes");
+    expect(item.repository.listOperations(mission.id)).toHaveLength(0);
+    const allowed = item.recovery.prepareToolBatch(parsedForThread(), [repairRequest(
+      `[IO.File]::WriteAllBytes('${target}', [Convert]::FromBase64String('${base64}'))`)], "authoritative-write");
+    expect(allowed?.operations).toHaveLength(1);
+  });
+
+  test("final completion re-reads real bytes and rejects a post-check overwrite despite PASS claims", () => {
+    const item = fixture("placeholder"); const mission = item.repository.getMission(item.context.mission.id)!;
+    const filename = "phase6_final_recheck.txt"; const target = join(item.root, filename);
+    const contract = createAcceptanceContract({ missionId: mission.id, cwd: "C:\\Users\\PC", knownFolder: () => item.root,
+      originalUserRequest: `在 Desktop 创建 ${filename}，文件内容必须严格为：\nPHASE6_FINAL_USER_ACCEPTANCE_PASS\n必须重新读取。` });
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    writeFileSync(target, "PHASE6_FINAL_USER_ACCEPTANCE_PASS");
+    completedOperation(item, `[IO.File]::ReadAllBytes('${target}'); 'VERIFIER=PASS'`);
+    const verifier = new MissionVerifier(item.repository, undefined, () => item.root);
+    const original = verifier.verifyDeterministic.bind(verifier); let calls = 0;
+    verifier.verifyDeterministic = (missionId, cwd) => {
+      const result = original(missionId, cwd);
+      if (++calls === 1) writeFileSync(target, "byte-exact ASCII：");
+      return result;
+    };
+    const completion = new MissionCompletionCoordinator(item.recovery, verifier);
+    const outcome = completion.begin(mission.id, "PHASE6_FINAL_USER_ACCEPTANCE_PASS", "C:\\Users\\PC");
+    expect(outcome.action).toBe("REPAIR");
+    expect(item.repository.getMission(mission.id)?.status).not.toBe("COMPLETED");
+    expect(readFileSync(target, "utf8")).toBe("byte-exact ASCII：");
+  });
+
+  test("exit zero and VERIFIER=PASS cannot satisfy FILE_EXACT against wrong real bytes", () => {
+    const item = fixture("placeholder"); const mission = item.repository.getMission(item.context.mission.id)!;
+    const target = join(item.root, "phase6_false_positive.txt");
+    const contract = createAcceptanceContract({ missionId: mission.id, cwd: item.root,
+      originalUserRequest: "创建 phase6_false_positive.txt，文件内容必须严格为：\nRIGHT" });
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken); writeFileSync(target, "WRONG");
+    completedOperation(item, `[IO.File]::ReadAllBytes('${target}'); 'VERIFIER=PASS'`, 0);
+    const outcome = item.completion.begin(mission.id, "PASS", item.root);
+    expect(outcome.action).toBe("REPAIR");
+    if (outcome.action !== "REPAIR") throw new Error("expected repair");
+    expect(item.repository.getMission(mission.id)?.status).not.toBe("COMPLETED");
+    expect(outcome.result.requirements.find(value => value.type === "FILE_EXACT")?.status).toBe("FAIL");
   });
 
   test("Known Folder resolution failure is structured and leaves no queued Mission", async () => {
