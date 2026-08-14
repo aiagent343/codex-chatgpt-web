@@ -273,6 +273,100 @@ describe("Phase 3 native relay post-tool recovery", () => {
     database.close();
   });
 
+  test("failed concatenated path replans from bounded prior successful parent-list evidence", async () => {
+    const { database, repository, coordinator, context } = harness();
+    const parentCommand = "Get-ChildItem -Force -LiteralPath 'C:\\test\\Parent'";
+    const wrongCommand = "Get-ChildItem -Force -LiteralPath 'C:\\test\\ParentChild'";
+    const correctedCommand = "Get-ChildItem -Force -LiteralPath 'C:\\test\\Parent\\Child'";
+    const parentOutput = ["Exit code: 0", "Directory: C:\\test\\Parent",
+      ...Array.from({ length: 2_000 }, (_, index) => `irrelevant-parent-entry-${index}`),
+      "d----- Child"].join("\r\n");
+    const failureOutput = [
+      "Exit code: 1",
+      "Get-ChildItem : Cannot find path 'C:\\test\\ParentChild' because it does not exist.",
+      "FullyQualifiedErrorId : PathNotFound,Microsoft.PowerShell.Commands.GetChildItemCommand",
+    ].join("\r\n");
+    const parsed = request([user]);
+    const parentBatch = coordinator.prepareToolBatch(parsed, [{
+      callId: "call-parent-list", wireName: "shell_command", freeform: false,
+      arguments: { command: parentCommand },
+    }], "browser-parent")!;
+    coordinator.markBatchDispatched(parentBatch);
+    coordinator.completeTool(context.mission.id, parentCommand, { output: parentOutput, exitCode: 0 });
+
+    let replanPrompts = 0;
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+      const prepared = await turn.prepare();
+      const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V1_BEGIN:([a-f0-9]{32})\]\]\]/.exec(prepared.text)?.[1];
+      if (!nonce) throw new Error("nonce missing");
+      if (prepared.text.includes("<task_level_failure_context>")) {
+        replanPrompts += 1;
+        const priorityContext = /<task_level_failure_context>\n([\s\S]*?)\n<\/task_level_failure_context>/.exec(prepared.text)?.[1];
+        expect(priorityContext).toBeTruthy();
+        expect(priorityContext!.length).toBeLessThan(6_000);
+        expect(priorityContext).not.toContain("irrelevant-parent-entry-100");
+        expect(prepared.text).toStartWith("<mission_reconciliation_priority>");
+        expect(prepared.text.indexOf("relevantPriorSuccessfulOperations"))
+          .toBeLessThan(prepared.text.indexOf("<codex_context_json>"));
+        expect(prepared.text).toContain('"failedCommand":"Get-ChildItem -Force -LiteralPath \'C:\\\\test\\\\ParentChild\'"');
+        expect(prepared.text).toContain('"failedCanonicalIdentity"');
+        expect(prepared.text).toContain('"exitCode":1');
+        expect(prepared.text).toContain("PathNotFound");
+        expect(prepared.text).toContain('"command":"Get-ChildItem -Force -LiteralPath \'C:\\\\test\\\\Parent\'"');
+        expect(prepared.text).toContain("d----- Child");
+        expect(prepared.text).toContain("successful_output_contains_failed_path_tail");
+        expect(prepared.text).toContain("THIS_EXACT_OPERATION_ALREADY_FAILED");
+        return encodeNativeToolRelayFrame({ decision: "tool_call", calls: [{
+          name: "shell_command", arguments: { command: correctedCommand },
+        }] }, nonce);
+      }
+      if (prepared.text.includes("corrected-path-evidence")) {
+        return encodeNativeToolRelayFrame({ decision: "final", content: "prior-evidence-self-correction-final" }, nonce);
+      }
+      return encodeNativeToolRelayFrame({ decision: "tool_call", calls: [{
+        name: "shell_command", arguments: { command: wrongCommand },
+      }] }, nonce);
+    };
+
+    const first = await run(parsed);
+    const failedCall = first.find(event => event.type === "tool_call_start") as Extract<AdapterEvent, { type: "tool_call_start" }>;
+    const corrected = await run(request([user, {
+      type: "function_call_output", call_id: failedCall.id, output: failureOutput,
+    }], [{ role: "toolResult", toolCallId: failedCall.id, toolName: "shell_command", isError: true,
+      content: [{ type: "text", text: failureOutput }], timestamp: Date.now() }]));
+    const correctedCall = corrected.find(event => event.type === "tool_call_start") as Extract<AdapterEvent, { type: "tool_call_start" }>;
+    expect(correctedCall).toBeTruthy();
+    expect(replanPrompts).toBe(1);
+    const final = await run(request([user,
+      { type: "function_call_output", call_id: failedCall.id, output: failureOutput },
+      { type: "function_call_output", call_id: correctedCall.id, output: "Exit code: 0\r\ncorrected-path-evidence" },
+    ], [
+      { role: "toolResult", toolCallId: failedCall.id, toolName: "shell_command", isError: true,
+        content: [{ type: "text", text: failureOutput }], timestamp: Date.now() },
+      { role: "toolResult", toolCallId: correctedCall.id, toolName: "shell_command", isError: false,
+        content: [{ type: "text", text: "Exit code: 0\r\ncorrected-path-evidence" }], timestamp: Date.now() },
+    ]));
+    expect(final.find(event => event.type === "text_delta")).toMatchObject({ text: "prior-evidence-self-correction-final" });
+    const operations = repository.listOperations(context.mission.id);
+    expect(operations).toHaveLength(3);
+    expect(operations.map(operation => operation.input)).toEqual([
+      { command: parentCommand }, { command: wrongCommand }, { command: correctedCommand },
+    ]);
+    const failedDispatches = database.sqlite.query(`SELECT COUNT(*) AS count FROM mission_checkpoints
+      WHERE mission_id=? AND operation_id=? AND event_type='TOOL_DISPATCHED'`)
+      .get(context.mission.id, operations[1]!.id) as { count: number };
+    expect(failedDispatches.count).toBe(1);
+    const reconciliation = database.sqlite.query(`SELECT state_json FROM mission_checkpoints
+      WHERE mission_id=? AND state_json LIKE '%COMPLETED_OPERATION_RECONCILED%' ORDER BY sequence DESC LIMIT 1`)
+      .get(context.mission.id) as { state_json: string };
+    const reconciliationState = JSON.parse(reconciliation.state_json);
+    expect(reconciliationState.relevantPriorSuccessfulOperations).toEqual([expect.objectContaining({
+      operationId: operations[0]!.id,
+      relevanceReasons: expect.arrayContaining(["successful_output_contains_failed_path_tail"]),
+    })]);
+    database.close();
+  });
+
   test("ordinary failed shell output forces a different semantic plan without redispatching the failed operation", async () => {
     const { database, repository, context } = harness();
     const wrongCommand = "Get-ChildItem -LiteralPath 'C:\\missing\\JdCloudRemotePro_v5_9_fixed_v6213.jdcloud_remote_pro_data'";

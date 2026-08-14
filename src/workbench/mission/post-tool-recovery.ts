@@ -9,6 +9,11 @@ import { createAcceptanceContract, type AcceptanceTarget, type VerificationResul
 import type { KnownFolderResolver } from "../known-folders";
 
 const MAX_RECOVERY_OUTPUT_CHARS = 2 * 1024 * 1024;
+const MAX_RECENT_TERMINAL_OPERATIONS = 6;
+const MAX_RECENT_TERMINAL_OUTPUT_CHARS = 8 * 1024;
+const MAX_RELEVANT_SUCCESS_OPERATIONS = 3;
+const MAX_RELEVANT_SUCCESS_OUTPUT_CHARS = 4 * 1024;
+const MAX_FAILED_REPLAN_OUTPUT_CHARS = 12 * 1024;
 const DEFAULT_OVERALL_RECOVERY_BUDGET = 6;
 const DEFAULT_PER_ERROR_RECOVERY_BUDGET = 2;
 
@@ -70,6 +75,25 @@ export interface CompletedOperationReconciliationEnvelope {
     outputHash: string | null;
     output: unknown;
   }>;
+  taskLevelFailureContext?: {
+    classification: "TASK_LEVEL_TOOL_FAILURE";
+    failedCommand: string;
+    failedCanonicalIdentity: string;
+    exitCode: number | null;
+    stdout: string;
+    stderr: string;
+    doNotRepeatIdenticalOperation: true;
+    relevantPriorSuccessfulOperations: Array<{
+      operationId: string;
+      toolName: string;
+      canonicalInputHash: string;
+      command: string;
+      exitCode: number | null;
+      outputHash: string | null;
+      outputExcerpt: string;
+      relevanceReasons: string[];
+    }>;
+  };
 }
 
 export interface TerminalOperationOutcome {
@@ -255,15 +279,106 @@ export function isInternalProtocolTool(toolName: string): boolean {
   return toolName.trim().toLowerCase() === "tool_search";
 }
 
-function boundedOutput(output: unknown): unknown {
+function boundedOutput(output: unknown, maxChars = MAX_RECOVERY_OUTPUT_CHARS): unknown {
   const encoded = JSON.stringify(output ?? null);
-  if (encoded.length <= MAX_RECOVERY_OUTPUT_CHARS) return output ?? null;
+  if (encoded.length <= maxChars) return output ?? null;
   return {
     storagePolicy: "bounded_recovery_envelope",
     originalChars: encoded.length,
-    content: encoded.slice(0, MAX_RECOVERY_OUTPUT_CHARS),
+    content: encoded.slice(0, maxChars),
     sha256: sha256(encoded),
   };
+}
+
+function operationCommand(operation: MissionOperationRecord): string {
+  if (!operation.input || typeof operation.input !== "object") return "";
+  const input = operation.input as Record<string, unknown>;
+  return typeof input.command === "string" ? input.command
+    : typeof input.input === "string" ? input.input : "";
+}
+
+function commandPaths(command: string): string[] {
+  const paths: string[] = [];
+  for (const match of command.matchAll(/(['"])([A-Za-z]:[\\/][^'"\r\n]+)\1/g)) paths.push(match[2]!);
+  if (!paths.length) {
+    for (const match of command.matchAll(/\b([A-Za-z]:[\\/][^\s|;]+)/g)) paths.push(match[1]!);
+  }
+  return [...new Set(paths.map(path => path.replaceAll("/", "\\").replace(/\\+$/, "")))];
+}
+
+function commonPrefixChars(left: string, right: string): number {
+  const a = left.toLowerCase();
+  const b = right.toLowerCase();
+  let index = 0;
+  while (index < a.length && index < b.length && a[index] === b[index]) index += 1;
+  return index;
+}
+
+function evidenceExcerpt(text: string, needles: string[], maxChars = MAX_RELEVANT_SUCCESS_OUTPUT_CHARS): string {
+  if (text.length <= maxChars) return text;
+  const normalizedNeedles = needles.map(value => value.trim().toLowerCase()).filter(value => value.length >= 3);
+  const lines = text.split(/\r?\n/);
+  const selected = new Set<number>();
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!.toLowerCase();
+    if (!normalizedNeedles.some(needle => line.includes(needle))) continue;
+    for (let nearby = Math.max(0, index - 1); nearby <= Math.min(lines.length - 1, index + 1); nearby += 1) {
+      selected.add(nearby);
+    }
+  }
+  const excerpt = selected.size
+    ? [...selected].sort((left, right) => left - right).map(index => lines[index]).join("\n")
+    : text.slice(0, maxChars);
+  return excerpt.slice(0, maxChars);
+}
+
+interface RelevantSuccessfulOperation {
+  operation: MissionOperationRecord;
+  score: number;
+  reasons: string[];
+  needles: string[];
+}
+
+/** Select prior success evidence by tool/resource proximity without inventing a corrected path. */
+export function relevantPriorSuccessfulOperations(
+  operations: MissionOperationRecord[],
+  failedOperation: MissionOperationRecord,
+  limit = MAX_RELEVANT_SUCCESS_OPERATIONS,
+): RelevantSuccessfulOperation[] {
+  const failedCommand = operationCommand(failedOperation);
+  const failedPaths = commandPaths(failedCommand);
+  return operations
+    .filter(operation => operation.id !== failedOperation.id
+      && classifyTerminalOperationOutcome(operation).outcome === "TOOL_SUCCESS")
+    .map(operation => {
+      const command = operationCommand(operation);
+      const paths = commandPaths(command);
+      const output = nestedTerminalOutput(operation.output).text;
+      const reasons: string[] = [];
+      const needles: string[] = [];
+      let score = operation.toolName === failedOperation.toolName ? 20 : 0;
+      if (score) reasons.push("same_tool");
+      for (const failedPath of failedPaths) for (const successfulPath of paths) {
+        const prefixChars = commonPrefixChars(failedPath, successfulPath);
+        if (prefixChars >= 3) score += Math.min(20, Math.floor(prefixChars / 8));
+        const failedLower = failedPath.toLowerCase();
+        const successfulLower = successfulPath.toLowerCase();
+        if (!failedLower.startsWith(successfulLower)) continue;
+        score += 30;
+        reasons.push("successful_target_prefix_of_failed_target");
+        const tail = failedPath.slice(successfulPath.length).replace(/^[\\/]+/, "");
+        if (!tail) continue;
+        needles.push(tail);
+        if (output.toLowerCase().includes(tail.toLowerCase())) {
+          score += 60;
+          reasons.push("successful_output_contains_failed_path_tail");
+        }
+      }
+      return { operation, score, reasons: [...new Set(reasons)], needles: [...new Set(needles)] };
+    })
+    .filter(candidate => candidate.score > 0)
+    .sort((left, right) => right.score - left.score)
+    .slice(0, Math.max(0, limit));
 }
 
 function rawInputItems(parsed: CodexParsedRequest): Array<Record<string, unknown>> {
@@ -757,7 +872,7 @@ export class PostToolRecoveryCoordinator {
         "fencing_conflict",
       );
     }
-    const serializeTerminalOperation = (previous: MissionOperationRecord) => {
+    const serializeTerminalOperation = (previous: MissionOperationRecord, maxOutputChars = MAX_RECOVERY_OUTPUT_CHARS) => {
       // The current SQLite row is authoritative. Browser/attempt snapshots may
       // only identify the row; they cannot decide whether it executes again.
       const operation = this.repository.getOperation(previous.id);
@@ -783,17 +898,48 @@ export class PostToolRecoveryCoordinator {
         exitCode: terminalOutcome.exitCode,
         input: boundedOutput(operation.input),
         outputHash: operation.outputHash,
-        output: boundedOutput(operation.output),
+        output: boundedOutput(operation.output, maxOutputChars),
       };
     };
-    const terminalOperations = batch.replayedTerminal.map(serializeTerminalOperation);
+    const terminalOperations = batch.replayedTerminal.map(operation => serializeTerminalOperation(operation));
     // A Responses continuation may contain only its latest ToolOutput. Include
     // bounded durable history so the model can see that a later, different
     // operation already succeeded instead of fixating on an earlier failed call.
     const recentTerminalOperations = this.repository.listOperations(mission.id)
       .filter(operation => isOperationTerminal(operation.status))
-      .slice(-12)
-      .map(serializeTerminalOperation);
+      .slice(-MAX_RECENT_TERMINAL_OPERATIONS)
+      .map(operation => serializeTerminalOperation(operation, MAX_RECENT_TERMINAL_OUTPUT_CHARS));
+    const failedOperation = batch.replayedTerminal.find(operation =>
+      classifyTerminalOperationOutcome(operation).outcome === "TASK_LEVEL_TOOL_FAILURE");
+    const taskLevelFailureContext = failedOperation ? (() => {
+      const failure = classifyTerminalOperationOutcome(failedOperation);
+      const failedOutput = nestedTerminalOutput(failedOperation.output).text;
+      const relevant = relevantPriorSuccessfulOperations(
+        this.repository.listOperations(mission.id), failedOperation,
+      ).map(candidate => {
+        const outcome = classifyTerminalOperationOutcome(candidate.operation);
+        return {
+          operationId: candidate.operation.id,
+          toolName: candidate.operation.toolName,
+          canonicalInputHash: candidate.operation.canonicalInputHash,
+          command: operationCommand(candidate.operation),
+          exitCode: outcome.exitCode,
+          outputHash: candidate.operation.outputHash,
+          outputExcerpt: evidenceExcerpt(nestedTerminalOutput(candidate.operation.output).text, candidate.needles),
+          relevanceReasons: candidate.reasons,
+        };
+      });
+      return {
+        classification: "TASK_LEVEL_TOOL_FAILURE" as const,
+        failedCommand: operationCommand(failedOperation),
+        failedCanonicalIdentity: failedOperation.canonicalInputHash,
+        exitCode: failure.exitCode,
+        stdout: "",
+        stderr: failedOutput.slice(0, MAX_FAILED_REPLAN_OUTPUT_CHARS),
+        doNotRepeatIdenticalOperation: true as const,
+        relevantPriorSuccessfulOperations: relevant,
+      };
+    })() : undefined;
     const envelope: CompletedOperationReconciliationEnvelope = {
       schemaVersion: 1,
       missionId: mission.id,
@@ -805,6 +951,7 @@ export class PostToolRecoveryCoordinator {
       lastSafeCheckpointSeq: mission.lastCheckpointSeq,
       terminalOperations,
       recentTerminalOperations,
+      ...(taskLevelFailureContext ? { taskLevelFailureContext } : {}),
     };
     this.repository.checkpoint({
       missionId: mission.id,
@@ -825,6 +972,17 @@ export class PostToolRecoveryCoordinator {
           exitCode: operation.exitCode,
           outputHash: operation.outputHash,
         })),
+        ...(taskLevelFailureContext ? {
+          taskLevelFailureContextSha256: sha256(taskLevelFailureContext),
+          failedCanonicalIdentity: taskLevelFailureContext.failedCanonicalIdentity,
+          relevantPriorSuccessfulOperations: taskLevelFailureContext.relevantPriorSuccessfulOperations.map(operation => ({
+            operationId: operation.operationId,
+            canonicalInputHash: operation.canonicalInputHash,
+            outputHash: operation.outputHash,
+            outputExcerptChars: operation.outputExcerpt.length,
+            relevanceReasons: operation.relevanceReasons,
+          })),
+        } : {}),
       },
     }, mission.fencingToken);
     return envelope;

@@ -413,6 +413,20 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                   const recoveryPrompt = recoveryEnvelope
                     ? compilePostToolContinuationRecoveryPrompt(parsed, turnCapabilities, relayNonce, recoveryEnvelope)
                     : compiledPrompt;
+                  if (completedReconciliationEnvelope && !recoveryEnvelope) {
+                    logNativeResponsesDiagnostic("completed_operation_reconciliation_prompt", {
+                      traceId,
+                      browserTurnId,
+                      reconciliationAttempt: completedReconciliationAttempt,
+                      promptChars: recoveryPrompt.text.length,
+                      promptSha256: createHash("sha256").update(recoveryPrompt.text).digest("hex"),
+                      priorityContextAtStart: recoveryPrompt.text.startsWith("<mission_reconciliation_priority>"),
+                      failedCanonicalIdentity: completedReconciliationEnvelope.taskLevelFailureContext
+                        ?.failedCanonicalIdentity,
+                      relevantSuccessfulOperationIds: completedReconciliationEnvelope.taskLevelFailureContext
+                        ?.relevantPriorSuccessfulOperations.map(operation => operation.operationId).join(","),
+                    });
+                  }
                   const injectedFault = completedToolOutputs > 0 && missionContext && !recoveryEnvelope
                     && missionRecovery?.hasCompletedSideEffect(missionContext.mission.id)
                     ? takePhase3PostToolFault(missionContext.mission.id)
@@ -635,6 +649,9 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                       newBrowserTurnId: nextBrowserTurnId,
                       reconciliationAttempt: completedReconciliationAttempt,
                     });
+                    const taskLevelFailureContext = completedReconciliationEnvelope.taskLevelFailureContext;
+                    const taskLevelFailureContextJson = taskLevelFailureContext
+                      ? JSON.stringify(taskLevelFailureContext) : "";
                     logNativeResponsesDiagnostic("completed_operation_reconciliation", {
                       traceId,
                       browserTurnId,
@@ -650,6 +667,16 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                         .map(operation => operation.status).join(","),
                       outputHashes: completedReconciliationEnvelope.terminalOperations
                         .map(operation => operation.outputHash ?? "").join(","),
+                      promptContextChars: taskLevelFailureContextJson.length,
+                      promptContextSha256: taskLevelFailureContextJson
+                        ? createHash("sha256").update(taskLevelFailureContextJson).digest("hex") : undefined,
+                      failedCanonicalIdentity: taskLevelFailureContext?.failedCanonicalIdentity,
+                      relevantSuccessfulOperationIds: taskLevelFailureContext?.relevantPriorSuccessfulOperations
+                        .map(operation => operation.operationId).join(","),
+                      relevantSuccessfulOutputHashes: taskLevelFailureContext?.relevantPriorSuccessfulOperations
+                        .map(operation => operation.outputHash ?? "").join(","),
+                      relevantSuccessfulExcerptChars: taskLevelFailureContext?.relevantPriorSuccessfulOperations
+                        .map(operation => operation.outputExcerpt.length).join(","),
                     });
                     relayState.recovering("completed_operation_reconciliation");
                     continue completedOperationReconciliation;

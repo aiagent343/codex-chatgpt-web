@@ -12,6 +12,20 @@ import { classifyMissionFailure, componentRecoveryBackoffMs } from "../src/workb
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
+async function closeDatabaseAfterWindowsLock(database: WorkbenchDatabase): Promise<void> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      database.close();
+      return;
+    } catch (error) {
+      lastError = error;
+      if (attempt < 4) await Bun.sleep(25);
+    }
+  }
+  throw lastError;
+}
+
 function fixture(options: { componentBudget?: number; overallBudget?: number } = {}) {
   const root = mkdtempSync(join(tmpdir(), "cww-phase4-")); roots.push(root);
   const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
@@ -64,7 +78,7 @@ describe("Mission Runtime Phase 4 process recovery", () => {
       expect(result.status).toBe("RECOVERED");
       expect(calls).toBe(1);
       expect(value.repository.getOperation(operation.id)?.status).toBe("COMPLETED");
-      value.database.close();
+      await closeDatabaseAfterWindowsLock(value.database);
     }
   });
 

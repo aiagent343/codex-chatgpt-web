@@ -385,13 +385,18 @@ export function compileCompletedOperationReconciliationPrompt(
   const terminalOperations = (envelope as { terminalOperations?: Array<{ outcome?: string }> })
     .terminalOperations ?? [];
   const taskLevelFailure = terminalOperations.some(operation => operation.outcome === "TASK_LEVEL_TOOL_FAILURE");
+  const taskLevelFailureContext = (envelope as { taskLevelFailureContext?: unknown }).taskLevelFailureContext;
   const priorityPrelude = taskLevelFailure ? [
     "<mission_reconciliation_priority>",
     "THIS IS A CONTINUATION AFTER REAL TOOL EXECUTION, NOT A NEW START OF THE ORIGINAL TASK.",
-    "The exact operation identified later in terminalOperations already failed and is FORBIDDEN in this response.",
+    "The exact operation identified in task_level_failure_context already failed and is FORBIDDEN in this response.",
     "Do not restart the original instructions and do not output that tool name plus canonical input again.",
-    "Later successful durable operations may already satisfy the task; inspect recentTerminalOperations and prefer a final answer when they do.",
+    "First review the compact relevantPriorSuccessfulOperations evidence below; it is selected from real durable ToolOutputs and may reveal the correction.",
+    "Derive a genuinely different command or strategy from stderr plus that successful evidence. The program has not invented a corrected path.",
     "These constraints preserve the original task while preventing a known failed operation from being physically repeated.",
+    "<task_level_failure_context>",
+    JSON.stringify(taskLevelFailureContext ?? null),
+    "</task_level_failure_context>",
     "</mission_reconciliation_priority>",
   ].join("\n") : "";
   return {
@@ -406,8 +411,10 @@ export function compileCompletedOperationReconciliationPrompt(
         "CLASSIFICATION: TASK_LEVEL_TOOL_FAILURE. This is an ordinary command/tool failure, not a Browser, Provider, Codex child, or process failure.",
         "PREVIOUS_ATTEMPT_FAILED. Read the complete command input, stdout/stderr, status, and exitCode in the authoritative envelope.",
         "DO_NOT_REPEAT_IDENTICAL_OPERATION. REPLAN_REQUIRED.",
+        "THIS_EXACT_OPERATION_ALREADY_FAILED. DO_NOT_REPEAT_IT.",
+        "REVIEW_STDERR_AND_RELEVANT_SUCCESSFUL_TOOL_OUTPUTS. PRODUCE_A_DIFFERENT_COMMAND_OR_STRATEGY.",
         "Any original instruction describing the failed operation as the first command has already been satisfied by that durable terminal operation; it never authorizes repeating the command.",
-        "Review recentTerminalOperations before deciding. If a later distinct operation already succeeded and its output satisfies the task, return the final answer now.",
+        "Review the bounded recentTerminalOperations only as secondary context; the compact priority context above is authoritative for replanning.",
         "Produce a genuinely different command, arguments, path, or diagnostic strategy that addresses the observed error.",
         "If this is a repeated reconciliation, THIS_OPERATION_ALREADY_FAILED. USE_A_DIFFERENT_APPROACH.",
       ] : [
