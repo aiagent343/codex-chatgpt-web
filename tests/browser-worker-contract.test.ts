@@ -493,7 +493,12 @@ test("effort selection verifies semantic identity and adaptively confirms slider
   expect(workerSource).toContain('getAttribute("data-value")');
   expect(workerSource).toContain("CHATGPT_EFFORT_MENU_SELECTOR");
   expect(workerSource).toContain("CHATGPT_EFFORT_ITEM_SELECTOR");
-  expect(workerSource).toContain("const deadline = Date.now() + 25_000");
+  expect(workerSource).toContain("ChatGptSemanticSelectorSupervisor");
+  expect(workerSource).toContain('"WAITING_MODEL_CONTROL"');
+  expect(workerSource).toContain('"VERIFYING_MODEL"');
+  expect(workerSource).toContain('"WAITING_EFFORT_CONTROL"');
+  expect(workerSource).toContain('"READY_TO_SUBMIT"');
+  expect(workerSource).toContain("chatGptModelLabelsMatch");
   expect(sessionSource).toContain('[role="menu"]:has([role="menuitemradio"])');
   expect(sessionSource).toContain('[role="group"]:has([role="menuitemradio"])');
   expect(sessionSource).toContain('[role="menuitemradio"]');

@@ -148,6 +148,13 @@ async function anyVisible(locator: Locator): Promise<boolean> {
 }
 
 export async function assertAuthenticatedChatGptPage(page: Page): Promise<void> {
+  // Anonymous Temporary Chat renders the same editable composer as an authenticated session. The
+  // explicit account-entry controls are authoritative negative evidence and must win before the
+  // composer check, otherwise a logged-out page is misreported as a delayed effort selector.
+  const accountEntry = page.locator('[data-testid="login-button"], [data-testid="signup-button"]');
+  if (await anyVisible(accountEntry)) {
+    throw new Error("ChatGPT authentication is required: the Temporary Chat page is signed out");
+  }
   const composer = page.locator(
     CHATGPT_COMPOSER_SELECTOR,
   );

@@ -34,6 +34,22 @@ function normalizeEffortSemanticLabel(value: string): string {
   return value.normalize("NFKC").trim().toLocaleLowerCase("en-US").replace(/\s+/g, " ");
 }
 
+/** The web adapter exposes one product model; its semantic picker must read that model back. */
+export function chatGptModelLabelsMatch(
+  modelId: string,
+  candidates: readonly (string | null | undefined)[],
+): boolean {
+  if (modelId !== CHATGPT_WEB_MODEL_ID) return false;
+  return candidates.some(candidate => {
+    if (typeof candidate !== "string") return false;
+    const normalized = candidate.normalize("NFKC").toLocaleLowerCase("en-US")
+      .replace(/[\u2010-\u2015_]+/g, "-")
+      .replace(/\s+/g, " ")
+      .trim();
+    return /(?:^|\s)gpt[- ]?5\.6\s+sol(?:\s|$)/i.test(normalized);
+  });
+}
+
 /**
  * ChatGPT localizes the visible effort label, while the accessible control remains the most stable
  * pre-menu evidence that a fresh Temporary Chat already has the requested mode. Keep this matcher
