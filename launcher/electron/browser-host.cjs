@@ -933,12 +933,21 @@ class BrowserHost {
     }
     const probe = (contents) => contents.executeJavaScript(`(() => {
       const composer = ${visibleElementScript(COMPOSER_SELECTOR)};
-      return { composer: Boolean(composer), readyState: document.readyState };
-    })()`, true).catch(() => ({ composer: false, readyState: "unknown" }));
+      const visible = (element) => {
+        if (!element) return false;
+        const style = getComputedStyle(element);
+        const rect = element.getBoundingClientRect();
+        return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+      };
+      const accountEntry = Array.from(document.querySelectorAll(
+        '[data-testid="login-button"], [data-testid="signup-button"]',
+      )).some(visible);
+      return { composer: Boolean(composer), accountEntry, readyState: document.readyState };
+    })()`, true).catch(() => ({ composer: false, accountEntry: false, readyState: "unknown" }));
     let result = await probe(this.view.webContents);
-    if (!result.composer && this.authView && !this.authView.webContents.isDestroyed()) {
+    if ((!result.composer || result.accountEntry) && this.authView && !this.authView.webContents.isDestroyed()) {
       const authResult = await probe(this.authView.webContents);
-      if (authResult.composer) {
+      if (authResult.composer && !authResult.accountEntry) {
         const completedAuthView = this.authView;
         this.closeAuthView(completedAuthView, true, false);
         await this.view.webContents.loadURL(TEMPORARY_CHAT_URL);
@@ -946,7 +955,7 @@ class BrowserHost {
         result = await probe(this.view.webContents);
       }
     }
-    if (result.composer) {
+    if (result.composer && !result.accountEntry) {
       if (this.authView && !this.authView.webContents.isDestroyed()) {
         this.closeAuthView(this.authView, true, false);
       }

@@ -413,6 +413,35 @@ test("an authenticated primary surface closes a stale auth popup before browser 
   assert.deepEqual(closed, [[staleAuthView, true, false]]);
 });
 
+test("an anonymous Temporary Chat composer with account-entry controls remains signed out", async () => {
+  const fixture = {
+    activeTraceId: null,
+    manualOperation: null,
+    authView: null,
+    state: { authenticated: true },
+    logger: { info() {} },
+    view: {
+      webContents: {
+        getURL: () => "https://chatgpt.com/?temporary-chat=true",
+        isDestroyed: () => false,
+        executeJavaScript: async () => ({
+          composer: true,
+          accountEntry: true,
+          readyState: "complete",
+        }),
+      },
+    },
+    setState(patch) { this.state = { ...this.state, ...patch }; },
+    snapshot() { return this.state; },
+  };
+
+  const result = await BrowserHost.prototype.probeAuthentication.call(fixture);
+
+  assert.equal(result.authenticated, false);
+  assert.equal(result.status, "signed-out");
+  assert.equal(result.message, "Sign in to ChatGPT");
+});
+
 test("browser chrome navigation delegates to WebContents navigation history", () => {
   const { calls, webContents } = createContents();
   navigateBrowser(webContents, "back");
