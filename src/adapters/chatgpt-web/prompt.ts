@@ -386,6 +386,7 @@ export function compileCompletedOperationReconciliationPrompt(
     .terminalOperations ?? [];
   const taskLevelFailure = terminalOperations.some(operation => operation.outcome === "TASK_LEVEL_TOOL_FAILURE");
   const taskLevelFailureContext = (envelope as { taskLevelFailureContext?: unknown }).taskLevelFailureContext;
+  const reconciliationAttempt = (envelope as { reconciliationAttempt?: number }).reconciliationAttempt ?? 1;
   const priorityPrelude = taskLevelFailure ? [
     "<mission_reconciliation_priority>",
     "THIS IS A CONTINUATION AFTER REAL TOOL EXECUTION, NOT A NEW START OF THE ORIGINAL TASK.",
@@ -398,6 +399,23 @@ export function compileCompletedOperationReconciliationPrompt(
     JSON.stringify(taskLevelFailureContext ?? null),
     "</task_level_failure_context>",
     "</mission_reconciliation_priority>",
+  ].join("\n") : "";
+  const replanOutputGate = taskLevelFailure ? [
+    "<task_level_replan_output_gate>",
+    `REPLAN_ATTEMPT=${reconciliationAttempt}`,
+    ...(reconciliationAttempt > 1 ? [
+      "ESCALATION: THE PREVIOUS REPLAN RESPONSE VIOLATED THE GATE BY REPEATING THE FORBIDDEN OPERATION.",
+      "Do not copy the preceding response. Re-read the successful evidence and construct a materially different operation.",
+    ] : []),
+    "This final gate is the last instruction before your response and is mandatory.",
+    "Before emitting a tool decision, compare its exact tool name and raw arguments with failedCommand and failedCanonicalIdentity below.",
+    "If they identify the forbidden operation, DO NOT EMIT IT. Choose a different command or strategy, or return a truthful final blocker.",
+    "For a path failure, when a successful directory-listing evidence record contains the failed child-name tail, treat that successful command target as the container and preserve a real path boundary in any new candidate. Do not blindly concatenate the container text and child entry.",
+    "Use only the real stderr and successful evidence below; the Provider has not supplied or invented a corrected full path.",
+    "COMPACT_FAILURE_AND_SUCCESS_EVIDENCE=",
+    JSON.stringify(taskLevelFailureContext ?? null),
+    "OUTPUT_IDENTITY_MUST_DIFFER_FROM_FAILED_CANONICAL_IDENTITY=true",
+    "</task_level_replan_output_gate>",
   ].join("\n") : "";
   return {
     ...base,
@@ -424,6 +442,7 @@ export function compileCompletedOperationReconciliationPrompt(
       "Return exactly one nonce-framed native relay envelope and no prose outside it.",
       JSON.stringify(envelope),
       "</completed_operation_reconciliation>",
+      ...(replanOutputGate ? [replanOutputGate] : []),
     ].join("\n"),
   };
 }

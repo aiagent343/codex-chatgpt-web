@@ -316,6 +316,11 @@ describe("Phase 3 native relay post-tool recovery", () => {
         expect(prepared.text).toContain("d----- Child");
         expect(prepared.text).toContain("successful_output_contains_failed_path_tail");
         expect(prepared.text).toContain("THIS_EXACT_OPERATION_ALREADY_FAILED");
+        expect(prepared.text).toContain("<task_level_replan_output_gate>");
+        expect(prepared.text).toContain("REPLAN_ATTEMPT=1");
+        expect(prepared.text).toContain("preserve a real path boundary");
+        expect(prepared.text).toContain("OUTPUT_IDENTITY_MUST_DIFFER_FROM_FAILED_CANONICAL_IDENTITY=true");
+        expect(prepared.text.trimEnd()).toEndWith("</task_level_replan_output_gate>");
         return encodeNativeToolRelayFrame({ decision: "tool_call", calls: [{
           name: "shell_command", arguments: { command: correctedCommand },
         }] }, nonce);
@@ -460,11 +465,16 @@ describe("Phase 3 native relay post-tool recovery", () => {
     const command = "Get-Date -NonexistentParameter";
     const failureOutput = "Exit code: 1\r\nParameterBindingException: A parameter cannot be found that matches parameter name 'NonexistentParameter'.";
     let browserTurns = 0;
+    const replanPromptAttempts: string[] = [];
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
       browserTurns += 1;
       const prepared = await turn.prepare();
       const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V1_BEGIN:([a-f0-9]{32})\]\]\]/.exec(prepared.text)?.[1];
       if (!nonce) throw new Error("nonce missing");
+      if (prepared.text.includes("<task_level_replan_output_gate>")) {
+        replanPromptAttempts.push(prepared.text);
+        expect(prepared.text.trimEnd()).toEndWith("</task_level_replan_output_gate>");
+      }
       return encodeNativeToolRelayFrame({ decision: "tool_call", calls: [{
         name: "shell_command", arguments: { command },
       }] }, nonce);
@@ -487,6 +497,11 @@ describe("Phase 3 native relay post-tool recovery", () => {
       },
     });
     expect(browserTurns).toBe(4);
+    expect(replanPromptAttempts).toHaveLength(2);
+    expect(replanPromptAttempts[0]).toContain("REPLAN_ATTEMPT=1");
+    expect(replanPromptAttempts[0]).not.toContain("THE PREVIOUS REPLAN RESPONSE VIOLATED THE GATE");
+    expect(replanPromptAttempts[1]).toContain("REPLAN_ATTEMPT=2");
+    expect(replanPromptAttempts[1]).toContain("THE PREVIOUS REPLAN RESPONSE VIOLATED THE GATE");
     expect(repository.getMission(context.mission.id)?.status).toBe("WAITING_USER");
     expect(repository.listSteps(context.mission.id).find(step => step.id === context.step.id)?.status).toBe("WAITING_USER");
     expect(repository.listAttempts(context.mission.id)).toHaveLength(1);
