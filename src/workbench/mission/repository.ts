@@ -4,6 +4,7 @@ import {
   ATTEMPT_STATUSES,
   MISSION_CHECKPOINT_EVENTS,
   MISSION_STATUSES,
+  isOperationTerminal,
   OPERATION_SAFETY_CLASSES,
   OPERATION_STATUSES,
   STEP_STATUSES,
@@ -719,7 +720,7 @@ export class MissionRepository {
     const operations = this.listOperations(missionId);
     const completed: string[] = [], retryable: string[] = [], verify: string[] = [], unknown: string[] = [];
     for (const operation of operations) {
-      if (operation.status === "COMPLETED") completed.push(operation.id);
+      if (isOperationTerminal(operation.status)) completed.push(operation.id);
       else if (operation.status === "PREPARED"
         || (operation.status === "FAILED" && (operation.safetyClass === "READ_ONLY" || operation.safetyClass === "IDEMPOTENT"))) retryable.push(operation.id);
       else if (operation.status === "DISPATCHING" || operation.status === "DISPATCHED") {

@@ -181,6 +181,35 @@ describe("Mission Runtime Phase 6 durable control and UI", () => {
     expect(item.repository.getOperation(batch.operations[0]!.id)?.status).toBe("COMPLETED");
   });
 
+  test("timed-out sleep is one terminal result and a changed timeout is a distinct resumable identity", () => {
+    const item = fixture();
+    const firstRequest = tool("Start-Sleep -Seconds 60", "call-sleep-timeout");
+    const first = item.runtime.prepareToolBatch(parsed(), [firstRequest], "sleep-timeout-turn")!;
+    item.runtime.markBatchDispatched(first);
+    item.runtime.persistToolOutputs(parsed([{
+      type: "function_call_output", call_id: "call-sleep-timeout",
+      output: "Process exited with code 124 after 10.1 seconds",
+    }]));
+    const firstOperation = item.repository.getOperation(first.operations[0]!.id)!;
+    expect(firstOperation.status).toBe("COMPLETED");
+
+    pause(item);
+    item.repository.resumePausedMission(item.context.mission.id, "phase6-owner", 60_000);
+    const exactReplay = item.runtime.prepareToolBatch(
+      parsed(), [tool("Start-Sleep -Seconds 60", "call-sleep-replay")], "sleep-replay-turn")!;
+    expect(exactReplay.operations).toEqual([]);
+    expect(exactReplay.replayedTerminal.map(operation => operation.id)).toEqual([firstOperation.id]);
+
+    const secondRequest: BrokerToolRequest = {
+      callId: "call-sleep-long-timeout", wireName: "shell_command", freeform: false,
+      arguments: { command: "Start-Sleep -Seconds 60", timeout_ms: 70_000 },
+    };
+    const second = item.runtime.prepareToolBatch(parsed(), [secondRequest], "sleep-second-turn")!;
+    expect(second.operations).toHaveLength(1);
+    expect(second.operations[0]!.id).not.toBe(firstOperation.id);
+    expect(second.operations[0]!.canonicalInputHash).not.toBe(firstOperation.canonicalInputHash);
+  });
+
   for (const [label, command] of [
     ["read-only", "Get-Content phase6.txt"],
     ["idempotent", "New-Item -ItemType Directory phase6 -Force"],

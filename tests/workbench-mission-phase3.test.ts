@@ -7,6 +7,7 @@ import { WorkbenchDatabase } from "../src/workbench/database";
 import { MissionRepository } from "../src/workbench/mission/repository";
 import { PostToolRecoveryCoordinator, classifyOperationSafety, isInternalProtocolTool,
   postToolRecoveryBackoffMs } from "../src/workbench/mission/post-tool-recovery";
+import { isOperationTerminal } from "../src/workbench/mission/types";
 import type { BrokerToolRequest } from "../src/adapters/chatgpt-web/turn-broker";
 import type { CodexParsedRequest } from "../src/types";
 
@@ -42,6 +43,15 @@ function parsed(input: unknown[]): CodexParsedRequest {
 }
 
 describe("Mission Runtime Phase 3 durable operations", () => {
+  test("the authoritative terminal predicate rejects completed, cancelled, and forward-compatible skipped states", () => {
+    expect(isOperationTerminal("COMPLETED")).toBe(true);
+    expect(isOperationTerminal("CANCELLED")).toBe(true);
+    expect(isOperationTerminal("SKIPPED")).toBe(true);
+    expect(isOperationTerminal("PREPARED")).toBe(false);
+    expect(isOperationTerminal("FAILED")).toBe(false);
+    expect(isOperationTerminal("UNKNOWN")).toBe(false);
+  });
+
   test("tool_search is an internal protocol call and never becomes a durable business operation", () => {
     const { database, repository, coordinator, context } = fixture();
     const request: BrokerToolRequest = { callId: "call-search", wireName: "tool_search", freeform: false,
@@ -86,6 +96,24 @@ describe("Mission Runtime Phase 3 durable operations", () => {
     const checkpointEvents = database.sqlite.query("SELECT event_type,state_json FROM mission_checkpoints WHERE mission_id=? ORDER BY sequence")
       .all(context.mission.id) as Array<{ event_type: string; state_json: string }>;
     expect(checkpointEvents.some(row => row.event_type === "TOOL_COMPLETED")).toBe(true);
+    database.close();
+  });
+
+  test("cancelled operation is terminal and cannot re-enter a dispatch batch", () => {
+    const { database, repository, coordinator, context } = fixture();
+    const tool = request("Get-Date", "call-cancelled");
+    const batch = coordinator.prepareToolBatch(parsed([]), [tool], "browser-cancel")!;
+    const cancelled = repository.transitionOperation(
+      batch.operations[0]!.id, "CANCELLED", context.mission.fencingToken,
+      { output: { cancelled: true, reason: "pause" } },
+    );
+    const replay = coordinator.prepareToolBatch(
+      parsed([]), [request("Get-Date", "call-cancelled-replay")], "browser-replay")!;
+    expect(replay.operations).toEqual([]);
+    expect(replay.replayedCompleted).toEqual([]);
+    expect(replay.replayedTerminal.map(operation => operation.id)).toEqual([cancelled.id]);
+    coordinator.markBatchDispatched(replay);
+    expect(repository.getOperation(cancelled.id)?.status).toBe("CANCELLED");
     database.close();
   });
 

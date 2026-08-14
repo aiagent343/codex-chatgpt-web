@@ -166,6 +166,110 @@ describe("Phase 3 native relay post-tool recovery", () => {
     database.close();
   });
 
+  test("completed operation duplicate is reconciled from SQLite output without a second tool dispatch", async () => {
+    const { database, repository, context } = harness();
+    let browserTurns = 0;
+    let reconciliationPrompts = 0;
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+      browserTurns += 1;
+      const prepared = await turn.prepare();
+      const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V1_BEGIN:([a-f0-9]{32})\]\]\]/.exec(prepared.text)?.[1];
+      if (!nonce) throw new Error("nonce missing");
+      if (prepared.text.includes("completed_operation_reconciliation")) {
+        reconciliationPrompts += 1;
+        expect(prepared.text).toContain("authoritative terminal result");
+        expect(prepared.text).toContain("written-once");
+        return encodeNativeToolRelayFrame({ decision: "final", content: "reconciled-final" }, nonce);
+      }
+      return encodeNativeToolRelayFrame({ decision: "tool_call", calls: [{
+        name: "shell_command", arguments: { command: "Set-Content phase3-reconcile.txt written-once" },
+      }] }, nonce);
+    };
+
+    const first = await run(request([user]));
+    const firstCalls = first.filter(event => event.type === "tool_call_start");
+    expect(firstCalls).toHaveLength(1);
+    const call = firstCalls[0] as Extract<AdapterEvent, { type: "tool_call_start" }>;
+    const continuation = request([user, {
+      type: "function_call_output", call_id: call.id, output: "written-once",
+    }], [{ role: "toolResult", toolCallId: call.id, toolName: "shell_command", isError: false,
+      content: [{ type: "text", text: "written-once" }], timestamp: Date.now() }]);
+    const final = await run(continuation);
+
+    expect(final.filter(event => event.type === "tool_call_start")).toHaveLength(0);
+    expect(final.find(event => event.type === "text_delta")).toMatchObject({ text: "reconciled-final" });
+    expect(final.some(event => event.type === "error")).toBe(false);
+    expect(browserTurns).toBe(3);
+    expect(reconciliationPrompts).toBe(1);
+    const operations = repository.listOperations(context.mission.id);
+    expect(operations).toHaveLength(1);
+    expect(operations[0]).toMatchObject({ status: "COMPLETED", toolName: "shell_command" });
+    const dispatched = database.sqlite.query(`SELECT COUNT(*) AS count FROM mission_checkpoints
+      WHERE mission_id=? AND operation_id=? AND event_type='TOOL_DISPATCHED'`)
+      .get(context.mission.id, operations[0]!.id) as { count: number };
+    expect(dispatched.count).toBe(1);
+    const reconciled = database.sqlite.query(`SELECT COUNT(*) AS count FROM mission_checkpoints
+      WHERE mission_id=? AND state_json LIKE '%COMPLETED_OPERATION_RECONCILED%'`)
+      .get(context.mission.id) as { count: number };
+    expect(reconciled.count).toBe(1);
+    database.close();
+  });
+
+  test("a distinct operation after completed reconciliation is dispatched normally", async () => {
+    const { database, repository, context } = harness();
+    let browserTurns = 0;
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+      browserTurns += 1;
+      const prepared = await turn.prepare();
+      const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V1_BEGIN:([a-f0-9]{32})\]\]\]/.exec(prepared.text)?.[1];
+      if (!nonce) throw new Error("nonce missing");
+      const command = prepared.text.includes("completed_operation_reconciliation")
+        ? "Get-Content phase3-distinct.txt"
+        : "Set-Content phase3-distinct.txt once";
+      return encodeNativeToolRelayFrame({ decision: "tool_call", calls: [{
+        name: "shell_command", arguments: { command },
+      }] }, nonce);
+    };
+    const first = await run(request([user]));
+    const call = first.find(event => event.type === "tool_call_start") as Extract<AdapterEvent, { type: "tool_call_start" }>;
+    const continued = await run(request([user, {
+      type: "function_call_output", call_id: call.id, output: "once",
+    }], [{ role: "toolResult", toolCallId: call.id, toolName: "shell_command", isError: false,
+      content: [{ type: "text", text: "once" }], timestamp: Date.now() }]));
+    const distinct = continued.filter(event => event.type === "tool_call_start") as Array<Extract<AdapterEvent, { type: "tool_call_start" }>>;
+    expect(distinct).toHaveLength(1);
+    expect(distinct[0]?.name).toBe("shell_command");
+    expect(browserTurns).toBe(3);
+    expect(repository.listOperations(context.mission.id)).toHaveLength(2);
+    database.close();
+  });
+
+  test("completed-operation reconciliation is bounded and returns structured diagnostics", async () => {
+    const { database, repository, context } = harness();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+      const prepared = await turn.prepare();
+      const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V1_BEGIN:([a-f0-9]{32})\]\]\]/.exec(prepared.text)?.[1];
+      if (!nonce) throw new Error("nonce missing");
+      return encodeNativeToolRelayFrame({ decision: "tool_call", calls: [{
+        name: "shell_command", arguments: { command: "Set-Content phase3-bounded.txt once" },
+      }] }, nonce);
+    };
+    const first = await run(request([user]));
+    const call = first.find(event => event.type === "tool_call_start") as Extract<AdapterEvent, { type: "tool_call_start" }>;
+    const exhausted = await run(request([user, {
+      type: "function_call_output", call_id: call.id, output: "once",
+    }], [{ role: "toolResult", toolCallId: call.id, toolName: "shell_command", isError: false,
+      content: [{ type: "text", text: "once" }], timestamp: Date.now() }]));
+    expect(exhausted.filter(event => event.type === "tool_call_start")).toHaveLength(0);
+    expect(exhausted.find(event => event.type === "error")).toMatchObject({
+      code: "completed_operation_reconciliation_exhausted",
+      retryable: false,
+      metadata: { attempts: 3 },
+    });
+    expect(repository.listOperations(context.mission.id)).toHaveLength(1);
+    database.close();
+  });
+
   test("completed tool pause checkpoint stops Browser continuation and next dispatch", async () => {
     const { database, repository, context } = harness();
     let browserTurns = 0;

@@ -3,7 +3,7 @@ import type { CodexParsedRequest } from "../../types";
 import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity } from "../../adapters/chatgpt-web/environment";
 import type { BrokerToolRequest } from "../../adapters/chatgpt-web/turn-broker";
 import type { MissionRepository } from "./repository";
-import { MissionRuntimeError, type MissionAttemptRecord, type MissionOperationRecord, type MissionRecord,
+import { isOperationTerminal, MissionRuntimeError, type MissionAttemptRecord, type MissionOperationRecord, type MissionRecord,
   type MissionStepRecord, type OperationSafetyClass } from "./types";
 import { createAcceptanceContract, type AcceptanceTarget, type VerificationResult } from "./acceptance";
 import type { KnownFolderResolver } from "../known-folders";
@@ -39,6 +39,25 @@ export interface ContinuationRecoveryEnvelope {
   errorClass: PostToolRecoveryErrorClass;
 }
 
+export interface CompletedOperationReconciliationEnvelope {
+  schemaVersion: 1;
+  missionId: string;
+  stepId: string;
+  attemptId: string;
+  previousBrowserTurnId: string;
+  newBrowserTurnId: string;
+  reconciliationAttempt: number;
+  lastSafeCheckpointSeq: number;
+  terminalOperations: Array<{
+    operationId: string;
+    toolName: string;
+    canonicalInputHash: string;
+    status: string;
+    outputHash: string | null;
+    output: unknown;
+  }>;
+}
+
 export type OperationReconciliationResult =
   | { action: "RETURN_COMPLETED"; operation: MissionOperationRecord }
   | { action: "RETRY_SAFE"; operation: MissionOperationRecord }
@@ -51,10 +70,11 @@ export interface MissionContext {
   attempt: MissionAttemptRecord;
 }
 
-interface PreparedBatch {
+export interface PreparedBatch {
   context: MissionContext;
   operations: MissionOperationRecord[];
   replayedCompleted: MissionOperationRecord[];
+  replayedTerminal: MissionOperationRecord[];
 }
 
 export interface PersistToolOutputsResult {
@@ -270,7 +290,7 @@ export class PostToolRecoveryCoordinator {
     const mission = this.ensureLease(missionId);
     if (!mission) return null;
     const operation = this.findCommandOperation(missionId, command);
-    if (!operation || operation.status === "COMPLETED") return operation;
+    if (!operation || isOperationTerminal(operation.status)) return operation;
     if (operation.status === "PREPARED") {
       return this.repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
     }
@@ -284,7 +304,7 @@ export class PostToolRecoveryCoordinator {
     const mission = this.ensureLease(missionId);
     if (!mission) return null;
     let operation = this.findCommandOperation(missionId, command);
-    if (!operation || operation.status === "COMPLETED") return operation;
+    if (!operation || isOperationTerminal(operation.status)) return operation;
     if (operation.status === "PREPARED") operation = this.repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
     if (operation.status === "DISPATCHING") operation = this.repository.transitionOperation(operation.id, "DISPATCHED", mission.fencingToken);
     if (operation.status !== "DISPATCHED") return operation;
@@ -328,7 +348,7 @@ export class PostToolRecoveryCoordinator {
     let operation = this.repository.getOperation(operationId);
     if (!operation) throw new Error(`Mission operation not found: ${operationId}`);
     const mission = this.repository.getMission(operation.missionId)!;
-    if (operation.status === "COMPLETED") return { action: "RETURN_COMPLETED", operation };
+    if (isOperationTerminal(operation.status)) return { action: "RETURN_COMPLETED", operation };
     if (operation.status === "PREPARED") return { action: "RETRY_SAFE", operation };
     if (operation.safetyClass === "READ_ONLY" || operation.safetyClass === "IDEMPOTENT") {
       return { action: "RETRY_SAFE", operation };
@@ -548,7 +568,7 @@ export class PostToolRecoveryCoordinator {
     const step = this.repository.listSteps(mission.id).find(candidate => candidate.id === currentStepId);
     if (!step || step.status !== "RECOVERING") return null;
     const operations = this.repository.listOperations(mission.id);
-    const unsafeUnresolved = operations.some(operation => operation.status !== "COMPLETED"
+    const unsafeUnresolved = operations.some(operation => !isOperationTerminal(operation.status)
       && !((operation.status === "PREPARED" || operation.status === "FAILED")
         && (operation.safetyClass === "READ_ONLY" || operation.safetyClass === "IDEMPOTENT")));
     if ((!allowNoOperations && operations.length === 0) || unsafeUnresolved) return null;
@@ -569,7 +589,7 @@ export class PostToolRecoveryCoordinator {
       recoveryReason,
       missionGoal: mission.goal,
       stepObjective: step.objective,
-      completedOperations: operations.filter(operation => operation.status === "COMPLETED").map(operation => ({ operationId: operation.id, toolName: operation.toolName,
+      completedOperations: operations.filter(operation => isOperationTerminal(operation.status)).map(operation => ({ operationId: operation.id, toolName: operation.toolName,
         canonicalInputHash: operation.canonicalInputHash, outputHash: operation.outputHash, output: boundedOutput(operation.output) })),
       retryableOperations: operations.filter(operation => operation.status === "PREPARED" || operation.status === "FAILED").map(operation => ({
         operationId: operation.id, toolName: operation.toolName, canonicalInputHash: operation.canonicalInputHash,
@@ -586,8 +606,8 @@ export class PostToolRecoveryCoordinator {
         attempt: this.repository.listAttempts(mission.id).find(candidate => candidate.id === activeAttempt.id)! },
       prompt: [
         "Continue the interrupted Mission from the durable recovery checkpoint below.",
-        ...(operations.some(operation => operation.status === "COMPLETED") ? [
-          "Every listed tool operation already completed. Do not request or execute any of them again.",
+        ...(operations.some(operation => isOperationTerminal(operation.status)) ? [
+          "Every listed tool operation is terminal. Do not request or execute any of them again.",
           "Use their authoritative outputs to choose the next distinct operation or produce the final answer.",
         ] : [
           "No tool operation was dispatched before the component failure. Resume the original Mission goal.",
@@ -625,6 +645,9 @@ export class PostToolRecoveryCoordinator {
     });
     const operations: MissionOperationRecord[] = [];
     const replayedCompleted: MissionOperationRecord[] = [];
+    const replayedTerminal: MissionOperationRecord[] = [];
+    const preparedInputs: Array<{ request: BrokerToolRequest; input: Record<string, unknown>;
+      canonicalInputHash: string; operationKey: string }> = [];
     for (const request of requests) {
       // tool_search only asks Codex to load deferred tool definitions. Codex returns a
       // tool_search_output (not a function_call_output), so it must never enter the
@@ -636,13 +659,31 @@ export class PostToolRecoveryCoordinator {
       const input = operationInput(request);
       const canonicalInputHash = sha256(input);
       const operationKey = `${context.step.id}:${request.wireName}:${canonicalInputHash}`;
+      const current = this.repository.getOperationByKey(context.mission.id, operationKey);
+      if (current && isOperationTerminal(current.status)) {
+        replayedTerminal.push(current);
+        if (current.status === "COMPLETED") replayedCompleted.push(current);
+      }
+      preparedInputs.push({ request, input, canonicalInputHash, operationKey });
+    }
+    // A mixed Browser batch is not partially prepared while an exact terminal
+    // identity is being reconciled. Otherwise a distinct sibling could be left
+    // as a stale PREPARED operation if the next decision is final.
+    if (replayedTerminal.length > 0) {
+      return { context, operations, replayedCompleted, replayedTerminal };
+    }
+    for (const preparedInput of preparedInputs) {
+      const { request, input, canonicalInputHash, operationKey } = preparedInput;
       const operation = this.repository.prepareOperation({
         missionId: context.mission.id, stepId: context.step.id, attemptId: context.attempt.id,
         operationKey, toolName: request.wireName, canonicalInputHash,
         safetyClass: classifyOperationSafety(request), operationInput: input,
         expectedEffect: { relayCallId: request.callId },
       }, context.mission.fencingToken);
-      if (operation.status === "COMPLETED") replayedCompleted.push(operation);
+      if (isOperationTerminal(operation.status)) {
+        replayedTerminal.push(operation);
+        if (operation.status === "COMPLETED") replayedCompleted.push(operation);
+      }
       else {
         if (operations.some(candidate => candidate.id === operation.id)) {
           throw new Error(`Duplicate Mission operation in one tool batch: ${operation.id}`);
@@ -654,7 +695,75 @@ export class PostToolRecoveryCoordinator {
         operations.push(prepared);
       }
     }
-    return { context, operations, replayedCompleted };
+    return { context, operations, replayedCompleted, replayedTerminal };
+  }
+
+  startCompletedOperationReconciliation(batch: PreparedBatch, input: {
+    previousBrowserTurnId: string; newBrowserTurnId: string; reconciliationAttempt: number;
+  }): CompletedOperationReconciliationEnvelope {
+    const mission = this.ensureLease(batch.context.mission.id);
+    if (!mission) {
+      throw new MissionRuntimeError(
+        "Mission lease unavailable during completed-operation reconciliation",
+        "fencing_conflict",
+      );
+    }
+    const terminalOperations = batch.replayedTerminal.map(previous => {
+      // The current SQLite row is authoritative. Browser/attempt snapshots may
+      // only identify the row; they cannot decide whether it executes again.
+      const operation = this.repository.getOperation(previous.id);
+      if (!operation || !isOperationTerminal(operation.status)) {
+        throw new MissionRuntimeError(
+          "Operation stopped being terminal during reconciliation",
+          "operation_state_conflict",
+        );
+      }
+      if (operation.status === "COMPLETED" && !operation.outputHash) {
+        throw new MissionRuntimeError(
+          "Completed operation has no authoritative output hash",
+          "completed_output_missing",
+        );
+      }
+      return {
+        operationId: operation.id,
+        toolName: operation.toolName,
+        canonicalInputHash: operation.canonicalInputHash,
+        status: operation.status,
+        outputHash: operation.outputHash,
+        output: boundedOutput(operation.output),
+      };
+    });
+    const envelope: CompletedOperationReconciliationEnvelope = {
+      schemaVersion: 1,
+      missionId: mission.id,
+      stepId: batch.context.step.id,
+      attemptId: batch.context.attempt.id,
+      previousBrowserTurnId: input.previousBrowserTurnId,
+      newBrowserTurnId: input.newBrowserTurnId,
+      reconciliationAttempt: input.reconciliationAttempt,
+      lastSafeCheckpointSeq: mission.lastCheckpointSeq,
+      terminalOperations,
+    };
+    this.repository.checkpoint({
+      missionId: mission.id,
+      stepId: batch.context.step.id,
+      attemptId: batch.context.attempt.id,
+      eventType: "MODEL_CONTINUATION",
+      state: {
+        missionEvent: "COMPLETED_OPERATION_RECONCILED",
+        reconciliationAttempt: input.reconciliationAttempt,
+        previousBrowserTurnId: input.previousBrowserTurnId,
+        newBrowserTurnId: input.newBrowserTurnId,
+        operations: terminalOperations.map(operation => ({
+          operationId: operation.operationId,
+          toolName: operation.toolName,
+          canonicalInputHash: operation.canonicalInputHash,
+          status: operation.status,
+          outputHash: operation.outputHash,
+        })),
+      },
+    }, mission.fencingToken);
+    return envelope;
   }
 
   markBatchDispatched(batch: PreparedBatch): void {
@@ -696,7 +805,7 @@ export class PostToolRecoveryCoordinator {
       const operation = this.repository.listOperations(context.mission.id).find(candidate =>
         candidate.expectedEffect && typeof candidate.expectedEffect === "object"
         && (candidate.expectedEffect as Record<string, unknown>).relayCallId === callId);
-      if (!operation || operation.status === "COMPLETED") continue;
+      if (!operation || isOperationTerminal(operation.status)) continue;
       if (operation.status === "PREPARED") this.repository.transitionOperation(operation.id, "DISPATCHING", context.mission.fencingToken);
       const dispatched = this.repository.getOperation(operation.id)!;
       if (dispatched.status === "DISPATCHING") this.repository.transitionOperation(operation.id, "DISPATCHED", context.mission.fencingToken);
@@ -721,7 +830,7 @@ export class PostToolRecoveryCoordinator {
 
   canRecover(context: MissionContext, errorClass: PostToolRecoveryErrorClass): boolean {
     const unresolved = this.repository.listOperations(context.mission.id)
-      .filter(operation => operation.status !== "COMPLETED" && operation.status !== "FAILED" && operation.status !== "CANCELLED");
+      .filter(operation => !isOperationTerminal(operation.status) && operation.status !== "FAILED");
     if (unresolved.length > 0) return false;
     const state = this.recoveryCounts(context.mission.id);
     return state.overall < DEFAULT_OVERALL_RECOVERY_BUDGET

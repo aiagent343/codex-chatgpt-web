@@ -19,13 +19,15 @@ import { countNativeToolOutputs, NativeRelayStateMachine, type NativeRelayStateE
 import type { NativeToolDecision } from "./native-tool-decision";
 import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity } from "./environment";
 import { resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
-import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt, compileNativeRelayRegenerationPrompt, compilePostToolContinuationRecoveryPrompt } from "./prompt";
+import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt, compileCompletedOperationReconciliationPrompt,
+  compileNativeRelayRegenerationPrompt, compilePostToolContinuationRecoveryPrompt } from "./prompt";
 import { TurnBroker, type BrokerToolRequest, type BrokerToolResult } from "./turn-broker";
 import { ChatGptBrowserProgressFeed, ChatGptNativeRelayRuns, ChatGptTextFeed, ChatGptTraceFeed, chatGptCompactionSourceExecutionKey, chatGptNativeRelayExecutionKey, chatGptTurnExecutionKey, chatGptTurnSessions, type ChatGptBrowserOutcome, type ChatGptTraceEvent, type ChatGptTurnRuntime, type ChatGptTurnSession } from "./turn-execution";
 import { estimateChatGptWebUsage } from "./usage";
 import { ChatGptThreadEnvironmentStore } from "./thread-environment";
 import { classifyPostToolRecoveryError, postToolRecoveryBackoffMs, postToolRecoveryCoordinator,
-  type ContinuationRecoveryEnvelope } from "../../workbench/mission/post-tool-recovery";
+  type CompletedOperationReconciliationEnvelope, type ContinuationRecoveryEnvelope,
+  type PreparedBatch } from "../../workbench/mission/post-tool-recovery";
 import { takePhase3PostToolFault } from "./phase3-fault-injection";
 
 function brokerSocketPath(provider: CodexProviderConfig): string {
@@ -170,11 +172,13 @@ function validateBatchTools(parsed: CodexParsedRequest, requests: BrokerToolRequ
 interface NativeRelayRunResult {
   decision: NativeToolDecision;
   state: NativeRelayStateMachine;
+  durableBatch?: PreparedBatch;
 }
 
 export const chatGptNativeRelayRuns = new ChatGptNativeRelayRuns<NativeRelayRunResult>();
 export const NATIVE_TOOL_RELAY_MAX_REGENERATIONS = 2;
 export const NATIVE_RELAY_TRANSIENT_MAX_RECOVERIES = 2;
+export const COMPLETED_OPERATION_RECONCILIATION_MAX_ATTEMPTS = 2;
 
 export function isChatGptTransientGenerationError(error: unknown): error is ChatGptWebAdapterError {
   return error instanceof ChatGptWebAdapterError
@@ -376,16 +380,25 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
               continuation: completedToolOutputs > 0,
               completedToolOutputs,
             }, logNativeRelayState);
+            let completedReconciliationEnvelope: CompletedOperationReconciliationEnvelope | undefined;
+            let completedReconciliationAttempt = 0;
+            completedOperationReconciliation: for (;;) {
             const maxAttempts = NATIVE_TOOL_RELAY_MAX_REGENERATIONS + 1;
             for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
               const retryAttempt = attempt - 1;
+              const reconciliationSuffix = completedReconciliationAttempt > 0
+                ? `-completed-r${completedReconciliationAttempt}`
+                : "";
               const baseBrowserTurnId = retryAttempt === 0
-                ? traceId
-                : `${traceId}-frame-r${retryAttempt}`;
+                ? `${traceId}${reconciliationSuffix}`
+                : `${traceId}${reconciliationSuffix}-frame-r${retryAttempt}`;
               const relayNonce = createNativeRelayNonce();
-              const compiledPrompt = retryAttempt === 0
-                ? compileChatGptWebPrompt(parsed, turnCapabilities, undefined, true, relayNonce)
-                : compileNativeRelayRegenerationPrompt(parsed, turnCapabilities, relayNonce, retryAttempt);
+              const compiledPrompt = completedReconciliationEnvelope
+                ? compileCompletedOperationReconciliationPrompt(
+                  parsed, turnCapabilities, relayNonce, completedReconciliationEnvelope)
+                : retryAttempt === 0
+                  ? compileChatGptWebPrompt(parsed, turnCapabilities, undefined, true, relayNonce)
+                  : compileNativeRelayRegenerationPrompt(parsed, turnCapabilities, relayNonce, retryAttempt);
               let rawAnswer: string | undefined;
               let browserTurnId = baseBrowserTurnId;
               let recoveryEnvelope: ContinuationRecoveryEnvelope | undefined;
@@ -563,6 +576,59 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                       : 0,
                   },
                 );
+                if (decision.type === "tool_calls") {
+                  validateBatchTools(parsed, decision.requests);
+                  const durableBatch = missionRecovery?.prepareToolBatch(parsed, decision.requests, browserTurnId);
+                  if (durableBatch?.replayedTerminal.length && missionRecovery) {
+                    if (completedReconciliationAttempt >= COMPLETED_OPERATION_RECONCILIATION_MAX_ATTEMPTS) {
+                      relayState.fatal("completed_operation_reconciliation_exhausted");
+                      throw new ChatGptWebAdapterError(
+                        `ChatGPT repeated terminal Mission operations after ${completedReconciliationAttempt + 1} completed decisions`, {
+                          status: 502,
+                          errorType: "server_error",
+                          code: "completed_operation_reconciliation_exhausted",
+                          retryable: false,
+                          metadata: {
+                            traceId,
+                            browserTurnId,
+                            attempts: completedReconciliationAttempt + 1,
+                            operationIds: durableBatch.replayedTerminal.map(operation => operation.id).join(","),
+                            operationStatuses: durableBatch.replayedTerminal.map(operation => operation.status).join(","),
+                            canonicalInputHashes: durableBatch.replayedTerminal
+                              .map(operation => operation.canonicalInputHash).join(","),
+                          },
+                        },
+                      );
+                    }
+                    completedReconciliationAttempt += 1;
+                    const nextBrowserTurnId = `${traceId}-completed-r${completedReconciliationAttempt}`;
+                    completedReconciliationEnvelope = missionRecovery.startCompletedOperationReconciliation(durableBatch, {
+                      previousBrowserTurnId: browserTurnId,
+                      newBrowserTurnId: nextBrowserTurnId,
+                      reconciliationAttempt: completedReconciliationAttempt,
+                    });
+                    logNativeResponsesDiagnostic("completed_operation_reconciliation", {
+                      traceId,
+                      browserTurnId,
+                      nextBrowserTurnId,
+                      reconciliationAttempt: completedReconciliationAttempt,
+                      operationIds: completedReconciliationEnvelope.terminalOperations
+                        .map(operation => operation.operationId).join(","),
+                      toolNames: completedReconciliationEnvelope.terminalOperations
+                        .map(operation => operation.toolName).join(","),
+                      canonicalInputHashes: completedReconciliationEnvelope.terminalOperations
+                        .map(operation => operation.canonicalInputHash).join(","),
+                      operationStatuses: completedReconciliationEnvelope.terminalOperations
+                        .map(operation => operation.status).join(","),
+                      outputHashes: completedReconciliationEnvelope.terminalOperations
+                        .map(operation => operation.outputHash ?? "").join(","),
+                    });
+                    relayState.recovering("completed_operation_reconciliation");
+                    continue completedOperationReconciliation;
+                  }
+                  relayState.decision(decision.type);
+                  return { decision, state: relayState, ...(durableBatch ? { durableBatch } : {}) };
+                }
                 relayState.decision(decision.type);
                 return { decision, state: relayState };
               } catch (error) {
@@ -609,6 +675,7 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
               }
             }
             throw new Error("Native tool relay retry loop exited unexpectedly");
+            }
           })(),
         );
         const entry = run.entry;
@@ -699,20 +766,7 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
           return;
         }
 
-        validateBatchTools(
-          parsed,
-          decision.requests,
-        );
-
-        const durableBatch = postToolRecoveryCoordinator()?.prepareToolBatch(parsed, decision.requests, traceId);
-        if (durableBatch?.replayedCompleted.length) {
-          throw new ChatGptWebAdapterError(
-            `ChatGPT attempted to replay ${durableBatch.replayedCompleted.length} completed Mission operation(s)`, {
-              status: 409, errorType: "invalid_request_error", code: "completed_operation_replay_blocked", retryable: false,
-              metadata: { traceId, completedOperations: durableBatch.replayedCompleted.length },
-            });
-        }
-
+        const durableBatch = relayResult.durableBatch;
         if (durableBatch) postToolRecoveryCoordinator()?.markBatchDispatched(durableBatch);
 
         relayResult.state.dispatched();

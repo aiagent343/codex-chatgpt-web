@@ -6,6 +6,7 @@ import { acceptanceTargetForRequirement, createAcceptanceContract, type Acceptan
   type VerificationResult, type VerificationStatus } from "./acceptance";
 import type { ArtifactRecord } from "../types";
 import type { MissionRepository } from "./repository";
+import { isOperationTerminal } from "./types";
 import { resolveWindowsKnownFolder, type KnownFolderResolver } from "../known-folders";
 
 export const PHASE5_VERIFICATION_REPAIR_BUDGET = 3;
@@ -148,7 +149,7 @@ export class MissionVerifier {
           unsafe.map(value => `operation:${value.id}`)); }
         else current = resultFor(requirement, "PASS", "No unknown non-idempotent operation exists");
       } else if (requirement.type === "OPERATION_RESOLUTION") {
-        const unresolved = operations.filter(operation => !["COMPLETED", "CANCELLED"].includes(operation.status));
+        const unresolved = operations.filter(operation => !isOperationTerminal(operation.status));
         const completedByTime = operations.filter(operation => operation.status === "COMPLETED")
           .sort((left, right) => (left.completedAt ?? left.updatedAt).localeCompare(right.completedAt ?? right.updatedAt));
         const lastSuccessfulIndex = completedByTime.findLastIndex(operation => {

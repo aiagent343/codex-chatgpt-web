@@ -374,3 +374,26 @@ export function compilePostToolContinuationRecoveryPrompt(
     ].join("\n"),
   };
 }
+
+export function compileCompletedOperationReconciliationPrompt(
+  parsed: CodexParsedRequest,
+  capabilities: ChatGptWebCapabilities,
+  nativeRelayNonce: string,
+  envelope: unknown,
+): CompiledChatGptWebPrompt {
+  const base = compileChatGptWebPrompt(parsed, capabilities, undefined, true, nativeRelayNonce);
+  return {
+    ...base,
+    text: [
+      base.text,
+      "<completed_operation_reconciliation>",
+      "Your preceding tool decision requested an operation whose exact tool identity and canonical input are already terminal in the durable Mission registry.",
+      "The Provider did not dispatch that request again. Treat the authoritative terminal result below exactly as if you had just received its ToolOutput.",
+      "Do not request any listed operation again. Continue with one genuinely distinct tool decision, or return the final answer when the task is complete.",
+      "A different tool name or different canonical input remains a new operation and may be requested normally.",
+      "Return exactly one nonce-framed native relay envelope and no prose outside it.",
+      JSON.stringify(envelope),
+      "</completed_operation_reconciliation>",
+    ].join("\n"),
+  };
+}

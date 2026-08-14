@@ -5,8 +5,9 @@ import {
   PHASE4_COMPONENT_BUDGET, PHASE4_OVERALL_RECOVERY_BUDGET,
   componentRecoveryBackoffMs, recoveryLadderStep,
 } from "./phase4-recovery";
-import type {
-  MissionFailureDomain, MissionRecord, RecoveryPlan, RecoveryComponent,
+import {
+  isOperationTerminal,
+  type MissionFailureDomain, type MissionRecord, type RecoveryPlan, type RecoveryComponent,
 } from "./types";
 
 export interface StartupRecoveryResult {
@@ -120,7 +121,7 @@ export class MissionRecoveryCoordinator {
     const mission = this.requireOwnedMission(missionId);
     const ladder = recoveryLadderStep(failureDomain);
     const operations = this.repository.listOperations(missionId);
-    const completedOperations = operations.filter(value => value.status === "COMPLETED").map(value => value.id);
+    const completedOperations = operations.filter(value => isOperationTerminal(value.status)).map(value => value.id);
     const retryableOperations = operations.filter(value => value.status === "PREPARED"
       || (value.status === "FAILED" && (value.safetyClass === "READ_ONLY" || value.safetyClass === "IDEMPOTENT"))
       || ((value.status === "DISPATCHING" || value.status === "DISPATCHED")

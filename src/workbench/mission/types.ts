@@ -28,6 +28,13 @@ export const OPERATION_STATUSES = [
 ] as const;
 export type MissionOperationStatus = typeof OPERATION_STATUSES[number];
 
+/** Terminal operation states are never eligible for another physical dispatch. */
+export const OPERATION_TERMINAL_STATUSES = ["COMPLETED", "CANCELLED", "SKIPPED"] as const;
+export type MissionOperationTerminalStatus = typeof OPERATION_TERMINAL_STATUSES[number];
+export function isOperationTerminal(status: string): status is MissionOperationTerminalStatus {
+  return (OPERATION_TERMINAL_STATUSES as readonly string[]).includes(status);
+}
+
 export const OPERATION_SAFETY_CLASSES = [
   "READ_ONLY", "IDEMPOTENT", "VERIFIABLE_SIDE_EFFECT", "NON_IDEMPOTENT_SIDE_EFFECT",
 ] as const;
