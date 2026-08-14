@@ -8,5 +8,6 @@ export { MissionRepository, canonicalMissionInputHash } from "./mission/reposito
 export { MissionJournalFlusher } from "./mission/journal";
 export { MissionRecoveryCoordinator } from "./mission/recovery";
 export { MissionBrowserProgressRecorder, MISSION_BROWSER_PROGRESS_CHECKPOINT_INTERVAL_MS } from "./mission/browser-progress";
+export { classifyMissionRuntimeFailure } from "./mission/failure-classification";
 export type * from "./mission/types";
 export type * from "./types";

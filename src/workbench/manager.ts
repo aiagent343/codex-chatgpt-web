@@ -7,6 +7,7 @@ import { ArtifactService, type PreparedArtifact } from "./artifacts";
 import type { PostToolRecoveryCoordinator } from "./mission/post-tool-recovery";
 import type { MissionRecoveryCoordinator } from "./mission/recovery";
 import { classifyMissionFailure } from "./mission/phase4-recovery";
+import { classifyMissionRuntimeFailure } from "./mission/failure-classification";
 import { existingAbsoluteDirectory } from "./cwd";
 import { MissionCompletionCoordinator, type CompletionGateOutcome } from "./mission/completion";
 import { parseModelVerifierDecision, type VerificationGap } from "./mission/acceptance";
@@ -638,6 +639,27 @@ export class ConversationManager {
           missionId: activeMissionId, runId,
         });
         this.logger.write("info", "turn.suspended_at_mission_pause", { conversationId: conversation.id, runId, missionId: activeMissionId });
+        return;
+      }
+      const activeMission = activeMissionId
+        ? this.missionRecovery?.repository.getMission(activeMissionId)
+        : null;
+      if (activeMission?.status === "WAITING_USER"
+        && classifyMissionRuntimeFailure(error).layer === "TASK_LEVEL_TOOL_FAILURE") {
+        this.database.updateConversation(conversation.id, { status: "idle" });
+        this.publishStatus(conversation.id,
+          "The same ordinary tool failure was returned repeatedly. The Mission is waiting for user guidance instead of restarting a component.",
+          "mission_waiting_user", {
+            missionId: activeMissionId,
+            runId,
+            reasonCode: "task_level_tool_failure_replan_exhausted",
+            classification: "TASK_LEVEL_TOOL_FAILURE",
+          });
+        this.logger.write("info", "turn.task_level_tool_replan_exhausted", {
+          conversationId: conversation.id,
+          runId,
+          missionId: activeMissionId,
+        });
         return;
       }
       const failureDomain = classifyMissionFailure(error);

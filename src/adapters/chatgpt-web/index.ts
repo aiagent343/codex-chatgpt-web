@@ -25,7 +25,7 @@ import { TurnBroker, type BrokerToolRequest, type BrokerToolResult } from "./tur
 import { ChatGptBrowserProgressFeed, ChatGptNativeRelayRuns, ChatGptTextFeed, ChatGptTraceFeed, chatGptCompactionSourceExecutionKey, chatGptNativeRelayExecutionKey, chatGptTurnExecutionKey, chatGptTurnSessions, type ChatGptBrowserOutcome, type ChatGptTraceEvent, type ChatGptTurnRuntime, type ChatGptTurnSession } from "./turn-execution";
 import { estimateChatGptWebUsage } from "./usage";
 import { ChatGptThreadEnvironmentStore } from "./thread-environment";
-import { classifyPostToolRecoveryError, postToolRecoveryBackoffMs, postToolRecoveryCoordinator,
+import { classifyPostToolRecoveryError, classifyTerminalOperationOutcome, postToolRecoveryBackoffMs, postToolRecoveryCoordinator,
   type CompletedOperationReconciliationEnvelope, type ContinuationRecoveryEnvelope,
   type PreparedBatch } from "../../workbench/mission/post-tool-recovery";
 import { takePhase3PostToolFault } from "./phase3-fault-injection";
@@ -581,6 +581,34 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                   const durableBatch = missionRecovery?.prepareToolBatch(parsed, decision.requests, browserTurnId);
                   if (durableBatch?.replayedTerminal.length && missionRecovery) {
                     if (completedReconciliationAttempt >= COMPLETED_OPERATION_RECONCILIATION_MAX_ATTEMPTS) {
+                      const repeatedTaskFailures = durableBatch.replayedTerminal.every(operation =>
+                        classifyTerminalOperationOutcome(operation).outcome === "TASK_LEVEL_TOOL_FAILURE");
+                      if (repeatedTaskFailures) {
+                        const attempts = completedReconciliationAttempt + 1;
+                        missionRecovery.markTaskLevelReplanExhausted(durableBatch, {
+                          reconciliationAttempts: attempts,
+                          previousBrowserTurnId: browserTurnId,
+                        });
+                        relayState.fatal("task_level_tool_failure_replan_exhausted");
+                        throw new ChatGptWebAdapterError(
+                          `TASK_LEVEL_TOOL_FAILURE_REPLAN_EXHAUSTED: model repeated the same failed terminal operation after ${attempts} completed decisions`, {
+                            status: 409,
+                            errorType: "invalid_request_error",
+                            code: "task_level_tool_failure_replan_exhausted",
+                            retryable: false,
+                            metadata: {
+                              traceId,
+                              browserTurnId,
+                              attempts,
+                              classification: "TASK_LEVEL_TOOL_FAILURE",
+                              recommendedAction: "WAITING_USER",
+                              operationIds: durableBatch.replayedTerminal.map(operation => operation.id).join(","),
+                              canonicalInputHashes: durableBatch.replayedTerminal
+                                .map(operation => operation.canonicalInputHash).join(","),
+                            },
+                          },
+                        );
+                      }
                       relayState.fatal("completed_operation_reconciliation_exhausted");
                       throw new ChatGptWebAdapterError(
                         `ChatGPT repeated terminal Mission operations after ${completedReconciliationAttempt + 1} completed decisions`, {

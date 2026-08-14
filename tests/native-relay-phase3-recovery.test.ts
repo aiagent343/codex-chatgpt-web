@@ -10,7 +10,10 @@ import { chatGptNativeRelayRuns, createChatGptWebAdapter } from "../src/adapters
 import { encodeNativeToolRelayFrame } from "../src/adapters/chatgpt-web/native-relay-frame";
 import { WorkbenchDatabase } from "../src/workbench/database";
 import { installPostToolRecoveryCoordinator, PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
+import { classifyTerminalOperationOutcome } from "../src/workbench/mission/post-tool-recovery";
+import { classifyMissionRuntimeFailure } from "../src/workbench/mission/failure-classification";
 import { MissionRepository } from "../src/workbench/mission/repository";
+import type { MissionOperationRecord } from "../src/workbench/mission/types";
 import type { AdapterEvent, CodexParsedRequest, CodexProviderConfig } from "../src/types";
 
 const provider: CodexProviderConfig = {
@@ -268,6 +271,171 @@ describe("Phase 3 native relay post-tool recovery", () => {
     });
     expect(repository.listOperations(context.mission.id)).toHaveLength(1);
     database.close();
+  });
+
+  test("ordinary failed shell output forces a different semantic plan without redispatching the failed operation", async () => {
+    const { database, repository, context } = harness();
+    const wrongCommand = "Get-ChildItem -LiteralPath 'C:\\missing\\JdCloudRemotePro_v5_9_fixed_v6213.jdcloud_remote_pro_data'";
+    const correctedCommand = "Get-ChildItem -LiteralPath 'C:\\missing' -Force";
+    const failureOutput = [
+      "Exit code: 1",
+      "Get-ChildItem : Cannot find path 'C:\\missing\\JdCloudRemotePro_v5_9_fixed_v6213.jdcloud_remote_pro_data' because it does not exist.",
+      "CategoryInfo : ObjectNotFound: (C:\\missing:String) [Get-ChildItem], ItemNotFoundException",
+      "FullyQualifiedErrorId : PathNotFound,Microsoft.PowerShell.Commands.GetChildItemCommand",
+    ].join("\r\n");
+    let browserTurns = 0;
+    let replanPrompts = 0;
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+      browserTurns += 1;
+      const prepared = await turn.prepare();
+      const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V1_BEGIN:([a-f0-9]{32})\]\]\]/.exec(prepared.text)?.[1];
+      if (!nonce) throw new Error("nonce missing");
+      if (prepared.text.includes("completed_operation_reconciliation")) {
+        replanPrompts += 1;
+        expect(prepared.text).toStartWith("<mission_reconciliation_priority>");
+        expect(prepared.text).toContain("THIS IS A CONTINUATION AFTER REAL TOOL EXECUTION");
+        expect(prepared.text).toContain("is FORBIDDEN in this response");
+        expect(prepared.text).toContain("CLASSIFICATION: TASK_LEVEL_TOOL_FAILURE");
+        expect(prepared.text).toContain("PREVIOUS_ATTEMPT_FAILED");
+        expect(prepared.text).toContain("DO_NOT_REPEAT_IDENTICAL_OPERATION");
+        expect(prepared.text).toContain("REPLAN_REQUIRED");
+        expect(prepared.text).toContain("THIS_OPERATION_ALREADY_FAILED");
+        expect(prepared.text).toContain("USE_A_DIFFERENT_APPROACH");
+        expect(prepared.text).toContain("first command has already been satisfied");
+        expect(prepared.text).toContain("recentTerminalOperations");
+        expect(prepared.text).toContain("JdCloudRemotePro_v5_9_fixed_v6213.jdcloud_remote_pro_data");
+        expect(prepared.text).toContain("PathNotFound");
+        if (prepared.text.includes("corrected-directory-read")) {
+          expect(prepared.text).toContain('"outcome":"TOOL_SUCCESS"');
+          expect(prepared.text).toContain(correctedCommand.replaceAll("\\", "\\\\"));
+          return encodeNativeToolRelayFrame({ decision: "final", content: "self-corrected-final" }, nonce);
+        }
+        return encodeNativeToolRelayFrame({ decision: "tool_call", calls: [{
+          name: "shell_command", arguments: { command: correctedCommand },
+        }] }, nonce);
+      }
+      if (prepared.text.includes("corrected-directory-read")) {
+        return encodeNativeToolRelayFrame({ decision: "tool_call", calls: [{
+          name: "shell_command", arguments: { command: wrongCommand },
+        }] }, nonce);
+      }
+      return encodeNativeToolRelayFrame({ decision: "tool_call", calls: [{
+        name: "shell_command", arguments: { command: wrongCommand },
+      }] }, nonce);
+    };
+
+    const first = await run(request([user]));
+    const failedCall = first.find(event => event.type === "tool_call_start") as Extract<AdapterEvent, { type: "tool_call_start" }>;
+    const corrected = await run(request([user, {
+      type: "function_call_output", call_id: failedCall.id, output: failureOutput,
+    }], [{ role: "toolResult", toolCallId: failedCall.id, toolName: "shell_command", isError: true,
+      content: [{ type: "text", text: failureOutput }], timestamp: Date.now() }]));
+    const correctedCall = corrected.find(event => event.type === "tool_call_start") as Extract<AdapterEvent, { type: "tool_call_start" }>;
+    expect(correctedCall).toBeTruthy();
+    expect(replanPrompts).toBe(1);
+    expect(browserTurns).toBe(3);
+
+    const operations = repository.listOperations(context.mission.id);
+    expect(operations).toHaveLength(2);
+    expect(operations[0]).toMatchObject({ status: "COMPLETED", input: { command: wrongCommand } });
+    expect(operations[1]).toMatchObject({ status: "DISPATCHED", input: { command: correctedCommand } });
+    const failedDispatches = database.sqlite.query(`SELECT COUNT(*) AS count FROM mission_checkpoints
+      WHERE mission_id=? AND operation_id=? AND event_type='TOOL_DISPATCHED'`)
+      .get(context.mission.id, operations[0]!.id) as { count: number };
+    expect(failedDispatches.count).toBe(1);
+    expect(repository.listAttempts(context.mission.id)).toHaveLength(1);
+
+    const final = await run(request([user,
+      { type: "function_call_output", call_id: failedCall.id, output: failureOutput },
+      { type: "function_call_output", call_id: correctedCall.id, output: "Exit code: 0\r\ncorrected-directory-read" },
+    ], [
+      { role: "toolResult", toolCallId: failedCall.id, toolName: "shell_command", isError: true,
+        content: [{ type: "text", text: failureOutput }], timestamp: Date.now() },
+      { role: "toolResult", toolCallId: correctedCall.id, toolName: "shell_command", isError: false,
+        content: [{ type: "text", text: "Exit code: 0\r\ncorrected-directory-read" }], timestamp: Date.now() },
+    ]));
+    expect(final.find(event => event.type === "text_delta")).toMatchObject({ text: "self-corrected-final" });
+    expect(final.some(event => event.type === "error")).toBe(false);
+    expect(replanPrompts).toBe(2);
+    expect(browserTurns).toBe(5);
+    database.close();
+  });
+
+  test("repeated identical task-level failure is bounded into WAITING_USER without component recovery", async () => {
+    const { database, repository, context } = harness();
+    const command = "Get-Date -NonexistentParameter";
+    const failureOutput = "Exit code: 1\r\nParameterBindingException: A parameter cannot be found that matches parameter name 'NonexistentParameter'.";
+    let browserTurns = 0;
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+      browserTurns += 1;
+      const prepared = await turn.prepare();
+      const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V1_BEGIN:([a-f0-9]{32})\]\]\]/.exec(prepared.text)?.[1];
+      if (!nonce) throw new Error("nonce missing");
+      return encodeNativeToolRelayFrame({ decision: "tool_call", calls: [{
+        name: "shell_command", arguments: { command },
+      }] }, nonce);
+    };
+    const first = await run(request([user]));
+    const call = first.find(event => event.type === "tool_call_start") as Extract<AdapterEvent, { type: "tool_call_start" }>;
+    const exhausted = await run(request([user, {
+      type: "function_call_output", call_id: call.id, output: failureOutput,
+    }], [{ role: "toolResult", toolCallId: call.id, toolName: "shell_command", isError: true,
+      content: [{ type: "text", text: failureOutput }], timestamp: Date.now() }]));
+    expect(exhausted.filter(event => event.type === "tool_call_start")).toHaveLength(0);
+    expect(exhausted.find(event => event.type === "error")).toMatchObject({
+      code: "task_level_tool_failure_replan_exhausted",
+      status: 409,
+      retryable: false,
+      metadata: {
+        classification: "TASK_LEVEL_TOOL_FAILURE",
+        recommendedAction: "WAITING_USER",
+        attempts: 3,
+      },
+    });
+    expect(browserTurns).toBe(4);
+    expect(repository.getMission(context.mission.id)?.status).toBe("WAITING_USER");
+    expect(repository.listSteps(context.mission.id).find(step => step.id === context.step.id)?.status).toBe("WAITING_USER");
+    expect(repository.listAttempts(context.mission.id)).toHaveLength(1);
+    const operation = repository.listOperations(context.mission.id)[0]!;
+    const dispatches = database.sqlite.query(`SELECT COUNT(*) AS count FROM mission_checkpoints
+      WHERE mission_id=? AND operation_id=? AND event_type='TOOL_DISPATCHED'`)
+      .get(context.mission.id, operation.id) as { count: number };
+    expect(dispatches.count).toBe(1);
+    const exhaustedCheckpoint = database.sqlite.query(`SELECT COUNT(*) AS count FROM mission_checkpoints
+      WHERE mission_id=? AND state_json LIKE '%TASK_LEVEL_TOOL_REPLAN_EXHAUSTED%'`)
+      .get(context.mission.id) as { count: number };
+    expect(exhaustedCheckpoint.count).toBe(1);
+    database.close();
+  });
+
+  test("task-level failure classification covers ordinary shell failures and preserves the recovery hierarchy", () => {
+    const cases = [
+      "Exit code: 1\r\nPathNotFound: Cannot find path C:\\missing",
+      "Exit code: 1\r\nParameterBindingException: invalid parameter",
+      "Process exited with code 2\r\nItemNotFoundException: missing file",
+      "Exit code: 1\r\nCommandNotFoundException: Get-Dat is not recognized",
+      "Exit code: 1\r\nGet-Content: C:\\project\\wrong-file.txt does not exist",
+    ];
+    for (const output of cases) {
+      expect(classifyTerminalOperationOutcome({
+        status: "COMPLETED", output: { output },
+      } as MissionOperationRecord)).toMatchObject({ outcome: "TASK_LEVEL_TOOL_FAILURE" });
+    }
+    expect(classifyTerminalOperationOutcome({
+      status: "COMPLETED", output: { output: "Process exited with code 0\r\nok" },
+    } as MissionOperationRecord)).toMatchObject({ outcome: "TOOL_SUCCESS", exitCode: 0 });
+
+    expect(classifyMissionRuntimeFailure(new ChatGptWebAdapterError("ordinary failure", {
+      status: 409, errorType: "invalid_request_error", code: "task_level_tool_failure_replan_exhausted", retryable: false,
+    })).layer).toBe("TASK_LEVEL_TOOL_FAILURE");
+    expect(classifyMissionRuntimeFailure(new ChatGptWebAdapterError("page crashed", {
+      status: 502, errorType: "server_error", code: "chatgpt_browser_transport_error", retryable: true,
+    })).layer).toBe("BROWSER_COMPONENT_FAILURE");
+    expect(classifyMissionRuntimeFailure(new Error("provider health check failed")).layer).toBe("PROVIDER_COMPONENT_FAILURE");
+    expect(classifyMissionRuntimeFailure(new Error("codex child exited with code 1")).layer).toBe("CODEX_CHILD_FAILURE");
+    expect(classifyMissionRuntimeFailure(new Error("process pid 99 crashed")).layer).toBe("PROCESS_FAILURE");
+    expect(classifyMissionRuntimeFailure(new Error("unsafe write state could not be confirmed")).layer)
+      .toBe("UNKNOWN_NON_IDEMPOTENT_STATE");
   });
 
   test("completed tool pause checkpoint stops Browser continuation and next dispatch", async () => {

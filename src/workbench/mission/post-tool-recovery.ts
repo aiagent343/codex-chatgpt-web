@@ -53,9 +53,28 @@ export interface CompletedOperationReconciliationEnvelope {
     toolName: string;
     canonicalInputHash: string;
     status: string;
+    outcome: "TOOL_SUCCESS" | "TASK_LEVEL_TOOL_FAILURE" | "TERMINAL_WITHOUT_SUCCESS_EVIDENCE";
+    exitCode: number | null;
+    input: unknown;
     outputHash: string | null;
     output: unknown;
   }>;
+  recentTerminalOperations: Array<{
+    operationId: string;
+    toolName: string;
+    canonicalInputHash: string;
+    status: string;
+    outcome: "TOOL_SUCCESS" | "TASK_LEVEL_TOOL_FAILURE" | "TERMINAL_WITHOUT_SUCCESS_EVIDENCE";
+    exitCode: number | null;
+    input: unknown;
+    outputHash: string | null;
+    output: unknown;
+  }>;
+}
+
+export interface TerminalOperationOutcome {
+  outcome: "TOOL_SUCCESS" | "TASK_LEVEL_TOOL_FAILURE" | "TERMINAL_WITHOUT_SUCCESS_EVIDENCE";
+  exitCode: number | null;
 }
 
 export type OperationReconciliationResult =
@@ -98,6 +117,36 @@ function sha256(value: unknown): string {
 
 function operationInput(request: BrokerToolRequest): Record<string, unknown> {
   return request.freeform ? { input: request.input ?? "" } : { ...(request.arguments ?? {}) };
+}
+
+function nestedTerminalOutput(value: unknown): { text: string; status: string; exitCode: number | null } {
+  if (typeof value === "string") {
+    const exit = /(?:Exit code:|Process exited with code)\s*(-?\d+)/i.exec(value);
+    return { text: value, status: "", exitCode: exit ? Number(exit[1]) : null };
+  }
+  if (!value || typeof value !== "object") return { text: "", status: "", exitCode: null };
+  const row = value as Record<string, unknown>;
+  const directExit = typeof row.exitCode === "number" ? row.exitCode
+    : typeof row.exit_code === "number" ? row.exit_code : null;
+  const nested = nestedTerminalOutput(row.output ?? row.stderr ?? row.stdout ?? null);
+  return {
+    text: nested.text,
+    status: typeof row.status === "string" ? row.status : nested.status,
+    exitCode: directExit ?? nested.exitCode,
+  };
+}
+
+/** COMPLETED is a durable protocol state, not proof that the user's command exited successfully. */
+export function classifyTerminalOperationOutcome(operation: MissionOperationRecord): TerminalOperationOutcome {
+  const result = nestedTerminalOutput(operation.output);
+  if ((result.exitCode !== null && result.exitCode !== 0) || /^(?:failed|error)$/i.test(result.status)
+    || /(?:PathNotFound|ParameterBindingException|CommandNotFoundException|ItemNotFoundException)/i.test(result.text)) {
+    return { outcome: "TASK_LEVEL_TOOL_FAILURE", exitCode: result.exitCode };
+  }
+  if (operation.status === "COMPLETED" && (result.exitCode === 0 || /^(?:completed|success|succeeded)$/i.test(result.status))) {
+    return { outcome: "TOOL_SUCCESS", exitCode: result.exitCode };
+  }
+  return { outcome: "TERMINAL_WITHOUT_SUCCESS_EVIDENCE", exitCode: result.exitCode };
 }
 
 function commandText(request: BrokerToolRequest): string {
@@ -708,7 +757,7 @@ export class PostToolRecoveryCoordinator {
         "fencing_conflict",
       );
     }
-    const terminalOperations = batch.replayedTerminal.map(previous => {
+    const serializeTerminalOperation = (previous: MissionOperationRecord) => {
       // The current SQLite row is authoritative. Browser/attempt snapshots may
       // only identify the row; they cannot decide whether it executes again.
       const operation = this.repository.getOperation(previous.id);
@@ -724,15 +773,27 @@ export class PostToolRecoveryCoordinator {
           "completed_output_missing",
         );
       }
+      const terminalOutcome = classifyTerminalOperationOutcome(operation);
       return {
         operationId: operation.id,
         toolName: operation.toolName,
         canonicalInputHash: operation.canonicalInputHash,
         status: operation.status,
+        outcome: terminalOutcome.outcome,
+        exitCode: terminalOutcome.exitCode,
+        input: boundedOutput(operation.input),
         outputHash: operation.outputHash,
         output: boundedOutput(operation.output),
       };
-    });
+    };
+    const terminalOperations = batch.replayedTerminal.map(serializeTerminalOperation);
+    // A Responses continuation may contain only its latest ToolOutput. Include
+    // bounded durable history so the model can see that a later, different
+    // operation already succeeded instead of fixating on an earlier failed call.
+    const recentTerminalOperations = this.repository.listOperations(mission.id)
+      .filter(operation => isOperationTerminal(operation.status))
+      .slice(-12)
+      .map(serializeTerminalOperation);
     const envelope: CompletedOperationReconciliationEnvelope = {
       schemaVersion: 1,
       missionId: mission.id,
@@ -743,6 +804,7 @@ export class PostToolRecoveryCoordinator {
       reconciliationAttempt: input.reconciliationAttempt,
       lastSafeCheckpointSeq: mission.lastCheckpointSeq,
       terminalOperations,
+      recentTerminalOperations,
     };
     this.repository.checkpoint({
       missionId: mission.id,
@@ -759,11 +821,51 @@ export class PostToolRecoveryCoordinator {
           toolName: operation.toolName,
           canonicalInputHash: operation.canonicalInputHash,
           status: operation.status,
+          outcome: operation.outcome,
+          exitCode: operation.exitCode,
           outputHash: operation.outputHash,
         })),
       },
     }, mission.fencingToken);
     return envelope;
+  }
+
+  markTaskLevelReplanExhausted(batch: PreparedBatch, input: {
+    reconciliationAttempts: number;
+    previousBrowserTurnId: string;
+  }): void {
+    let mission = this.ensureLease(batch.context.mission.id);
+    if (!mission || mission.status === "WAITING_USER") return;
+    const attempt = this.repository.listAttempts(mission.id)
+      .find(candidate => candidate.id === batch.context.attempt.id);
+    if (attempt && ["STARTED", "ACTIVE"].includes(attempt.status)) {
+      this.repository.transitionAttempt(attempt.id, "FAILED_RECOVERABLE", mission.fencingToken);
+    }
+    const step = this.repository.listSteps(mission.id).find(candidate => candidate.id === batch.context.step.id);
+    if (step && ["RUNNING", "RECOVERING", "VERIFYING"].includes(step.status)) {
+      this.repository.transitionStep(step.id, "WAITING_USER", mission.fencingToken);
+    }
+    mission = this.repository.getMission(mission.id)!;
+    if (mission.status === "RUNNING") {
+      mission = this.repository.transitionMission(mission.id, "RECOVERING", mission.fencingToken);
+    }
+    if (mission.status === "RECOVERING" || mission.status === "VERIFYING") {
+      mission = this.repository.transitionMission(mission.id, "WAITING_USER", mission.fencingToken);
+    }
+    this.repository.checkpoint({
+      missionId: mission.id,
+      stepId: batch.context.step.id,
+      attemptId: batch.context.attempt.id,
+      eventType: "MODEL_CONTINUATION",
+      state: {
+        missionEvent: "TASK_LEVEL_TOOL_REPLAN_EXHAUSTED",
+        classification: "TASK_LEVEL_TOOL_FAILURE",
+        reconciliationAttempts: input.reconciliationAttempts,
+        previousBrowserTurnId: input.previousBrowserTurnId,
+        operationIds: batch.replayedTerminal.map(operation => operation.id),
+        canonicalInputHashes: batch.replayedTerminal.map(operation => operation.canonicalInputHash),
+      },
+    }, mission.fencingToken);
   }
 
   markBatchDispatched(batch: PreparedBatch): void {

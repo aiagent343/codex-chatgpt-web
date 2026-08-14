@@ -382,14 +382,37 @@ export function compileCompletedOperationReconciliationPrompt(
   envelope: unknown,
 ): CompiledChatGptWebPrompt {
   const base = compileChatGptWebPrompt(parsed, capabilities, undefined, true, nativeRelayNonce);
+  const terminalOperations = (envelope as { terminalOperations?: Array<{ outcome?: string }> })
+    .terminalOperations ?? [];
+  const taskLevelFailure = terminalOperations.some(operation => operation.outcome === "TASK_LEVEL_TOOL_FAILURE");
+  const priorityPrelude = taskLevelFailure ? [
+    "<mission_reconciliation_priority>",
+    "THIS IS A CONTINUATION AFTER REAL TOOL EXECUTION, NOT A NEW START OF THE ORIGINAL TASK.",
+    "The exact operation identified later in terminalOperations already failed and is FORBIDDEN in this response.",
+    "Do not restart the original instructions and do not output that tool name plus canonical input again.",
+    "Later successful durable operations may already satisfy the task; inspect recentTerminalOperations and prefer a final answer when they do.",
+    "These constraints preserve the original task while preventing a known failed operation from being physically repeated.",
+    "</mission_reconciliation_priority>",
+  ].join("\n") : "";
   return {
     ...base,
     text: [
+      ...(priorityPrelude ? [priorityPrelude] : []),
       base.text,
       "<completed_operation_reconciliation>",
       "Your preceding tool decision requested an operation whose exact tool identity and canonical input are already terminal in the durable Mission registry.",
       "The Provider did not dispatch that request again. Treat the authoritative terminal result below exactly as if you had just received its ToolOutput.",
-      "Do not request any listed operation again. Continue with one genuinely distinct tool decision, or return the final answer when the task is complete.",
+      ...(taskLevelFailure ? [
+        "CLASSIFICATION: TASK_LEVEL_TOOL_FAILURE. This is an ordinary command/tool failure, not a Browser, Provider, Codex child, or process failure.",
+        "PREVIOUS_ATTEMPT_FAILED. Read the complete command input, stdout/stderr, status, and exitCode in the authoritative envelope.",
+        "DO_NOT_REPEAT_IDENTICAL_OPERATION. REPLAN_REQUIRED.",
+        "Any original instruction describing the failed operation as the first command has already been satisfied by that durable terminal operation; it never authorizes repeating the command.",
+        "Review recentTerminalOperations before deciding. If a later distinct operation already succeeded and its output satisfies the task, return the final answer now.",
+        "Produce a genuinely different command, arguments, path, or diagnostic strategy that addresses the observed error.",
+        "If this is a repeated reconciliation, THIS_OPERATION_ALREADY_FAILED. USE_A_DIFFERENT_APPROACH.",
+      ] : [
+        "Do not request any listed operation again. Continue with one genuinely distinct tool decision, or return the final answer when the task is complete.",
+      ]),
       "A different tool name or different canonical input remains a new operation and may be requested normally.",
       "Return exactly one nonce-framed native relay envelope and no prose outside it.",
       JSON.stringify(envelope),
