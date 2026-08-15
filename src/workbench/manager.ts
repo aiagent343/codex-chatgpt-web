@@ -698,6 +698,27 @@ export class ConversationManager {
       throw new Error("Codex agent-loop handoff does not match the active Mission");
     }
     const outcome = this.missionRecovery.prepareCodexAgentLoopTurn(activeMissionId, handoff.operationIds);
+    if (outcome.action === "NO_PROGRESS_TERMINAL") {
+      this.database.updateConversation(conversation.id, { status: "error" });
+      this.publishStatus(conversation.id,
+        "Codex could not produce a distinct operation or final answer after bounded autonomous replanning.",
+        "mission_agent_loop_no_progress_terminal", { missionId: activeMissionId, runId,
+          turnOrdinal: outcome.turnOrdinal, operationCount: outcome.operationIds.length,
+          handoffOrdinal: outcome.progress.totalHandoffs + 1,
+          noProgressHandoffStreak: outcome.progress.noProgressHandoffStreak,
+          lastMeaningfulProgressAt: outcome.progress.lastMeaningfulProgressAt,
+          lastMeaningfulProgressSequence: outcome.progress.lastMeaningfulProgressSequence,
+          progressAgeMs: outcome.progress.progressAgeMs });
+      this.logger.write("error", "turn.codex_agent_loop_no_progress_terminal", {
+        conversationId: conversation.id, runId, missionId: activeMissionId,
+        turnOrdinal: outcome.turnOrdinal, operationCount: outcome.operationIds.length,
+        noProgressHandoffStreak: outcome.progress.noProgressHandoffStreak,
+        lastMeaningfulProgressAt: outcome.progress.lastMeaningfulProgressAt,
+        lastMeaningfulProgressSequence: outcome.progress.lastMeaningfulProgressSequence,
+        progressAgeMs: outcome.progress.progressAgeMs,
+      });
+      return;
+    }
     const nextRunId = randomUUID();
     const nextController = new AbortController();
     const artifact = this.artifacts?.isPresentationRequest(outcome.context.mission.goal)

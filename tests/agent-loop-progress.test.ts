@@ -3,6 +3,7 @@ import { WorkbenchDatabase } from "../src/workbench/database";
 import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
 import { MissionRepository } from "../src/workbench/mission/repository";
 import { deriveAgentLoopProgress } from "../src/workbench/mission/agent-loop-progress";
+import type { CodexAgentLoopTurnOutcome } from "../src/workbench/mission/post-tool-recovery";
 
 function harness() {
   const database = new WorkbenchDatabase(":memory:");
@@ -35,6 +36,12 @@ function envelope(prompt: string): any {
   return JSON.parse(encoded);
 }
 
+function continued(outcome: CodexAgentLoopTurnOutcome) {
+  expect(outcome.action).toBe("CONTINUE");
+  if (outcome.action !== "CONTINUE") throw new Error("expected Codex continuation");
+  return outcome;
+}
+
 describe("progress-aware Codex agent-loop handoff", () => {
   test("11:09 and 11:11 style successful operations reset a long no-progress handoff streak", () => {
     const value = harness();
@@ -42,24 +49,24 @@ describe("progress-aware Codex agent-loop handoff", () => {
       const originalFailure = completeDistinctOperation(value, 0, 1);
       const observed: number[] = [];
       for (let index = 0; index < 7; index += 1) {
-        const outcome = value.coordinator.prepareCodexAgentLoopTurn(value.context.mission.id, [originalFailure.id]);
+        const outcome = continued(value.coordinator.prepareCodexAgentLoopTurn(value.context.mission.id, [originalFailure.id]));
         observed.push(outcome.progress.noProgressHandoffStreak);
       }
       expect(observed).toEqual([0, 1, 2, 3, 4, 5, 6]);
 
       const successAt1109 = completeDistinctOperation(value, 1);
-      const after1109 = value.coordinator.prepareCodexAgentLoopTurn(value.context.mission.id, [successAt1109.id]);
+      const after1109 = continued(value.coordinator.prepareCodexAgentLoopTurn(value.context.mission.id, [successAt1109.id]));
       expect(after1109.progress).toMatchObject({ noProgressHandoffStreak: 0, progressReset: true,
         mode: "NORMAL_CONTINUATION_TURN" });
       expect(after1109.progress.progressEventsSincePreviousHandoff.map(event => event.kind))
         .toEqual(expect.arrayContaining(["NEW_TOOL_OPERATION_IDENTITY", "NEW_TOOL_OUTPUT"]));
 
       const successAt1111 = completeDistinctOperation(value, 2);
-      const after1111 = value.coordinator.prepareCodexAgentLoopTurn(value.context.mission.id, [successAt1111.id]);
+      const after1111 = continued(value.coordinator.prepareCodexAgentLoopTurn(value.context.mission.id, [successAt1111.id]));
       expect(after1111.progress).toMatchObject({ noProgressHandoffStreak: 0, progressReset: true });
 
       const laterOrdinaryFailure = completeDistinctOperation(value, 3, 1);
-      const afterFailure = value.coordinator.prepareCodexAgentLoopTurn(value.context.mission.id, [laterOrdinaryFailure.id]);
+      const afterFailure = continued(value.coordinator.prepareCodexAgentLoopTurn(value.context.mission.id, [laterOrdinaryFailure.id]));
       expect(afterFailure.progress.noProgressHandoffStreak).toBe(0);
       expect(afterFailure.prompt).toContain("PathNotFound");
       expect(afterFailure.prompt).not.toContain("handoff budget was exhausted");
@@ -82,7 +89,7 @@ describe("progress-aware Codex agent-loop handoff", () => {
       for (let index = 0; index < 30; index += 1) {
         const operation = completeDistinctOperation(value, index, failures.has(index) ? 1 : 0);
         if (index % 3 === 2) {
-          const outcome = value.coordinator.prepareCodexAgentLoopTurn(value.context.mission.id, [operation.id]);
+          const outcome = continued(value.coordinator.prepareCodexAgentLoopTurn(value.context.mission.id, [operation.id]));
           expect(outcome.progress.noProgressHandoffStreak).toBe(0);
           expect(outcome.progress.progressReset).toBe(true);
         }
@@ -104,22 +111,48 @@ describe("progress-aware Codex agent-loop handoff", () => {
     }
   });
 
-  test("genuine no-progress handoffs escalate prompts without terminal Mission state", () => {
+  test("genuine no-progress handoffs expose usable evidence, then stop at a bounded terminal edge", () => {
     const value = harness();
     try {
       const operation = completeDistinctOperation(value, 0, 1);
-      for (let index = 0; index < 8; index += 1) {
-        const outcome = value.coordinator.prepareCodexAgentLoopTurn(value.context.mission.id, [operation.id]);
-        expect(outcome.progress.mode).toBe("NORMAL_CONTINUATION_TURN");
-      }
       const checkpoints = value.repository.listCheckpoints(value.context.mission.id);
       const attempts = value.repository.listAttempts(value.context.mission.id);
       const lastProgressAt = checkpoints.findLast(checkpoint => checkpoint.eventType === "TOOL_COMPLETED")!.createdAt;
-      expect(deriveAgentLoopProgress(checkpoints, attempts,
-        new Date(new Date(lastProgressAt).getTime() + 3 * 60_000)).mode).toBe("FORCE_REPLAN_TURN");
-      expect(deriveAgentLoopProgress(checkpoints, attempts,
-        new Date(new Date(lastProgressAt).getTime() + 6 * 60_000)).mode).toBe("AUTONOMOUS_CONTINUATION_TURN");
-      expect(value.repository.getMission(value.context.mission.id)?.status).toBe("RUNNING");
+      const base = new Date(lastProgressAt).getTime();
+      const observed: CodexAgentLoopTurnOutcome[] = [];
+      for (let index = 0; index < 8; index += 1) {
+        observed.push(value.coordinator.prepareCodexAgentLoopTurn(value.context.mission.id, [operation.id],
+          new Date(base + (index + 1) * 90_000)));
+      }
+      expect(observed.map(outcome => outcome.progress.noProgressHandoffStreak)).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+      const forced = continued(observed[3]!);
+      expect(forced.progress.mode).toBe("FORCE_REPLAN_TURN");
+      const forcedEnvelope = envelope(forced.prompt);
+      expect(forcedEnvelope.progress.recentOperationEvidence[0]).toMatchObject({
+        operationId: operation.id,
+        canonicalInputHash: operation.canonicalInputHash,
+        outcome: "TASK_LEVEL_TOOL_FAILURE",
+        exitCode: 1,
+      });
+      expect(JSON.stringify(forcedEnvelope.progress.recentOperationEvidence[0].output)).toContain("PathNotFound");
+      expect(forced.prompt).toContain("Do not repeat any reconciled tool identity");
+      expect(continued(observed[5]!).progress.mode).toBe("AUTONOMOUS_CONTINUATION_TURN");
+
+      const terminal = value.coordinator.prepareCodexAgentLoopTurn(value.context.mission.id, [operation.id],
+        new Date(base + 13 * 60_000));
+      expect(terminal).toMatchObject({ action: "NO_PROGRESS_TERMINAL",
+        progress: { noProgressHandoffStreak: 8, terminalNoProgress: true } });
+      expect(value.repository.getMission(value.context.mission.id)?.status).toBe("FAILED_TERMINAL");
+      expect(value.repository.listAttempts(value.context.mission.id).at(-1)).toMatchObject({
+        status: "FAILED_TERMINAL", failureClass: "MODEL_STALL", failureCode: "mission_agent_loop_no_progress",
+      });
+      expect(value.repository.listCheckpoints(value.context.mission.id)
+        .filter(checkpoint => (checkpoint.state as any)?.missionEvent === "CODEX_AGENT_LOOP_NO_PROGRESS_TERMINAL"))
+        .toHaveLength(1);
+      expect(value.repository.listRecoveryEvents(value.context.mission.id)).toHaveLength(0);
+      expect(value.repository.listCheckpoints(value.context.mission.id)
+        .filter(checkpoint => checkpoint.operationId === operation.id && checkpoint.eventType === "TOOL_DISPATCHED"))
+        .toHaveLength(1);
       expect(value.repository.listAttempts(value.context.mission.id).at(-1)?.codexThreadId)
         .toBe("thread-progress-aware");
     } finally {

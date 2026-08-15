@@ -4,6 +4,8 @@ export const CODEX_AGENT_LOOP_FORCE_REPLAN_STREAK = 3;
 export const CODEX_AGENT_LOOP_AUTONOMOUS_CONTINUATION_STREAK = 5;
 export const CODEX_AGENT_LOOP_FORCE_REPLAN_MIN_AGE_MS = 2 * 60_000;
 export const CODEX_AGENT_LOOP_AUTONOMOUS_CONTINUATION_MIN_AGE_MS = 5 * 60_000;
+export const CODEX_AGENT_LOOP_NO_PROGRESS_TERMINAL_STREAK = 8;
+export const CODEX_AGENT_LOOP_NO_PROGRESS_TERMINAL_MIN_AGE_MS = 10 * 60_000;
 
 export type AgentLoopProgressKind =
   | "NEW_TOOL_OPERATION_IDENTITY"
@@ -37,6 +39,7 @@ export interface AgentLoopProgressSnapshot {
   progressReset: boolean;
   totalHandoffs: number;
   mode: AgentLoopContinuationMode;
+  terminalNoProgress: boolean;
   progressEventsSincePreviousHandoff: AgentLoopProgressEvent[];
 }
 
@@ -112,6 +115,8 @@ export function deriveAgentLoopProgress(checkpoints: readonly MissionCheckpointR
     : noProgressHandoffStreak >= CODEX_AGENT_LOOP_FORCE_REPLAN_STREAK
         && progressAgeMs !== null && progressAgeMs >= CODEX_AGENT_LOOP_FORCE_REPLAN_MIN_AGE_MS
       ? "FORCE_REPLAN_TURN" : "NORMAL_CONTINUATION_TURN";
+  const terminalNoProgress = noProgressHandoffStreak >= CODEX_AGENT_LOOP_NO_PROGRESS_TERMINAL_STREAK
+    && progressAgeMs !== null && progressAgeMs >= CODEX_AGENT_LOOP_NO_PROGRESS_TERMINAL_MIN_AGE_MS;
   return {
     lastMeaningfulProgressAt: lastProgress?.at ?? null,
     lastMeaningfulProgressSequence: lastProgressSequence,
@@ -121,6 +126,7 @@ export function deriveAgentLoopProgress(checkpoints: readonly MissionCheckpointR
     progressReset,
     totalHandoffs: handoffs.length,
     mode,
+    terminalNoProgress,
     progressEventsSincePreviousHandoff: progressEvents.filter(event => event.sequence > previousProgressSequence).slice(-32),
   };
 }
