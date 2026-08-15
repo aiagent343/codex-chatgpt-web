@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { compileChatGptWebPrompt } from "../src/adapters/chatgpt-web/prompt";
 import { CHATGPT_WEB_MODEL_ID } from "../src/adapters/chatgpt-web/model";
 import type { CodexParsedRequest } from "../src/types";
@@ -309,7 +310,7 @@ test("native Windows tool prompt requires PowerShell 5.1-compatible commands", (
   expect(compiled.text).toContain("BitConverter");
 });
 
-test("keeps large contexts intact in the inline text envelope", () => {
+test("deterministically bounds oversized Tool Results without summarizing the task", () => {
   const token = "turn_12345678901234567890123456789012";
   const largeContent = "x".repeat(600_000);
   const large = request("high");
@@ -327,11 +328,40 @@ test("keeps large contexts intact in the inline text envelope", () => {
     token,
   );
 
-  expect(compiled.text.length).toBeGreaterThan(600_000);
-  expect(compiled.text).toContain(largeContent);
+  expect(compiled.text.length).toBeLessThan(120_000);
+  expect(compiled.text).not.toContain(largeContent);
+  expect(compiled.text).toContain("codex_tool_result_transport_excerpt");
+  expect(compiled.text).toContain('original_chars=\\"600000\\"');
+  expect(compiled.text).toContain(createHash("sha256").update(largeContent).digest("hex"));
+  expect(compiled.text).toContain(largeContent.slice(0, 2_048));
+  expect(compiled.text).toContain(largeContent.slice(-2_048));
   expect(compiled.text).toContain(token);
   expect(compiled.text).toContain(`<codex_context_json>`);
-  expect(compiled.text).not.toContain(`<codex_context_attachment>`);
-  expect(compiled.text).not.toContain("sha256");
-  expect(compiled.text).not.toContain("SHA-256");
+  expect(compiled.contextTransport).toMatchObject({
+    mode: "inline-tool-excerpts",
+    originalContextChars: expect.any(Number),
+    compactedToolResults: 1,
+  });
+});
+
+test("preserves an ordinary failed Tool Result byte-for-byte while bounding unrelated large success output", () => {
+  const token = "turn_12345678901234567890123456789012";
+  const failed = "Get-Content : Cannot find path 'C:\\missing.txt' because it does not exist.\r\nPathNotFound";
+  const large = request("high");
+  large.context.messages.push(
+    { role: "toolResult", toolCallId: "call_large", toolName: "exec_command",
+      content: "source-line\n".repeat(80_000), isError: false, timestamp: 3 },
+    { role: "toolResult", toolCallId: "call_failed", toolName: "exec_command",
+      content: failed, isError: true, timestamp: 4 },
+  );
+  const first = compileChatGptWebPrompt(large,
+    { localToolsEnabled: true, proAvailable: true }, token);
+  const second = compileChatGptWebPrompt(large,
+    { localToolsEnabled: true, proAvailable: true }, token);
+
+  expect(first.text).toBe(second.text);
+  expect(first.text).toContain(JSON.stringify(failed).slice(1, -1));
+  expect(first.text).toContain('"tool_call_id":"call_failed"');
+  expect(first.text).toContain('"is_error":true');
+  expect(first.contextTransport?.mode).toBe("inline-tool-excerpts");
 });

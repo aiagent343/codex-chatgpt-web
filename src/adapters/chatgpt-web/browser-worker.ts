@@ -1947,7 +1947,7 @@ export class ChatGptBrowserWorker {
       diagnosticPage = page;
       await diagnostics.capture(page, "browser-page-acquired");
       console.info(
-        `[chatgpt-web] browser turn ${turn.traceId} opened (transport=inline, promptChars=${prepared.text.length}, estimatedInputTokens=${estimatedInputTokens}, images=${prepared.images.length})`,
+        `[chatgpt-web] browser turn ${turn.traceId} opened (transport=${prepared.contextTransport?.mode ?? "inline"}, promptChars=${prepared.text.length}, contextChars=${prepared.contextTransport?.finalContextChars ?? prepared.text.length}, originalContextChars=${prepared.contextTransport?.originalContextChars ?? prepared.text.length}, compactedToolResults=${prepared.contextTransport?.compactedToolResults ?? 0}, estimatedInputTokens=${estimatedInputTokens}, images=${prepared.images.length})`,
       );
       await this.runStage(turn.traceId, "temporary_chat_navigation", browserStageTimeouts.navigation, () => (
         page.goto(CHATGPT_TEMPORARY_CHAT_URL, { waitUntil: "domcontentloaded", timeout: 60_000 }).then(() => undefined)

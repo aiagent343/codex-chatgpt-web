@@ -180,3 +180,26 @@ Regression coverage:
 | E long context | Thread/Turn/Item history is the primary context | Recovery evidence is limited to 3 operations x 4 KiB; handoff fields are limited to 16 KiB |
 | F Browser reconnect | Transport is not an agent decision | Native relay transient tests recreate only the Browser component and retain durable Tool Results |
 | G Provider restart | Thread resume restores the agent loop | Phase 3/4 restart tests retain Mission, Codex thread, ledger, and zero completed-operation redispatch |
+
+## Installed High context-transport finding (2026-08-15)
+
+The first installed High acceptance reached 12 durable completed operations in one Codex thread,
+but a later continuation produced a 186,680-character inline Browser prompt (estimated 54,190 input
+tokens). Three independently submitted and accepted BrowserTurns each reached `GENERATING` and then
+the ChatGPT page returned the explicit `chatgpt_transient_generation_error`. The terminal trace was
+`nr-d2372e635acd`. This was a real Browser transport/component failure, not a Tool Result failure,
+selector failure, timeout, malformed relay decision, or duplicate physical dispatch.
+
+The adapter now applies deterministic transport compaction only when the serialized context exceeds
+96,000 characters. It preserves every message, role, tool identity, and ordering. Only oversized
+`tool_result` strings are replaced with a bounded head/tail excerpt plus the original character
+length, omitted length, and SHA-256. Small failure output such as `PathNotFound` remains byte-for-byte
+intact. The model is instructed to request a targeted reread when omitted bytes are actually needed;
+the Provider does not choose a replacement command, path, tool, or strategy. If Tool Result excerpts
+cannot bring the context under the evidence-based boundary, the adapter fails explicitly instead of
+retrying an oversized request indefinitely.
+
+Regression coverage:
+
+- `deterministically bounds oversized Tool Results without summarizing the task`
+- `preserves an ordinary failed Tool Result byte-for-byte while bounding unrelated large success output`
