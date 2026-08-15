@@ -70,6 +70,12 @@ export type RecoveryPlanAction = typeof RECOVERY_PLAN_ACTIONS[number];
 export type RecoveryComponent = "browser-page" | "browser-worker" | "browser-process"
   | "codex-child" | "provider" | "workbench" | "mission-owner";
 
+export const RECOVERY_STRATEGIES = [
+  "RECREATE_BROWSER_TURN", "RESTART_BROWSER_COMPONENT", "RESTART_PROVIDER_COMPONENT",
+  "SAME_THREAD_CONTINUATION_TURN", "RESUME_COMPONENT",
+] as const;
+export type RecoveryStrategy = typeof RECOVERY_STRATEGIES[number];
+
 export interface MissionRecord {
   id: string;
   conversationId: string;
@@ -235,6 +241,7 @@ export interface RecoveryPlan {
   failureDomain?: MissionFailureDomain;
   recoveryAction?: RecoveryPlanAction;
   recoveryLevel?: number;
+  recoveryStrategy?: RecoveryStrategy;
   component?: RecoveryComponent;
   recoveryAttempt?: number;
   overallRecoveryAttempt?: number;

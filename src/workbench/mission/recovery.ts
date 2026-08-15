@@ -3,7 +3,7 @@ import type { MissionRepository } from "./repository";
 import type { MissionJournalFlusher, JournalFlushResult } from "./journal";
 import {
   PHASE4_COMPONENT_BUDGET, PHASE4_OVERALL_RECOVERY_BUDGET,
-  componentRecoveryBackoffMs, recoveryLadderStep,
+  componentRecoveryBackoffMs, recoveryStrategyLadder,
 } from "./phase4-recovery";
 import {
   isOperationTerminal,
@@ -119,7 +119,7 @@ export class MissionRecoveryCoordinator {
 
   planComponentFailure(missionId: string, failureDomain: MissionFailureDomain, summary: string): RecoveryPlan {
     const mission = this.requireOwnedMission(missionId);
-    const ladder = recoveryLadderStep(failureDomain);
+    const strategyLadder = recoveryStrategyLadder(failureDomain, this.componentBudget);
     const operations = this.repository.listOperations(missionId);
     const completedOperations = operations.filter(value => isOperationTerminal(value.status)).map(value => value.id);
     const retryableOperations = operations.filter(value => value.status === "PREPARED"
@@ -130,14 +130,20 @@ export class MissionRecoveryCoordinator {
       && value.safetyClass === "VERIFIABLE_SIDE_EFFECT").map(value => value.id);
     const unknownOperations = operations.filter(value => (value.status === "DISPATCHING" || value.status === "DISPATCHED")
       && value.safetyClass === "NON_IDEMPOTENT_SIDE_EFFECT").map(value => value.id);
-    const componentAttempts = this.repository.listRecoveryEvents(missionId)
+    const started = this.repository.listRecoveryEvents(missionId)
       .filter(event => event.eventType === "COMPONENT_RESTART_STARTED"
-        && (event.plan as any)?.component === ladder.component).length;
+        && (event.plan as any)?.failureDomain === failureDomain);
+    const ladder = strategyLadder.find(candidate => started.filter(event => {
+      const row = event.plan as any;
+      return row?.recoveryStrategy
+        ? row.recoveryStrategy === candidate.strategy
+        : row?.component === candidate.component;
+    }).length < (candidate.maxAttempts ?? this.componentBudget));
     const overall = this.repository.countRecoveryEvents(missionId, "RECOVERY_PLAN_CREATED") + 1;
-    const exhausted = componentAttempts >= this.componentBudget || overall > this.overallBudget;
+    const exhausted = !ladder || overall > this.overallBudget;
     const action = unknownOperations.length ? "WAITING_USER"
       : exhausted ? "TERMINAL"
-        : verifyRequiredOperations.length ? "RECONCILE_OPERATION" : ladder.action;
+        : verifyRequiredOperations.length ? "RECONCILE_OPERATION" : ladder!.action;
     const recommendedAction = action === "WAITING_USER" ? "WAITING_USER"
       : action === "TERMINAL" ? "TERMINAL"
         : action === "RECONCILE_OPERATION" && verifyRequiredOperations.length ? "VERIFY_BEFORE_RESUME" : "RESUME_SAFE";
@@ -146,8 +152,15 @@ export class MissionRecoveryCoordinator {
       missionId, fromCheckpointSeq: mission.lastCheckpointSeq, currentStepId: mission.currentStepId,
       interruptedAttemptId: activeAttempt?.id ?? null, completedOperations, retryableOperations,
       verifyRequiredOperations, unknownOperations, recommendedAction,
-      failureDomain, recoveryAction: action, recoveryLevel: ladder.level, component: ladder.component,
-      recoveryAttempt: componentAttempts + 1, overallRecoveryAttempt: overall, fencingToken: mission.fencingToken,
+      failureDomain, recoveryAction: action, recoveryLevel: ladder?.level,
+      recoveryStrategy: ladder?.strategy, component: ladder?.component,
+      recoveryAttempt: ladder ? started.filter(event => {
+        const row = event.plan as any;
+        return row?.recoveryStrategy
+          ? row.recoveryStrategy === ladder.strategy
+          : row?.component === ladder.component;
+      }).length + 1 : undefined,
+      overallRecoveryAttempt: overall, fencingToken: mission.fencingToken,
     };
     if (activeAttempt && ["STARTED", "ACTIVE"].includes(activeAttempt.status)) {
       this.repository.markAttemptFailure(activeAttempt.id, "FAILED_RECOVERABLE", mission.fencingToken, {
@@ -155,7 +168,7 @@ export class MissionRecoveryCoordinator {
       });
     }
     this.repository.recordRecoveryEvent(missionId, mission.fencingToken, "COMPONENT_FAILURE_DETECTED", {
-      failureDomain, component: ladder.component, summary,
+      failureDomain, component: plan.component, recoveryStrategy: plan.recoveryStrategy, summary,
     }, { stepId: mission.currentStepId ?? undefined, attemptId: activeAttempt?.id });
     this.repository.recordRecoveryEvent(missionId, mission.fencingToken, "RECOVERY_PLAN_CREATED", { ...plan, summary },
       { stepId: mission.currentStepId ?? undefined, attemptId: activeAttempt?.id });
@@ -193,7 +206,8 @@ export class MissionRecoveryCoordinator {
         return { missionId: plan.missionId, status: "TERMINAL", plan };
       }
       this.repository.recordRecoveryEvent(plan.missionId, mission.fencingToken, "COMPONENT_RESTART_STARTED", {
-        component: plan.component, failureDomain: plan.failureDomain, recoveryAttempt: plan.recoveryAttempt,
+        component: plan.component, failureDomain: plan.failureDomain, recoveryStrategy: plan.recoveryStrategy,
+        recoveryAttempt: plan.recoveryAttempt,
       });
       await this.sleep(componentRecoveryBackoffMs(plan.failureDomain!, plan.recoveryAttempt ?? 1, plan.missionId));
       try {
@@ -203,7 +217,8 @@ export class MissionRecoveryCoordinator {
         mission = this.requireOwnedMission(plan.missionId);
         this.repository.recordRecoveryEvent(plan.missionId, mission.fencingToken, "COMPONENT_RESTART_FAILED", {
           component: plan.component, failureDomain: plan.failureDomain,
-          recoveryAttempt: plan.recoveryAttempt, message: error instanceof Error ? error.message : String(error),
+          recoveryStrategy: plan.recoveryStrategy, recoveryAttempt: plan.recoveryAttempt,
+          message: error instanceof Error ? error.message : String(error),
         });
         const retryPlan = this.planComponentFailure(plan.missionId, plan.failureDomain!,
           error instanceof Error ? error.message : String(error));
@@ -217,10 +232,12 @@ export class MissionRecoveryCoordinator {
       }
       mission = this.requireOwnedMission(plan.missionId);
       this.repository.recordRecoveryEvent(plan.missionId, mission.fencingToken, "COMPONENT_RESTART_SUCCEEDED", {
-        component: plan.component, failureDomain: plan.failureDomain, recoveryAttempt: plan.recoveryAttempt,
+        component: plan.component, failureDomain: plan.failureDomain, recoveryStrategy: plan.recoveryStrategy,
+        recoveryAttempt: plan.recoveryAttempt,
       });
       this.repository.recordRecoveryEvent(plan.missionId, mission.fencingToken, "MISSION_RECOVERY_SUCCEEDED", {
-        component: plan.component, failureDomain: plan.failureDomain, recoveryAttempt: plan.recoveryAttempt,
+        component: plan.component, failureDomain: plan.failureDomain, recoveryStrategy: plan.recoveryStrategy,
+        recoveryAttempt: plan.recoveryAttempt,
       });
       return { missionId: plan.missionId, status: "RECOVERED", plan };
     } finally {

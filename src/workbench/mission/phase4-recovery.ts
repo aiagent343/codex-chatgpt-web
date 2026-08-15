@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type {
-  MissionFailureDomain, RecoveryComponent, RecoveryPlanAction,
+  MissionFailureDomain, RecoveryComponent, RecoveryPlanAction, RecoveryStrategy,
 } from "./types";
 
 export const PHASE4_COMPONENT_BUDGET = 3;
@@ -10,6 +10,8 @@ export interface RecoveryLadderStep {
   level: number;
   action: RecoveryPlanAction;
   component: RecoveryComponent;
+  strategy?: RecoveryStrategy;
+  maxAttempts?: number;
 }
 
 const FAILURE_LADDER: Record<MissionFailureDomain, RecoveryLadderStep> = {
@@ -29,6 +31,28 @@ const FAILURE_LADDER: Record<MissionFailureDomain, RecoveryLadderStep> = {
 
 export function recoveryLadderStep(domain: MissionFailureDomain): RecoveryLadderStep {
   return FAILURE_LADDER[domain];
+}
+
+/**
+ * The Provider already tried the original BrowserTurn plus bounded fresh
+ * BrowserTurns before TRANSPORT_DISCONNECT reaches the Mission runtime. From
+ * here each declined strategy advances to a different component boundary;
+ * repeating one unsupported plan must not consume the whole Mission budget.
+ */
+export function recoveryStrategyLadder(domain: MissionFailureDomain,
+  defaultBudget = PHASE4_COMPONENT_BUDGET): RecoveryLadderStep[] {
+  if (domain === "TRANSPORT_DISCONNECT") return [
+    { level: 2, action: "RECREATE_BROWSER", component: "browser-page",
+      strategy: "RECREATE_BROWSER_TURN", maxAttempts: 1 },
+    { level: 3, action: "RECREATE_BROWSER", component: "browser-process",
+      strategy: "RESTART_BROWSER_COMPONENT", maxAttempts: 1 },
+    { level: 4, action: "SAFE_RESUME", component: "provider",
+      strategy: "RESTART_PROVIDER_COMPONENT", maxAttempts: 1 },
+    { level: 5, action: "RESUME_CODEX", component: "codex-child",
+      strategy: "SAME_THREAD_CONTINUATION_TURN", maxAttempts: 1 },
+  ];
+  const current = recoveryLadderStep(domain);
+  return [{ ...current, strategy: "RESUME_COMPONENT", maxAttempts: defaultBudget }];
 }
 
 export function classifyMissionFailure(error: unknown): MissionFailureDomain {

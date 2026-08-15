@@ -16,6 +16,8 @@ const MAX_AGENT_LOOP_HANDOFF_FIELD_CHARS = 16 * 1024;
 const MAX_AGENT_LOOP_PROGRESS_OPERATIONS = 12;
 const MAX_AGENT_LOOP_UNSATISFIED_REQUIREMENTS = 12;
 const MAX_AGENT_LOOP_LAST_TOOL_RESULTS = 8;
+const MAX_COMPONENT_RESUME_OPERATIONS = 12;
+const MAX_COMPONENT_RESUME_GAPS = 12;
 const DEFAULT_OVERALL_RECOVERY_BUDGET = 6;
 const DEFAULT_PER_ERROR_RECOVERY_BUDGET = 2;
 
@@ -596,24 +598,42 @@ export class PostToolRecoveryCoordinator {
       && !((operation.status === "PREPARED" || operation.status === "FAILED")
         && (operation.safetyClass === "READ_ONLY" || operation.safetyClass === "IDEMPOTENT")));
     if ((!allowNoOperations && operations.length === 0) || unsafeUnresolved) return null;
-    const previousAttempt = this.repository.listAttempts(mission.id).at(-1);
+    const attempts = this.repository.listAttempts(mission.id);
+    const previousAttempt = attempts.at(-1);
+    const threadAttempt = [...attempts].reverse().find(candidate => Boolean(candidate.codexThreadId));
+    // Browser-only continuation attempts intentionally have no Codex thread
+    // binding. Resolve the durable lineage before mutating Step/Attempt state.
+    if (!threadAttempt?.codexThreadId) return null;
     this.repository.transitionStep(step.id, "RUNNING", mission.fencingToken);
     const attempt = this.repository.createAttempt({ missionId: mission.id, stepId: step.id, component: attemptComponent,
       ...(previousAttempt ? { recoveryFromAttemptId: previousAttempt.id } : {}) }, mission.fencingToken);
     this.repository.transitionAttempt(attempt.id, "STARTED", mission.fencingToken);
     const activeAttempt = this.repository.transitionAttempt(attempt.id, "ACTIVE", mission.fencingToken);
-    if (previousAttempt?.codexThreadId) {
-      this.repository.bindAttemptRuntime(activeAttempt.id, mission.fencingToken, { codexThreadId: previousAttempt.codexThreadId });
-    }
+    const boundAttempt = this.repository.bindAttemptRuntime(activeAttempt.id, mission.fencingToken,
+      { codexThreadId: threadAttempt.codexThreadId });
+    const terminalOperations = operations.filter(operation => isOperationTerminal(operation.status));
+    const lastCommitted = terminalOperations.filter(operation => operation.status === "COMPLETED").at(-1);
+    const latestVerification = this.repository.latestVerificationResult(mission.id);
     const envelope = {
-      schemaVersion: 1,
+      schemaVersion: 2,
       missionId: mission.id,
       stepId: step.id,
-      attemptId: activeAttempt.id,
+      attemptId: boundAttempt.id,
+      codexThreadId: threadAttempt.codexThreadId,
+      threadSourceAttemptId: threadAttempt.id,
       recoveryReason,
+      originalGoal: mission.goal,
       missionGoal: mission.goal,
       stepObjective: step.objective,
-      completedOperations: operations.filter(operation => isOperationTerminal(operation.status)).map(operation => ({ operationId: operation.id, toolName: operation.toolName,
+      toolResultCommitted: Boolean(lastCommitted),
+      lastCommittedToolResult: lastCommitted ? { operationId: lastCommitted.id, toolName: lastCommitted.toolName,
+        canonicalInputHash: lastCommitted.canonicalInputHash, outputHash: lastCommitted.outputHash,
+        output: boundedOutput(lastCommitted.output) } : null,
+      currentProgress: { totalOperations: operations.length, terminalOperations: terminalOperations.length,
+        lastSafeCheckpointSeq: this.repository.getMission(mission.id)!.lastCheckpointSeq },
+      unsatisfiedRequirements: (latestVerification?.gaps ?? []).slice(0, MAX_COMPONENT_RESUME_GAPS)
+        .map(gap => ({ requirementId: gap.requirementId, reason: boundedOutput(gap.reason ?? gap.actual) })),
+      completedOperations: terminalOperations.slice(-MAX_COMPONENT_RESUME_OPERATIONS).map(operation => ({ operationId: operation.id, toolName: operation.toolName,
         canonicalInputHash: operation.canonicalInputHash, outputHash: operation.outputHash, output: boundedOutput(operation.output) })),
       retryableOperations: operations.filter(operation => operation.status === "PREPARED" || operation.status === "FAILED").map(operation => ({
         operationId: operation.id, toolName: operation.toolName, canonicalInputHash: operation.canonicalInputHash,
@@ -640,6 +660,8 @@ export class PostToolRecoveryCoordinator {
           "Operations listed as retryable are READ_ONLY or IDEMPOTENT and may be requested again if still needed.",
         ] : []),
         "The runtime independently blocks duplicate operation dispatch.",
+        "The Browser/transport component was disposable. Continue in the same Mission and same Codex thread from the last committed Tool Result.",
+        "The runtime has not selected a command, path, tool, or strategy; use the normal Codex harness and model reasoning to choose the next action.",
         `<continuation_recovery_envelope>${JSON.stringify(envelope)}</continuation_recovery_envelope>`,
       ].join("\n"),
     };

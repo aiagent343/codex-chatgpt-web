@@ -8,6 +8,8 @@ import { ConversationManager } from "../src/workbench/manager";
 import { encodeCodexAgentLoopHandoff } from "../src/workbench/mission/agent-loop-handoff";
 import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
 import { MissionRepository } from "../src/workbench/mission/repository";
+import { MissionJournalFlusher } from "../src/workbench/mission/journal";
+import { MissionRecoveryCoordinator } from "../src/workbench/mission/recovery";
 import type { CodexJsonEvent, CodexRunResult, CodexRunner, RunTurnOptions } from "../src/workbench/types";
 
 type Script = (options: RunTurnOptions, emit: (event: CodexJsonEvent) => Promise<void>, signal: AbortSignal) => Promise<CodexRunResult>;
@@ -295,6 +297,98 @@ describe("ConversationManager", () => {
     expect(messages.filter(message => message.eventType === "ASSISTANT")).toHaveLength(1);
     expect(repository.listAttempts(mission.id).every(attempt => !attempt.codexThreadId || attempt.codexThreadId === threadId))
       .toBe(true);
+    database.close();
+  });
+
+  test("a committed Tool Result survives temporary-generation exhaustion and resumes on the same thread", async () => {
+    const path = mkdtempSync(join(tmpdir(), "cww-manager-transport-recovery-"));
+    temporaryDirectories.push(path);
+    const database = new WorkbenchDatabase(join(path, "workbench.sqlite"));
+    const repository = new MissionRepository(database);
+    const postTool = new PostToolRecoveryCoordinator(repository, { instanceId: "manager-transport" });
+    const processRecovery = new MissionRecoveryCoordinator(repository,
+      new MissionJournalFlusher(database, join(path, "mission.jsonl")), {
+        instanceId: "manager-transport", sleep: async () => {},
+      });
+    const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b0908cc";
+    let firstPhysicalExecutions = 0;
+    let secondPhysicalExecutions = 0;
+    const prompts: string[] = [];
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn(options: RunTurnOptions,
+      emit: (event: CodexJsonEvent) => void | Promise<void>) {
+      prompts.push(options.prompt);
+      await emit({ type: "thread.started", thread_id: threadId });
+      if (prompts.length === 1) {
+        firstPhysicalExecutions += 1;
+        const command = "Get-Date";
+        const initialMission = repository.latestMissionForConversation(
+          (repository.database.sqlite.query("SELECT id FROM conversations").get() as { id: string }).id)!;
+        repository.prepareOperation({ missionId: initialMission.id, stepId: initialMission.currentStepId!,
+          attemptId: repository.listAttempts(initialMission.id).at(-1)!.id, operationKey: "transport-tool-1",
+          toolName: "shell_command", safetyClass: "READ_ONLY", operationInput: { command } }, initialMission.fencingToken);
+        await emit({ type: "item.started", item: { id: "tool-1", type: "command_execution", command, status: "in_progress" } });
+        await emit({ type: "item.completed", item: { id: "tool-1", type: "command_execution", command,
+          aggregated_output: "2026-08-15", exit_code: 0, status: "completed" } });
+        const mission = repository.latestMissionForConversation(
+          (repository.database.sqlite.query("SELECT id FROM conversations").get() as { id: string }).id)!;
+        const context = { mission, step: repository.listSteps(mission.id)[0]!, attempt: repository.listAttempts(mission.id).at(-1)! };
+        const first = postTool.startRecovery(context, { errorClass: "temporary_generation",
+          previousBrowserTurnId: "browser-original", newBrowserTurnId: "browser-r1",
+          modelRoute: "gpt-5.6-sol", effort: "high", originalDecisionContextHash: "decision" });
+        postTool.finishRecovery(first, false);
+        const second = postTool.startRecovery(context, { errorClass: "temporary_generation",
+          previousBrowserTurnId: "browser-r1", newBrowserTurnId: "browser-r2",
+          modelRoute: "gpt-5.6-sol", effort: "high", originalDecisionContextHash: "decision" });
+        postTool.finishRecovery(second, false);
+        postTool.markRecoveryExhausted(context, "temporary_generation");
+        await emit({ type: "error", message: "stream disconnected before completion: ChatGPT post-tool continuation could not be recovered safely" });
+        return { exitCode: 1, threadId, stderr: "transport lost", cancelled: false };
+      }
+      if (prompts.length === 2) {
+        expect(options.threadId).toBe(threadId);
+        expect(options.prompt).toContain('"toolResultCommitted":true');
+        expect(options.prompt).toContain("2026-08-15");
+        secondPhysicalExecutions += 1;
+        const command = "Get-Location";
+        const recoveredMission = repository.latestMissionForConversation(
+          (repository.database.sqlite.query("SELECT id FROM conversations").get() as { id: string }).id)!;
+        repository.prepareOperation({ missionId: recoveredMission.id, stepId: recoveredMission.currentStepId!,
+          attemptId: repository.listAttempts(recoveredMission.id).at(-1)!.id, operationKey: "transport-tool-2",
+          toolName: "shell_command", safetyClass: "READ_ONLY", operationInput: { command } }, recoveredMission.fencingToken);
+        await emit({ type: "item.started", item: { id: "tool-2", type: "command_execution", command, status: "in_progress" } });
+        await emit({ type: "item.completed", item: { id: "tool-2", type: "command_execution", command,
+          aggregated_output: path, exit_code: 0, status: "completed" } });
+        await emit({ type: "item.completed", item: { id: "final", type: "agent_message",
+          text: "The committed result was preserved and the recovered continuation completed." } });
+      } else {
+        const nonce = /<ZLP_VERIFY nonce="([a-f0-9]{32})">/.exec(options.prompt)?.[1];
+        if (!nonce) throw new Error("verifier nonce missing");
+        await emit({ type: "item.completed", item: { id: "verified", type: "agent_message",
+          text: `<ZLP_VERIFY nonce="${nonce}"><RESULT>PASS</RESULT><REASON_CODE>verified</REASON_CODE><GAPS>NONE</GAPS></ZLP_VERIFY nonce="${nonce}">` } });
+      }
+      await emit({ type: "turn.completed" });
+      return { exitCode: 0, threadId, stderr: "", cancelled: false };
+    } };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(path, "workbench.log")),
+      undefined, postTool, processRecovery);
+    const conversation = manager.createConversation({ cwd: path, model: "chatgpt-web/high" });
+    await manager.submitTurn(conversation.id, "Use two read-only tools and recover transport without asking me to continue.");
+    await waitFor(() => manager.activeTurnCount() === 0, 5_000);
+
+    const mission = repository.latestMissionForConversation(conversation.id)!;
+    const operations = repository.listOperations(mission.id);
+    expect(mission.status).toBe("COMPLETED");
+    expect(prompts).toHaveLength(3);
+    expect(firstPhysicalExecutions).toBe(1);
+    expect(secondPhysicalExecutions).toBe(1);
+    expect(operations).toHaveLength(2);
+    expect(new Set(operations.map(operation => operation.canonicalInputHash)).size).toBe(2);
+    expect(repository.listAttempts(mission.id).every(attempt => !attempt.codexThreadId || attempt.codexThreadId === threadId)).toBe(true);
+    const events = repository.listRecoveryEvents(mission.id);
+    expect(events.some(event => event.eventType === "COMPONENT_RESTART_SUCCEEDED")).toBe(true);
+    expect(events.some(event => event.eventType === "MISSION_RECOVERY_EXHAUSTED")).toBe(false);
+    expect(database.listMessages(conversation.id).filter(message => message.eventType === "USER")).toHaveLength(1);
+    expect(database.listMessages(conversation.id).filter(message => message.eventType === "ASSISTANT")).toHaveLength(1);
     database.close();
   });
 

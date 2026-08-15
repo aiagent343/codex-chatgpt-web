@@ -163,6 +163,84 @@ describe("Mission Runtime Phase 4 process recovery", () => {
     value.database.close();
   });
 
+  test("post-tool resume inherits the durable thread across browser-only continuation attempts", () => {
+    const value = fixture();
+    const completed = completeTool(value, "committed-read", "READ_ONLY");
+    const first = value.postTool.startRecovery(value.context, {
+      errorClass: "temporary_generation", previousBrowserTurnId: "browser-original",
+      newBrowserTurnId: "browser-recovery-1", modelRoute: "gpt-5.6-sol", effort: "high",
+      originalDecisionContextHash: "decision",
+    });
+    value.postTool.finishRecovery(first, false);
+    const second = value.postTool.startRecovery(value.context, {
+      errorClass: "temporary_generation", previousBrowserTurnId: "browser-recovery-1",
+      newBrowserTurnId: "browser-recovery-2", modelRoute: "gpt-5.6-sol", effort: "high",
+      originalDecisionContextHash: "decision",
+    });
+    value.postTool.finishRecovery(second, false);
+    value.postTool.markRecoveryExhausted(value.context, "temporary_generation");
+
+    const resumed = value.postTool.resumeAfterComponentFailure(value.context.mission.id,
+      "browser continuation lost after committed Tool Result");
+    expect(resumed).not.toBeNull();
+    expect(resumed?.context.mission.id).toBe(value.context.mission.id);
+    expect(resumed?.context.attempt.codexThreadId).toBe(value.context.attempt.codexThreadId);
+    expect(resumed?.prompt).toContain('"toolResultCommitted":true');
+    expect(resumed?.prompt).toContain(`"operationId":"${completed.id}"`);
+    expect(resumed?.prompt).toContain('"recoveryReason":"browser continuation lost after committed Tool Result"');
+    expect(value.repository.listOperations(value.context.mission.id)).toHaveLength(1);
+    const completedCheckpoint = value.repository.listCheckpoints(value.context.mission.id)
+      .findLast(checkpoint => checkpoint.eventType === "TOOL_COMPLETED");
+    expect(completedCheckpoint?.state).toMatchObject({ toolResultCommitted: true, authoritative: true });
+    value.database.close();
+  });
+
+  test("transport recovery switches distinct strategies instead of repeating a declined plan", async () => {
+    const value = fixture();
+    const completed = completeTool(value, "strategy-read", "READ_ONLY");
+    value.postTool.markActiveAttemptFailure(value.context.mission.id, "TRANSPORT_DISCONNECT", "lost");
+    const plan = value.recovery.planComponentFailure(value.context.mission.id, "TRANSPORT_DISCONNECT", "lost");
+    const result = await value.recovery.execute(plan, {
+      recreateBrowserPage: () => false,
+      restartBrowserProcess: () => false,
+      restartProvider: () => true,
+    });
+    expect(result.status).toBe("RECOVERED");
+    const started = value.repository.listRecoveryEvents(value.context.mission.id)
+      .filter(event => event.eventType === "COMPONENT_RESTART_STARTED")
+      .map(event => (event.plan as any).recoveryStrategy);
+    expect(started).toEqual(["RECREATE_BROWSER_TURN", "RESTART_BROWSER_COMPONENT", "RESTART_PROVIDER_COMPONENT"]);
+    expect(new Set(started).size).toBe(3);
+    expect(value.repository.listRecoveryEvents(value.context.mission.id)
+      .some(event => event.eventType === "MISSION_RECOVERY_EXHAUSTED")).toBe(false);
+    expect(value.repository.getOperation(completed.id)?.status).toBe("COMPLETED");
+    expect(value.repository.listOperations(value.context.mission.id)).toHaveLength(1);
+    value.database.close();
+  });
+
+  test("browser and Provider recovery preserve the same Mission thread and committed result", async () => {
+    for (const domain of ["BROWSER_PROCESS_CRASH", "PROVIDER_PROCESS_LOST"] as const) {
+      const value = fixture();
+      const completed = completeTool(value, `${domain}-read`, "READ_ONLY");
+      value.postTool.markActiveAttemptFailure(value.context.mission.id, domain, domain);
+      const plan = value.recovery.planComponentFailure(value.context.mission.id, domain, domain);
+      let resumedThread: string | null | undefined;
+      const resume = () => {
+        const resumed = value.postTool.resumeAfterComponentFailure(value.context.mission.id, domain);
+        resumedThread = resumed?.context.attempt.codexThreadId;
+        return Boolean(resumed);
+      };
+      const result = await value.recovery.execute(plan, {
+        restartBrowserProcess: resume, restartProvider: resume,
+      });
+      expect(result.status).toBe("RECOVERED");
+      expect(resumedThread).toBe(value.context.attempt.codexThreadId);
+      expect(value.repository.getOperation(completed.id)?.status).toBe("COMPLETED");
+      expect(value.repository.listOperations(value.context.mission.id)).toHaveLength(1);
+      value.database.close();
+    }
+  });
+
   test("recovery journal remains transactional and flushes all component events", async () => {
     const value = fixture(); completeTool(value, "read", "READ_ONLY");
     value.postTool.markActiveAttemptFailure(value.context.mission.id, "WORKBENCH_PROCESS_LOST", "restart");

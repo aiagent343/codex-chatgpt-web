@@ -638,7 +638,8 @@ export class MissionRepository {
     if (event) this.mutateWithCheckpoint(current.missionId, expectedFencingToken, event,
       { operationId: id, status,
         missionEvent: status === "DISPATCHING" ? "TOOL_DISPATCH_STARTED" : status === "DISPATCHED" ? "TOOL_DISPATCHED" : "TOOL_COMPLETED",
-        outputHash: fields.output === undefined ? current.outputHash : sha256(outputText) },
+        outputHash: fields.output === undefined ? current.outputHash : sha256(outputText),
+        ...(status === "COMPLETED" ? { toolResultCommitted: true, authoritative: true } : {}) },
       mutate, { stepId: current.stepId, attemptId: current.attemptId, operationId: id });
     else this.database.sqlite.transaction(() => { this.assertFence(current.missionId, expectedFencingToken); mutate(); })();
     return operationFromRow(this.database.sqlite.query("SELECT * FROM mission_operations WHERE id=?").get(id));

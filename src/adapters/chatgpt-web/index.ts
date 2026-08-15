@@ -405,7 +405,6 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                     ? compilePostToolContinuationRecoveryPrompt(parsed, turnCapabilities, relayNonce, recoveryEnvelope)
                     : compiledPrompt;
                   const injectedFault = completedToolOutputs > 0 && missionContext && !recoveryEnvelope
-                    && missionRecovery?.hasCompletedSideEffect(missionContext.mission.id)
                     ? takePhase3PostToolFault(missionContext.mission.id)
                     : null;
                   if (injectedFault) throw injectedFault;

@@ -99,7 +99,7 @@ describe("Phase 3 native relay post-tool recovery", () => {
       resetPhase3PostToolFaultsForTest();
       delete process.env[PHASE3_POST_TOOL_FAULT_ENV];
       expect(takePhase3PostToolFault("mission-off")).toBeNull();
-      for (const fault of ["stall", "capacity", "transport_disconnect", "page_crash"] as const) {
+      for (const fault of ["stall", "capacity", "temporary_generation", "transport_disconnect", "page_crash"] as const) {
         process.env[PHASE3_POST_TOOL_FAULT_ENV] = fault;
         const first = takePhase3PostToolFault(`mission-${fault}`);
         expect(first).toBeInstanceOf(ChatGptWebAdapterError);
