@@ -698,16 +698,6 @@ export class ConversationManager {
       throw new Error("Codex agent-loop handoff does not match the active Mission");
     }
     const outcome = this.missionRecovery.prepareCodexAgentLoopTurn(activeMissionId, handoff.operationIds);
-    if (outcome.action === "TERMINAL") {
-      this.database.updateConversation(conversation.id, { status: "error" });
-      this.publishStatus(conversation.id,
-        "Mission stopped after the bounded Codex agent-loop handoff budget was exhausted.",
-        "mission_agent_loop_terminal", { missionId: activeMissionId, runId, reasonCode: outcome.reasonCode });
-      this.logger.write("error", "turn.codex_agent_loop_handoff_exhausted", {
-        conversationId: conversation.id, runId, missionId: activeMissionId,
-      });
-      return;
-    }
     const nextRunId = randomUUID();
     const nextController = new AbortController();
     const artifact = this.artifacts?.isPresentationRequest(outcome.context.mission.goal)
@@ -717,10 +707,24 @@ export class ConversationManager {
     this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
     this.publishStatus(conversation.id, "Codex is continuing from the authoritative completed Tool Result.",
       "mission_agent_loop_handoff", { missionId: activeMissionId, runId: nextRunId,
-        turnOrdinal: outcome.turnOrdinal, operationCount: handoff.operationIds.length });
+        turnOrdinal: outcome.turnOrdinal, operationCount: handoff.operationIds.length,
+        handoffOrdinal: outcome.progress.totalHandoffs + 1,
+        continuationMode: outcome.progress.mode,
+        noProgressHandoffStreak: outcome.progress.noProgressHandoffStreak,
+        progressReset: outcome.progress.progressReset,
+        lastMeaningfulProgressAt: outcome.progress.lastMeaningfulProgressAt,
+        lastMeaningfulProgressSequence: outcome.progress.lastMeaningfulProgressSequence,
+        progressAgeMs: outcome.progress.progressAgeMs });
     this.logger.write("info", "turn.codex_agent_loop_handoff_started", {
       conversationId: conversation.id, previousRunId: runId, runId: nextRunId, missionId: activeMissionId,
       turnOrdinal: outcome.turnOrdinal, operationCount: handoff.operationIds.length, traceId: handoff.traceId,
+      handoffOrdinal: outcome.progress.totalHandoffs + 1,
+      continuationMode: outcome.progress.mode,
+      noProgressHandoffStreak: outcome.progress.noProgressHandoffStreak,
+      progressReset: outcome.progress.progressReset,
+      lastMeaningfulProgressAt: outcome.progress.lastMeaningfulProgressAt,
+      lastMeaningfulProgressSequence: outcome.progress.lastMeaningfulProgressSequence,
+      progressAgeMs: outcome.progress.progressAgeMs,
     });
     const threadId = outcome.context.attempt.codexThreadId ?? conversation.codexThreadId;
     if (!threadId) throw new Error("Codex thread unavailable after agent-loop handoff");

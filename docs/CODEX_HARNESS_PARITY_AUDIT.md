@@ -203,3 +203,36 @@ Regression coverage:
 
 - `deterministically bounds oversized Tool Results without summarizing the task`
 - `preserves an ordinary failed Tool Result byte-for-byte while bounding unrelated large success output`
+
+## Progress-aware handoff supervisor (2026-08-15)
+
+Real Mission `7c057c36-1e66-46f3-a5a4-22848bd739a0`, conversation
+`8ff1afe3-fad7-42ba-960b-0339e41bd1e9`, and Codex thread
+`01a0034b-cd8c-7a31-afc7-d840c11b51a9` proved that the original handoff safety limit was
+Mission-cumulative rather than a no-progress streak. `prepareCodexAgentLoopTurn` counted every prior
+`codex-agent-loop-handoff` Attempt and terminally failed the Mission at eight. New successful
+operations at 11:09 and 11:11 did not reset that counter; the eighth real handoff was accepted after
+those operations, and the next requested handoff failed the Mission at 11:17.
+
+The fixed supervisor derives its state from durable Mission checkpoints rather than an in-memory or
+cumulative counter:
+
+- `lastMeaningfulProgressSequence` and `lastMeaningfulProgressAt` identify the latest durable new
+  operation identity, ToolOutput, filesystem evidence, plan, Step, verifier finding, non-handoff
+  Codex Turn, or state advancement.
+- `noProgressHandoffStreak` increments only when none of those events occurred since the previous
+  handoff. Any new ToolOutput resets it to zero even when that output is an ordinary nonzero exit.
+- Re-plan escalation requires both a no-progress streak and minimum progress age. Handoff count,
+  operation count, Turn count, and Mission runtime are not terminal conditions.
+- Reaching the escalation thresholds starts a same-Mission, same-thread `FORCE_REPLAN_TURN` or
+  `AUTONOMOUS_CONTINUATION_TURN`. It never transitions the Mission or Step to a terminal state.
+- The continuation envelope contains the original goal, bounded operation identities/hashes, last
+  authoritative Tool Results, latest verifier gaps, and progress metadata. It does not choose a
+  command, path, tool, or technical strategy.
+
+Regression coverage:
+
+- `11:09 and 11:11 style successful operations reset a long no-progress handoff streak`
+- `more than eight cumulative handoffs with real progress never fails the Mission`
+- `genuine no-progress handoffs escalate prompts without terminal Mission state`
+- `real progress after seven handoffs resets the streak and the Mission completes without user follow-up`

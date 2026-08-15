@@ -217,6 +217,87 @@ describe("ConversationManager", () => {
     database.close();
   });
 
+  test("real progress after seven handoffs resets the streak and the Mission completes without user follow-up", async () => {
+    const path = mkdtempSync(join(tmpdir(), "cww-manager-progress-aware-"));
+    temporaryDirectories.push(path);
+    const database = new WorkbenchDatabase(join(path, "workbench.sqlite"));
+    const repository = new MissionRepository(database);
+    const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "manager-progress-aware" });
+    const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b0908bb";
+    const prompts: string[] = [];
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn(options: RunTurnOptions,
+      emit: (event: CodexJsonEvent) => void | Promise<void>) {
+      prompts.push(options.prompt);
+      const call = prompts.length;
+      await emit({ type: "thread.started", thread_id: threadId });
+      const mission = repository.database.sqlite.query("SELECT id FROM missions").get() as { id: string };
+      const emitOperation = async (ordinal: number, exitCode: number) => {
+        const command = exitCode === 0 ? `Get-ChildItem C:\\safe\\progress-${ordinal}`
+          : `Get-Content C:\\missing\\progress-${ordinal}.json`;
+        const missionRecord = repository.getMission(mission.id)!;
+        const attempt = repository.listAttempts(mission.id).at(-1)!;
+        repository.prepareOperation({ missionId: mission.id, stepId: missionRecord.currentStepId!,
+          attemptId: attempt.id, operationKey: `manager-progress-${ordinal}`, toolName: "shell_command",
+          safetyClass: "READ_ONLY", operationInput: { command } }, missionRecord.fencingToken);
+        await emit({ type: "item.started", item: { id: `progress-${ordinal}`, type: "command_execution",
+          command, status: "in_progress" } });
+        await emit({ type: "item.completed", item: { id: `progress-${ordinal}`, type: "command_execution",
+          command, aggregated_output: exitCode === 0 ? `evidence-${ordinal}` : `PathNotFound progress-${ordinal}`,
+          exit_code: exitCode, status: exitCode === 0 ? "completed" : "failed" } });
+        return repository.listOperations(mission.id).at(-1)!;
+      };
+      if (call <= 10) {
+        let operation = repository.listOperations(mission.id).at(-1);
+        if (call === 1) operation = await emitOperation(0, 1);
+        if (call === 8) operation = await emitOperation(1, 0);
+        if (call === 9) operation = await emitOperation(2, 0);
+        if (call === 10) operation = await emitOperation(3, 1);
+        if (!operation) throw new Error("progress operation missing");
+        await emit({ type: "item.completed", item: { id: `handoff-${call}`, type: "agent_message",
+          text: encodeCodexAgentLoopHandoff({ schemaVersion: 1, kind: "COMPLETED_OPERATION_RECONCILIATION",
+            missionId: mission.id, operationIds: [operation.id], traceId: `progress-trace-${call}` }) } });
+      } else if (call === 11) {
+        await emit({ type: "item.completed", item: { id: "final", type: "agent_message",
+          text: "The long task continued after new evidence and is now complete." } });
+      } else if (call === 12) {
+        await emitOperation(4, 0);
+        await emit({ type: "item.completed", item: { id: "repaired-final", type: "agent_message",
+          text: "The verifier gap was repaired in the same thread and all operations are resolved." } });
+      } else {
+        const nonce = /<ZLP_VERIFY nonce="([a-f0-9]{32})">/.exec(options.prompt)?.[1];
+        if (!nonce) throw new Error("verifier nonce missing");
+        await emit({ type: "item.completed", item: { id: "verified", type: "agent_message",
+          text: `<ZLP_VERIFY nonce="${nonce}"><RESULT>PASS</RESULT><REASON_CODE>verified</REASON_CODE><GAPS>NONE</GAPS></ZLP_VERIFY nonce="${nonce}">` } });
+      }
+      await emit({ type: "turn.completed" });
+      return { exitCode: 0, threadId, stderr: "", cancelled: false };
+    } };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(path, "workbench.log")),
+      undefined, recovery);
+    const conversation = manager.createConversation({ cwd: path, model: "chatgpt-web/high" });
+    await manager.submitTurn(conversation.id, "Complete this long task without asking me to continue.");
+    await waitFor(() => manager.activeTurnCount() === 0, 8_000);
+
+    const mission = repository.latestMissionForConversation(conversation.id)!;
+    const messages = database.listMessages(conversation.id);
+    expect(prompts).toHaveLength(13);
+    expect(mission.status).toBe("COMPLETED");
+    expect(repository.listAttempts(mission.id).filter(attempt => attempt.component === "codex-agent-loop-handoff"))
+      .toHaveLength(10);
+    expect(repository.listOperations(mission.id)).toHaveLength(5);
+    expect(repository.listAttempts(mission.id).filter(attempt => attempt.component === "verify-gap-repair"))
+      .toHaveLength(1);
+    const handoffs = messages.filter(message => message.metadata.code === "mission_agent_loop_handoff");
+    expect(handoffs).toHaveLength(10);
+    expect(handoffs.filter(message => message.metadata.progressReset === true).length).toBeGreaterThanOrEqual(3);
+    expect(messages.some(message => message.metadata.code === "mission_agent_loop_terminal")).toBe(false);
+    expect(messages.filter(message => message.eventType === "USER")).toHaveLength(1);
+    expect(messages.filter(message => message.eventType === "ASSISTANT")).toHaveLength(1);
+    expect(repository.listAttempts(mission.id).every(attempt => !attempt.codexThreadId || attempt.codexThreadId === threadId))
+      .toBe(true);
+    database.close();
+  });
+
   test("namespaces reset CLI item ids across multiple resumed turns", async () => {
     const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b09082e";
     const toolTurn = (output: string): Script => async (_options, emit) => {
