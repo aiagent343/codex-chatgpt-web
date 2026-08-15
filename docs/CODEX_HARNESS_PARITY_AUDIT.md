@@ -1,0 +1,170 @@
+# Codex Harness Parity / Single-Owner Agent Loop Audit
+
+Date: 2026-08-14  
+Baseline: `ff621dfced7d90a8492d0ec9cdb3a16e5950881c`  
+Branch: `feature/web-workbench`  
+Safety backup: `backup/pre-codex-harness-parity-20260814`
+
+## Decision
+
+`CODEX_HARNESS_OWNS_AGENT_DECISIONS=true`
+
+The Codex harness and model are the only owners of semantic decisions: which tool to call, how to interpret an ordinary tool failure, which alternate path or command to try, and whether to re-plan. The Workbench Mission Runtime owns durability, lifecycle recovery, lease/fencing, idempotency, pause/resume, telemetry, approvals, and completion verification. The ChatGPT-Web Provider maps Responses semantics to browser inference and back; it is not a second agent.
+
+## Reference evidence
+
+### Local Codex 0.146.1 protocol
+
+The locally generated experimental App Server schema defines:
+
+- a Thread as the durable conversation;
+- a Turn as one user request plus the agent work performed for it;
+- a command execution as an Item with `status`, `aggregatedOutput`, and `exitCode`;
+- `failed` as a valid completed command Item status;
+- `turn/completed` as the authoritative Turn terminal event;
+- `thread/resume` by real thread id as the preferred continuation mechanism.
+
+### Official OpenAI route trace
+
+An isolated temporary `CODEX_HOME` ran Codex CLI 0.146.1 against the official OpenAI route in an empty safe directory. One prompt required a missing-file read followed by a valid time read.
+
+```text
+thread.started 01a000f1-7f13-7553-9397-71d2a9969b70
+turn.started
+item.started   command_execution Get-Content __CODEX_PARITY_MISSING_20260814__.txt
+item.completed command_execution status=failed exit_code=1 PathNotFound
+item.started   command_execution Get-Date
+item.completed command_execution status=completed exit_code=0
+item.completed agent_message OFFICIAL_CODEX_FAILED_ITEM_CONTINUED
+turn.completed
+```
+
+The transport independently fell back from WebSocket to HTTPS before model work. That component recovery did not change the agent semantics. The failed Tool Item remained normal Turn input, and Codex chose the next command without user input.
+
+`OFFICIAL_AGENT_LOOP_TRACE=PASS`
+
+### Current ChatGPT-Web route trace
+
+Mission `fb6ce532-8c45-45ae-a9b7-d4bce8a8e9f4`, conversation `1f54c6af-454f-487f-adcc-c1bb9df4f3cf`, and Codex thread `01a000b4-67f6-7563-836e-ac7e90a6de1b` show:
+
+```text
+11 completed read-only command Items
+command Item #12: PathNotFound, exitCode=1, durable status=COMPLETED
+browser inference completed
+Provider completed-operation reconciliation loop
+Provider post-tool continuation recovery loop
+three explicit ChatGPT "Something went wrong" component failures
+adapter error -> stream disconnected
+Mission component recovery exhausted -> WAITING_USER
+```
+
+The ordinary command failure itself was not a Browser failure. It became coupled to component recovery because the Provider intercepted a repeated completed operation and tried to make the browser model perform semantic re-planning inside the same Responses request. The recovery prompt duplicated up to the complete operation history and grew to about 240k characters.
+
+`WEB_PROVIDER_AGENT_LOOP_TRACE=FAIL_AT_DUPLICATE_SEMANTIC_RECONCILIATION`
+
+## Current flow
+
+```text
+user goal
+  -> Workbench Mission (one Step assumed to equal one Codex Turn)
+  -> codex exec / resume
+  -> Codex Responses request
+  -> ChatGPT-Web browser inference
+  -> Provider tool decision
+  -> Codex executes tool
+  -> function_call_output
+  -> Provider persists ToolOutput
+  -> ChatGPT-Web continuation
+     -> if identical terminal operation:
+        Provider selects evidence and instructs a replacement strategy
+        -> bounded semantic reconciliation loop
+        -> repeated decision becomes WAITING_USER
+     -> if Browser transient:
+        Provider rebuilds a large post-tool semantic prompt
+        -> recovery exhaustion becomes WAITING_USER/stream disconnect
+  -> assistant final
+  -> completion verifier
+```
+
+Semantic ownership is split across Codex, the browser prompt/adapter, and Mission Runtime.
+
+## Target flow
+
+```text
+user goal
+  -> durable Mission
+  -> Codex Turn #1 in one real Codex thread
+  -> model -> tool -> completed Tool Item (success or failure) -> model ...
+  -> assistant final ends Turn #1
+  -> completion verifier
+     -> PASS: Mission COMPLETED
+     -> FAIL_RECOVERABLE: Codex Repair Turn #2 in the same thread
+        (original goal + verifier gaps + minimal durable evidence)
+     -> true user ambiguity/approval/unknown non-idempotent result: WAITING_USER
+
+duplicate terminal operation guard:
+  Provider blocks physical redispatch deterministically
+  -> emits a non-user runtime handoff terminal response
+  -> Workbench starts the next Codex Turn in the same thread
+  -> injects only the prior authoritative ToolOutput and operation identity
+  -> Codex owns the next semantic decision
+
+actual component failure:
+  Browser/Provider/Codex/Workbench lifecycle recovery
+  -> preserve Mission, thread, ledger, and checkpoint
+  -> resume current request when safe, otherwise start a same-thread continuation Turn
+  -> never reinterpret shell stderr as a component failure
+```
+
+Browser pages and Temporary Chats remain disposable. SQLite Mission state, the Codex thread, and the operation ledger remain authoritative.
+
+## Module classification
+
+| FILE | CURRENT_RESPONSIBILITY | KEEP | SIMPLIFY | MOVE_TO_CODEX | REMOVE | RISK |
+|---|---|---|---|---|---|---|
+| `src/workbench/codex-runner.ts` | Launches Codex 0.146.1, true thread resume, streams Thread/Turn/Item JSONL | CLI pin, `exec resume`, Item events | Record explicit Turn lifecycle evidence | All semantic tool/error decisions already belong to Codex | None | Low |
+| `src/adapters/chatgpt-web/index.ts` | Responses mapping, BrowserTurn lifecycle, relay framing, transient retry, durable operation admission, semantic reconciliation loop | Responses/tool mapping, strict relay framing, actual transient recovery, ledger dispatch gate | Component recovery payload and terminal handling | Replacement command/path/strategy selection | Nested `completedOperationReconciliation` agent loop and `WAITING_USER` escalation | Medium |
+| `src/adapters/chatgpt-web/prompt.ts` | Normal request mapping plus malformed-frame, component recovery, and failed-operation re-plan prompts | Normal Responses mapping and strict nonce-frame instructions | Post-tool component prompt to minimal transport metadata | Failed-operation analysis and re-plan | `mission_reconciliation_priority`, path heuristics, output identity gate | Medium |
+| `src/workbench/mission/post-tool-recovery.ts` | Mission/attempt/operation ledger, safety classes, output persistence, Browser recovery, evidence ranking, re-plan exhaustion | Lease/fencing, operation identity, terminal output, pause boundary, unknown non-idempotent gate, verifier repair | Bounded component checkpoint and same-thread handoff | Ordinary failure interpretation and next action | Relevant-success ranking, command/path hints, repeated-failure `WAITING_USER` | Medium |
+| `src/workbench/manager.ts` | Runs Codex Turns, records Items, routes all nonzero Turn exits into process recovery, runs verifier/repair | Item persistence, true thread reuse, completion verifier, lifecycle recovery | Distinguish runtime handoff from user assistant final; classify component failures only | Tool correction and re-plan | Task-level repeated-error user escalation | Medium |
+| `src/workbench/mission/completion.ts` | Candidate final verification and repair budget | PASS gate and same-thread gap repair | Make Turn/Mission boundary explicit in diagnostics | Repair implementation decisions | None | Low |
+| `src/workbench/mission/recovery.ts` | Component recovery plan and lifecycle ladder | Actual component recovery, fencing, safe replay policy | Exhaustion must be terminal unless user input is genuinely required | Task failure strategy | Generic technical-failure-to-`WAITING_USER` promotion | Medium |
+| `src/workbench/mission/repository.ts` | Durable Mission/Step/Attempt/Operation/checkpoint transitions | All durable state and idempotency | Treat multiple Codex Attempts/turn ids as 1..N Mission Turns | None | None | Low |
+
+## Invariants
+
+1. A command `exitCode != 0` is a completed Tool Item with a failed Tool Result, not a component failure.
+2. `COMPLETED_OPERATION_REAL_REEXECUTION=0` and `DUPLICATE_SIDE_EFFECT_TOOL=0` remain hard gates.
+3. Reconciliation returns the prior real ToolOutput; it never invents a corrected path or command.
+4. `WAITING_USER` is reserved for true ambiguity, required approval, mutually exclusive business choice, or unknown non-idempotent effect.
+5. A model repeating a failed command is not by itself a reason to ask the user.
+6. Assistant final ends a Codex Turn. Only verifier PASS completes the Mission.
+7. Recovery context is structured, relevant, bounded, and minimal.
+8. Browser/DOM state is never authoritative Mission state.
+
+## Implementation groups
+
+1. Add a deterministic completed-operation runtime handoff format and a same-thread Codex repair Turn. Remove Provider semantic replacement prompts and task-level `WAITING_USER` escalation.
+2. Reduce actual post-tool component recovery envelopes to bounded transport/checkpoint evidence; component recovery exhaustion remains recoverable/terminal, never an implicit user question.
+3. Make Mission 1:N Codex Turn accounting and completion/repair diagnostics explicit.
+4. Add official/web parity regressions for ordinary failure, duplicate reconciliation, test failure, plan switch, 10+ tools, long context, Browser reconnect, and Provider restart.
+
+No Phase 7 soak is authorized by this audit.
+
+## Implemented boundary
+
+- `CODEX_HARNESS_OWNS_AGENT_DECISIONS=true`.
+- The adapter no longer contains completed-operation semantic retries, path ranking, replacement-command hints, or repeated-task-failure escalation.
+- A repeated terminal operation is blocked before physical dispatch and encoded as one strict internal handoff. The Workbench consumes it without publishing a user-facing assistant answer and starts the next Codex Turn on the same `codexThreadId`.
+- The handoff contains only the original goal plus bounded authoritative operation input/output, hashes, terminal status, and exit code. The runtime explicitly does not select a new command, path, tool, or strategy.
+- Browser continuation recovery carries at most three completed operations and at most 4 KiB of output per operation. It describes transport recovery only.
+- Component recovery exhaustion and missing component handlers are structured terminal component failures. They no longer become `WAITING_USER`; unknown non-idempotent outcomes still do.
+- Assistant final remains a Turn boundary. `MissionCompletionCoordinator` still requires verifier PASS and uses same-thread repair Turns for recoverable gaps.
+
+Regression coverage:
+
+- `completed operation duplicate returns a deterministic Codex handoff without a second dispatch`
+- `PathNotFound is handed to a new same-thread Codex Turn with bounded authoritative output`
+- `one Mission automatically continues a failed Tool Item in a new Turn on the same Codex thread`
+- `exhausted component recovery remains recoverable and never invents a user decision`
+- Phase 3-6 pause/resume, restart, fencing, verifier, and unknown non-idempotent tests remain in the required regression set.

@@ -86,7 +86,7 @@ test("process restart resumes durable post-tool continuation without redispatch"
   database.close();
 });
 
-test("failed process-restart continuation stops at WAITING_USER instead of looping on startup", () => {
+test("failed process-restart continuation remains component-recoverable without inventing user input", () => {
   const root = mkdtempSync(join(tmpdir(), "cww-phase3-restart-failed-")); roots.push(root);
   const path = join(root, "workbench.sqlite");
   let database = new WorkbenchDatabase(path); databases.push(database);
@@ -111,7 +111,8 @@ test("failed process-restart continuation stops at WAITING_USER instead of loopi
   const resumed = coordinator.resumeAfterRestart(context.mission.id)!;
   coordinator.completeMission(context.mission.id, false);
   expect(resumed.context.attempt.component).toBe("process-restart-continuation");
-  expect(repository.getMission(context.mission.id)?.status).toBe("WAITING_USER");
-  expect(repository.listSteps(context.mission.id)[0]?.status).toBe("WAITING_USER");
+  expect(repository.getMission(context.mission.id)?.status).toBe("RECOVERING");
+  expect(repository.listSteps(context.mission.id)[0]?.status).toBe("RECOVERING");
+  expect(repository.listAttempts(context.mission.id).at(-1)?.status).toBe("FAILED_RECOVERABLE");
   database.close();
 });

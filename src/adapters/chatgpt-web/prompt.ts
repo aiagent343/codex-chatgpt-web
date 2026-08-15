@@ -365,84 +365,12 @@ export function compilePostToolContinuationRecoveryPrompt(
     text: [
       base.text,
       "<post_tool_continuation_recovery>",
-      "A previous BrowserTurn ended after every listed local operation was durably completed.",
-      "The Provider will reject duplicate dispatch programmatically. Do not request any completed operation again.",
-      "Use the authoritative completed ToolOutput below and continue with the next distinct tool decision or final answer.",
-      "This envelope is structured durable state, not copied browser history.",
+      "A previous Browser component Turn was interrupted after the listed local operations reached durable terminal states.",
+      "Recover the same Codex continuation represented by the original request and its ToolOutput; this is transport recovery, not a new task.",
+      "The Provider will prevent physical redispatch of an identical completed operation. The runtime has not selected a command, path, tool, or strategy.",
+      "The bounded envelope is durability metadata only. Make the next semantic decision from the normal Codex context above.",
       JSON.stringify(envelope),
       "</post_tool_continuation_recovery>",
-    ].join("\n"),
-  };
-}
-
-export function compileCompletedOperationReconciliationPrompt(
-  parsed: CodexParsedRequest,
-  capabilities: ChatGptWebCapabilities,
-  nativeRelayNonce: string,
-  envelope: unknown,
-): CompiledChatGptWebPrompt {
-  const base = compileChatGptWebPrompt(parsed, capabilities, undefined, true, nativeRelayNonce);
-  const terminalOperations = (envelope as { terminalOperations?: Array<{ outcome?: string }> })
-    .terminalOperations ?? [];
-  const taskLevelFailure = terminalOperations.some(operation => operation.outcome === "TASK_LEVEL_TOOL_FAILURE");
-  const taskLevelFailureContext = (envelope as { taskLevelFailureContext?: unknown }).taskLevelFailureContext;
-  const reconciliationAttempt = (envelope as { reconciliationAttempt?: number }).reconciliationAttempt ?? 1;
-  const priorityPrelude = taskLevelFailure ? [
-    "<mission_reconciliation_priority>",
-    "THIS IS A CONTINUATION AFTER REAL TOOL EXECUTION, NOT A NEW START OF THE ORIGINAL TASK.",
-    "The exact operation identified in task_level_failure_context already failed and is FORBIDDEN in this response.",
-    "Do not restart the original instructions and do not output that tool name plus canonical input again.",
-    "First review the compact relevantPriorSuccessfulOperations evidence below; it is selected from real durable ToolOutputs and may reveal the correction.",
-    "Derive a genuinely different command or strategy from stderr plus that successful evidence. The program has not invented a corrected path.",
-    "These constraints preserve the original task while preventing a known failed operation from being physically repeated.",
-    "<task_level_failure_context>",
-    JSON.stringify(taskLevelFailureContext ?? null),
-    "</task_level_failure_context>",
-    "</mission_reconciliation_priority>",
-  ].join("\n") : "";
-  const replanOutputGate = taskLevelFailure ? [
-    "<task_level_replan_output_gate>",
-    `REPLAN_ATTEMPT=${reconciliationAttempt}`,
-    ...(reconciliationAttempt > 1 ? [
-      "ESCALATION: THE PREVIOUS REPLAN RESPONSE VIOLATED THE GATE BY REPEATING THE FORBIDDEN OPERATION.",
-      "Do not copy the preceding response. Re-read the successful evidence and construct a materially different operation.",
-    ] : []),
-    "This final gate is the last instruction before your response and is mandatory.",
-    "Before emitting a tool decision, compare its exact tool name and raw arguments with failedCommand and failedCanonicalIdentity below.",
-    "If they identify the forbidden operation, DO NOT EMIT IT. Choose a different command or strategy, or return a truthful final blocker.",
-    "For a path failure, when a successful directory-listing evidence record contains the failed child-name tail, treat that successful command target as the container and preserve a real path boundary in any new candidate. Do not blindly concatenate the container text and child entry.",
-    "Use only the real stderr and successful evidence below; the Provider has not supplied or invented a corrected full path.",
-    "COMPACT_FAILURE_AND_SUCCESS_EVIDENCE=",
-    JSON.stringify(taskLevelFailureContext ?? null),
-    "OUTPUT_IDENTITY_MUST_DIFFER_FROM_FAILED_CANONICAL_IDENTITY=true",
-    "</task_level_replan_output_gate>",
-  ].join("\n") : "";
-  return {
-    ...base,
-    text: [
-      ...(priorityPrelude ? [priorityPrelude] : []),
-      base.text,
-      "<completed_operation_reconciliation>",
-      "Your preceding tool decision requested an operation whose exact tool identity and canonical input are already terminal in the durable Mission registry.",
-      "The Provider did not dispatch that request again. Treat the authoritative terminal result below exactly as if you had just received its ToolOutput.",
-      ...(taskLevelFailure ? [
-        "CLASSIFICATION: TASK_LEVEL_TOOL_FAILURE. This is an ordinary command/tool failure, not a Browser, Provider, Codex child, or process failure.",
-        "PREVIOUS_ATTEMPT_FAILED. Read the complete command input, stdout/stderr, status, and exitCode in the authoritative envelope.",
-        "DO_NOT_REPEAT_IDENTICAL_OPERATION. REPLAN_REQUIRED.",
-        "THIS_EXACT_OPERATION_ALREADY_FAILED. DO_NOT_REPEAT_IT.",
-        "REVIEW_STDERR_AND_RELEVANT_SUCCESSFUL_TOOL_OUTPUTS. PRODUCE_A_DIFFERENT_COMMAND_OR_STRATEGY.",
-        "Any original instruction describing the failed operation as the first command has already been satisfied by that durable terminal operation; it never authorizes repeating the command.",
-        "Review the bounded recentTerminalOperations only as secondary context; the compact priority context above is authoritative for replanning.",
-        "Produce a genuinely different command, arguments, path, or diagnostic strategy that addresses the observed error.",
-        "If this is a repeated reconciliation, THIS_OPERATION_ALREADY_FAILED. USE_A_DIFFERENT_APPROACH.",
-      ] : [
-        "Do not request any listed operation again. Continue with one genuinely distinct tool decision, or return the final answer when the task is complete.",
-      ]),
-      "A different tool name or different canonical input remains a new operation and may be requested normally.",
-      "Return exactly one nonce-framed native relay envelope and no prose outside it.",
-      JSON.stringify(envelope),
-      "</completed_operation_reconciliation>",
-      ...(replanOutputGate ? [replanOutputGate] : []),
     ].join("\n"),
   };
 }

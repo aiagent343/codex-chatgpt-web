@@ -156,9 +156,9 @@ describe("Mission Runtime Phase 4 process recovery", () => {
     const plan = value.recovery.planComponentFailure(value.context.mission.id, "PROVIDER_PROCESS_LOST", "lost");
     let restarts = 0;
     const result = await value.recovery.execute(plan, { restartProvider: () => { restarts += 1; throw new Error("start failed"); } });
-    expect(result.status).toBe("WAITING_USER");
+    expect(result.status).toBe("TERMINAL");
     expect(restarts).toBe(2);
-    expect(value.repository.getMission(value.context.mission.id)?.status).toBe("WAITING_USER");
+    expect(value.repository.getMission(value.context.mission.id)?.status).toBe("FAILED_TERMINAL");
     expect(value.repository.listRecoveryEvents(value.context.mission.id).some(event => event.eventType === "MISSION_RECOVERY_EXHAUSTED")).toBe(true);
     value.database.close();
   });

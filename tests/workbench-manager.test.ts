@@ -5,6 +5,9 @@ import { tmpdir } from "node:os";
 import { WorkbenchDatabase } from "../src/workbench/database";
 import { WorkbenchLogger } from "../src/workbench/logging";
 import { ConversationManager } from "../src/workbench/manager";
+import { encodeCodexAgentLoopHandoff } from "../src/workbench/mission/agent-loop-handoff";
+import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
+import { MissionRepository } from "../src/workbench/mission/repository";
 import type { CodexJsonEvent, CodexRunResult, CodexRunner, RunTurnOptions } from "../src/workbench/types";
 
 type Script = (options: RunTurnOptions, emit: (event: CodexJsonEvent) => Promise<void>, signal: AbortSignal) => Promise<CodexRunResult>;
@@ -135,6 +138,82 @@ describe("ConversationManager", () => {
     ]);
     expect(events[2]?.metadata.exitCode).toBe(1);
     expect(events[4]?.metadata.exitCode).toBe(0);
+    database.close();
+  });
+
+  test("one Mission automatically continues a failed Tool Item in a new Turn on the same Codex thread", async () => {
+    const path = mkdtempSync(join(tmpdir(), "cww-manager-agent-loop-"));
+    temporaryDirectories.push(path);
+    const database = new WorkbenchDatabase(join(path, "workbench.sqlite"));
+    const repository = new MissionRepository(database);
+    const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "manager-agent-loop" });
+    const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b0908aa";
+    const prompts: string[] = [];
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn(options: RunTurnOptions,
+      emit: (event: CodexJsonEvent) => void | Promise<void>) {
+      prompts.push(options.prompt);
+      const call = prompts.length;
+      await emit({ type: "thread.started", thread_id: threadId });
+      if (call === 1) {
+        const command = "Get-Content C:\\definitely-missing\\config.json";
+        const mission = repository.database.sqlite.query("SELECT id FROM missions").get() as { id: string };
+        const missionRecord = repository.getMission(mission.id)!;
+        const attempt = repository.listAttempts(mission.id).at(-1)!;
+        repository.prepareOperation({ missionId: mission.id, stepId: missionRecord.currentStepId!,
+          attemptId: attempt.id, operationKey: "manager-failed-path", toolName: "shell_command",
+          safetyClass: "READ_ONLY", operationInput: { command } }, missionRecord.fencingToken);
+        await emit({ type: "item.started", item: { id: "failed-path", type: "command_execution",
+          command, status: "in_progress" } });
+        await emit({ type: "item.completed", item: { id: "failed-path", type: "command_execution",
+          command, aggregated_output: "Exit code: 1\r\nPathNotFound: C:\\definitely-missing\\config.json",
+          exit_code: 1, status: "failed" } });
+        const operation = repository.listOperations(mission.id).at(-1)!;
+        await emit({ type: "item.completed", item: { id: "handoff", type: "agent_message",
+          text: encodeCodexAgentLoopHandoff({ schemaVersion: 1, kind: "COMPLETED_OPERATION_RECONCILIATION",
+            missionId: mission.id, operationIds: [operation.id], traceId: "manager-test-trace" }) } });
+      } else if (call === 2) {
+        expect(options.threadId).toBe(threadId);
+        expect(options.prompt).toContain("PathNotFound");
+        expect(options.prompt).toContain("The runtime has not selected a corrected command");
+        const corrected = "Get-Date";
+        const mission = repository.database.sqlite.query("SELECT id FROM missions").get() as { id: string };
+        const missionRecord = repository.getMission(mission.id)!;
+        const attempt = repository.listAttempts(mission.id).at(-1)!;
+        repository.prepareOperation({ missionId: mission.id, stepId: missionRecord.currentStepId!,
+          attemptId: attempt.id, operationKey: "manager-corrected", toolName: "shell_command",
+          safetyClass: "READ_ONLY", operationInput: { command: corrected } }, missionRecord.fencingToken);
+        await emit({ type: "item.started", item: { id: "corrected", type: "command_execution",
+          command: corrected, status: "in_progress" } });
+        await emit({ type: "item.completed", item: { id: "corrected", type: "command_execution",
+          command: corrected, aggregated_output: "2026-08-15", exit_code: 0, status: "completed" } });
+        await emit({ type: "item.completed", item: { id: "final", type: "agent_message",
+          text: "The failed path was ordinary tool input; I switched to Get-Date and completed the task." } });
+      } else {
+        expect(options.threadId).toBe(threadId);
+        const nonce = /<ZLP_VERIFY nonce="([a-f0-9]{32})">/.exec(options.prompt)?.[1];
+        if (!nonce) throw new Error("verifier nonce missing");
+        await emit({ type: "item.completed", item: { id: "verified", type: "agent_message",
+          text: `<ZLP_VERIFY nonce="${nonce}"><RESULT>PASS</RESULT><REASON_CODE>verified</REASON_CODE><GAPS>NONE</GAPS></ZLP_VERIFY nonce="${nonce}">` } });
+      }
+      await emit({ type: "turn.completed" });
+      return { exitCode: 0, threadId, stderr: "", cancelled: false };
+    } };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(path, "workbench.log")),
+      undefined, recovery);
+    const conversation = manager.createConversation({ cwd: path, model: "chatgpt-web/high" });
+    await manager.submitTurn(conversation.id, "Read a missing config, recover autonomously, then report the current date.");
+    await waitFor(() => manager.activeTurnCount() === 0, 4_000);
+
+    expect(prompts.length).toBe(3);
+    const mission = repository.latestMissionForConversation(conversation.id)!;
+    expect(mission.status).toBe("COMPLETED");
+    expect(repository.listAttempts(mission.id).filter(attempt => attempt.component === "codex-agent-loop-handoff"))
+      .toHaveLength(1);
+    expect(repository.listOperations(mission.id).map(operation => operation.status)).toEqual(["COMPLETED", "COMPLETED"]);
+    expect(database.listMessages(conversation.id).filter(message => message.eventType === "ASSISTANT"))
+      .toHaveLength(1);
+    expect(database.listMessages(conversation.id).some(message => message.metadata.code === "mission_waiting_user"))
+      .toBe(false);
     database.close();
   });
 

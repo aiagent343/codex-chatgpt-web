@@ -7,13 +7,13 @@ import { ArtifactService, type PreparedArtifact } from "./artifacts";
 import type { PostToolRecoveryCoordinator } from "./mission/post-tool-recovery";
 import type { MissionRecoveryCoordinator } from "./mission/recovery";
 import { classifyMissionFailure } from "./mission/phase4-recovery";
-import { classifyMissionRuntimeFailure } from "./mission/failure-classification";
 import { existingAbsoluteDirectory } from "./cwd";
 import { MissionCompletionCoordinator, type CompletionGateOutcome } from "./mission/completion";
 import { parseModelVerifierDecision, type VerificationGap } from "./mission/acceptance";
 import { missionPublicState, missionResumePhase } from "./mission/control";
 import type { MissionPublicState } from "./mission/types";
 import { KnownFolderResolutionError, resolveWindowsKnownFolderAsync } from "./known-folders";
+import { parseCodexAgentLoopHandoff } from "./mission/agent-loop-handoff";
 
 const MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
 const MAX_PROMPT_CHARS = 64 * 1024;
@@ -609,6 +609,11 @@ export class ConversationManager {
         throw new Error("Codex CLI completed without a final assistant message");
       } else {
         const acceptedCandidate = candidateFinal as { text: string; itemId: string | null };
+        const agentLoopHandoff = parseCodexAgentLoopHandoff(acceptedCandidate.text);
+        if (agentLoopHandoff) {
+          this.handleCodexAgentLoopHandoff(conversation, runId, agentLoopHandoff);
+          return;
+        }
         if (artifact && this.artifacts) {
           this.artifacts.failIfPending(artifact, "Codex completed without invoking the PPTX artifact generator.");
         }
@@ -639,27 +644,6 @@ export class ConversationManager {
           missionId: activeMissionId, runId,
         });
         this.logger.write("info", "turn.suspended_at_mission_pause", { conversationId: conversation.id, runId, missionId: activeMissionId });
-        return;
-      }
-      const activeMission = activeMissionId
-        ? this.missionRecovery?.repository.getMission(activeMissionId)
-        : null;
-      if (activeMission?.status === "WAITING_USER"
-        && classifyMissionRuntimeFailure(error).layer === "TASK_LEVEL_TOOL_FAILURE") {
-        this.database.updateConversation(conversation.id, { status: "idle" });
-        this.publishStatus(conversation.id,
-          "The same ordinary tool failure was returned repeatedly. The Mission is waiting for user guidance instead of restarting a component.",
-          "mission_waiting_user", {
-            missionId: activeMissionId,
-            runId,
-            reasonCode: "task_level_tool_failure_replan_exhausted",
-            classification: "TASK_LEVEL_TOOL_FAILURE",
-          });
-        this.logger.write("info", "turn.task_level_tool_replan_exhausted", {
-          conversationId: conversation.id,
-          runId,
-          missionId: activeMissionId,
-        });
         return;
       }
       const failureDomain = classifyMissionFailure(error);
@@ -705,6 +689,43 @@ export class ConversationManager {
       if (artifact && this.artifacts) this.artifacts.cleanup(artifact);
       if (this.active?.runId === runId) this.active = null;
     }
+  }
+
+  private handleCodexAgentLoopHandoff(conversation: ConversationRecord, runId: string,
+    handoff: NonNullable<ReturnType<typeof parseCodexAgentLoopHandoff>>): void {
+    const activeMissionId = this.active?.runId === runId ? this.active.missionId : undefined;
+    if (!activeMissionId || !this.missionRecovery || handoff.missionId !== activeMissionId) {
+      throw new Error("Codex agent-loop handoff does not match the active Mission");
+    }
+    const outcome = this.missionRecovery.prepareCodexAgentLoopTurn(activeMissionId, handoff.operationIds);
+    if (outcome.action === "TERMINAL") {
+      this.database.updateConversation(conversation.id, { status: "error" });
+      this.publishStatus(conversation.id,
+        "Mission stopped after the bounded Codex agent-loop handoff budget was exhausted.",
+        "mission_agent_loop_terminal", { missionId: activeMissionId, runId, reasonCode: outcome.reasonCode });
+      this.logger.write("error", "turn.codex_agent_loop_handoff_exhausted", {
+        conversationId: conversation.id, runId, missionId: activeMissionId,
+      });
+      return;
+    }
+    const nextRunId = randomUUID();
+    const nextController = new AbortController();
+    const artifact = this.artifacts?.isPresentationRequest(outcome.context.mission.goal)
+      ? this.artifacts.prepare(conversation.id, nextRunId) : null;
+    this.active = { conversationId: conversation.id, controller: nextController, runId: nextRunId, artifact,
+      missionId: activeMissionId, attemptId: outcome.context.attempt.id };
+    this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
+    this.publishStatus(conversation.id, "Codex is continuing from the authoritative completed Tool Result.",
+      "mission_agent_loop_handoff", { missionId: activeMissionId, runId: nextRunId,
+        turnOrdinal: outcome.turnOrdinal, operationCount: handoff.operationIds.length });
+    this.logger.write("info", "turn.codex_agent_loop_handoff_started", {
+      conversationId: conversation.id, previousRunId: runId, runId: nextRunId, missionId: activeMissionId,
+      turnOrdinal: outcome.turnOrdinal, operationCount: handoff.operationIds.length, traceId: handoff.traceId,
+    });
+    const threadId = outcome.context.attempt.codexThreadId ?? conversation.codexThreadId;
+    if (!threadId) throw new Error("Codex thread unavailable after agent-loop handoff");
+    void this.executeTurn({ ...conversation, codexThreadId: threadId },
+      outcome.prompt, nextRunId, nextController, artifact);
   }
 
   private async handleCompletionOutcome(conversation: ConversationRecord, runId: string, controller: AbortController,

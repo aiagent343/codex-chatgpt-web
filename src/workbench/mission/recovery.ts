@@ -135,10 +135,12 @@ export class MissionRecoveryCoordinator {
         && (event.plan as any)?.component === ladder.component).length;
     const overall = this.repository.countRecoveryEvents(missionId, "RECOVERY_PLAN_CREATED") + 1;
     const exhausted = componentAttempts >= this.componentBudget || overall > this.overallBudget;
-    const action = unknownOperations.length || exhausted ? "WAITING_USER"
-      : verifyRequiredOperations.length ? "RECONCILE_OPERATION" : ladder.action;
+    const action = unknownOperations.length ? "WAITING_USER"
+      : exhausted ? "TERMINAL"
+        : verifyRequiredOperations.length ? "RECONCILE_OPERATION" : ladder.action;
     const recommendedAction = action === "WAITING_USER" ? "WAITING_USER"
-      : action === "RECONCILE_OPERATION" && verifyRequiredOperations.length ? "VERIFY_BEFORE_RESUME" : "RESUME_SAFE";
+      : action === "TERMINAL" ? "TERMINAL"
+        : action === "RECONCILE_OPERATION" && verifyRequiredOperations.length ? "VERIFY_BEFORE_RESUME" : "RESUME_SAFE";
     const activeAttempt = this.repository.listAttempts(missionId).at(-1);
     const plan: RecoveryPlan = {
       missionId, fromCheckpointSeq: mission.lastCheckpointSeq, currentStepId: mission.currentStepId,
@@ -157,8 +159,10 @@ export class MissionRecoveryCoordinator {
     }, { stepId: mission.currentStepId ?? undefined, attemptId: activeAttempt?.id });
     this.repository.recordRecoveryEvent(missionId, mission.fencingToken, "RECOVERY_PLAN_CREATED", { ...plan, summary },
       { stepId: mission.currentStepId ?? undefined, attemptId: activeAttempt?.id });
-    if (unknownOperations.length || exhausted) this.escalateWaitingUser(missionId, mission.fencingToken, plan,
-      exhausted ? "MISSION_RECOVERY_EXHAUSTED" : "UNSAFE_OPERATION_REQUIRES_USER");
+    if (unknownOperations.length) this.escalateWaitingUser(missionId, mission.fencingToken, plan,
+      "UNSAFE_OPERATION_REQUIRES_USER");
+    else if (exhausted) this.escalateTerminal(missionId, mission.fencingToken, plan,
+      "MISSION_RECOVERY_EXHAUSTED");
     else {
       const step = mission.currentStepId ? this.repository.listSteps(missionId).find(value => value.id === mission.currentStepId) : undefined;
       if (step?.status === "RUNNING") this.repository.transitionStep(step.id, "RECOVERING", mission.fencingToken);
@@ -176,15 +180,17 @@ export class MissionRecoveryCoordinator {
       if (plan.recoveryAction === "WAITING_USER" || plan.unknownOperations.length > 0) {
         return { missionId: plan.missionId, status: "WAITING_USER", plan };
       }
+      if (plan.recoveryAction === "TERMINAL" || plan.recommendedAction === "TERMINAL") {
+        return { missionId: plan.missionId, status: "TERMINAL", plan };
+      }
       if (plan.recoveryAction === "RECONCILE_OPERATION") {
         this.escalateWaitingUser(plan.missionId, mission.fencingToken, plan, "OPERATION_RECONCILIATION_REQUIRED");
         return { missionId: plan.missionId, status: "WAITING_USER", plan };
       }
-      if (plan.recommendedAction === "TERMINAL") return { missionId: plan.missionId, status: "TERMINAL", plan };
       const handler = this.handlerFor(plan.component, hooks);
       if (!handler) {
-        this.escalateWaitingUser(plan.missionId, mission.fencingToken, plan, "COMPONENT_HANDLER_UNAVAILABLE");
-        return { missionId: plan.missionId, status: "WAITING_USER", plan };
+        this.escalateTerminal(plan.missionId, mission.fencingToken, plan, "COMPONENT_HANDLER_UNAVAILABLE");
+        return { missionId: plan.missionId, status: "TERMINAL", plan };
       }
       this.repository.recordRecoveryEvent(plan.missionId, mission.fencingToken, "COMPONENT_RESTART_STARTED", {
         component: plan.component, failureDomain: plan.failureDomain, recoveryAttempt: plan.recoveryAttempt,
@@ -203,6 +209,9 @@ export class MissionRecoveryCoordinator {
           error instanceof Error ? error.message : String(error));
         if (retryPlan.recoveryAction === "WAITING_USER") {
           return { missionId: plan.missionId, status: "WAITING_USER", plan: retryPlan };
+        }
+        if (retryPlan.recoveryAction === "TERMINAL") {
+          return { missionId: plan.missionId, status: "TERMINAL", plan: retryPlan };
         }
         return this.executeWithoutLock(retryPlan, hooks);
       }
@@ -249,6 +258,23 @@ export class MissionRecoveryCoordinator {
     }
     this.repository.recordRecoveryEvent(missionId, current.fencingToken, eventType, plan,
       { stepId: current.currentStepId ?? undefined });
+  }
+
+  private escalateTerminal(missionId: string, fencingToken: number, plan: RecoveryPlan, eventType: string): void {
+    const mission = this.repository.getMission(missionId);
+    if (!mission) return;
+    const step = mission.currentStepId
+      ? this.repository.listSteps(missionId).find(value => value.id === mission.currentStepId) : undefined;
+    if (step && ["RUNNING", "RECOVERING", "VERIFYING"].includes(step.status)) {
+      this.repository.transitionStep(step.id, "FAILED", fencingToken);
+    }
+    const current = this.repository.getMission(missionId)!;
+    if (["RUNNING", "RECOVERING", "VERIFYING"].includes(current.status)) {
+      this.repository.transitionMission(missionId, "FAILED_TERMINAL", fencingToken);
+    }
+    const terminal = this.repository.getMission(missionId)!;
+    this.repository.recordRecoveryEvent(missionId, terminal.fencingToken, eventType, plan,
+      { stepId: terminal.currentStepId ?? undefined });
   }
 
   private requireOwnedMission(missionId: string): MissionRecord {

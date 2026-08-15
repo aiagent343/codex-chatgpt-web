@@ -326,7 +326,7 @@ describe("Mission Runtime Phase 3 durable operations", () => {
     database.close();
   });
 
-  test("exhausted recovery enters WAITING_USER instead of leaving a stale running Mission", () => {
+  test("exhausted component recovery remains recoverable and never invents a user decision", () => {
     const { database, repository, coordinator, context } = fixture();
     const batch = coordinator.prepareToolBatch(parsed([]), [request("Get-Date", "call-exhausted")], "browser-a")!;
     coordinator.markBatchDispatched(batch);
@@ -336,10 +336,12 @@ describe("Mission Runtime Phase 3 durable operations", () => {
     coordinator.startRecovery(context, { errorClass: "capacity", previousBrowserTurnId: "b", newBrowserTurnId: "c",
       modelRoute: "gpt-5.6-sol", effort: "high", originalDecisionContextHash: "hash" });
     coordinator.markRecoveryExhausted(context, "capacity");
-    expect(repository.getMission(context.mission.id)?.status).toBe("WAITING_USER");
-    expect(repository.listSteps(context.mission.id)[0]?.status).toBe("WAITING_USER");
+    expect(repository.getMission(context.mission.id)?.status).toBe("RECOVERING");
+    expect(repository.listSteps(context.mission.id)[0]?.status).toBe("RECOVERING");
+    expect(repository.listAttempts(context.mission.id).at(-1)?.status).toBe("FAILED_RECOVERABLE");
     expect(repository.listCheckpoints(context.mission.id).at(-1)?.state).toMatchObject({
-      missionEvent: "POST_TOOL_RECOVERY_EXHAUSTED", errorClass: "capacity", overallRecoveryAttempts: 2,
+      missionEvent: "POST_TOOL_RECOVERY_EXHAUSTED", errorClass: "capacity",
+      disposition: "COMPONENT_RECOVERY_REQUIRED", userDecisionRequired: false, overallRecoveryAttempts: 2,
     });
     database.close();
   });
