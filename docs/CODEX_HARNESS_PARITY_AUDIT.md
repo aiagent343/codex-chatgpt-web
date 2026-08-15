@@ -195,9 +195,9 @@ The adapter now applies deterministic transport compaction only when the seriali
 `tool_result` strings are replaced with a bounded head/tail excerpt plus the original character
 length, omitted length, and SHA-256. Small failure output such as `PathNotFound` remains byte-for-byte
 intact. The model is instructed to request a targeted reread when omitted bytes are actually needed;
-the Provider does not choose a replacement command, path, tool, or strategy. If Tool Result excerpts
-cannot bring the context under the evidence-based boundary, the adapter fails explicitly instead of
-retrying an oversized request indefinitely.
+the Provider does not choose a replacement command, path, tool, or strategy. System, developer,
+user, assistant, and small failure content is never truncated to meet this target; the existing
+tokenizer/context-window gate remains authoritative when those immutable parts are themselves large.
 
 Regression coverage:
 

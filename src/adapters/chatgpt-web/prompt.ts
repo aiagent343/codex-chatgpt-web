@@ -229,13 +229,12 @@ function boundedContextEnvelope(
       }
     }
   }
-  if (json.length > CHATGPT_INLINE_CONTEXT_SAFE_CHARS) {
-    throw new Error(
-      `ChatGPT Web inline context remains above the safe transport boundary after deterministic Tool Result excerpts: chars=${json.length}, limit=${CHATGPT_INLINE_CONTEXT_SAFE_CHARS}`,
-    );
-  }
-  return { json, transport: { mode: "inline-tool-excerpts", originalContextChars: originalJson.length,
-    finalContextChars: json.length, compactedToolResults: compacted.size } };
+  // Never truncate system, developer, user, assistant, or small failure content merely to satisfy
+  // this Web transport target. If those immutable parts alone exceed it, preserve them and let the
+  // normal tokenizer/context-window gate make the explicit accept/reject decision.
+  return { json, transport: { mode: compacted.size > 0 ? "inline-tool-excerpts" : "inline",
+    originalContextChars: originalJson.length, finalContextChars: json.length,
+    compactedToolResults: compacted.size } };
 }
 
 export function chatGptReadOnlyContextWarning(
