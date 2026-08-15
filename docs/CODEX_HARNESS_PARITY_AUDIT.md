@@ -1,8 +1,8 @@
 # Codex Harness Parity / Single-Owner Agent Loop Audit
 
-Date: 2026-08-14  
-Baseline: `ff621dfced7d90a8492d0ec9cdb3a16e5950881c`  
-Branch: `feature/web-workbench`  
+Date: 2026-08-14
+Baseline: `ff621dfced7d90a8492d0ec9cdb3a16e5950881c`
+Branch: `feature/web-workbench`
 Safety backup: `backup/pre-codex-harness-parity-20260814`
 
 ## Decision
@@ -168,3 +168,15 @@ Regression coverage:
 - `one Mission automatically continues a failed Tool Item in a new Turn on the same Codex thread`
 - `exhausted component recovery remains recoverable and never invents a user decision`
 - Phase 3-6 pause/resume, restart, fencing, verifier, and unknown non-idempotent tests remain in the required regression set.
+
+## A-G parity matrix
+
+| Case | Official Codex reference | ChatGPT-Web route acceptance |
+|---|---|---|
+| A wrong path then correction | Official isolated trace recorded a failed `command_execution` Item followed by a successful `Get-Date` Item and `turn.completed` | Real High harness script requires nonzero `TOOL_OUTPUT`, a later distinct successful Tool Item, final, and verifier PASS |
+| B failed test then fix/retest | Failed command Item remains a completed Item; the Turn stays model-owned | Manager and Phase 5 repair tests preserve failed output and permit a later distinct operation in the same thread |
+| C first plan fails then strategy switch | The model chooses the replacement; the harness only reports Items | Provider handoff explicitly supplies no corrected path, command, tool, or strategy |
+| D 10+ tool calls | One Turn may contain an arbitrary model/tool Item sequence before final | Real High harness script requires at least ten distinct physical calls and outputs |
+| E long context | Thread/Turn/Item history is the primary context | Recovery evidence is limited to 3 operations x 4 KiB; handoff fields are limited to 16 KiB |
+| F Browser reconnect | Transport is not an agent decision | Native relay transient tests recreate only the Browser component and retain durable Tool Results |
+| G Provider restart | Thread resume restores the agent loop | Phase 3/4 restart tests retain Mission, Codex thread, ledger, and zero completed-operation redispatch |
