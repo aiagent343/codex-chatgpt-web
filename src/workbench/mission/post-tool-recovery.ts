@@ -18,7 +18,6 @@ const MAX_AGENT_LOOP_SEMANTIC_EVIDENCE_FIELD_CHARS = 2 * 1024;
 const MAX_AGENT_LOOP_PROGRESS_OPERATIONS = 12;
 const MAX_AGENT_LOOP_UNSATISFIED_REQUIREMENTS = 12;
 const MAX_AGENT_LOOP_LAST_TOOL_RESULTS = 8;
-const MAX_COMPONENT_RESUME_OPERATIONS = 12;
 const MAX_COMPONENT_RESUME_GAPS = 12;
 const DEFAULT_OVERALL_RECOVERY_BUDGET = 6;
 const DEFAULT_PER_ERROR_RECOVERY_BUDGET = 2;
@@ -612,6 +611,10 @@ export class PostToolRecoveryCoordinator {
     // binding. Resolve the durable lineage before mutating Step/Attempt state.
     if (!threadAttempt?.codexThreadId) return null;
     this.repository.transitionStep(step.id, "RUNNING", mission.fencingToken);
+    mission = this.repository.getMission(mission.id)!;
+    if (mission.status === "RECOVERING") {
+      mission = this.repository.transitionMission(mission.id, "RUNNING", mission.fencingToken);
+    }
     const attempt = this.repository.createAttempt({ missionId: mission.id, stepId: step.id, component: attemptComponent,
       ...(previousAttempt ? { recoveryFromAttemptId: previousAttempt.id } : {}) }, mission.fencingToken);
     this.repository.transitionAttempt(attempt.id, "STARTED", mission.fencingToken);
@@ -635,13 +638,15 @@ export class PostToolRecoveryCoordinator {
       toolResultCommitted: Boolean(lastCommitted),
       lastCommittedToolResult: lastCommitted ? { operationId: lastCommitted.id, toolName: lastCommitted.toolName,
         canonicalInputHash: lastCommitted.canonicalInputHash, outputHash: lastCommitted.outputHash,
-        output: boundedOutput(lastCommitted.output) } : null,
+        output: boundedOutput(lastCommitted.output, MAX_COMPONENT_RECOVERY_OUTPUT_CHARS) } : null,
       currentProgress: { totalOperations: operations.length, terminalOperations: terminalOperations.length,
         lastSafeCheckpointSeq: this.repository.getMission(mission.id)!.lastCheckpointSeq },
       unsatisfiedRequirements: (latestVerification?.gaps ?? []).slice(0, MAX_COMPONENT_RESUME_GAPS)
-        .map(gap => ({ requirementId: gap.requirementId, reason: boundedOutput(gap.reason ?? gap.actual) })),
-      completedOperations: terminalOperations.slice(-MAX_COMPONENT_RESUME_OPERATIONS).map(operation => ({ operationId: operation.id, toolName: operation.toolName,
-        canonicalInputHash: operation.canonicalInputHash, outputHash: operation.outputHash, output: boundedOutput(operation.output) })),
+        .map(gap => ({ requirementId: gap.requirementId,
+          reason: boundedOutput(gap.reason ?? gap.actual, MAX_COMPONENT_RECOVERY_OUTPUT_CHARS) })),
+      completedOperations: terminalOperations.slice(-MAX_COMPONENT_RECOVERY_OPERATIONS).map(operation => ({ operationId: operation.id, toolName: operation.toolName,
+        canonicalInputHash: operation.canonicalInputHash, outputHash: operation.outputHash,
+        output: boundedOutput(operation.output, MAX_COMPONENT_RECOVERY_OUTPUT_CHARS) })),
       retryableOperations: operations.filter(operation => operation.status === "PREPARED" || operation.status === "FAILED").map(operation => ({
         operationId: operation.id, toolName: operation.toolName, canonicalInputHash: operation.canonicalInputHash,
         safetyClass: operation.safetyClass,

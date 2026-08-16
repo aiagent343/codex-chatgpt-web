@@ -419,6 +419,10 @@ export class MissionRepository {
       this.database.sqlite.query(`INSERT INTO mission_recovery_events(
         id,mission_id,event_type,recovery_plan_json,created_at,fencing_token
       ) VALUES(?,?,?,?,?,?)`).run(randomUUID(), missionId, eventType, json(payload), timestamp, expectedFencingToken);
+      if (eventType === "RECOVERY_PLAN_CREATED") {
+        this.database.sqlite.query(`UPDATE missions SET recovery_count=recovery_count+1,updated_at=?,version=version+1
+          WHERE id=? AND fencing_token=?`).run(timestamp, missionId, expectedFencingToken);
+      }
       checkpoint = this.insertCheckpoint({ missionId, ...refs, eventType: "MISSION_STATE_CHANGE",
         state: { missionEvent: eventType, ...((payload && typeof payload === "object" && !Array.isArray(payload)) ? payload as object : { payload }) } },
       expectedFencingToken, timestamp);

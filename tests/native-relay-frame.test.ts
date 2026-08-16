@@ -55,6 +55,28 @@ test("nonce-framed shell command round-trips every required PowerShell character
   expect(commandFromFrame(frame)).toBe(command);
 });
 
+test("dot-leading Windows path components remain lossless through relay and Responses serialization", () => {
+  const paths = [
+    String.raw`C:\A\.hidden\file`,
+    String.raw`C:\Users\PC\.ssh\key`,
+    String.raw`F:\project\.runtime_data\file`,
+    String.raw`F:\project\.jdcloud_remote_pro_data\x`,
+    String.raw`F:\带 空格\(round)\.隐藏目录\含"引号"和\\双反斜杠`,
+  ];
+
+  for (const path of paths) {
+    const command = `Get-Item -LiteralPath '${path.replaceAll("'", "''")}'`;
+    const frame = encodeNativeToolRelayFrame({
+      decision: "tool_call",
+      calls: [{ name: "shell_command", arguments: { command } }],
+    }, nonce);
+    const responseArgument = commandFromFrame(frame);
+
+    expect(responseArgument).toBe(command);
+    expect([...responseArgument]).toEqual([...command]);
+  }
+});
+
 test("property-style framed commands survive extraction and Responses JSON serialization", () => {
   const pieces = [
     '"', "'", "\\", "\r", "\n", "\r\n", "中文", "{", "}", "[", "]", "(", ")",

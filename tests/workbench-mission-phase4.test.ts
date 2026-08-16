@@ -109,6 +109,51 @@ describe("Mission Runtime Phase 4 process recovery", () => {
     value.database.close();
   });
 
+  test("component recovery resumes RUNNING with an accurate durable recovery count", () => {
+    const value = fixture();
+    completeTool(value, "counted-read", "READ_ONLY");
+    value.postTool.markActiveAttemptFailure(value.context.mission.id, "TRANSPORT_DISCONNECT", "lost");
+    value.recovery.planComponentFailure(value.context.mission.id, "TRANSPORT_DISCONNECT", "lost");
+    expect(value.repository.getMission(value.context.mission.id)?.recoveryCount).toBe(1);
+
+    const resumed = value.postTool.resumeAfterComponentFailure(value.context.mission.id, "TRANSPORT_DISCONNECT");
+    expect(resumed).not.toBeNull();
+    expect(resumed?.context.mission.status).toBe("RUNNING");
+    expect(resumed?.context.step.status).toBe("RUNNING");
+    expect(resumed?.context.attempt.codexThreadId).toBe(value.context.attempt.codexThreadId);
+    value.database.close();
+  });
+
+  test("component recovery prompt bounds durable Tool Results instead of growing with Mission history", () => {
+    const value = fixture();
+    const output = "x".repeat(64 * 1024);
+    const operationIds: string[] = [];
+    for (let index = 0; index < 12; index += 1) {
+      let operation = value.repository.prepareOperation({ missionId: value.context.mission.id, stepId: value.context.step.id,
+        attemptId: value.context.attempt.id, operationKey: `large-read-${index}`, toolName: "shell_command", safetyClass: "READ_ONLY",
+        operationInput: { command: `Get-Content file-${index}.txt` } }, value.context.mission.fencingToken);
+      operation = value.repository.transitionOperation(operation.id, "DISPATCHING", value.context.mission.fencingToken);
+      operation = value.repository.transitionOperation(operation.id, "DISPATCHED", value.context.mission.fencingToken);
+      operation = value.repository.transitionOperation(operation.id, "COMPLETED", value.context.mission.fencingToken,
+        { output: `${index}:${output}` });
+      operationIds.push(operation.id);
+    }
+    value.postTool.markActiveAttemptFailure(value.context.mission.id, "TRANSPORT_DISCONNECT", "lost");
+    value.recovery.planComponentFailure(value.context.mission.id, "TRANSPORT_DISCONNECT", "lost");
+
+    const resumed = value.postTool.resumeAfterComponentFailure(value.context.mission.id, "TRANSPORT_DISCONNECT");
+    expect(resumed).not.toBeNull();
+    const match = resumed!.prompt.match(/<continuation_recovery_envelope>(.*)<\/continuation_recovery_envelope>/s);
+    expect(match).not.toBeNull();
+    const envelope = JSON.parse(match![1]) as { completedOperations: Array<{ operationId: string; output: unknown }> };
+    expect(envelope.completedOperations).toHaveLength(3);
+    expect(envelope.completedOperations.map(operation => operation.operationId)).toEqual(operationIds.slice(-3));
+    expect(resumed!.prompt.length).toBeLessThan(32 * 1024);
+    expect(resumed!.prompt).not.toContain(operationIds[0]);
+    expect(resumed!.prompt).toContain(operationIds.at(-1)!);
+    value.database.close();
+  });
+
   test("safe interrupted operation is retryable but unknown non-idempotent enters WAITING_USER", () => {
     const safe = fixture();
     let read = safe.repository.prepareOperation({ missionId: safe.context.mission.id, stepId: safe.context.step.id,
@@ -298,6 +343,7 @@ describe("Mission Runtime Phase 4 process recovery", () => {
       expect(value.repository.getOperation(completed.id)?.status).toBe("COMPLETED");
     }
     expect(value.repository.getMission(value.context.mission.id)?.ownerInstanceId).toBe("owner-a");
+    expect(value.repository.getMission(value.context.mission.id)?.recoveryCount).toBe(3);
     expect(value.repository.recoveryHealth().orphanAttempts).toBe(0);
     value.database.close();
   });
