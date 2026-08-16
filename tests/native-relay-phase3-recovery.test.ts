@@ -11,9 +11,7 @@ import { encodeNativeToolRelayFrame } from "../src/adapters/chatgpt-web/native-r
 import { parseCodexAgentLoopHandoff } from "../src/workbench/mission/agent-loop-handoff";
 import { WorkbenchDatabase } from "../src/workbench/database";
 import { installPostToolRecoveryCoordinator, PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
-import { classifyTerminalOperationOutcome } from "../src/workbench/mission/post-tool-recovery";
 import { MissionRepository } from "../src/workbench/mission/repository";
-import type { MissionOperationRecord } from "../src/workbench/mission/types";
 import type { AdapterEvent, CodexParsedRequest, CodexProviderConfig } from "../src/types";
 
 const provider: CodexProviderConfig = {
@@ -211,56 +209,7 @@ describe("Phase 3 native relay post-tool recovery", () => {
     database.close();
   });
 
-  test("the second canonical operation disproving one path triggers a pre-Browser semantic handoff", async () => {
-    const { database, repository, context } = harness();
-    const missing = "C:\\test\\semantic-missing.json";
-    let browserTurns = 0;
-    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
-      browserTurns += 1;
-      const prepared = await turn.prepare();
-      const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V1_BEGIN:([a-f0-9]{32})\]\]\]/.exec(prepared.text)?.[1];
-      if (!nonce) throw new Error("nonce missing");
-      const command = browserTurns === 1 ? `Get-Content -LiteralPath '${missing}'`
-        : `Get-ChildItem -LiteralPath '${missing}' -Force`;
-      return encodeNativeToolRelayFrame({ decision: "tool_call", calls: [{
-        name: "shell_command", arguments: { command },
-      }] }, nonce);
-    };
-    const failure = (name: string) => `Exit code: 1\r\n${name} : Cannot find path '${missing}' because it does not exist.\r\nPathNotFound`;
-
-    const first = await run(request([user]));
-    const firstCall = first.find(event => event.type === "tool_call_start") as Extract<AdapterEvent,
-      { type: "tool_call_start" }>;
-    expect(firstCall).toBeDefined();
-    const firstOutput = { type: "function_call_output", call_id: firstCall.id,
-      output: failure("Get-Content") };
-    const second = await run(request([user, firstOutput], [{ role: "toolResult", toolCallId: firstCall.id,
-      toolName: "shell_command", isError: true, content: [{ type: "text", text: firstOutput.output }],
-      timestamp: Date.now() }]));
-    const secondCall = second.find(event => event.type === "tool_call_start") as Extract<AdapterEvent,
-      { type: "tool_call_start" }>;
-    expect(secondCall).toBeDefined();
-    const secondOutput = { type: "function_call_output", call_id: secondCall.id,
-      output: failure("Get-ChildItem") };
-    const handedOff = await run(request([user, firstOutput, secondOutput], [
-      { role: "toolResult", toolCallId: firstCall.id, toolName: "shell_command", isError: true,
-        content: [{ type: "text", text: firstOutput.output }], timestamp: Date.now() },
-      { role: "toolResult", toolCallId: secondCall.id, toolName: "shell_command", isError: true,
-        content: [{ type: "text", text: secondOutput.output }], timestamp: Date.now() },
-    ]));
-    expect(handedOff.filter(event => event.type === "tool_call_start")).toHaveLength(0);
-    const text = handedOff.find(event => event.type === "text_delta") as Extract<AdapterEvent,
-      { type: "text_delta" }>;
-    const handoff = parseCodexAgentLoopHandoff(text.text);
-    expect(handoff).toMatchObject({ missionId: context.mission.id,
-      kind: "COMPLETED_OPERATION_RECONCILIATION" });
-    expect(browserTurns).toBe(2);
-    expect(repository.listOperations(context.mission.id)).toHaveLength(2);
-    expect(repository.listRecoveryEvents(context.mission.id)).toHaveLength(0);
-    database.close();
-  });
-
-  test("PathNotFound is handed to a new same-thread Codex Turn with bounded authoritative output", async () => {
+  test("ordinary failed Tool Results stay in native Codex history while the Runtime handoff stays structural", async () => {
     const { database, repository, coordinator, context } = harness();
     const parentCommand = "Get-ChildItem -Force -LiteralPath 'C:\\test\\Parent'";
     const wrongCommand = "Get-ChildItem -Force -LiteralPath 'C:\\test\\ParentChild'";
@@ -290,13 +239,12 @@ describe("Phase 3 native relay post-tool recovery", () => {
     expect(outcome.action).toBe("CONTINUE");
     if (outcome.action !== "CONTINUE") throw new Error("expected Codex continuation");
     expect(outcome.context.attempt.codexThreadId).toBe(context.attempt.codexThreadId);
-    expect(outcome.prompt).toContain("PathNotFound");
-    expect(outcome.prompt).toContain("Exit code: 1");
-    expect(outcome.prompt).toContain(wrongCommand.replaceAll("\\", "\\\\"));
-    expect(outcome.prompt).not.toContain("Parent\\Child");
-    expect(outcome.prompt).not.toContain("USE_A_DIFFERENT_APPROACH");
-    expect(outcome.prompt).not.toContain("WAITING_USER");
-    expect(outcome.prompt.length).toBeLessThan(20_000);
+    expect(outcome.prompt).not.toContain("PathNotFound");
+    expect(outcome.prompt).not.toContain("Exit code: 1");
+    expect(outcome.prompt).not.toContain(wrongCommand);
+    expect(outcome.prompt).not.toContain(parentOutput);
+    expect(outcome.prompt.toLowerCase()).toContain("native codex thread history");
+    expect(outcome.prompt.length).toBeLessThan(4_000);
     expect(repository.getMission(context.mission.id)?.status).toBe("RUNNING");
     const dispatches = database.sqlite.query(`SELECT COUNT(*) AS count FROM mission_checkpoints
       WHERE mission_id=? AND operation_id=? AND event_type='TOOL_DISPATCHED'`)
@@ -305,7 +253,7 @@ describe("Phase 3 native relay post-tool recovery", () => {
     database.close();
   });
 
-  test("a third canonical variant of the same twice-rejected path is guarded before physical dispatch", () => {
+  test("Runtime does not semantically block distinct canonical operations", () => {
     const { database, repository, coordinator, context } = harness();
     const cwd = database.getConversation(context.mission.conversationId)!.cwd;
     const missing = `${cwd}\\semantic-missing.json`;
@@ -322,32 +270,26 @@ describe("Phase 3 native relay post-tool recovery", () => {
     const secondCommand = `Get-ChildItem -LiteralPath '${missing}' -Force`;
     const second = coordinator.prepareToolBatch(parsed, [{ callId: "semantic-second", wireName: "shell_command",
       freeform: false, arguments: { command: secondCommand } }], "semantic-second")!;
-    expect(second.semanticGuard).toBeNull();
     coordinator.markBatchDispatched(second);
     coordinator.completeTool(context.mission.id, secondCommand, failure(secondCommand));
     expect(repository.listOperations(context.mission.id)).toHaveLength(2);
 
-    const guarded = coordinator.prepareToolBatch(parsed, [{ callId: "semantic-third", wireName: "shell_command",
+    const third = coordinator.prepareToolBatch(parsed, [{ callId: "semantic-third", wireName: "shell_command",
       freeform: false, arguments: { command: secondCommand, workdir: cwd } }], "semantic-third")!;
-    expect(guarded.operations).toHaveLength(0);
-    expect(guarded.replayedTerminal).toHaveLength(1);
-    expect(guarded.semanticGuard).toMatchObject({ attemptedToolName: "shell_command",
-      rejectedHypothesis: { kind: "PATH_NOT_FOUND", subject: missing.toLowerCase(), occurrences: 2 } });
-    expect(repository.listOperations(context.mission.id)).toHaveLength(2);
-    const handoff = coordinator.prepareCodexAgentLoopTurn(context.mission.id,
-      guarded.replayedTerminal.map(operation => operation.id));
-    expect(handoff.action).toBe("CONTINUE");
-    if (handoff.action !== "CONTINUE") throw new Error("expected guarded semantic handoff");
-    expect(handoff.progress).toMatchObject({ semanticNoProgressDetected: true,
-      mode: "AUTONOMOUS_CONTINUATION_TURN" });
+    expect(third.operations).toHaveLength(1);
+    expect(third.replayedTerminal).toHaveLength(0);
+    coordinator.markBatchDispatched(third);
+    coordinator.completeTool(context.mission.id, secondCommand, failure(secondCommand));
+    expect(repository.listOperations(context.mission.id)).toHaveLength(3);
     expect(repository.listRecoveryEvents(context.mission.id)).toHaveLength(0);
     const dispatches = database.sqlite.query(`SELECT COUNT(*) AS count FROM mission_checkpoints
       WHERE mission_id=? AND event_type='TOOL_DISPATCHED'`).get(context.mission.id) as { count: number };
-    expect(dispatches.count).toBe(2);
+    expect(dispatches.count).toBe(3);
     database.close();
   });
 
   test("ordinary shell failures remain completed Tool Results rather than component failures", () => {
+    const { database, repository, coordinator, context } = harness();
     const cases = [
       "Exit code: 1\r\nPathNotFound: Cannot find path C:\\missing",
       "Exit code: 1\r\nParameterBindingException: invalid parameter",
@@ -355,15 +297,17 @@ describe("Phase 3 native relay post-tool recovery", () => {
       "Exit code: 1\r\nCommandNotFoundException: Get-Dat is not recognized",
       "Exit code: 1\r\nGet-Content: C:\\project\\wrong-file.txt does not exist",
     ];
-    for (const output of cases) {
-      expect(classifyTerminalOperationOutcome({
-        status: "COMPLETED", output: { output },
-      } as MissionOperationRecord)).toMatchObject({ outcome: "TASK_LEVEL_TOOL_FAILURE" });
-    }
-    expect(classifyTerminalOperationOutcome({
-      status: "COMPLETED", output: { output: "Process exited with code 0\r\nok" },
-    } as MissionOperationRecord)).toMatchObject({ outcome: "TOOL_SUCCESS", exitCode: 0 });
-
+    const parsed = request([user]);
+    cases.forEach((output, index) => {
+      const command = `Get-Item -LiteralPath C:\\missing-${index}`;
+      const batch = coordinator.prepareToolBatch(parsed, [{ callId: `failure-${index}`,
+        wireName: "shell_command", freeform: false, arguments: { command } }], `failure-${index}`)!;
+      coordinator.markBatchDispatched(batch);
+      coordinator.completeTool(context.mission.id, command, { output, exitCode: 1 });
+    });
+    expect(repository.listOperations(context.mission.id).every(operation => operation.status === "COMPLETED")).toBe(true);
+    expect(repository.listRecoveryEvents(context.mission.id)).toHaveLength(0);
+    database.close();
   });
 
   test("completed tool pause checkpoint stops Browser continuation and next dispatch", async () => {

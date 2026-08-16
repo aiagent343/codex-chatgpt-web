@@ -380,25 +380,6 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
               continuation: completedToolOutputs > 0,
               completedToolOutputs,
             }, logNativeRelayState);
-            if (persistedToolOutputs?.semanticHandoffOperationIds.length && missionContext) {
-              const handoff = encodeCodexAgentLoopHandoff({
-                schemaVersion: 1,
-                kind: "COMPLETED_OPERATION_RECONCILIATION",
-                missionId: missionContext.mission.id,
-                operationIds: persistedToolOutputs.semanticHandoffOperationIds,
-                traceId,
-              });
-              logNativeResponsesDiagnostic("codex_agent_loop_semantic_handoff", {
-                traceId,
-                missionId: missionContext.mission.id,
-                operationIds: persistedToolOutputs.semanticHandoffOperationIds.join(","),
-                semanticNoProgressDetected: true,
-                browserTurnCreated: false,
-                physicalRedispatch: false,
-              });
-              relayState.decision("final");
-              return { decision: { type: "final", content: handoff }, state: relayState };
-            }
             const maxAttempts = NATIVE_TOOL_RELAY_MAX_REGENERATIONS + 1;
             for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
               const retryAttempt = attempt - 1;
@@ -607,10 +588,6 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                         .map(operation => operation.canonicalInputHash).join(","),
                       operationStatuses: durableBatch.replayedTerminal.map(operation => operation.status).join(","),
                       outputHashes: durableBatch.replayedTerminal.map(operation => operation.outputHash ?? "").join(","),
-                      semanticHypothesisGuard: Boolean(durableBatch.semanticGuard),
-                      attemptedToolName: durableBatch.semanticGuard?.attemptedToolName ?? "",
-                      attemptedCanonicalInputHash: durableBatch.semanticGuard?.attemptedCanonicalInputHash ?? "",
-                      rejectedHypothesisFingerprint: durableBatch.semanticGuard?.rejectedHypothesis.fingerprint ?? "",
                       physicalRedispatch: false,
                     });
                     relayState.decision("final");

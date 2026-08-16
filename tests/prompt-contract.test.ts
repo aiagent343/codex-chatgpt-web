@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import { createHash } from "node:crypto";
 import { compileChatGptWebPrompt } from "../src/adapters/chatgpt-web/prompt";
 import { CHATGPT_WEB_MODEL_ID } from "../src/adapters/chatgpt-web/model";
 import type { CodexParsedRequest } from "../src/types";
@@ -58,7 +57,7 @@ test("read-only prompts resume without exposing a bind capability", () => {
   expect(compiled.text).not.toContain("CODEX_INTERNAL_CONTEXT_COMPACT");
 });
 
-test("native relay prompts require nonce framing, raw strings, and atomic Windows inspection commands", () => {
+test("native relay prompts require nonce framing and raw lossless strings without semantic strategy", () => {
   const relay = request("high");
   relay.context.tools = [{
     name: "shell_command",
@@ -81,11 +80,11 @@ test("native relay prompts require nonce framing, raw strings, and atomic Window
   expect(compiled.text).toContain("JDCLOUD_NATIVE_RELAY_V1_BEGIN:0123456789abcdef0123456789abcdef");
   expect(compiled.text).toContain("RAW_STRING is copied verbatim");
   expect(compiled.text).toContain('Get-Date | ForEach-Object { $_.ToString("yyyy-MM-dd HH:mm:ss") }');
-  expect(compiled.text).toContain("prefer one simple read-only command per tool call");
-  expect(compiled.text).toContain("Preserve command syntax exactly, including $_ and underscores");
+  expect(compiled.text).not.toContain("prefer one simple read-only command per tool call");
+  expect(compiled.text).toContain("Preserve every tool argument exactly");
   expect(compiled.text).toContain("Every tool_result is authoritative");
-  expect(compiled.text).toContain("never repeat the identical tool name and arguments");
-  expect(compiled.text).toContain("Do not loop on a failed call");
+  expect(compiled.text).not.toContain("never repeat the identical tool name and arguments");
+  expect(compiled.text).not.toContain("Do not loop on a failed call");
 });
 
 test("compaction prompts are isolated summarization turns without local or native tool instructions", () => {
@@ -292,7 +291,7 @@ test("uses the public Instant name without leaking the browser menu alias into t
   expect(compiled.text).not.toContain("Instant 5.5");
 });
 
-test("native Windows tool prompt requires PowerShell 5.1-compatible commands", () => {
+test("native tool prompt preserves arguments without prescribing a technical strategy", () => {
   const native = request("high");
   native.context.tools = [{ name: "shell_command", description: "shell",
     parameters: { type: "object", properties: { command: { type: "string" } } } }];
@@ -304,13 +303,13 @@ test("native Windows tool prompt requires PowerShell 5.1-compatible commands", (
     "0123456789abcdef0123456789abcdef",
   );
 
-  expect(compiled.text).toContain("Windows PowerShell 5.1");
-  expect(compiled.text).toContain("Do not use APIs introduced only in newer .NET runtimes");
-  expect(compiled.text).toContain("[Convert]::ToHexString");
-  expect(compiled.text).toContain("BitConverter");
+  expect(compiled.text).toContain("Preserve every tool argument exactly");
+  expect(compiled.text).not.toContain("Windows PowerShell 5.1");
+  expect(compiled.text).not.toContain("Convert.ToHexString");
+  expect(compiled.text).not.toContain("BitConverter");
 });
 
-test("deterministically bounds oversized Tool Results without summarizing the task", () => {
+test("preserves oversized Tool Results losslessly and leaves compaction to Codex", () => {
   const token = "turn_12345678901234567890123456789012";
   const largeContent = "x".repeat(600_000);
   const large = request("high");
@@ -328,23 +327,21 @@ test("deterministically bounds oversized Tool Results without summarizing the ta
     token,
   );
 
-  expect(compiled.text.length).toBeLessThan(120_000);
-  expect(compiled.text).not.toContain(largeContent);
-  expect(compiled.text).toContain("codex_tool_result_transport_excerpt");
-  expect(compiled.text).toContain('original_chars=\\"600000\\"');
-  expect(compiled.text).toContain(createHash("sha256").update(largeContent).digest("hex"));
-  expect(compiled.text).toContain(largeContent.slice(0, 2_048));
-  expect(compiled.text).toContain(largeContent.slice(-2_048));
+  expect(compiled.text.length).toBeGreaterThan(600_000);
+  expect(compiled.text).toContain(largeContent);
+  expect(compiled.text).not.toContain("codex_tool_result_transport_excerpt");
   expect(compiled.text).toContain(token);
   expect(compiled.text).toContain(`<codex_context_json>`);
-  expect(compiled.contextTransport).toMatchObject({
-    mode: "inline-tool-excerpts",
-    originalContextChars: expect.any(Number),
-    compactedToolResults: 1,
-  });
+  expect(compiled.contextTransport?.mode).toBe("inline");
+  expect(typeof compiled.contextTransport?.originalContextChars).toBe("number");
+  expect(typeof compiled.contextTransport?.finalContextChars).toBe("number");
+  expect(compiled.contextTransport?.compactedToolResults).toBe(0);
+  const originalChars = compiled.contextTransport?.originalContextChars;
+  const finalChars = compiled.contextTransport?.finalContextChars;
+  expect(originalChars).toBe(finalChars);
 });
 
-test("preserves an ordinary failed Tool Result byte-for-byte while bounding unrelated large success output", () => {
+test("preserves successful and failed Tool Results byte-for-byte", () => {
   const token = "turn_12345678901234567890123456789012";
   const failed = "Get-Content : Cannot find path 'C:\\missing.txt' because it does not exist.\r\nPathNotFound";
   const large = request("high");
@@ -363,5 +360,7 @@ test("preserves an ordinary failed Tool Result byte-for-byte while bounding unre
   expect(first.text).toContain(JSON.stringify(failed).slice(1, -1));
   expect(first.text).toContain('"tool_call_id":"call_failed"');
   expect(first.text).toContain('"is_error":true');
-  expect(first.contextTransport?.mode).toBe("inline-tool-excerpts");
+  expect(first.text).toContain("source-line\\n".repeat(80_000));
+  expect(first.contextTransport?.mode).toBe("inline");
+  expect(first.contextTransport?.compactedToolResults).toBe(0);
 });

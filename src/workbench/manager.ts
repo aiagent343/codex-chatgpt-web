@@ -701,7 +701,7 @@ export class ConversationManager {
     if (outcome.action === "NO_PROGRESS_TERMINAL") {
       this.database.updateConversation(conversation.id, { status: "error" });
       this.publishStatus(conversation.id,
-        "Codex could not produce a distinct operation or final answer after bounded autonomous replanning.",
+        "Codex produced no new Tool Item, Tool Result, final candidate, or verifier advancement after bounded structural continuations.",
         "mission_agent_loop_no_progress_terminal", { missionId: activeMissionId, runId,
           turnOrdinal: outcome.turnOrdinal, operationCount: outcome.operationIds.length,
           handoffOrdinal: outcome.progress.totalHandoffs + 1,
@@ -731,8 +731,6 @@ export class ConversationManager {
         turnOrdinal: outcome.turnOrdinal, operationCount: handoff.operationIds.length,
         handoffOrdinal: outcome.progress.totalHandoffs + 1,
         continuationMode: outcome.progress.mode,
-        semanticNoProgressDetected: outcome.progress.semanticNoProgressDetected,
-        reusedRejectedHypothesis: outcome.progress.reusedRejectedHypothesis,
         noProgressHandoffStreak: outcome.progress.noProgressHandoffStreak,
         progressReset: outcome.progress.progressReset,
         lastMeaningfulProgressAt: outcome.progress.lastMeaningfulProgressAt,
@@ -743,8 +741,6 @@ export class ConversationManager {
       turnOrdinal: outcome.turnOrdinal, operationCount: handoff.operationIds.length, traceId: handoff.traceId,
       handoffOrdinal: outcome.progress.totalHandoffs + 1,
       continuationMode: outcome.progress.mode,
-      semanticNoProgressDetected: outcome.progress.semanticNoProgressDetected,
-      reusedRejectedHypothesis: outcome.progress.reusedRejectedHypothesis,
       noProgressHandoffStreak: outcome.progress.noProgressHandoffStreak,
       progressReset: outcome.progress.progressReset,
       lastMeaningfulProgressAt: outcome.progress.lastMeaningfulProgressAt,

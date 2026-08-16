@@ -91,7 +91,8 @@ describe("Mission Runtime Phase 4 process recovery", () => {
     if (mission.status === "RUNNING") value.repository.transitionMission(mission.id, "RECOVERING", mission.fencingToken);
     const resumed = value.postTool.resumeAfterComponentFailure(mission.id, "CODEX_CHILD_CRASH");
     expect(resumed?.context.attempt.codexThreadId).toBe("019ff000-0000-7000-8000-000000000004");
-    expect(resumed?.prompt).toContain("No tool operation was dispatched");
+    expect(resumed?.prompt).toContain("Native Codex thread history remains the task context");
+    expect(resumed?.prompt).toContain('"totalOperations":0');
     value.database.close();
   });
 
@@ -124,7 +125,7 @@ describe("Mission Runtime Phase 4 process recovery", () => {
     value.database.close();
   });
 
-  test("component recovery prompt bounds durable Tool Results instead of growing with Mission history", () => {
+  test("component recovery prompt carries bounded identities instead of duplicating durable Tool Results", () => {
     const value = fixture();
     const output = "x".repeat(64 * 1024);
     const operationIds: string[] = [];
@@ -145,11 +146,12 @@ describe("Mission Runtime Phase 4 process recovery", () => {
     expect(resumed).not.toBeNull();
     const match = resumed!.prompt.match(/<continuation_recovery_envelope>(.*)<\/continuation_recovery_envelope>/s);
     expect(match).not.toBeNull();
-    const envelope = JSON.parse(match![1]) as { completedOperations: Array<{ operationId: string; output: unknown }> };
-    expect(envelope.completedOperations).toHaveLength(3);
-    expect(envelope.completedOperations.map(operation => operation.operationId)).toEqual(operationIds.slice(-3));
+    const envelope = JSON.parse(match![1]) as { terminalOperationIdentities: Array<{ operationId: string }> };
+    expect(envelope.terminalOperationIdentities).toHaveLength(12);
+    expect(envelope.terminalOperationIdentities.map(operation => operation.operationId)).toEqual(operationIds);
     expect(resumed!.prompt.length).toBeLessThan(32 * 1024);
-    expect(resumed!.prompt).not.toContain(operationIds[0]);
+    expect(resumed!.prompt).not.toContain(output);
+    expect(resumed!.prompt).toContain(operationIds[0]);
     expect(resumed!.prompt).toContain(operationIds.at(-1)!);
     value.database.close();
   });
@@ -230,7 +232,8 @@ describe("Mission Runtime Phase 4 process recovery", () => {
     expect(resumed).not.toBeNull();
     expect(resumed?.context.mission.id).toBe(value.context.mission.id);
     expect(resumed?.context.attempt.codexThreadId).toBe(value.context.attempt.codexThreadId);
-    expect(resumed?.prompt).toContain('"toolResultCommitted":true');
+    expect(resumed?.prompt).not.toContain('"toolResultCommitted":true');
+    expect(resumed?.prompt).toContain('"terminalOperations":1');
     expect(resumed?.prompt).toContain(`"operationId":"${completed.id}"`);
     expect(resumed?.prompt).toContain('"recoveryReason":"browser continuation lost after committed Tool Result"');
     expect(value.repository.listOperations(value.context.mission.id)).toHaveLength(1);

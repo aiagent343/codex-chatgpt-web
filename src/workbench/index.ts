@@ -5,9 +5,8 @@ export { buildCodexArguments, ProcessCodexRunner, SUPPORTED_CODEX_VERSION } from
 export { importCodexHistory } from "./importer";
 export { ArtifactService } from "./artifacts";
 export { MissionRepository, canonicalMissionInputHash } from "./mission/repository";
-export { deriveAgentLoopProgress, CODEX_AGENT_LOOP_FORCE_REPLAN_STREAK,
-  CODEX_AGENT_LOOP_AUTONOMOUS_CONTINUATION_STREAK, CODEX_AGENT_LOOP_FORCE_REPLAN_MIN_AGE_MS,
-  CODEX_AGENT_LOOP_AUTONOMOUS_CONTINUATION_MIN_AGE_MS,
+export { deriveAgentLoopProgress, CODEX_AGENT_LOOP_STRUCTURAL_LIVENESS_STREAK,
+  CODEX_AGENT_LOOP_STRUCTURAL_LIVENESS_MIN_AGE_MS,
   CODEX_AGENT_LOOP_NO_PROGRESS_TERMINAL_STREAK,
   CODEX_AGENT_LOOP_NO_PROGRESS_TERMINAL_MIN_AGE_MS } from "./mission/agent-loop-progress";
 export { MissionJournalFlusher } from "./mission/journal";

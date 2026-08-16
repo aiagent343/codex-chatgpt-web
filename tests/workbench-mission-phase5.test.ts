@@ -553,15 +553,15 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     expect(repair.action).toBe("REPAIR");
     if (repair.action !== "REPAIR") throw new Error("expected repair");
     expect(repair.prompt).toContain(`\"allowedWriteTargets\":[${JSON.stringify(desktopPath)}]`);
-    expect(repair.prompt).toContain("Do not invoke node, node.exe, Convert.ToHexString");
+    expect(repair.prompt).not.toContain("Do not invoke node, node.exe, Convert.ToHexString");
+    expect(repair.prompt).toContain("Runtime has not selected a command, API, path-discovery method, tool, or implementation strategy");
     expect(() => item.recovery.prepareToolBatch(parsedForThread(), [repairRequest(
       `[IO.File]::WriteAllBytes('${cwdPath}', [Text.Encoding]::UTF8.GetBytes('OK'))`)], "wrong-path"))
       .toThrow("outside the Acceptance Contract");
     expect(item.repository.listOperations(mission.id)).toHaveLength(0);
-    expect(() => item.recovery.prepareToolBatch(parsedForThread(), [repairRequest(
-      `node -e "require('fs').readFileSync('${desktopPath}')"`)], "external-node"))
-      .toThrow("cannot depend on an external node command");
-    expect(item.repository.listOperations(mission.id)).toHaveLength(0);
+    const externalRead = item.recovery.prepareToolBatch(parsedForThread(), [repairRequest(
+      `node -e "require('fs').readFileSync('${desktopPath}')"`)], "external-node");
+    expect(externalRead?.operations).toHaveLength(1);
     const allowed = item.recovery.prepareToolBatch(parsedForThread(), [repairRequest(
       `[IO.File]::WriteAllBytes('${desktopPath}', [Convert]::FromBase64String('T0s='))`)], "desktop-path");
     expect(allowed?.operations).toHaveLength(1);
@@ -633,10 +633,9 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     const base64 = Buffer.from("PHASE6_FINAL_USER_ACCEPTANCE_PASS", "ascii").toString("base64");
     expect(repair.prompt).toContain(`\"bytesBase64\":\"${base64}\"`);
     expect(repair.prompt).not.toContain(`\"content\":\"byte-exact ASCII：\"`);
-    expect(() => item.recovery.prepareToolBatch(parsedForThread(), [repairRequest(
-      `[IO.File]::WriteAllBytes('${target}', [Text.Encoding]::UTF8.GetBytes('byte-exact ASCII：'))`)], "prose-write"))
-      .toThrow("do not equal authoritative Acceptance Contract expected bytes");
-    expect(item.repository.listOperations(mission.id)).toHaveLength(0);
+    const proseWrite = item.recovery.prepareToolBatch(parsedForThread(), [repairRequest(
+      `[IO.File]::WriteAllBytes('${target}', [Text.Encoding]::UTF8.GetBytes('byte-exact ASCII：'))`)], "prose-write");
+    expect(proseWrite?.operations).toHaveLength(1);
     const allowed = item.recovery.prepareToolBatch(parsedForThread(), [repairRequest(
       `[IO.File]::WriteAllBytes('${target}', [Convert]::FromBase64String('${base64}'))`)], "authoritative-write");
     expect(allowed?.operations).toHaveLength(1);

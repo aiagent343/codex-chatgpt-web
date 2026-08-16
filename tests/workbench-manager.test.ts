@@ -175,8 +175,9 @@ describe("ConversationManager", () => {
             missionId: mission.id, operationIds: [operation.id], traceId: "manager-test-trace" }) } });
       } else if (call === 2) {
         expect(options.threadId).toBe(threadId);
-        expect(options.prompt).toContain("PathNotFound");
-        expect(options.prompt).toContain("The runtime has not selected a corrected command");
+        expect(options.prompt).not.toContain("PathNotFound");
+        expect(options.prompt).toContain("native Codex thread history");
+        expect(options.prompt).toContain("Runtime has not interpreted the results");
         const corrected = "Get-Date";
         const mission = repository.database.sqlite.query("SELECT id FROM missions").get() as { id: string };
         const missionRecord = repository.getMission(mission.id)!;
@@ -346,8 +347,9 @@ describe("ConversationManager", () => {
       }
       if (prompts.length === 2) {
         expect(options.threadId).toBe(threadId);
-        expect(options.prompt).toContain('"toolResultCommitted":true');
-        expect(options.prompt).toContain("2026-08-15");
+        expect(options.prompt).toContain("Native Codex thread history remains the task context");
+        expect(options.prompt).not.toContain("2026-08-15");
+        expect(options.prompt).toContain('"terminalOperations":1');
         secondPhysicalExecutions += 1;
         const command = "Get-Location";
         const recoveredMission = repository.latestMissionForConversation(
