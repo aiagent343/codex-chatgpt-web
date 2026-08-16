@@ -4,6 +4,7 @@ import { encodeCodexAgentLoopHandoff, parseCodexAgentLoopHandoff }
   from "../src/workbench/mission/agent-loop-handoff";
 import { compileChatGptWebPrompt } from "../src/adapters/chatgpt-web/prompt";
 import { CHATGPT_WEB_MODEL_ID } from "../src/adapters/chatgpt-web/model";
+import { createLosslessTransportPlan } from "../src/adapters/chatgpt-web/lossless-transport";
 import type { CodexParsedRequest } from "../src/types";
 
 function source(path: string): string {
@@ -57,6 +58,21 @@ describe("Codex harness parity contracts", () => {
     expect(compiled.text).not.toContain("materially different");
     expect(compiled.text).not.toContain("Do not loop on a failed call");
     expect(compiled.text).not.toContain("Convert.ToHexString");
+  });
+
+  test("BROWSER_CHATGPT_IS_MODEL_ONLY and CODEX_IS_ONLY_SEMANTIC_AGENT across large transport", () => {
+    const completeCodexRequest = `CODEX_REQUEST_HEAD\n${"任务上下文\\\"\r\n".repeat(30_000)}CODEX_REQUEST_TAIL`;
+    const plan = createLosslessTransportPlan(completeCodexRequest, "parity-large-request");
+    expect(plan.tier).toBe("attachment");
+    expect(plan.files.find(file => file.kind === "context-request")?.buffer.toString("utf8"))
+      .toBe(completeCodexRequest);
+    expect(plan.composerText).toContain("complete Codex model request");
+    expect(plan.composerText).not.toMatch(/choose|strategy|command|path|PowerShell|stderr/i);
+
+    const runtimeProgress = source("src/workbench/mission/agent-loop-progress.ts");
+    const providerTransport = source("src/adapters/chatgpt-web/lossless-transport.ts");
+    expect(runtimeProgress).not.toContain("rejectedHypothesis");
+    expect(providerTransport).not.toMatch(/PathNotFound|remote_config|\.ssh|runtime_data/);
   });
 
   test("Workbench resumes the native Codex thread instead of rebuilding transcript history", () => {

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { chromium, type Browser, type BrowserContext, type Locator, type Page } from "playwright-core";
+import { chromium, type Browser, type BrowserContext, type Locator, type Page, type Request } from "playwright-core";
 import { atomicWriteFile, defaultChromeExecutable, expandUserPath, getConfigDir } from "../../config";
 import type { CodexProviderConfig } from "../../types";
 import { parseDataUrl } from "../image";
@@ -15,6 +15,16 @@ import {
   type ChatGptWebModelMode,
 } from "./model";
 import { CHATGPT_MAX_INPUT_IMAGES, type CompiledChatGptWebPrompt, type ChatGptWebPromptImage } from "./prompt";
+import {
+  CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_CHARS,
+  comparePromptIntegrity,
+  createLosslessTransportPlan,
+  losslessTransportFallbackTier,
+  promptIntegrity,
+  type ChatGptLosslessTransportPlan,
+  type ChatGptPromptFilePayload,
+  type ChatGptPromptIntegrityMismatch,
+} from "./lossless-transport";
 import { estimateCompiledChatGptWebInputTokens } from "./usage";
 import {
   assertAuthenticatedChatGptPage,
@@ -227,17 +237,36 @@ const browserStageTimeouts = {
   effortSelection: 120_000,
   promptAttachment: 60_000,
   fileAttachment: 120_000,
+  losslessTransport: 420_000,
   send: 20_000,
 } as const;
 
 /**
- * CDP accepts large Input.insertText payloads, but a single oversized edit can outrun ChatGPT's
- * Lexical update path. The composer itself accepts substantially larger messages: a live probe on
- * 2026-08-06 preserved 819,343 characters and kept Send enabled when the same text arrived in
- * bounded edits. Chunk only the browser input event; the resulting user message remains one exact
- * prompt and is verified byte-for-byte after insertion.
+ * Bound each CDP edit and verify the final composer value exactly. A 2026-08-16 live probe found
+ * same-length mutation after a second edit at 220k and above, so chunking is an input mechanism,
+ * never evidence that the resulting user message is complete.
  */
 export const CHATGPT_PROMPT_INSERT_CHUNK_CHARS = 200_000;
+
+export class ChatGptPromptIntegrityError extends Error {
+  constructor(readonly mismatch: ChatGptPromptIntegrityMismatch) {
+    super(
+      `ChatGPT composer did not preserve the complete prompt`
+      + ` (expectedChars=${mismatch.charLength}, actualChars=${mismatch.actualCharLength},`
+      + ` expectedBytes=${mismatch.byteLength}, actualBytes=${mismatch.actualByteLength},`
+      + ` firstMismatchIndex=${mismatch.firstMismatchIndex}, commonSuffixChars=${mismatch.commonSuffixChars},`
+      + ` expectedSha256=${mismatch.sha256}, actualSha256=${mismatch.actualSha256})`,
+    );
+    this.name = "ChatGptPromptIntegrityError";
+  }
+}
+
+class ChatGptPromptAttachmentError extends Error {
+  constructor(message: string, readonly attachmentKind: "context" | "images") {
+    super(message);
+    this.name = "ChatGptPromptAttachmentError";
+  }
+}
 
 export interface BrowserTurn {
   traceId: string;
@@ -543,6 +572,69 @@ export function redactChatGptUiDiagnostic(value: string): string {
     .replace(/\b(turn|binding|call)_[A-Za-z0-9_-]{12,}\b/g, "$1_[redacted]");
 }
 
+function promptMismatchDiagnostic(mismatch: ChatGptPromptIntegrityMismatch): Record<string, unknown> {
+  return {
+    generationComplete: false,
+    expectedChars: mismatch.charLength,
+    actualChars: mismatch.actualCharLength,
+    expectedUtf8Bytes: mismatch.byteLength,
+    actualUtf8Bytes: mismatch.actualByteLength,
+    expectedSha256: mismatch.sha256,
+    actualSha256: mismatch.actualSha256,
+    firstMismatchIndex: mismatch.firstMismatchIndex,
+    commonSuffixChars: mismatch.commonSuffixChars,
+    // Persist a bounded window for transport forensics. Codex context and relay handles are redacted.
+    expectedWindow: redactChatGptUiDiagnostic(mismatch.expectedWindow),
+    actualWindow: redactChatGptUiDiagnostic(mismatch.actualWindow),
+  };
+}
+
+interface ChatGptOutboundRequestEvidence {
+  endpoint: string;
+  bodyBytes: number;
+  bodySha256: string;
+  composerTextExactJsonValue: boolean;
+  exactTransportFiles: string[];
+}
+
+function jsonContainsExactString(value: unknown, expected: string): boolean {
+  if (value === expected) return true;
+  if (Array.isArray(value)) return value.some(item => jsonContainsExactString(item, expected));
+  if (value && typeof value === "object") {
+    return Object.values(value as Record<string, unknown>)
+      .some(item => jsonContainsExactString(item, expected));
+  }
+  return false;
+}
+
+function outboundRequestEvidence(
+  request: Request,
+  plan: ChatGptLosslessTransportPlan,
+): ChatGptOutboundRequestEvidence | undefined {
+  if (request.method() !== "POST") return undefined;
+  let url: URL;
+  try { url = new URL(request.url()); } catch { return undefined; }
+  if (
+    url.hostname !== "chatgpt.com"
+    && !url.hostname.endsWith(".chatgpt.com")
+    && !url.hostname.endsWith(".openai.com")
+    && !url.hostname.endsWith(".oaiusercontent.com")
+  ) return undefined;
+  const body = request.postDataBuffer();
+  if (!body || body.length === 0) return undefined;
+  let parsed: unknown;
+  try { parsed = JSON.parse(body.toString("utf8")); } catch { parsed = undefined; }
+  return {
+    endpoint: url.pathname,
+    bodyBytes: body.length,
+    bodySha256: createHash("sha256").update(body).digest("hex"),
+    composerTextExactJsonValue: jsonContainsExactString(parsed, plan.composerText),
+    exactTransportFiles: plan.files
+      .filter(file => body.indexOf(file.buffer) >= 0)
+      .map(file => file.name),
+  };
+}
+
 const CHATGPT_BROWSER_DIAGNOSTIC_TRACE_LIMIT = 10;
 
 export function browserDiagnosticCheckpoint(value: string): string {
@@ -705,14 +797,39 @@ class ChatGptBrowserDiagnostics {
     this.directory = join(this.root, `${traceId}-${randomUUID().slice(0, 8)}`);
   }
 
+  private initialize(): void {
+    if (this.initialized) return;
+    privateDirectory(this.root);
+    privateDirectory(this.directory);
+    pruneBrowserDiagnostics(this.root);
+    this.initialized = true;
+  }
+
+  record(checkpoint: string, details: Record<string, unknown>): void {
+    try {
+      this.initialize();
+      const sequence = String(++this.sequence).padStart(2, "0");
+      const stem = `${sequence}-${browserDiagnosticCheckpoint(checkpoint)}`;
+      atomicWriteFile(join(this.directory, `${stem}.json`), `${JSON.stringify({
+        version: 1,
+        capturedAt: new Date().toISOString(),
+        traceId: this.traceId,
+        checkpoint,
+        ...details,
+      }, null, 2)}\n`);
+      console.info(`[chatgpt-web] browser diagnostic trace=${this.traceId} checkpoint=${stem} path=${this.directory}`);
+    } catch (captureError) {
+      console.warn(
+        `[chatgpt-web] browser diagnostic record failed trace=${this.traceId}`
+        + ` checkpoint=${browserDiagnosticCheckpoint(checkpoint)}:`
+        + ` ${captureError instanceof Error ? captureError.message : String(captureError)}`,
+      );
+    }
+  }
+
   async capture(page: Page, checkpoint: string, error?: unknown): Promise<void> {
     try {
-      if (!this.initialized) {
-        privateDirectory(this.root);
-        privateDirectory(this.directory);
-        pruneBrowserDiagnostics(this.root);
-        this.initialized = true;
-      }
+      this.initialize();
       const sequence = String(++this.sequence).padStart(2, "0");
       const stem = `${sequence}-${browserDiagnosticCheckpoint(checkpoint)}`;
       const deepFailureCapture = error === undefined
@@ -871,7 +988,7 @@ const imageExtensions = new Map([
   ["image/webp", "webp"],
 ]);
 
-export function chatGptImageFilePayloads(images: ChatGptWebPromptImage[]): Array<{ name: string; mimeType: string; buffer: Buffer }> {
+export function chatGptImageFilePayloads(images: ChatGptWebPromptImage[]): ChatGptPromptFilePayload[] {
   if (images.length > CHATGPT_MAX_INPUT_IMAGES) {
     throw new Error(`ChatGPT web accepts at most ${CHATGPT_MAX_INPUT_IMAGES} input images per Codex turn`);
   }
@@ -889,14 +1006,27 @@ export function chatGptImageFilePayloads(images: ChatGptWebPromptImage[]): Array
     if (buffer.length > 20_000_000) throw new Error(`ChatGPT web input image ${image.ref} exceeds 20 MB`);
     totalBytes += buffer.length;
     if (totalBytes > 50_000_000) throw new Error("ChatGPT web input images exceed the 50 MB per-turn limit");
-    return { name: `${image.ref}.${extension}`, mimeType: parsed.mediaType.toLowerCase(), buffer };
+    return {
+      name: `${image.ref}.${extension}`,
+      mimeType: parsed.mediaType.toLowerCase(),
+      buffer,
+      kind: "input-image" as const,
+    };
   });
 }
 
 export function chatGptPromptFilePayloads(
   prompt: CompiledChatGptWebPrompt,
-): Array<{ name: string; mimeType: string; buffer: Buffer }> {
-  return chatGptImageFilePayloads(prompt.images);
+  transportFiles: readonly ChatGptPromptFilePayload[] = [],
+): ChatGptPromptFilePayload[] {
+  const files = [...transportFiles, ...chatGptImageFilePayloads(prompt.images)];
+  if (files.length > CHATGPT_MAX_INPUT_IMAGES) {
+    throw new Error(
+      `ChatGPT web accepts at most ${CHATGPT_MAX_INPUT_IMAGES} total prompt attachments per Codex turn`
+      + ` (transportFiles=${transportFiles.length}, images=${prompt.images.length})`,
+    );
+  }
+  return files;
 }
 
 export class ChatGptBrowserWorker {
@@ -1443,7 +1573,11 @@ export class ChatGptBrowserWorker {
     }, undefined, { timeout: 20_000 });
   }
 
-  private async assertPromptAttached(page: Page, prompt: string): Promise<void> {
+  private async assertPromptAttached(
+    page: Page,
+    prompt: string,
+    onMismatch?: (mismatch: ChatGptPromptIntegrityMismatch) => void,
+  ): Promise<void> {
     const deadline = Date.now() + 10_000;
     let observed = "";
     while (Date.now() < deadline) {
@@ -1451,11 +1585,10 @@ export class ChatGptBrowserWorker {
       if (observed === prompt) return;
       await new Promise(resolveSleep => setTimeout(resolveSleep, 50));
     }
-    let commonPrefix = 0;
-    while (commonPrefix < prompt.length && prompt[commonPrefix] === observed[commonPrefix]) commonPrefix += 1;
-    throw new Error(
-      `ChatGPT composer did not preserve the complete prompt (expectedChars=${prompt.length}, actualChars=${observed.length}, commonPrefixChars=${commonPrefix})`,
-    );
+    const mismatch = comparePromptIntegrity(prompt, observed);
+    if (!mismatch) return;
+    onMismatch?.(mismatch);
+    throw new ChatGptPromptIntegrityError(mismatch);
   }
 
   private selectedConnectorControl(composer: Locator): Locator {
@@ -1567,6 +1700,7 @@ export class ChatGptBrowserWorker {
     prompt: string,
     localTools: boolean,
     captureDiagnostic?: (checkpoint: string) => Promise<void>,
+    onMismatch?: (mismatch: ChatGptPromptIntegrityMismatch) => void,
   ): Promise<void> {
     if (!localTools) {
       const composer = await this.activeComposer(page);
@@ -1576,14 +1710,14 @@ export class ChatGptBrowserWorker {
       await composer.fill("");
       await composer.focus();
       await this.insertPromptText(page, prompt);
-      await this.assertPromptAttached(page, prompt);
+      await this.assertPromptAttached(page, prompt, onMismatch);
       return;
     }
     const selectedComposer = await this.selectConnector(page, captureDiagnostic);
     await selectedComposer.focus();
     await page.keyboard.press("End");
     await this.insertPromptText(page, ` ${prompt}`);
-    await this.assertPromptAttached(page, prompt);
+    await this.assertPromptAttached(page, prompt, onMismatch);
   }
 
   private async insertPromptText(page: Page, text: string): Promise<void> {
@@ -1608,8 +1742,13 @@ export class ChatGptBrowserWorker {
     return this.config.appName;
   }
 
-  private async attachFiles(page: Page, prompt: CompiledChatGptWebPrompt): Promise<void> {
-    const files = chatGptPromptFilePayloads(prompt);
+  private async attachFiles(
+    page: Page,
+    prompt: CompiledChatGptWebPrompt,
+    transportFiles: readonly ChatGptPromptFilePayload[] = [],
+    attachmentKind: "context" | "images" = "images",
+  ): Promise<void> {
+    const files = chatGptPromptFilePayloads(prompt, transportFiles);
     if (files.length === 0) return;
     const composer = await this.activeComposer(page);
     const composerForm = composer.locator("xpath=ancestor::form[1]");
@@ -1625,9 +1764,10 @@ export class ChatGptBrowserWorker {
       const alerts = (await page.locator('[role="alert"]').allInnerTexts().catch(() => []))
         .map(text => text.replace(/\s+/g, " ").trim())
         .filter(Boolean);
-      throw new Error(
+      throw new ChatGptPromptAttachmentError(
         `ChatGPT did not accept all prompt attachments`
         + (alerts.length > 0 ? `: ${alerts.join(" | ")}` : ""),
+        attachmentKind,
       );
     }
     const send = composerForm.getByTestId("send-button");
@@ -1636,7 +1776,57 @@ export class ChatGptBrowserWorker {
       if (await send.isEnabled().catch(() => false)) return;
       await new Promise(resolveSleep => setTimeout(resolveSleep, 100));
     }
-    throw new Error("ChatGPT accepted the prompt attachments but did not make the message ready to send");
+    throw new ChatGptPromptAttachmentError(
+      "ChatGPT accepted the prompt attachments but did not make the message ready to send",
+      attachmentKind,
+    );
+  }
+
+  private async resetTransportSurface(
+    page: Page,
+    turn: BrowserTurn,
+    diagnostics: ChatGptBrowserDiagnostics,
+  ): Promise<ChatGptWebModelMode> {
+    await page.goto(CHATGPT_TEMPORARY_CHAT_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
+    await diagnostics.capture(page, "transport-fallback-navigation-complete");
+    await this.activeComposer(page);
+    await throwIfChatGptSessionFailureAlert(page);
+    await assertAuthenticatedChatGptWebPage(page);
+    await assertTemporaryChatPage(page);
+    const mode = await this.selectModelAndEffort(
+      page,
+      turn.modelId,
+      turn.reasoning,
+      turn.capabilities,
+      checkpoint => diagnostics.capture(page, `transport-fallback-${checkpoint}`),
+    );
+    await diagnostics.capture(page, "transport-fallback-effort-selection-complete");
+    return mode;
+  }
+
+  private async attachTransportPlan(
+    page: Page,
+    prompt: CompiledChatGptWebPrompt,
+    plan: ChatGptLosslessTransportPlan,
+    localTools: boolean,
+    diagnostics: ChatGptBrowserDiagnostics,
+  ): Promise<void> {
+    // Validate the aggregate browser attachment count before mutating the composer.
+    chatGptPromptFilePayloads(prompt, plan.files);
+    await this.attachPrompt(
+      page,
+      plan.composerText,
+      localTools,
+      checkpoint => diagnostics.capture(page, checkpoint),
+      mismatch => diagnostics.record("prompt-integrity-mismatch", promptMismatchDiagnostic(mismatch)),
+    );
+    await diagnostics.capture(page, "prompt-attachment-complete");
+    if (plan.files.length > 0) {
+      await this.attachFiles(page, { ...prompt, images: [] }, plan.files, "context");
+      await diagnostics.capture(page, `${plan.tier}-request-file-attachment-complete`);
+    }
+    await this.attachFiles(page, prompt);
+    await diagnostics.capture(page, "file-attachment-complete");
   }
 
   private async responseDomSnapshot(responseTurn: Locator): Promise<ChatGptResponseDomSnapshot> {
@@ -1913,6 +2103,9 @@ export class ChatGptBrowserWorker {
     let turnConnection: Browser | undefined;
     let managedPage: Page | undefined;
     let diagnosticPage: Page | undefined;
+    let outboundRequestPage: Page | undefined;
+    let outboundRequestListener: ((request: Request) => void) | undefined;
+    const outboundRequests: ChatGptOutboundRequestEvidence[] = [];
     try {
       if (turn.abortSignal?.aborted) throw new DOMException("ChatGPT web turn aborted", "AbortError");
       const estimatedInputTokens = estimateCompiledChatGptWebInputTokens(prepared, turn.modelId);
@@ -1946,8 +2139,34 @@ export class ChatGptBrowserWorker {
       if (launcherSurfaceId) await ensureChatGptOperationalViewport(page);
       diagnosticPage = page;
       await diagnostics.capture(page, "browser-page-acquired");
+      let transportPlan = createLosslessTransportPlan(prepared.text, turn.traceId);
+      if (
+        transportPlan.tier === "attachment"
+        && transportPlan.files.length + prepared.images.length > CHATGPT_MAX_INPUT_IMAGES
+      ) {
+        transportPlan = createLosslessTransportPlan(prepared.text, turn.traceId, { forceTier: "zip" });
+      }
+      const sourceIntegrity = promptIntegrity(prepared.text);
+      diagnostics.record("lossless-transport-plan", {
+        tier: transportPlan.tier,
+        preferredDirectMaxChars: CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_CHARS,
+        sourceCharLength: sourceIntegrity.charLength,
+        sourceUtf8ByteLength: sourceIntegrity.byteLength,
+        sourceSha256: sourceIntegrity.sha256,
+        manifestRequestId: transportPlan.manifest.request_id,
+        manifestHeadSentinel: transportPlan.manifest.head_sentinel,
+        manifestTailSentinel: transportPlan.manifest.tail_sentinel,
+        transportFileNames: transportPlan.files.map(file => file.name),
+        semanticCompactionApplied: false,
+      });
+      outboundRequestPage = page;
+      outboundRequestListener = request => {
+        const evidence = outboundRequestEvidence(request, transportPlan);
+        if (evidence) outboundRequests.push(evidence);
+      };
+      page.on("request", outboundRequestListener);
       console.info(
-        `[chatgpt-web] browser turn ${turn.traceId} opened (transport=${prepared.contextTransport?.mode ?? "inline"}, promptChars=${prepared.text.length}, contextChars=${prepared.contextTransport?.finalContextChars ?? prepared.text.length}, originalContextChars=${prepared.contextTransport?.originalContextChars ?? prepared.text.length}, compactedToolResults=${prepared.contextTransport?.compactedToolResults ?? 0}, estimatedInputTokens=${estimatedInputTokens}, images=${prepared.images.length})`,
+        `[chatgpt-web] browser turn ${turn.traceId} opened (transport=${transportPlan.tier}, promptChars=${prepared.text.length}, promptUtf8Bytes=${sourceIntegrity.byteLength}, promptSha256=${sourceIntegrity.sha256}, contextChars=${prepared.contextTransport?.finalContextChars ?? prepared.text.length}, originalContextChars=${prepared.contextTransport?.originalContextChars ?? prepared.text.length}, compactedToolResults=${prepared.contextTransport?.compactedToolResults ?? 0}, estimatedInputTokens=${estimatedInputTokens}, images=${prepared.images.length})`,
       );
       await this.runStage(turn.traceId, "temporary_chat_navigation", browserStageTimeouts.navigation, () => (
         page.goto(CHATGPT_TEMPORARY_CHAT_URL, { waitUntil: "domcontentloaded", timeout: 60_000 }).then(() => undefined)
@@ -1967,7 +2186,7 @@ export class ChatGptBrowserWorker {
         await assertTemporaryChatPage(page);
       });
       await diagnostics.capture(page, "session-verified");
-      const mode = await this.runStage(turn.traceId, "effort_selection", browserStageTimeouts.effortSelection, () => (
+      let mode = await this.runStage(turn.traceId, "effort_selection", browserStageTimeouts.effortSelection, () => (
         this.selectModelAndEffort(
           page,
           turn.modelId,
@@ -1977,14 +2196,58 @@ export class ChatGptBrowserWorker {
         )
       ));
       await diagnostics.capture(page, "effort-selection-complete");
-      await this.runStage(turn.traceId, "prompt_attachment", browserStageTimeouts.promptAttachment, () => (
-        this.attachPrompt(page, prepared.text, mode.localTools, checkpoint => diagnostics.capture(page, checkpoint))
-      ));
-      await diagnostics.capture(page, "prompt-attachment-complete");
-      await this.runStage(turn.traceId, "file_attachment", browserStageTimeouts.fileAttachment, () => (
-        this.attachFiles(page, prepared)
-      ));
-      await diagnostics.capture(page, "file-attachment-complete");
+      await this.runStage(
+        turn.traceId,
+        "lossless_transport",
+        browserStageTimeouts.losslessTransport,
+        async () => {
+          for (;;) {
+            try {
+              await this.attachTransportPlan(page, prepared, transportPlan, mode.localTools, diagnostics);
+              break;
+            } catch (error) {
+              const directIntegrityFailure = transportPlan.tier === "direct"
+                && error instanceof ChatGptPromptIntegrityError;
+              const plainAttachmentFailure = transportPlan.tier === "attachment"
+                && error instanceof ChatGptPromptAttachmentError
+                && error.attachmentKind === "context";
+              if (!directIntegrityFailure && !plainAttachmentFailure) throw error;
+
+              const nextTier = losslessTransportFallbackTier(
+                transportPlan.tier,
+                directIntegrityFailure ? "composer-integrity" : "context-attachment-rejected",
+              );
+              if (!nextTier) throw error;
+              console.warn(
+                `[chatgpt-web] browser turn ${turn.traceId} lossless transport fallback`
+                + ` from=${transportPlan.tier} to=${nextTier}`
+                + ` reason=${error instanceof Error ? error.name : "unknown"}`,
+              );
+              await diagnostics.capture(page, `${transportPlan.tier}-transport-fallback`, error);
+              transportPlan = createLosslessTransportPlan(prepared.text, turn.traceId, { forceTier: nextTier });
+              if (
+                transportPlan.tier === "attachment"
+                && transportPlan.files.length + prepared.images.length > CHATGPT_MAX_INPUT_IMAGES
+              ) {
+                transportPlan = createLosslessTransportPlan(prepared.text, turn.traceId, { forceTier: "zip" });
+              }
+              diagnostics.record("lossless-transport-fallback-plan", {
+                tier: transportPlan.tier,
+                sourceCharLength: transportPlan.manifest.charLength,
+                sourceUtf8ByteLength: transportPlan.manifest.byteLength,
+                sourceSha256: transportPlan.manifest.sha256,
+                transportFileNames: transportPlan.files.map(file => file.name),
+                semanticCompactionApplied: false,
+              });
+              mode = await this.resetTransportSurface(page, turn, diagnostics);
+            }
+          }
+        },
+      );
+      console.info(
+        `[chatgpt-web] browser turn ${turn.traceId} lossless transport ready`
+        + ` tier=${transportPlan.tier} sourceSha256=${transportPlan.manifest.sha256}`,
+      );
       const responseTurns = page.locator(CHATGPT_ASSISTANT_TURN_SELECTOR);
       const initialResponseTurnCount = await responseTurns.count();
       const responseTurn = responseTurns.nth(initialResponseTurnCount);
@@ -2015,6 +2278,18 @@ export class ChatGptBrowserWorker {
         );
         submissionEvidence = evidence;
         console.info(`[chatgpt-web] browser turn ${turn.traceId} submission accepted evidence=${evidence}`);
+      });
+      if (outboundRequestListener) {
+        page.off("request", outboundRequestListener);
+        outboundRequestListener = undefined;
+      }
+      diagnostics.record("outbound-request-integrity", {
+        tier: transportPlan.tier,
+        sourceSha256: transportPlan.manifest.sha256,
+        outboundRequestCount: outboundRequests.length,
+        composerTextFoundAsExactJsonValue: outboundRequests.some(request => request.composerTextExactJsonValue),
+        exactTransportFilesObserved: [...new Set(outboundRequests.flatMap(request => request.exactTransportFiles))],
+        requests: outboundRequests.slice(-50),
       });
       turn.onStateChange?.("SUBMITTED");
       if (submissionEvidence === "generation_running") turn.onStateChange?.("GENERATING");
@@ -2285,6 +2560,9 @@ export class ChatGptBrowserWorker {
       }
       throw reportedError;
     } finally {
+      if (outboundRequestPage && outboundRequestListener) {
+        outboundRequestPage.off("request", outboundRequestListener);
+      }
       prepared.release();
       if (turnConnection) {
         await turnConnection.close().catch(error => {

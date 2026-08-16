@@ -16,7 +16,8 @@ export interface CompiledChatGptWebPrompt {
 }
 
 export interface ChatGptWebContextTransport {
-  mode: "inline";
+  /** The compiler is lossless; the browser worker may promote inline text to an attachment tier. */
+  mode: "inline" | "attachment" | "zip";
   originalContextChars: number;
   finalContextChars: number;
   compactedToolResults: number;

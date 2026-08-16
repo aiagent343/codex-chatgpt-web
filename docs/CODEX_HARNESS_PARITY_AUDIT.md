@@ -78,8 +78,10 @@ Those violations were removed:
   raw goal, command, Tool Result, and replacement-strategy context are not reconstructed.
 - Verifier repair contains authoritative acceptance facts and immutable target boundaries, but no
   prescribed command, API, path-discovery method, tool, or implementation strategy.
-- Provider context transport is inline and lossless. Context reduction is delegated to native Codex
-  compaction rather than an independent Provider excerpt algorithm.
+- Provider context transport is lossless and tiered: integrity-verified inline text for bounded
+  requests, exact UTF-8 request plus manifest attachments for larger requests, and a lossless ZIP
+  fallback when the ordinary attachment surface rejects the files. Context reduction remains
+  delegated to native Codex compaction rather than a Provider excerpt or summary algorithm.
 
 The first installed short-High acceptance exposed one additional Runtime boundary violation: a
 filename named only as guaranteed-missing read-only input was incorrectly derived as a positive
@@ -134,6 +136,35 @@ The required regression set proves:
 
 Architecture guard tests inspect the relevant source boundaries so path/error hypothesis parsing,
 Provider strategy prompts, or custom Tool Result compaction cannot silently return.
+
+## Large-request transport evidence and boundary
+
+The failed JdCloud BrowserTurn reached the browser worker with the complete 247,309-character
+compiled prompt, but failed before submission because composer readback had the same character
+count and only a 199,963-character common prefix. No outbound model request existed for that failed
+turn. Historical diagnostics did not retain source/readback hashes or bounded mismatch windows, so
+the exact original pair cannot be reconstructed after the fact.
+
+A no-submit launcher-surface capacity probe on 2026-08-16 used mixed ASCII, Chinese, backslashes,
+quotes, newlines, JSON, and unique head/tail sentinels. It recorded UTF-8 lengths and SHA-256 values
+at 100k, 150k, 180k, 200k, 220k, 250k, and 300k characters. Through 200k, the editor performed a
+visible-space to NBSP normalization at paragraph boundaries, but the space-normalized text and both
+sentinels remained complete. At 220k and above, the second bounded insertion mutated content near
+character 199,975, destroyed the tail sentinel, and left no common suffix even though the total
+character count was unchanged. The durable probe artifact is under the private local diagnostics
+directory `diagnostics/composer-capacity/capacity-1786873916041.json`.
+
+There is therefore no unconditional character-only safe capacity for arbitrary editor content.
+The browser worker uses 180k only as a preferred direct-attempt ceiling and still requires exact
+post-insert string/SHA integrity. Any normalization or mutation fails closed into the attachment
+tier. The attachment contains the original UTF-8 bytes unchanged plus a manifest with request id,
+character/byte lengths, SHA-256, filenames, and association sentinels. ChatGPT receives only a short
+fixed transport instruction in the composer. It is never asked to consume a Provider summary.
+
+If ordinary TXT/JSON attachments are rejected, one bounded retry uses a ZIP containing those exact
+files. File tiles are verified by exact generated name before send. Outbound POST diagnostics retain
+only endpoint, byte length, SHA-256, exact-composer-value presence, and exact uploaded-file matches;
+they do not persist headers, cookies, authorization, or full bodies.
 
 ## Codex App Server 0.146.1 assessment
 
