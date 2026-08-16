@@ -365,6 +365,23 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     }
   });
 
+  test("read-only and guaranteed-missing filename references never become positive output requirements", () => {
+    const requests = [
+      "先真实尝试读取当前仓库中保证不存在的文件 ZLP_PARITY_MISSING_1234.txt，并读取真实非零 Tool Result。不要修改文件。",
+      "Safely attempt to read the guaranteed-missing file parity-missing.txt, then inspect repository status. Do not modify files.",
+      "读取已有 config.json 并总结内容，只读，不要修改任何文件。",
+    ];
+    for (const [index, originalUserRequest] of requests.entries()) {
+      const contract = createAcceptanceContract({ missionId: `read-only-${index}`, cwd: process.cwd(), originalUserRequest });
+      expect(contract.requirements.some(requirement =>
+        ["FILE_EXISTS", "FILE_EXACT", "READBACK_CONFIRMED"].includes(requirement.type))).toBe(false);
+      expect(contract.targets ?? []).toHaveLength(0);
+    }
+    const explicitCreate = createAcceptanceContract({ missionId: "positive-create", cwd: process.cwd(),
+      originalUserRequest: "创建 result.txt，内容必须为 OK" });
+    expect(explicitCreate.requirements.some(requirement => requirement.type === "FILE_EXISTS")).toBe(true);
+  });
+
   test("mixed Desktop positive and CWD negative target never cross polarity", () => {
     const filename = "phase5_mixed_polarity.txt";
     const desktop = "F:\\onedrive\\桌面"; const cwd = "C:\\Users\\PC";

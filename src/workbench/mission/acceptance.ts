@@ -159,8 +159,12 @@ function pathOccurrenceMode(goal: string, index: number, length: number): "PRESE
   }
   const negativeBefore = /(?:(?:(?:该|这个)?(?:文件|目标)?\s*)?(?:必须|务必)?\s*(?:不|未)存在|(?:必须确认)?[^。；.]{0,50}(?:不|未)存在(?:同名)?文件|不得存在|(?:禁止|不得|不要|不能|不允许)\s*(?:(?:在|向)\s*)?(?:(?:创建|写入|生成)\s*)?|must\s+not\s+(?:exist|create|write)|do\s+not\s+(?:exist|create|write)|never\s+(?:exist|create|write))[：:\s]*$/i;
   const negativeAfter = /^\s*(?:(?:(?:该|这个)?(?:文件|目标)?\s*)?(?:必须|务必)?\s*(?:不|未)存在|不得存在|禁止(?:创建|写入|生成)|不要(?:创建|写入|生成)|不得(?:创建|写入|生成)|不能(?:创建|写入|生成)|不允许(?:创建|写入|生成)|must\s+not\s+(?:exist|be\s+created|be\s+written)|do\s+not\s+(?:exist|create|write)|never\s+(?:exist|be\s+created|be\s+written))/i;
-  return negativeBefore.test(clause) || negativeAfter.test(suffix)
-    ? "ABSENT" : "PRESENT";
+  if (negativeBefore.test(clause) || negativeAfter.test(suffix)) return "ABSENT";
+  // A filename mentioned as inspection input is not an output acceptance target. Positive file
+  // requirements are derived only from explicit mutation/delivery intent; otherwise the native
+  // Codex loop and its Tool Results own the semantics of the referenced path.
+  const positiveIntent = /(?:创建|写入|生成|保存|导出|制作|交付|产出)(?:[^。；\r\n]{0,80})$|(?:文件(?:最终)?内容|内容)\s*(?:必须|应当|需要)|(?:目标)?文件\s*(?:必须|应当|需要)[^。；\r\n]{0,40}(?:位于|存在)|必须存在|\b(?:create|write|save|generate|produce|export|deliver)\b[^.;\r\n]{0,80}$|\b(?:file|target)\s+(?:must|shall|should)\s+(?:exist|be\s+located)/i;
+  return positiveIntent.test(clause) || positiveIntent.test(suffix) ? "PRESENT" : "REFERENCE";
 }
 
 function explicitFileRequirements(goal: string, cwd: string, requirements: AcceptanceRequirement[], targets: AcceptanceTarget[],

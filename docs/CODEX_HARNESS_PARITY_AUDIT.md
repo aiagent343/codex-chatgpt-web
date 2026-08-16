@@ -81,6 +81,15 @@ Those violations were removed:
 - Provider context transport is inline and lossless. Context reduction is delegated to native Codex
   compaction rather than an independent Provider excerpt algorithm.
 
+The first installed short-High acceptance exposed one additional Runtime boundary violation: a
+filename named only as guaranteed-missing read-only input was incorrectly derived as a positive
+`FILE_EXISTS` output requirement. Verifier repair consequently dispatched `apply_patch` despite the
+user's explicit no-modification constraint. The turn was stopped, its single test marker was
+removed, and the Mission was safely paused with no active operation. Acceptance extraction now
+derives positive file requirements only from explicit creation, writing, delivery, existence, or
+location intent. Read-only/input filename references remain Codex evidence and cannot authorize a
+repair write. Dedicated Chinese and English regressions protect this boundary.
+
 ## Structural liveness and safety
 
 Activity is not progress. Status, handoff, retry, and recovery scheduling never update
