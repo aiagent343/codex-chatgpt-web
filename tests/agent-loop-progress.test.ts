@@ -25,9 +25,27 @@ function completeDistinctOperation(value: ReturnType<typeof harness>, ordinal: n
   operation = value.repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
   operation = value.repository.transitionOperation(operation.id, "DISPATCHED", mission.fencingToken);
   operation = value.repository.transitionOperation(operation.id, "COMPLETED", mission.fencingToken, {
-    output: { output: `Exit code: ${exitCode}\r\n${exitCode ? "PathNotFound" : `evidence-${ordinal}`}`, exitCode },
+    output: { output: exitCode
+      ? `Cannot find path 'C:\\safe\\path-${ordinal}' because it does not exist.\r\nPathNotFound\r\nExit code: ${exitCode}`
+      : `Exit code: 0\r\nevidence-${ordinal}`, exitCode },
   });
   return operation;
+}
+
+function completePathFailure(value: ReturnType<typeof harness>, ordinal: number, command: string, path: string) {
+  const mission = value.repository.getMission(value.context.mission.id)!;
+  const step = value.repository.listSteps(mission.id).find(candidate => candidate.id === mission.currentStepId)!;
+  const attempt = value.repository.listAttempts(mission.id).find(candidate => candidate.id === step.currentAttemptId)!;
+  let operation = value.repository.prepareOperation({ missionId: mission.id, stepId: step.id, attemptId: attempt.id,
+    operationKey: `semantic-path-failure-${ordinal}`, toolName: "shell_command", safetyClass: "READ_ONLY",
+    operationInput: { command } }, mission.fencingToken);
+  operation = value.repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
+  operation = value.repository.transitionOperation(operation.id, "DISPATCHED", mission.fencingToken);
+  return value.repository.transitionOperation(operation.id, "COMPLETED", mission.fencingToken, {
+    output: { output: `Get-Content : Cannot find path '${path}' because it does not exist.\r\n`
+      + `CategoryInfo : ObjectNotFound: (${path}:String) [], ItemNotFoundException\r\n`
+      + "FullyQualifiedErrorId : PathNotFound\r\nExit code: 1", exitCode: 1 },
+  });
 }
 
 function envelope(prompt: string): any {
@@ -59,7 +77,7 @@ describe("progress-aware Codex agent-loop handoff", () => {
       expect(after1109.progress).toMatchObject({ noProgressHandoffStreak: 0, progressReset: true,
         mode: "NORMAL_CONTINUATION_TURN" });
       expect(after1109.progress.progressEventsSincePreviousHandoff.map(event => event.kind))
-        .toEqual(expect.arrayContaining(["NEW_TOOL_OPERATION_IDENTITY", "NEW_TOOL_OUTPUT"]));
+        .toEqual(expect.arrayContaining(["NEW_TOOL_EVIDENCE"]));
 
       const successAt1111 = completeDistinctOperation(value, 2);
       const after1111 = continued(value.coordinator.prepareCodexAgentLoopTurn(value.context.mission.id, [successAt1111.id]));
@@ -77,6 +95,53 @@ describe("progress-aware Codex agent-loop handoff", () => {
         continuationMode: "NORMAL_CONTINUATION_TURN",
         progress: { noProgressHandoffStreak: 0, progressReset: true, totalToolOperations: 4 } });
       expect(parsed.lastToolResults).toHaveLength(1);
+    } finally {
+      value.database.close();
+    }
+  });
+
+  test("canonical command changes do not reset progress when the same rejected path hypothesis is reused", () => {
+    const value = harness();
+    try {
+      const priorSuccess = completeDistinctOperation(value, 0);
+      continued(value.coordinator.prepareCodexAgentLoopTurn(value.context.mission.id, [priorSuccess.id]));
+      const missing = "C:\\safe\\missing\\remote_config.json";
+      const first = completePathFailure(value, 1, `Get-Content -LiteralPath '${missing}'`, missing);
+      const afterFirst = continued(value.coordinator.prepareCodexAgentLoopTurn(value.context.mission.id, [first.id]));
+      expect(afterFirst.progress).toMatchObject({ semanticNoProgressDetected: false, progressReset: true,
+        noProgressHandoffStreak: 0, mode: "NORMAL_CONTINUATION_TURN" });
+      expect(afterFirst.progress.rejectedHypotheses).toEqual([expect.objectContaining({
+        kind: "PATH_NOT_FOUND", subject: missing.toLowerCase(), occurrences: 1,
+      })]);
+
+      const second = completePathFailure(value, 2, `Get-ChildItem -LiteralPath '${missing}' -Force`, missing);
+      expect(second.canonicalInputHash).not.toBe(first.canonicalInputHash);
+      const afterSecond = continued(value.coordinator.prepareCodexAgentLoopTurn(value.context.mission.id, [second.id]));
+      expect(afterSecond.progress).toMatchObject({ semanticNoProgressDetected: true, progressReset: false,
+        noProgressHandoffStreak: 1, mode: "AUTONOMOUS_CONTINUATION_TURN",
+        reusedRejectedHypothesis: { subject: missing.toLowerCase(), occurrences: 2,
+          firstOperationId: first.id, latestOperationId: second.id } });
+      expect(afterSecond.progress.progressEventsSincePreviousHandoff).toHaveLength(0);
+      const parsed = envelope(afterSecond.prompt);
+      expect(parsed).toMatchObject({ continuationMode: "AUTONOMOUS_CONTINUATION_TURN",
+        unsatisfiedGoal: "Complete a long autonomous task",
+        progress: { semanticNoProgressDetected: true,
+          rejectedHypotheses: [expect.objectContaining({ subject: missing.toLowerCase(), occurrences: 2 })] } });
+      expect(parsed.successfulPriorEvidence).toEqual(expect.arrayContaining([
+        expect.objectContaining({ operationId: priorSuccess.id, outcome: "TOOL_SUCCESS" }),
+      ]));
+      expect(parsed.recentFailureEvidence).toHaveLength(2);
+      expect(afterSecond.prompt).toContain("canonical operation identity by itself is not Mission progress");
+      expect(afterSecond.prompt).toContain("autonomous semantic replan Turn now");
+      expect(value.repository.listRecoveryEvents(value.context.mission.id)).toHaveLength(0);
+      expect(value.repository.listCheckpoints(value.context.mission.id)
+        .filter(checkpoint => checkpoint.eventType === "TOOL_DISPATCHED")).toHaveLength(3);
+
+      const newStrategySuccess = completeDistinctOperation(value, 3);
+      const afterSuccess = continued(value.coordinator.prepareCodexAgentLoopTurn(
+        value.context.mission.id, [newStrategySuccess.id]));
+      expect(afterSuccess.progress).toMatchObject({ semanticNoProgressDetected: false,
+        progressReset: true, noProgressHandoffStreak: 0, mode: "NORMAL_CONTINUATION_TURN" });
     } finally {
       value.database.close();
     }

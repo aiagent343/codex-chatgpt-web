@@ -28,6 +28,7 @@
     "workbench:e2e": "bun run scripts/workbench-real-e2e.ts",
     "workbench:phase3-e2e": "bun run scripts/workbench-phase3-e2e.ts",
     "workbench:harness-parity-e2e": "bun run scripts/codex-harness-parity-e2e.ts",
+    "workbench:semantic-progress-e2e": "bun run scripts/workbench-semantic-progress-e2e.ts",
     "workbench:soak": "bun run scripts/workbench-soak.ts",
     "setup": "bun run src/cli.ts setup",
     "doctor": "bun run src/cli.ts doctor",

@@ -7,12 +7,14 @@ import { isOperationTerminal, MissionRuntimeError, type MissionAttemptRecord, ty
   type MissionStepRecord, type OperationSafetyClass } from "./types";
 import { createAcceptanceContract, type AcceptanceTarget, type VerificationResult } from "./acceptance";
 import type { KnownFolderResolver } from "../known-folders";
-import { deriveAgentLoopProgress, type AgentLoopProgressSnapshot } from "./agent-loop-progress";
+import { deriveAgentLoopProgress, findRejectedHypothesisReuse, type AgentLoopProgressSnapshot,
+  type RejectedSemanticHypothesis } from "./agent-loop-progress";
 
 const MAX_RECOVERY_OUTPUT_CHARS = 2 * 1024 * 1024;
 const MAX_COMPONENT_RECOVERY_OPERATIONS = 3;
 const MAX_COMPONENT_RECOVERY_OUTPUT_CHARS = 4 * 1024;
 const MAX_AGENT_LOOP_HANDOFF_FIELD_CHARS = 16 * 1024;
+const MAX_AGENT_LOOP_SEMANTIC_EVIDENCE_FIELD_CHARS = 2 * 1024;
 const MAX_AGENT_LOOP_PROGRESS_OPERATIONS = 12;
 const MAX_AGENT_LOOP_UNSATISFIED_REQUIREMENTS = 12;
 const MAX_AGENT_LOOP_LAST_TOOL_RESULTS = 8;
@@ -70,11 +72,14 @@ export interface PreparedBatch {
   operations: MissionOperationRecord[];
   replayedCompleted: MissionOperationRecord[];
   replayedTerminal: MissionOperationRecord[];
+  semanticGuard: { attemptedToolName: string; attemptedCanonicalInputHash: string;
+    rejectedHypothesis: RejectedSemanticHypothesis } | null;
 }
 
 export interface PersistToolOutputsResult {
   context: MissionContext;
   pausedAtSafeCheckpoint: boolean;
+  semanticHandoffOperationIds: string[];
 }
 
 export type CodexAgentLoopTurnOutcome =
@@ -694,6 +699,11 @@ export class PostToolRecoveryCoordinator {
     const operations: MissionOperationRecord[] = [];
     const replayedCompleted: MissionOperationRecord[] = [];
     const replayedTerminal: MissionOperationRecord[] = [];
+    let semanticGuard: PreparedBatch["semanticGuard"] = null;
+    const durableOperations = this.repository.listOperations(context.mission.id);
+    const semanticProgress = deriveAgentLoopProgress(this.repository.listCheckpoints(context.mission.id),
+      this.repository.listAttempts(context.mission.id), new Date(), durableOperations);
+    const conversationCwd = this.repository.database.getConversation(context.mission.conversationId)?.cwd;
     const preparedInputs: Array<{ request: BrokerToolRequest; input: Record<string, unknown>;
       canonicalInputHash: string; operationKey: string }> = [];
     for (const request of requests) {
@@ -711,6 +721,18 @@ export class PostToolRecoveryCoordinator {
       if (current && isOperationTerminal(current.status)) {
         replayedTerminal.push(current);
         if (current.status === "COMPLETED") replayedCompleted.push(current);
+      } else if (classifyOperationSafety(request) === "READ_ONLY") {
+        const rejected = findRejectedHypothesisReuse(input,
+          semanticProgress.rejectedHypotheses.filter(hypothesis => hypothesis.occurrences >= 2), conversationCwd);
+        if (rejected) {
+          const authoritative = this.repository.getOperation(rejected.latestOperationId);
+          if (authoritative && isOperationTerminal(authoritative.status)) {
+            replayedTerminal.push(authoritative);
+            if (authoritative.status === "COMPLETED") replayedCompleted.push(authoritative);
+            semanticGuard = { attemptedToolName: request.wireName,
+              attemptedCanonicalInputHash: canonicalInputHash, rejectedHypothesis: rejected };
+          }
+        }
       }
       preparedInputs.push({ request, input, canonicalInputHash, operationKey });
     }
@@ -718,7 +740,7 @@ export class PostToolRecoveryCoordinator {
     // identity is being reconciled. Otherwise a distinct sibling could be left
     // as a stale PREPARED operation if the next decision is final.
     if (replayedTerminal.length > 0) {
-      return { context, operations, replayedCompleted, replayedTerminal };
+      return { context, operations, replayedCompleted, replayedTerminal, semanticGuard };
     }
     for (const preparedInput of preparedInputs) {
       const { request, input, canonicalInputHash, operationKey } = preparedInput;
@@ -743,7 +765,7 @@ export class PostToolRecoveryCoordinator {
         operations.push(prepared);
       }
     }
-    return { context, operations, replayedCompleted, replayedTerminal };
+    return { context, operations, replayedCompleted, replayedTerminal, semanticGuard };
   }
 
   prepareCodexAgentLoopTurn(missionId: string, operationIds: string[], at = new Date()): CodexAgentLoopTurnOutcome {
@@ -772,13 +794,15 @@ export class PostToolRecoveryCoordinator {
     if (!previousAttempt?.codexThreadId) {
       throw new MissionRuntimeError("Codex thread unavailable for agent-loop handoff", "codex_thread_unavailable");
     }
-    const progress = deriveAgentLoopProgress(this.repository.listCheckpoints(mission.id), attempts, at);
+    const allOperations = this.repository.listOperations(mission.id);
+    const progress = deriveAgentLoopProgress(this.repository.listCheckpoints(mission.id), attempts, at, allOperations);
     const turnOrdinal = attempts.filter(candidate => candidate.codexTurnId
       || candidate.component === "codex" || candidate.component === "codex-agent-loop-handoff"
       || candidate.component === "verify-gap-repair").length + 1;
     if (progress.terminalNoProgress) {
       const summary = `Codex produced ${progress.noProgressHandoffStreak} consecutive completed-operation`
-        + ` reconciliations without a distinct business operation, evidence, strategy, or verifier advancement.`;
+        + ` reconciliations without new evidence, a semantically different strategy, subproblem advancement,`
+        + ` contradiction resolution, or verifier advancement.`;
       this.repository.checkpoint({ missionId: mission.id, stepId: step.id, attemptId: previousAttempt.id,
         eventType: "MODEL_CONTINUATION", state: { missionEvent: "CODEX_AGENT_LOOP_NO_PROGRESS_TERMINAL",
           turnOrdinal, operationIds: terminalOperations.map(operation => operation.id),
@@ -826,16 +850,29 @@ export class PostToolRecoveryCoordinator {
         status: operation.status,
         outcome: outcome.outcome,
         exitCode: outcome.exitCode,
-        input: boundedOutput(operation.input, MAX_AGENT_LOOP_HANDOFF_FIELD_CHARS),
+        input: boundedOutput(operation.input, MAX_AGENT_LOOP_SEMANTIC_EVIDENCE_FIELD_CHARS),
         outputHash: operation.outputHash,
         output: boundedOutput(operation.output, MAX_AGENT_LOOP_HANDOFF_FIELD_CHARS),
       };
     });
-    const allOperations = this.repository.listOperations(mission.id);
     const latestVerification = this.repository.latestVerificationResult(mission.id);
+    const evidenceRow = (operation: MissionOperationRecord) => {
+      const outcome = classifyTerminalOperationOutcome(operation);
+      return { operationId: operation.id, toolName: operation.toolName,
+        canonicalInputHash: operation.canonicalInputHash, status: operation.status,
+        outcome: outcome.outcome, exitCode: outcome.exitCode,
+        input: boundedOutput(operation.input, MAX_AGENT_LOOP_HANDOFF_FIELD_CHARS),
+        outputHash: operation.outputHash,
+        output: boundedOutput(operation.output, MAX_AGENT_LOOP_SEMANTIC_EVIDENCE_FIELD_CHARS) };
+    };
+    const successfulPriorEvidence = allOperations.filter(operation =>
+      classifyTerminalOperationOutcome(operation).outcome === "TOOL_SUCCESS").slice(-4).map(evidenceRow);
+    const recentFailureEvidence = allOperations.filter(operation =>
+      classifyTerminalOperationOutcome(operation).outcome === "TASK_LEVEL_TOOL_FAILURE").slice(-8).map(evidenceRow);
     const envelope = { schemaVersion: 2, missionId: mission.id, codexThreadId: previousAttempt.codexThreadId,
       turnOrdinal, originalGoal: mission.goal, reason: "completed_operation_dispatch_guard",
       continuationMode: progress.mode,
+      unsatisfiedGoal: mission.goal,
       progress: {
         handoffOrdinal: progress.totalHandoffs + 1,
         lastMeaningfulProgressAt: progress.lastMeaningfulProgressAt,
@@ -843,6 +880,9 @@ export class PostToolRecoveryCoordinator {
         progressAgeMs: progress.progressAgeMs,
         noProgressHandoffStreak: progress.noProgressHandoffStreak,
         progressReset: progress.progressReset,
+        semanticNoProgressDetected: progress.semanticNoProgressDetected,
+        reusedRejectedHypothesis: progress.reusedRejectedHypothesis,
+        rejectedHypotheses: progress.rejectedHypotheses,
         progressEventsSincePreviousHandoff: progress.progressEventsSincePreviousHandoff,
         totalToolOperations: allOperations.length,
         terminalToolOperations: allOperations.filter(operation => isOperationTerminal(operation.status)).length,
@@ -857,6 +897,8 @@ export class PostToolRecoveryCoordinator {
             }) };
         }),
       },
+      successfulPriorEvidence,
+      recentFailureEvidence,
       unsatisfiedRequirements: (latestVerification?.gaps ?? []).slice(0, MAX_AGENT_LOOP_UNSATISFIED_REQUIREMENTS)
         .map(gap => ({ requirementId: gap.requirementId, reason: boundedOutput(gap.reason ?? gap.actual,
           MAX_AGENT_LOOP_HANDOFF_FIELD_CHARS) })),
@@ -872,11 +914,15 @@ export class PostToolRecoveryCoordinator {
         continuationMode: progress.mode, noProgressHandoffStreak: progress.noProgressHandoffStreak,
         handoffOrdinal: progress.totalHandoffs + 1,
         progressReset: progress.progressReset,
+        semanticNoProgressDetected: progress.semanticNoProgressDetected,
+        reusedRejectedHypothesis: progress.reusedRejectedHypothesis,
         lastMeaningfulProgressAt: progress.lastMeaningfulProgressAt,
         lastMeaningfulProgressSequence: progress.lastMeaningfulProgressSequence,
         progressAgeMs: progress.progressAgeMs } }, mission.fencingToken);
-    const modeInstruction = progress.mode === "AUTONOMOUS_CONTINUATION_TURN"
-      ? "Start a fresh autonomous continuation Turn. Re-evaluate the original goal, the usable durable evidence, and unsatisfied requirements. Before emitting any tool call, compare its tool name and canonical input with reconciledOperationIdentities; the next business operation must have a different identity. A plan/status-only action may express a new strategy once, but it must be followed by a distinct business operation or a truthful final answer."
+    const modeInstruction = progress.semanticNoProgressDetected
+      ? "Start an autonomous semantic replan Turn now. A later canonical operation reused a hypothesis that an authoritative ToolOutput had already disproved. Treat rejectedHypotheses as contradictions, not as proposed repairs. Produce a semantically different strategy that does not rely on the rejected subject; the runtime has not selected the correct path, command, tool, or answer. Then perform a genuinely different business operation or return a truthful final answer."
+      : progress.mode === "AUTONOMOUS_CONTINUATION_TURN"
+      ? "Start a fresh autonomous continuation Turn. Re-evaluate the original goal, the usable durable evidence, rejected hypotheses, and unsatisfied requirements. Before emitting any tool call, compare its tool name and canonical input with reconciledOperationIdentities; the next business operation must have a different identity and must not reuse a rejected semantic hypothesis. A plan/status-only action may express a new strategy once, but it must be followed by a semantically different business operation or a truthful final answer."
       : progress.mode === "FORCE_REPLAN_TURN"
         ? "Re-plan from the original goal and the usable durable evidence before choosing the next action. Do not repeat any reconciled tool identity. Choose a different command, path, tool, or a truthful final answer."
         : "Continue the normal Codex agent loop from the durable evidence.";
@@ -893,7 +939,8 @@ export class PostToolRecoveryCoordinator {
         "Do not physically execute the same tool plus canonical input again. Use the normal Codex agent loop to decide the next action.",
         "A nonzero tool exit is ordinary agent input. Read its stdout/stderr and continue autonomously; do not ask the user merely because a technical attempt failed.",
         "The runtime has not selected a corrected command, path, tool, or strategy.",
-        "A handoff, status message, retry, or repeated completed-operation reconciliation is not Mission progress.",
+        "A new canonical operation identity by itself is not Mission progress. A handoff, status message, retry, model request, or repeated completed-operation reconciliation is also not progress.",
+        "Only new durable evidence, a semantically different strategy or subproblem, contradiction resolution, state advancement, or verifier advancement is meaningful progress.",
         modeInstruction,
         `<codex_agent_loop_handoff>${JSON.stringify(envelope)}</codex_agent_loop_handoff>`,
       ].join("\n"),
@@ -927,11 +974,12 @@ export class PostToolRecoveryCoordinator {
     let context = this.resolve(parsed, true);
     if (!context) return null;
     if (this.repository.getMissionControl(context.mission.id)?.paused) {
-      return { context, pausedAtSafeCheckpoint: true };
+      return { context, pausedAtSafeCheckpoint: true, semanticHandoffOperationIds: [] };
     }
     const leased = this.ensureLease(context.mission.id);
     if (!leased) return null;
     context = { ...context, mission: leased };
+    const persistedOperationIds: string[] = [];
     for (const item of rawInputItems(parsed)) {
       if (item.type !== "function_call_output" && item.type !== "custom_tool_call_output") continue;
       const callId = typeof item.call_id === "string" ? item.call_id : "";
@@ -945,6 +993,7 @@ export class PostToolRecoveryCoordinator {
       if (dispatched.status === "DISPATCHING") this.repository.transitionOperation(operation.id, "DISPATCHED", context.mission.fencingToken);
       const output = { callId, type: item.type, output: item.output ?? null, status: item.status ?? null };
       this.repository.transitionOperation(operation.id, "COMPLETED", context.mission.fencingToken, { output });
+      persistedOperationIds.push(operation.id);
     }
     const control = this.repository.getMissionControl(context.mission.id);
     let pausedAtSafeCheckpoint = Boolean(control?.paused);
@@ -954,7 +1003,13 @@ export class PostToolRecoveryCoordinator {
       this.repository.commitPause(context.mission.id, context.mission.fencingToken);
       pausedAtSafeCheckpoint = true;
     }
-    return { context, pausedAtSafeCheckpoint };
+    const durableOperations = this.repository.listOperations(context.mission.id);
+    const semanticProgress = deriveAgentLoopProgress(this.repository.listCheckpoints(context.mission.id),
+      this.repository.listAttempts(context.mission.id), new Date(), durableOperations);
+    const repeatedOperationId = semanticProgress.reusedRejectedHypothesis?.latestOperationId;
+    const semanticHandoffOperationIds = semanticProgress.semanticNoProgressDetected && repeatedOperationId
+      && persistedOperationIds.includes(repeatedOperationId) ? [repeatedOperationId] : [];
+    return { context, pausedAtSafeCheckpoint, semanticHandoffOperationIds };
   }
 
   hasCompletedSideEffect(missionId: string): boolean {
