@@ -96,10 +96,16 @@ export function buildChatGptWebModel(
     service_tiers: [],
     default_service_tier: null,
   };
-  // A native template's compaction hash describes OpenAI's native model contract, not this routed
-  // browser model. The explicit Web window above is owned by this adapter and never copied back to
-  // native models or the user's top-level model_context_window setting.
-  delete model.comp_hash;
+  // Codex uses a model's compaction contract hash to decide whether it can request remote
+  // compaction. The browser bridge implements that same Responses wire contract
+  // (`compaction_trigger` -> one synthetic `compaction` item), so retain the compatible native
+  // template hash when it is available. This is protocol capability metadata only: Codex remains
+  // the sole authority that decides when and how to compact its thread.
+  if (typeof template.comp_hash === "string" && template.comp_hash.length > 0) {
+    model.comp_hash = template.comp_hash;
+  } else {
+    delete model.comp_hash;
+  }
   delete model.availability_nux;
   return model;
 }

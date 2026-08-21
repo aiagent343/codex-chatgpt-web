@@ -726,8 +726,15 @@ export class MissionRepository {
     const completed: string[] = [], retryable: string[] = [], verify: string[] = [], unknown: string[] = [];
     for (const operation of operations) {
       if (isOperationTerminal(operation.status)) completed.push(operation.id);
-      else if (operation.status === "PREPARED"
-        || (operation.status === "FAILED" && (operation.safetyClass === "READ_ONLY" || operation.safetyClass === "IDEMPOTENT"))) retryable.push(operation.id);
+      else if (operation.status === "PREPARED") {
+        // A prepared non-idempotent side effect has no durable dispatch
+        // confirmation.  It must never be selected by startup recovery for
+        // automatic execution, even though it has not entered DISPATCHING.
+        if (operation.safetyClass === "NON_IDEMPOTENT_SIDE_EFFECT") unknown.push(operation.id);
+        else retryable.push(operation.id);
+      } else if (operation.status === "FAILED" && (operation.safetyClass === "READ_ONLY" || operation.safetyClass === "IDEMPOTENT")) {
+        retryable.push(operation.id);
+      }
       else if (operation.status === "DISPATCHING" || operation.status === "DISPATCHED") {
         if (operation.safetyClass === "READ_ONLY" || operation.safetyClass === "IDEMPOTENT") retryable.push(operation.id);
         else if (operation.safetyClass === "VERIFIABLE_SIDE_EFFECT") verify.push(operation.id);
@@ -738,7 +745,8 @@ export class MissionRepository {
     const activeAttempt = activeAttempts.at(-1);
     const recommendedAction = unknown.length ? "WAITING_USER" : verify.length ? "VERIFY_BEFORE_RESUME" : "RESUME_SAFE";
     const ladder = recoveryLadderStep(failureDomain);
-    const plan: RecoveryPlan = { missionId, fromStatus: before.status, fromCheckpointSeq: owned.lastCheckpointSeq,
+    const reconciliationReason = unknown.length ? "NON_IDEMPOTENT_OPERATION_REQUIRES_USER_DECISION" : undefined;
+    const plan: RecoveryPlan = { missionId, reconciliationReason, fromStatus: before.status, fromCheckpointSeq: owned.lastCheckpointSeq,
       currentStepId: owned.currentStepId, interruptedAttemptId: activeAttempt?.id ?? null,
       completedOperations: completed, retryableOperations: retryable,
       verifyRequiredOperations: verify, unknownOperations: unknown, recommendedAction,
@@ -755,7 +763,11 @@ export class MissionRepository {
         WHEN status IN ('DISPATCHING','DISPATCHED') THEN 'FAILED' ELSE status END,
         output_json=CASE WHEN status IN ('DISPATCHING','DISPATCHED') THEN ? ELSE output_json END,
         updated_at=?,version=version+1 WHERE id=?`).run(json({ interrupted: true, retryable: true }), at.toISOString(), id);
-      for (const id of unknown) this.database.sqlite.query("UPDATE mission_operations SET status='UNKNOWN',updated_at=?,version=version+1 WHERE id=?")
+      // PREPARED operations remain PREPARED: no dispatch was recorded, and
+      // preserving that fact lets the user make a safe decision.  Only an
+      // operation that crossed a dispatch boundary becomes UNKNOWN.
+      for (const id of unknown) this.database.sqlite.query(`UPDATE mission_operations SET status='UNKNOWN',updated_at=?,version=version+1
+        WHERE id=? AND status IN ('DISPATCHING','DISPATCHED')`)
         .run(at.toISOString(), id);
       if (owned.currentStepId) this.database.sqlite.query(`UPDATE mission_steps SET status='RECOVERING',version=version+1
         WHERE id=? AND status IN ('RUNNING','VERIFYING','RECOVERING')`).run(owned.currentStepId);
@@ -767,6 +779,13 @@ export class MissionRepository {
       this.insertCheckpoint({ missionId, stepId: owned.currentStepId ?? undefined, eventType: "MISSION_STATE_CHANGE",
         state: { missionEvent: "RECOVERY_PLAN_CREATED", recoveryPlan: plan, status: nextStatus } }, owned.fencingToken, at.toISOString());
     })();
+    if (reconciliationReason) {
+      this.recordRecoveryEvent(missionId, owned.fencingToken, reconciliationReason, {
+        missionEvent: reconciliationReason,
+        operationIds: unknown,
+        recoveryPlan: plan,
+      }, { stepId: owned.currentStepId ?? undefined });
+    }
     return plan;
   }
 

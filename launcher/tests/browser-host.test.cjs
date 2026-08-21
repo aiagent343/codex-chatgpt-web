@@ -925,6 +925,51 @@ test("a replacement helper takes over only after the previous owner exited", () 
   assert.equal(warnings[0][1].previousHelperPid, deadPid);
 });
 
+test("a failed browser turn releases its lease after the owned WebContents was destroyed", async () => {
+  const traceId = "trace_destroyed_navigation";
+  const tab = {
+    id: "tab-destroyed-navigation",
+    traceId,
+    helperPid: process.pid,
+    status: "running",
+    loading: true,
+    message: "ChatGPT is working",
+    view: {},
+  };
+  const released = [];
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    turnTabs: new Map([[tab.id, tab]]),
+    closedTurnOwners: new Map(),
+    selectedTabId: tab.id,
+    visible: false,
+    surfaceActive: false,
+    boundsReady: true,
+    authView: null,
+    view: { setVisible() {} },
+    window: { contentView: { removeChildView: (view) => released.push(view) } },
+    syncViewVisibility() {},
+    snapshot: () => ({ tabs: [] }),
+    publishState() {},
+    writeDescriptor() {},
+    hide() {},
+    logger: { info() {} },
+  });
+
+  await BrowserHost.prototype.endTurn.call(
+    fixture,
+    traceId,
+    process.pid,
+    "failed",
+    false,
+    "navigation target closed",
+  );
+
+  assert.equal(fixture.turnTabs.size, 0);
+  assert.equal(fixture.selectedTabId, "home");
+  assert.deepEqual(released, [tab.view]);
+  assert.equal(tab.status, "error");
+});
+
 test("connector verification preserves an already hydrated Temporary Chat page", async () => {
   let loaded = false;
   const fixture = {

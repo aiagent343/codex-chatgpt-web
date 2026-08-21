@@ -58,6 +58,9 @@ export const MISSION_FAILURE_DOMAINS = [
   "CODEX_CHILD_CRASH", "PROVIDER_PROCESS_LOST", "WORKBENCH_PROCESS_LOST",
   "TRANSPORT_DISCONNECT", "COMPONENT_START_FAILURE", "LEASE_EXPIRED", "STALE_OWNER",
   "EXTERNAL_MODEL_CAPACITY", "MODEL_STALL",
+  "BROWSER_NAVIGATION_TIMEOUT", "CHATGPT_NETWORK_UNREACHABLE", "AUTH_SESSION_INVALID",
+  "COMPOSER_NOT_READY", "GENERATION_TRANSIENT", "PROMPT_INTEGRITY_FAILURE",
+  "CONTEXT_WINDOW_EXHAUSTED",
 ] as const;
 export type MissionFailureDomain = typeof MISSION_FAILURE_DOMAINS[number];
 
@@ -229,6 +232,12 @@ export interface MissionCheckpointRecord {
 
 export interface RecoveryPlan {
   missionId: string;
+  /**
+   * A durable, non-semantic explanation for an operator-visible recovery
+   * boundary.  This is deliberately about execution safety, never about how
+   * Codex should solve the user's task.
+   */
+  reconciliationReason?: string;
   fromStatus?: MissionStatus;
   fromCheckpointSeq: number;
   currentStepId: string | null;

@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import type { Page } from "playwright-core";
-import { CHATGPT_EMPTY_RESPONSE_ERROR, CHATGPT_PROMPT_INSERT_CHUNK_CHARS, ChatGptBrowserWorker, ChatGptTurnActivityTracker, ChatGptTurnDomHealthTracker, ChatGptVisibleTraceTracker, MAX_CHATGPT_BROWSER_TABS, assertChatGptWebInputWithinContextWindow, browserDiagnosticCheckpoint, chatGptSubmissionEvidence, isRetryableChatGptEmptyResponse, isChatGptTraceControl, redactChatGptUiDiagnostic, resolveBrowserConfig, resolveChatGptToolConfirmation, runChatGptBrowserTurnWithEmptyResponseRetry, throwIfChatGptRateLimitDialog, throwIfChatGptSessionFailureAlert, throwIfChatGptTerminalErrorAlert } from "../src/adapters/chatgpt-web/browser-worker";
+import { ChatGptWebAdapterError } from "../src/adapters/chatgpt-web/adapter-error";
+import { CHATGPT_BROWSER_NODE_FAILOVER_LIMIT, CHATGPT_EMPTY_RESPONSE_ERROR, CHATGPT_PROMPT_INSERT_CHUNK_CHARS, ChatGptBrowserWorker, ChatGptTurnActivityTracker, ChatGptTurnDomHealthTracker, ChatGptVisibleTraceTracker, MAX_CHATGPT_BROWSER_TABS, assertChatGptWebInputWithinContextWindow, browserDiagnosticCheckpoint, chatGptSubmissionEvidence, isRetryableChatGptBrowserNodeAvailabilityError, isRetryableChatGptEmptyResponse, isChatGptTraceControl, redactChatGptUiDiagnostic, resolveBrowserConfig, resolveChatGptToolConfirmation, runChatGptBrowserTurnWithEmptyResponseRetry, runChatGptBrowserTurnWithNodeFailoverRetry, throwIfChatGptRateLimitDialog, throwIfChatGptSessionFailureAlert, throwIfChatGptTerminalErrorAlert } from "../src/adapters/chatgpt-web/browser-worker";
 import { defaultChromeExecutable } from "../src/config";
 
 test("Codex context uses the owned CDP composer transport, never the operating-system clipboard", () => {
@@ -1079,6 +1080,70 @@ test("empty-response retries are exact and bounded", async () => {
     },
   )).rejects.toThrow(CHATGPT_EMPTY_RESPONSE_ERROR);
   expect(terminalAttempts).toBe(2);
+});
+
+test("browser node availability failover is exact, bounded, and diagnostic", async () => {
+  expect(CHATGPT_BROWSER_NODE_FAILOVER_LIMIT).toBe(2);
+  const navigationTimeout = new ChatGptWebAdapterError("page.goto: net::ERR_CONNECTION_TIMED_OUT at https://chatgpt.com/?temporary-chat=true", {
+    errorType: "server_error",
+    code: "chatgpt_browser_navigation_timeout",
+    status: 504,
+    retryable: true,
+    metadata: { traceId: "nr-node", browserNodeId: "browser-node-1" },
+  });
+  expect(isRetryableChatGptBrowserNodeAvailabilityError(navigationTimeout)).toBe(true);
+  expect(isRetryableChatGptBrowserNodeAvailabilityError(new ChatGptWebAdapterError("auth", {
+    errorType: "authentication_error",
+    code: "chatgpt_auth_session_invalid",
+    status: 401,
+    retryable: false,
+  }))).toBe(false);
+
+  const attempts: string[] = [];
+  const retries: Array<{ attempt: number; code: string }> = [];
+  const answer = await runChatGptBrowserTurnWithNodeFailoverRetry(
+    { traceId: "nr-node" },
+    async turn => {
+      attempts.push(turn.traceId);
+      if (attempts.length < 3) throw navigationTimeout;
+      return "recovered";
+    },
+    (attempt, error) => retries.push({ attempt, code: error.code }),
+  );
+  expect(answer).toBe("recovered");
+  expect(attempts).toEqual(["nr-node", "nr-node-node-r1", "nr-node-node-r2"]);
+  expect(retries).toEqual([
+    { attempt: 1, code: "chatgpt_browser_navigation_timeout" },
+    { attempt: 2, code: "chatgpt_browser_navigation_timeout" },
+  ]);
+
+  let terminalAttempts = 0;
+  await expect(runChatGptBrowserTurnWithNodeFailoverRetry(
+    { traceId: "nr-node-terminal" },
+    async () => {
+      terminalAttempts += 1;
+      throw navigationTimeout;
+    },
+  )).rejects.toThrow("page.goto");
+  expect(terminalAttempts).toBe(3);
+});
+
+test("browser node failover never retries semantic or authentication failures", async () => {
+  const semanticError = new ChatGptWebAdapterError("native tool relay invalid envelope", {
+    errorType: "server_error",
+    code: "native_tool_relay_invalid_envelope",
+    status: 502,
+    retryable: true,
+  });
+  let attempts = 0;
+  await expect(runChatGptBrowserTurnWithNodeFailoverRetry(
+    { traceId: "nr-semantic" },
+    async () => {
+      attempts += 1;
+      throw semanticError;
+    },
+  )).rejects.toThrow("native tool relay invalid envelope");
+  expect(attempts).toBe(1);
 });
 
 test("launcher-hosted empty-response retry is owned only by the browser helper", () => {

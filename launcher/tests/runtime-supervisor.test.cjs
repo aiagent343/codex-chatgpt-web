@@ -107,6 +107,13 @@ test("Provider children inherit the isolated Codex home and route journal", () =
     codexHome: path.join(root, "codex-cli"),
     codexJournalPath: path.join(root, "codex-cli", "integration-journal.json"),
     browserDescriptorPath: path.join(root, "launcher.json"),
+    systemProxyEnvironment() {
+      return {
+        HTTP_PROXY: "http://proxy.example:3128/",
+        HTTPS_PROXY: "http://proxy.example:3128/",
+        NO_PROXY: "127.0.0.1,localhost,::1",
+      };
+    },
     spawnProcess(executable, args, options) {
       invocation = { executable, args, options };
       return child;
@@ -119,6 +126,9 @@ test("Provider children inherit the isolated Codex home and route journal", () =
     invocation.options.env.CODEX_CHATGPT_WEB_CODEX_JOURNAL,
     path.join(root, "codex-cli", "integration-journal.json"),
   );
+  assert.equal(invocation.options.env.HTTP_PROXY, "http://proxy.example:3128/");
+  assert.equal(invocation.options.env.HTTPS_PROXY, "http://proxy.example:3128/");
+  assert.equal(invocation.options.env.NO_PROXY, "127.0.0.1,localhost,::1");
   if (process.platform === "win32") {
     assert.equal(invocation.options.env.CODEX_WEB_GPT_KNOWN_FOLDER_DESKTOP, "F:\\onedrive\\桌面");
   }

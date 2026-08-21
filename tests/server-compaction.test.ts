@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { ProviderAdapter } from "../src/adapters/base";
 import { defaultConfig } from "../src/config";
-import { COMPACT_PROMPT, SUMMARY_PREFIX, decodeCompactionSummary } from "../src/responses/compaction";
+import { COMPACT_PROMPT, SUMMARY_PREFIX, decodeCompactionEnvelope, decodeCompactionSummary } from "../src/responses/compaction";
 import { compactRequest, responseRequest } from "../src/server";
 import type { CodexProviderConfig } from "../src/types";
 import { extractChatGptTurnIdentity } from "../src/adapters/chatgpt-web/environment";
@@ -149,6 +149,34 @@ test("returns exactly one native compaction item for a ChatGPT Web v2 request", 
   expect(body.output).toHaveLength(1);
   expect(body.output[0]!.type).toBe("compaction");
   expect(decodeCompactionSummary(body.output[0]!.encrypted_content ?? "")).toBe(summary);
+});
+
+test("remote compaction carries the terminal completed tool evidence into its transparent envelope", async () => {
+  const response = await responseRequest(new Request("http://127.0.0.1:17841/v1/responses", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model,
+      stream: false,
+      input: [
+        { type: "message", role: "user", content: [{ type: "input_text", text: "Read the locale once" }] },
+        { type: "function_call", call_id: "call_locale", name: "shell_command", arguments: '{"command":"Get-UICulture"}' },
+        { type: "function_call_output", call_id: "call_locale", output: "culture evidence" },
+        { type: "compaction_trigger" },
+      ],
+    }),
+  }), defaultConfig("full"), compactionAdapterFactory());
+
+  expect(response.status).toBe(200);
+  const body = await response.json() as { output: Array<{ type: string; encrypted_content?: string }> };
+  const decoded = decodeCompactionEnvelope(body.output[0]!.encrypted_content ?? "");
+  expect(decoded).toEqual({
+    summary,
+    completedToolLedger: [{
+      kind: "function", callId: "call_locale", name: "shell_command",
+      arguments: '{"command":"Get-UICulture"}', output: "culture evidence",
+    }],
+  });
 });
 
 test("streams one compaction item without leaking the summary as a normal assistant message", async () => {

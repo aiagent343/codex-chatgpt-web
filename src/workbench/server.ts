@@ -198,7 +198,9 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
     try {
       const periodic = missionRecoveryCoordinator.scan();
       for (const plan of periodic.plans) {
-        if (plan.recommendedAction !== "RESUME_SAFE" || plan.retryableOperations.length > 0
+        const retryableAllPrepared = plan.retryableOperations.every(id =>
+          missionRepository.getOperation(id)?.status === "PREPARED");
+        if (plan.recommendedAction !== "RESUME_SAFE" || (plan.retryableOperations.length > 0 && !retryableAllPrepared)
           || plan.verifyRequiredOperations.length > 0 || plan.unknownOperations.length > 0) continue;
         if (manager.activeTurnCount() === 0) {
           if (plan.fromStatus === "VERIFYING") manager.resumeVerification(plan.missionId);

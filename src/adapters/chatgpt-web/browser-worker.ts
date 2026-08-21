@@ -81,6 +81,7 @@ export const CHATGPT_COMPLETION_ACTION_GRACE_MS = 60_000;
 export const CHATGPT_COMPLETION_SETTLE_MS = 2_000;
 export const CHATGPT_RESPONSE_IDLE_TIMEOUT_MS = 90_000;
 export const CHATGPT_EMPTY_RESPONSE_RETRY_LIMIT = 1;
+export const CHATGPT_BROWSER_NODE_FAILOVER_LIMIT = 2;
 export const CHATGPT_EMPTY_RESPONSE_ERROR = "ChatGPT generation stopped after producing an empty response";
 export const CHATGPT_TOOL_CONFIRMATION_TIMEOUT_MS = 60_000;
 /**
@@ -450,6 +451,100 @@ export function isRetryableChatGptEmptyResponse(error: unknown): boolean {
   return error instanceof Error && error.message === CHATGPT_EMPTY_RESPONSE_ERROR;
 }
 
+const CHATGPT_BROWSER_NODE_AVAILABILITY_CODES = new Set([
+  "chatgpt_browser_navigation_timeout",
+  "chatgpt_network_unreachable",
+  "chatgpt_composer_not_ready",
+  "chatgpt_prompt_integrity_failure",
+]);
+
+export function isRetryableChatGptBrowserNodeAvailabilityError(error: unknown): error is ChatGptWebAdapterError {
+  return error instanceof ChatGptWebAdapterError
+    && error.retryable
+    && CHATGPT_BROWSER_NODE_AVAILABILITY_CODES.has(error.code);
+}
+
+function browserNodeId(traceId: string): string {
+  const suffix = /-node-r(\d+)$/.exec(traceId)?.[1];
+  return suffix ? `browser-node-${Number(suffix) + 1}` : "browser-node-1";
+}
+
+function classifyPreSubmitBrowserError(
+  error: unknown,
+  traceId: string,
+  phase: "temporary_chat_navigation" | "composer_ready" | "session_verification" | "lossless_transport",
+): Error {
+  if (error instanceof ChatGptWebAdapterError) return error;
+  if (error instanceof ChatGptPromptIntegrityError) {
+    return new ChatGptWebAdapterError(error.message, {
+      status: 502,
+      errorType: "server_error",
+      code: "chatgpt_prompt_integrity_failure",
+      retryable: true,
+      metadata: {
+        traceId,
+        browserTurnId: traceId,
+        phase,
+        browserNodeId: browserNodeId(traceId),
+        expectedChars: error.mismatch.charLength,
+        actualChars: error.mismatch.actualCharLength,
+        firstMismatchIndex: error.mismatch.firstMismatchIndex,
+      },
+    });
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  if (/ERR_NAME_NOT_RESOLVED|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED|ERR_TUNNEL_CONNECTION_FAILED|ENOTFOUND/i.test(message)) {
+    return new ChatGptWebAdapterError(
+      `ChatGPT network is unreachable during ${phase}: ${message}`,
+      {
+        status: 503,
+        errorType: "server_error",
+        code: "chatgpt_network_unreachable",
+        retryable: true,
+        metadata: { traceId, browserTurnId: traceId, phase, browserNodeId: browserNodeId(traceId) },
+      },
+    );
+  }
+  if (/page\.goto|ERR_CONNECTION_TIMED_OUT|Navigation timeout|net::ERR_TIMED_OUT|timed out/i.test(message)
+    && phase === "temporary_chat_navigation") {
+    return new ChatGptWebAdapterError(
+      `ChatGPT temporary-chat navigation timed out: ${message}`,
+      {
+        status: 504,
+        errorType: "server_error",
+        code: "chatgpt_browser_navigation_timeout",
+        retryable: true,
+        metadata: { traceId, browserTurnId: traceId, phase, browserNodeId: browserNodeId(traceId) },
+      },
+    );
+  }
+  if (/login is expired|authentication is required|signed out|chatgpt_authentication_required/i.test(message)) {
+    return new ChatGptWebAdapterError(
+      message,
+      {
+        status: 401,
+        errorType: "authentication_error",
+        code: "chatgpt_auth_session_invalid",
+        retryable: false,
+        metadata: { traceId, browserTurnId: traceId, phase, browserNodeId: browserNodeId(traceId) },
+      },
+    );
+  }
+  if (phase === "composer_ready" || /composer|Temporary Chat surface is unavailable/i.test(message)) {
+    return new ChatGptWebAdapterError(
+      `ChatGPT composer was not ready during ${phase}: ${message}`,
+      {
+        status: 503,
+        errorType: "server_error",
+        code: "chatgpt_composer_not_ready",
+        retryable: true,
+        metadata: { traceId, browserTurnId: traceId, phase, browserNodeId: browserNodeId(traceId) },
+      },
+    );
+  }
+  return error instanceof Error ? error : new Error(message);
+}
+
 export async function runChatGptBrowserTurnWithEmptyResponseRetry<T extends {
   traceId: string;
   abortSignal?: AbortSignal;
@@ -473,6 +568,35 @@ export async function runChatGptBrowserTurnWithEmptyResponseRetry<T extends {
       onRetry?.(attempt + 1);
     }
   }
+}
+
+export async function runChatGptBrowserTurnWithNodeFailoverRetry<T extends {
+  traceId: string;
+  abortSignal?: AbortSignal;
+}>(
+  turn: T,
+  runAttempt: (attemptTurn: T) => Promise<string>,
+  onRetry?: (attempt: number, error: ChatGptWebAdapterError) => void,
+  limit = CHATGPT_BROWSER_NODE_FAILOVER_LIMIT,
+): Promise<string> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= limit; attempt += 1) {
+    const attemptTurn = attempt === 0
+      ? turn
+      : { ...turn, traceId: `${turn.traceId}-node-r${attempt}` };
+    try {
+      return await runAttempt(attemptTurn);
+    } catch (error) {
+      lastError = error;
+      if (attempt >= limit
+        || turn.abortSignal?.aborted
+        || !isRetryableChatGptBrowserNodeAvailabilityError(error)) {
+        throw error;
+      }
+      onRetry?.(attempt + 1, error);
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
 export interface ChatGptVisibleTraceBlock {
@@ -1069,16 +1193,32 @@ export class ChatGptBrowserWorker {
     const run = Promise.resolve().then(() => {
       if (useHelper) return this.launcherHelper!.run(turn);
       if (isLauncherBrowserHelper) {
-        return runChatGptBrowserTurnWithEmptyResponseRetry(
+        return runChatGptBrowserTurnWithNodeFailoverRetry(
           turn,
-          attemptTurn => this.runExclusive(attemptTurn),
-          attempt => console.warn(
-            `[chatgpt-web] browser turn ${turn.traceId} produced an empty response;`
-            + ` retrying in a fresh Temporary Chat attempt=${attempt}/${CHATGPT_EMPTY_RESPONSE_RETRY_LIMIT}`,
+          attemptTurn => runChatGptBrowserTurnWithEmptyResponseRetry(
+            attemptTurn,
+            emptyAttemptTurn => this.runExclusive(emptyAttemptTurn),
+            attempt => console.warn(
+              `[chatgpt-web] browser turn ${attemptTurn.traceId} produced an empty response;`
+              + ` retrying in a fresh Temporary Chat attempt=${attempt}/${CHATGPT_EMPTY_RESPONSE_RETRY_LIMIT}`,
+            ),
+          ),
+          (attempt, error) => console.warn(
+            `[chatgpt-web] browser turn ${turn.traceId} node failover`
+            + ` attempt=${attempt}/${CHATGPT_BROWSER_NODE_FAILOVER_LIMIT}`
+            + ` code=${error.code}`,
           ),
         );
       }
-      return this.runExclusive(turn);
+      return runChatGptBrowserTurnWithNodeFailoverRetry(
+        turn,
+        attemptTurn => this.runExclusive(attemptTurn),
+        (attempt, error) => console.warn(
+          `[chatgpt-web] browser turn ${turn.traceId} node failover`
+          + ` attempt=${attempt}/${CHATGPT_BROWSER_NODE_FAILOVER_LIMIT}`
+          + ` code=${error.code}`,
+        ),
+      );
     });
     this.activeRuns.set(turn.traceId, run);
     void run.finally(() => {
@@ -2168,22 +2308,33 @@ export class ChatGptBrowserWorker {
       console.info(
         `[chatgpt-web] browser turn ${turn.traceId} opened (transport=${transportPlan.tier}, promptChars=${prepared.text.length}, promptUtf8Bytes=${sourceIntegrity.byteLength}, promptSha256=${sourceIntegrity.sha256}, contextChars=${prepared.contextTransport?.finalContextChars ?? prepared.text.length}, originalContextChars=${prepared.contextTransport?.originalContextChars ?? prepared.text.length}, compactedToolResults=${prepared.contextTransport?.compactedToolResults ?? 0}, estimatedInputTokens=${estimatedInputTokens}, images=${prepared.images.length})`,
       );
-      await this.runStage(turn.traceId, "temporary_chat_navigation", browserStageTimeouts.navigation, () => (
-        page.goto(CHATGPT_TEMPORARY_CHAT_URL, { waitUntil: "domcontentloaded", timeout: 60_000 }).then(() => undefined)
-      ));
+      try {
+        await this.runStage(turn.traceId, "temporary_chat_navigation", browserStageTimeouts.navigation, () => (
+          page.goto(CHATGPT_TEMPORARY_CHAT_URL, { waitUntil: "domcontentloaded", timeout: 60_000 })
+            .then(() => undefined)
+            .catch(error => { throw classifyPreSubmitBrowserError(error, turn.traceId, "temporary_chat_navigation"); })
+        ));
+      } catch (error) {
+        throw classifyPreSubmitBrowserError(error, turn.traceId, "temporary_chat_navigation");
+      }
       await diagnostics.capture(page, "temporary-chat-navigation-complete");
       try {
         await this.runStage(turn.traceId, "composer_ready", browserStageTimeouts.composerReady, () => (
           this.activeComposer(page)
+            .catch(error => { throw classifyPreSubmitBrowserError(error, turn.traceId, "composer_ready"); })
         ));
-      } catch {
-        throw new Error("ChatGPT web login is expired or the Temporary Chat surface is unavailable");
+      } catch (error) {
+        throw classifyPreSubmitBrowserError(error, turn.traceId, "composer_ready");
       }
       await diagnostics.capture(page, "composer-ready");
       await this.runStage(turn.traceId, "session_verification", browserStageTimeouts.sessionVerification, async () => {
-        await throwIfChatGptSessionFailureAlert(page);
-        await assertAuthenticatedChatGptWebPage(page);
-        await assertTemporaryChatPage(page);
+        try {
+          await throwIfChatGptSessionFailureAlert(page);
+          await assertAuthenticatedChatGptWebPage(page);
+          await assertTemporaryChatPage(page);
+        } catch (error) {
+          throw classifyPreSubmitBrowserError(error, turn.traceId, "session_verification");
+        }
       });
       await diagnostics.capture(page, "session-verified");
       let mode = await this.runStage(turn.traceId, "effort_selection", browserStageTimeouts.effortSelection, () => (
@@ -2211,7 +2362,9 @@ export class ChatGptBrowserWorker {
               const plainAttachmentFailure = transportPlan.tier === "attachment"
                 && error instanceof ChatGptPromptAttachmentError
                 && error.attachmentKind === "context";
-              if (!directIntegrityFailure && !plainAttachmentFailure) throw error;
+              if (!directIntegrityFailure && !plainAttachmentFailure) {
+                throw classifyPreSubmitBrowserError(error, turn.traceId, "lossless_transport");
+              }
 
               const nextTier = losslessTransportFallbackTier(
                 transportPlan.tier,
@@ -2503,6 +2656,9 @@ export class ChatGptBrowserWorker {
       return finalText;
     } catch (error) {
       let reportedError = error;
+      if (!activeSupervisor) {
+        reportedError = classifyPreSubmitBrowserError(error, turn.traceId, "lossless_transport");
+      }
       if (activeSupervisor && ["ACTIVE", "SUSPECTED_STALL"].includes(activeSupervisor.currentState())) {
         const message = error instanceof Error ? error.message : String(error);
         if (error instanceof DOMException && error.name === "AbortError") {

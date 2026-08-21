@@ -27,6 +27,13 @@ const FAILURE_LADDER: Record<MissionFailureDomain, RecoveryLadderStep> = {
   STALE_OWNER: { level: 6, action: "WAITING_USER", component: "mission-owner" },
   EXTERNAL_MODEL_CAPACITY: { level: 1, action: "SAFE_RESUME", component: "browser-page" },
   MODEL_STALL: { level: 1, action: "SAFE_RESUME", component: "browser-page" },
+  BROWSER_NAVIGATION_TIMEOUT: { level: 1, action: "RECREATE_BROWSER", component: "browser-page" },
+  CHATGPT_NETWORK_UNREACHABLE: { level: 6, action: "TERMINAL", component: "provider" },
+  AUTH_SESSION_INVALID: { level: 6, action: "WAITING_USER", component: "browser-process" },
+  COMPOSER_NOT_READY: { level: 2, action: "RECREATE_BROWSER", component: "browser-page" },
+  GENERATION_TRANSIENT: { level: 1, action: "SAFE_RESUME", component: "browser-page" },
+  PROMPT_INTEGRITY_FAILURE: { level: 2, action: "RECREATE_BROWSER", component: "browser-page" },
+  CONTEXT_WINDOW_EXHAUSTED: { level: 6, action: "TERMINAL", component: "codex-child" },
 };
 
 export function recoveryLadderStep(domain: MissionFailureDomain): RecoveryLadderStep {
@@ -41,7 +48,9 @@ export function recoveryLadderStep(domain: MissionFailureDomain): RecoveryLadder
  */
 export function recoveryStrategyLadder(domain: MissionFailureDomain,
   defaultBudget = PHASE4_COMPONENT_BUDGET): RecoveryLadderStep[] {
-  if (domain === "TRANSPORT_DISCONNECT") return [
+  if (domain === "TRANSPORT_DISCONNECT" || domain === "BROWSER_NAVIGATION_TIMEOUT"
+    || domain === "COMPOSER_NOT_READY" || domain === "PROMPT_INTEGRITY_FAILURE"
+    || domain === "GENERATION_TRANSIENT") return [
     { level: 2, action: "RECREATE_BROWSER", component: "browser-page",
       strategy: "RECREATE_BROWSER_TURN", maxAttempts: 1 },
     { level: 3, action: "RECREATE_BROWSER", component: "browser-process",
@@ -50,6 +59,20 @@ export function recoveryStrategyLadder(domain: MissionFailureDomain,
       strategy: "RESTART_PROVIDER_COMPONENT", maxAttempts: 1 },
     { level: 5, action: "RESUME_CODEX", component: "codex-child",
       strategy: "SAME_THREAD_CONTINUATION_TURN", maxAttempts: 1 },
+  ];
+  if (domain === "CHATGPT_NETWORK_UNREACHABLE") return [
+    { level: 3, action: "RECREATE_BROWSER", component: "browser-process",
+      strategy: "RESTART_BROWSER_COMPONENT", maxAttempts: 1 },
+    { level: 4, action: "SAFE_RESUME", component: "provider",
+      strategy: "RESTART_PROVIDER_COMPONENT", maxAttempts: 1 },
+    { level: 6, action: "TERMINAL", component: "provider",
+      strategy: "RESUME_COMPONENT", maxAttempts: 0 },
+  ];
+  if (domain === "AUTH_SESSION_INVALID") return [
+    { ...recoveryLadderStep(domain), strategy: "RESUME_COMPONENT", maxAttempts: 1 },
+  ];
+  if (domain === "CONTEXT_WINDOW_EXHAUSTED") return [
+    { ...recoveryLadderStep(domain), strategy: "RESUME_COMPONENT", maxAttempts: 0 },
   ];
   const current = recoveryLadderStep(domain);
   return [{ ...current, strategy: "RESUME_COMPONENT", maxAttempts: defaultBudget }];
@@ -63,6 +86,13 @@ export function classifyMissionFailure(error: unknown): MissionFailureDomain {
   const code = typeof value?.code === "string" ? value.code : "";
   const message = typeof value?.message === "string" ? value.message : String(error ?? "");
   const text = `${code} ${message}`;
+  if (/ran out of room in the model'?s context window|context window exhausted/i.test(text)) return "CONTEXT_WINDOW_EXHAUSTED";
+  if (/chatgpt_browser_navigation_timeout|BROWSER_NAVIGATION_TIMEOUT|page\.goto.*ERR_CONNECTION_TIMED_OUT|ERR_CONNECTION_TIMED_OUT.*temporary-chat/i.test(text)) return "BROWSER_NAVIGATION_TIMEOUT";
+  if (/chatgpt_network_unreachable|ENOTFOUND|ERR_NAME_NOT_RESOLVED|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED|ERR_TUNNEL_CONNECTION_FAILED/i.test(text)) return "CHATGPT_NETWORK_UNREACHABLE";
+  if (/chatgpt_auth_session_invalid|login (?:is )?expired|sign in to ChatGPT|AUTH_SESSION_INVALID/i.test(text)) return "AUTH_SESSION_INVALID";
+  if (/chatgpt_composer_not_ready|composer.*not ready|Temporary Chat surface is unavailable|COMPOSER_NOT_READY/i.test(text)) return "COMPOSER_NOT_READY";
+  if (/chatgpt_transient_generation_error|Something went wrong/i.test(text)) return "GENERATION_TRANSIENT";
+  if (/prompt.*integrity|composer did not preserve|PROMPT_INTEGRITY_FAILURE/i.test(text)) return "PROMPT_INTEGRITY_FAILURE";
   if (/selected model is at capacity|capacity/i.test(text)) return "EXTERNAL_MODEL_CAPACITY";
   if (/idle_timeout|confirmed.?stall|model.?stall/i.test(text)) return "MODEL_STALL";
   if (/browser helper exited|worker (?:exited|crashed)|browser.?worker/i.test(text)) return "BROWSER_WORKER_CRASH";

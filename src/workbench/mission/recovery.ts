@@ -80,6 +80,24 @@ export class MissionRecoveryCoordinator {
         skippedLiveLeases.push(mission.id);
         continue;
       }
+      const liveCurrentOwner = mission.ownerInstanceId === this.instanceId
+        && mission.leaseExpiresAt !== null
+        && mission.leaseExpiresAt > at.toISOString();
+      if (liveCurrentOwner && mission.status === "RECOVERING") {
+        const plan = this.repository.latestRecoveryPlan(mission.id);
+        // Older runtimes could have persisted RESUME_SAFE for an operation
+        // that was prepared but not durably dispatched. Reconcile that state
+        // before a periodic scan can resume the Codex loop.
+        const hasPreparedNonIdempotent = this.repository.listOperations(mission.id).some(operation =>
+          operation.status === "PREPARED" && operation.safetyClass === "NON_IDEMPOTENT_SIDE_EFFECT");
+        if (hasPreparedNonIdempotent) {
+          plans.push(this.planComponentFailure(mission.id, plan?.failureDomain ?? "LEASE_EXPIRED",
+            "Prepared non-idempotent operation has no durable dispatch confirmation"));
+          continue;
+        }
+        if (plan?.recommendedAction === "RESUME_SAFE") plans.push(plan);
+        continue;
+      }
       const failureDomain: MissionFailureDomain = mission.ownerInstanceId && mission.ownerInstanceId !== this.instanceId
         ? "WORKBENCH_PROCESS_LOST" : "LEASE_EXPIRED";
       const beforeFence = mission.fencingToken;
@@ -122,13 +140,14 @@ export class MissionRecoveryCoordinator {
     const strategyLadder = recoveryStrategyLadder(failureDomain, this.componentBudget);
     const operations = this.repository.listOperations(missionId);
     const completedOperations = operations.filter(value => isOperationTerminal(value.status)).map(value => value.id);
-    const retryableOperations = operations.filter(value => value.status === "PREPARED"
+    const retryableOperations = operations.filter(value => (value.status === "PREPARED"
+        && value.safetyClass !== "NON_IDEMPOTENT_SIDE_EFFECT")
       || (value.status === "FAILED" && (value.safetyClass === "READ_ONLY" || value.safetyClass === "IDEMPOTENT"))
       || ((value.status === "DISPATCHING" || value.status === "DISPATCHED")
         && (value.safetyClass === "READ_ONLY" || value.safetyClass === "IDEMPOTENT"))).map(value => value.id);
     const verifyRequiredOperations = operations.filter(value => (value.status === "DISPATCHING" || value.status === "DISPATCHED")
       && value.safetyClass === "VERIFIABLE_SIDE_EFFECT").map(value => value.id);
-    const unknownOperations = operations.filter(value => (value.status === "DISPATCHING" || value.status === "DISPATCHED")
+    const unknownOperations = operations.filter(value => (value.status === "PREPARED" || value.status === "DISPATCHING" || value.status === "DISPATCHED")
       && value.safetyClass === "NON_IDEMPOTENT_SIDE_EFFECT").map(value => value.id);
     const started = this.repository.listRecoveryEvents(missionId)
       .filter(event => event.eventType === "COMPONENT_RESTART_STARTED"
@@ -172,8 +191,12 @@ export class MissionRecoveryCoordinator {
     }, { stepId: mission.currentStepId ?? undefined, attemptId: activeAttempt?.id });
     this.repository.recordRecoveryEvent(missionId, mission.fencingToken, "RECOVERY_PLAN_CREATED", { ...plan, summary },
       { stepId: mission.currentStepId ?? undefined, attemptId: activeAttempt?.id });
-    if (unknownOperations.length) this.escalateWaitingUser(missionId, mission.fencingToken, plan,
-      "UNSAFE_OPERATION_REQUIRES_USER");
+    if (unknownOperations.length || action === "WAITING_USER") this.escalateWaitingUser(
+      missionId,
+      mission.fencingToken,
+      plan,
+      unknownOperations.length ? "NON_IDEMPOTENT_OPERATION_REQUIRES_USER_DECISION" : "MISSION_RECOVERY_WAITING_USER",
+    );
     else if (exhausted) this.escalateTerminal(missionId, mission.fencingToken, plan,
       "MISSION_RECOVERY_EXHAUSTED");
     else {

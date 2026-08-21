@@ -10,6 +10,7 @@ const {
   terminateOwnedProcessTree,
 } = require("./process-tree.cjs");
 const { runtimeInvocation } = require("./runtime-command.cjs");
+const { runtimeSystemProxyEnvironment } = require("./system-proxy.cjs");
 
 const RESTART_WINDOW_MS = 60_000;
 const MAX_RESTARTS_PER_WINDOW = 5;
@@ -267,6 +268,7 @@ class RuntimeSupervisor {
     publishOperation,
     runtimeInvocationFactory = runtimeInvocation,
     spawnProcess = spawn,
+    systemProxyEnvironment = runtimeSystemProxyEnvironment,
   }) {
     this.app = app;
     this.logger = logger;
@@ -281,6 +283,7 @@ class RuntimeSupervisor {
     this.publishOperation = publishOperation;
     this.runtimeInvocationFactory = runtimeInvocationFactory;
     this.spawnProcess = spawnProcess;
+    this.systemProxyEnvironment = systemProxyEnvironment;
     this.configPath = path.join(coreHome, "config.json");
     this.statePath = path.join(coreHome, "runtime", "launcher-supervisor.json");
     this.daemon = null;
@@ -410,11 +413,14 @@ class RuntimeSupervisor {
   }
 
   spawnChild(name, invocation) {
+    const inheritedEnvironment = { ...process.env };
+    const proxyEnvironment = this.systemProxyEnvironment({ env: inheritedEnvironment });
     const child = this.spawnProcess(invocation.executable, invocation.args, {
       cwd: invocation.cwd,
       detached: DETACH_OWNED_CHILD,
       env: {
-        ...process.env,
+        ...inheritedEnvironment,
+        ...proxyEnvironment,
         ...(this.codexHome ? { CODEX_HOME: this.codexHome } : {}),
         ...(this.codexJournalPath
           ? { CODEX_CHATGPT_WEB_CODEX_JOURNAL: this.codexJournalPath }

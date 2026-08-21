@@ -73,7 +73,7 @@ describe("native /models augmentation", () => {
         service_tiers: [],
         default_service_tier: null,
       });
-      expect(model).not.toHaveProperty("comp_hash");
+      expect(model.comp_hash).toBe("native-compaction-contract");
     }
   });
 

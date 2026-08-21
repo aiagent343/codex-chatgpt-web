@@ -27,6 +27,7 @@ import {
   buildCompactV1Output,
   COMPACT_PROMPT,
   decodeCompactionSummary,
+  extractTrailingCompletedToolLedger,
   extractCompactUserMessages,
 } from "./responses/compaction";
 import { parseRequest } from "./responses/parser";
@@ -248,6 +249,7 @@ export async function responseRequest(
   }
 
   const compaction = parsed._compactionRequest === true;
+  const compactionToolLedger = compaction ? extractTrailingCompletedToolLedger(parsed._rawBody) : [];
   if (compaction) {
     // History compaction is a dedicated summarization turn. It must never bind the active Codex
     // tool bridge or continue an in-flight MCP round; the returned summary becomes the next turn's
@@ -295,7 +297,7 @@ export async function responseRequest(
       {
         responseId,
         hideThinkingSummary: parsed.options.hideThinkingSummary,
-        ...(compaction ? { compaction: true } : {
+        ...(compaction ? { compaction: true, compactionToolLedger } : {
           onCompletedResponse: (response: Record<string, unknown>) => rememberResponseState(parsed._rawBody, response, { force: true }),
         }),
       },
@@ -318,7 +320,7 @@ export async function responseRequest(
     toolNsMap: maps.toolNsMap,
     freeformToolNames: maps.freeformToolNames,
     toolSearchToolNames: maps.toolSearchToolNames,
-    ...(compaction ? { compaction: true } : {}),
+    ...(compaction ? { compaction: true, compactionToolLedger } : {}),
   });
   if (!compaction) rememberResponseState(parsed._rawBody, json, { force: true });
   return Response.json(json);
@@ -440,6 +442,7 @@ export function startServer(
   let shutdownPromise: Promise<void> | undefined;
   let successfulModelCatalogRequests = 0;
   let lastSuccessfulModelCatalogRequestAt: string | null = null;
+  let lastModelCatalogHttpStatus: number | null = null;
   const httpTurns = new HttpTurnCounter();
   const activity = () => {
     const activeSessionTurns = chatGptTurnSessions.activeCount();
@@ -473,6 +476,19 @@ export function startServer(
           port: config.port,
           uptime: (Date.now() - startedAt) / 1_000,
           accepting_turns: !draining,
+          provider_ready: !draining,
+          browser_ready: null,
+          account_ready: lastModelCatalogHttpStatus === null
+            ? null
+            : lastModelCatalogHttpStatus === 401 || lastModelCatalogHttpStatus === 403
+              ? false
+              : lastModelCatalogHttpStatus >= 200 && lastModelCatalogHttpStatus < 300
+                ? true
+                : null,
+          catalog_ready: lastModelCatalogHttpStatus !== null
+            && lastModelCatalogHttpStatus >= 200
+            && lastModelCatalogHttpStatus < 300,
+          last_model_catalog_http_status: lastModelCatalogHttpStatus,
           successful_model_catalog_requests: successfulModelCatalogRequests,
           last_successful_model_catalog_request_at: lastSuccessfulModelCatalogRequestAt,
           ...activity(),
@@ -519,6 +535,7 @@ export function startServer(
             dependencies.fetchUpstream,
             readCodexModelContextOverride,
           );
+          lastModelCatalogHttpStatus = response.status;
           if (response.ok) {
             successfulModelCatalogRequests += 1;
             lastSuccessfulModelCatalogRequestAt = new Date().toISOString();

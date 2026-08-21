@@ -75,6 +75,21 @@ describe("Codex harness parity contracts", () => {
     expect(providerTransport).not.toMatch(/PathNotFound|remote_config|\.ssh|runtime_data/);
   });
 
+  test("Codex native context lifecycle stays in Codex, not Runtime semantic summary", () => {
+    const integration = source("src/codex-integration.ts");
+    const server = source("src/server.ts");
+    const bridge = source("src/bridge.ts");
+    const runtimeProgress = source("src/workbench/mission/agent-loop-progress.ts");
+    const runtimeRecovery = source("src/workbench/mission/recovery.ts");
+
+    expect(integration).toContain("remote_compaction_v2 = true # Managed by codex-chatgpt-web: enables native Codex context lifecycle.");
+    expect(server).toContain("parsed._compactionRequest === true");
+    expect(server).toContain("bridgeToResponsesSSE");
+    expect(bridge).toContain('type: "compaction"');
+    expect(runtimeProgress).not.toMatch(/compact|summary|summar/i);
+    expect(runtimeRecovery).not.toMatch(/COMPACT_PROMPT|compaction_trigger|encodeCompactionSummary|compileChatGptWebPrompt/i);
+  });
+
   test("Workbench resumes the native Codex thread instead of rebuilding transcript history", () => {
     const runner = source("src/workbench/codex-runner.ts");
     const manager = source("src/workbench/manager.ts");

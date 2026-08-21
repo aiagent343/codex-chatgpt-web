@@ -56,6 +56,14 @@ describe("Mission Runtime Phase 4 process recovery", () => {
     expect(classifyMissionFailure(new Error("browser page crashed"))).toBe("BROWSER_PAGE_CRASH");
     expect(classifyMissionFailure(new Error("Selected model is at capacity"))).toBe("EXTERNAL_MODEL_CAPACITY");
     expect(classifyMissionFailure(new Error("codex child exited 1"))).toBe("CODEX_CHILD_CRASH");
+    expect(classifyMissionFailure(new Error("Codex ran out of room in the model's context window. Start a new thread.")))
+      .toBe("CONTEXT_WINDOW_EXHAUSTED");
+    expect(classifyMissionFailure(new Error("page.goto: net::ERR_CONNECTION_TIMED_OUT at https://chatgpt.com/?temporary-chat=true")))
+      .toBe("BROWSER_NAVIGATION_TIMEOUT");
+    expect(classifyMissionFailure(new Error("ChatGPT composer did not preserve the complete prompt")))
+      .toBe("PROMPT_INTEGRITY_FAILURE");
+    expect(classifyMissionFailure(new Error("ChatGPT login expired; sign in again"))).toBe("AUTH_SESSION_INVALID");
+    expect(classifyMissionFailure(new Error("ChatGPT composer was not ready"))).toBe("COMPOSER_NOT_READY");
     const first = componentRecoveryBackoffMs("CODEX_CHILD_CRASH", 1, "mission");
     expect(first).toBe(componentRecoveryBackoffMs("CODEX_CHILD_CRASH", 1, "mission"));
     expect(componentRecoveryBackoffMs("CODEX_CHILD_CRASH", 30, "mission")).toBeLessThanOrEqual(33_000);
@@ -266,6 +274,52 @@ describe("Mission Runtime Phase 4 process recovery", () => {
     value.database.close();
   });
 
+  test("browser node availability failures escalate through failover-safe transport strategies", async () => {
+    const value = fixture();
+    const completed = completeTool(value, "browser-node-read", "READ_ONLY");
+    value.postTool.markActiveAttemptFailure(value.context.mission.id, "BROWSER_NAVIGATION_TIMEOUT", "temporary-chat navigation timed out");
+    const plan = value.recovery.planComponentFailure(value.context.mission.id, "BROWSER_NAVIGATION_TIMEOUT", "temporary-chat navigation timed out");
+    const result = await value.recovery.execute(plan, {
+      recreateBrowserPage: () => false,
+      restartBrowserProcess: () => false,
+      restartProvider: () => true,
+    });
+    expect(result.status).toBe("RECOVERED");
+    const started = value.repository.listRecoveryEvents(value.context.mission.id)
+      .filter(event => event.eventType === "COMPONENT_RESTART_STARTED")
+      .map(event => (event.plan as any).recoveryStrategy);
+    expect(started).toEqual(["RECREATE_BROWSER_TURN", "RESTART_BROWSER_COMPONENT", "RESTART_PROVIDER_COMPONENT"]);
+    expect(value.repository.getOperation(completed.id)?.status).toBe("COMPLETED");
+    value.database.close();
+  });
+
+  test("native context-window exhaustion is not retried as a component restart loop", () => {
+    const value = fixture();
+    value.postTool.markActiveAttemptFailure(value.context.mission.id, "CONTEXT_WINDOW_EXHAUSTED",
+      "Codex ran out of room in the model's context window");
+    const plan = value.recovery.planComponentFailure(value.context.mission.id, "CONTEXT_WINDOW_EXHAUSTED",
+      "Codex ran out of room in the model's context window");
+    expect(plan.recommendedAction).toBe("TERMINAL");
+    expect(plan.recoveryAction).toBe("TERMINAL");
+    expect(plan.recoveryStrategy).toBeUndefined();
+    expect(value.repository.getMission(value.context.mission.id)?.status).toBe("FAILED_TERMINAL");
+    expect(value.repository.listRecoveryEvents(value.context.mission.id)
+      .filter(event => event.eventType === "COMPONENT_RESTART_STARTED")).toHaveLength(0);
+    value.database.close();
+  });
+
+  test("authentication loss enters durable WAITING_USER instead of invisible recovery", () => {
+    const value = fixture();
+    value.postTool.markActiveAttemptFailure(value.context.mission.id, "AUTH_SESSION_INVALID", "ChatGPT login expired");
+    const plan = value.recovery.planComponentFailure(value.context.mission.id, "AUTH_SESSION_INVALID", "ChatGPT login expired");
+    expect(plan.recommendedAction).toBe("WAITING_USER");
+    expect(plan.recoveryAction).toBe("WAITING_USER");
+    expect(value.repository.getMission(value.context.mission.id)?.status).toBe("WAITING_USER");
+    expect(value.repository.listRecoveryEvents(value.context.mission.id)
+      .map(event => event.eventType)).toContain("MISSION_RECOVERY_WAITING_USER");
+    value.database.close();
+  });
+
   test("browser and Provider recovery preserve the same Mission thread and committed result", async () => {
     for (const domain of ["BROWSER_PROCESS_CRASH", "PROVIDER_PROCESS_LOST"] as const) {
       const value = fixture();
@@ -321,14 +375,20 @@ describe("Mission Runtime Phase 4 process recovery", () => {
       "BROWSER_PAGE_CRASH", "BROWSER_WORKER_CRASH", "BROWSER_PROCESS_CRASH", "CODEX_CHILD_CRASH",
       "PROVIDER_PROCESS_LOST", "WORKBENCH_PROCESS_LOST", "TRANSPORT_DISCONNECT", "COMPONENT_START_FAILURE",
       "LEASE_EXPIRED", "EXTERNAL_MODEL_CAPACITY", "MODEL_STALL",
+      "BROWSER_NAVIGATION_TIMEOUT", "CHATGPT_NETWORK_UNREACHABLE", "AUTH_SESSION_INVALID", "COMPOSER_NOT_READY",
+      "GENERATION_TRANSIENT", "PROMPT_INTEGRITY_FAILURE", "CONTEXT_WINDOW_EXHAUSTED",
     ] as const;
     for (const domain of domains) {
       const value = fixture();
       value.postTool.markActiveAttemptFailure(value.context.mission.id, domain, domain);
       const plan = value.recovery.planComponentFailure(value.context.mission.id, domain, domain);
       expect(plan.failureDomain).toBe(domain);
-      expect(plan.recoveryLevel).toBeGreaterThanOrEqual(1);
-      expect(plan.recoveryLevel).toBeLessThanOrEqual(6);
+      if (plan.recoveryLevel === undefined) {
+        expect(plan.recommendedAction).toBe("TERMINAL");
+      } else {
+        expect(plan.recoveryLevel).toBeGreaterThanOrEqual(1);
+        expect(plan.recoveryLevel).toBeLessThanOrEqual(6);
+      }
       expect(plan.fencingToken).toBe(value.repository.getMission(value.context.mission.id)?.fencingToken);
       value.database.close();
     }
@@ -348,6 +408,69 @@ describe("Mission Runtime Phase 4 process recovery", () => {
     expect(value.repository.getMission(value.context.mission.id)?.ownerInstanceId).toBe("owner-a");
     expect(value.repository.getMission(value.context.mission.id)?.recoveryCount).toBe(3);
     expect(value.repository.recoveryHealth().orphanAttempts).toBe(0);
+    value.database.close();
+  });
+
+  test("live current-owner RECOVERING missions with a safe resume plan are reconciled", () => {
+    const value = fixture();
+    const operation = value.repository.prepareOperation({ missionId: value.context.mission.id, stepId: value.context.step.id,
+      attemptId: value.context.attempt.id, operationKey: "prepared-read", toolName: "shell_command",
+      safetyClass: "READ_ONLY", operationInput: { command: "Get-Date" } }, value.context.mission.fencingToken);
+    value.postTool.markActiveAttemptFailure(value.context.mission.id, "TRANSPORT_DISCONNECT", "lost after prepare");
+    const plan = value.recovery.planComponentFailure(value.context.mission.id, "TRANSPORT_DISCONNECT", "lost after prepare");
+    expect(plan.retryableOperations).toEqual([operation.id]);
+    expect(value.repository.getMission(value.context.mission.id)?.status).toBe("RECOVERING");
+
+    const scan = value.recovery.scan(new Date());
+    expect(scan.skippedLiveLeases).toEqual([]);
+    expect(scan.plans.map(candidate => candidate.missionId)).toContain(value.context.mission.id);
+    expect(scan.plans.find(candidate => candidate.missionId === value.context.mission.id)?.recommendedAction)
+      .toBe("RESUME_SAFE");
+    value.database.close();
+  });
+
+  test("startup reconciliation preserves a prepared non-idempotent operation and awaits user decision", () => {
+    const value = fixture();
+    const mission = value.repository.getMission(value.context.mission.id)!;
+    const operation = value.repository.prepareOperation({ missionId: mission.id, stepId: value.context.step.id,
+      attemptId: value.context.attempt.id, operationKey: "prepared-send", toolName: "send_email",
+      safetyClass: "NON_IDEMPOTENT_SIDE_EFFECT", operationInput: { to: "test@example.invalid" } }, mission.fencingToken);
+
+    const scan = value.recovery.scan(new Date(Date.now() + 120_000));
+    const plan = scan.plans.find(candidate => candidate.missionId === mission.id)!;
+    const reconciled = value.repository.getMission(mission.id)!;
+    const preserved = value.repository.getOperation(operation.id)!;
+
+    expect(plan.recommendedAction).toBe("WAITING_USER");
+    expect(plan.reconciliationReason).toBe("NON_IDEMPOTENT_OPERATION_REQUIRES_USER_DECISION");
+    expect(plan.unknownOperations).toEqual([operation.id]);
+    expect(reconciled.status).toBe("WAITING_USER");
+    expect(preserved.status).toBe("PREPARED");
+    expect(preserved.dispatchStartedAt).toBeNull();
+    expect(value.repository.listOperations(mission.id)).toHaveLength(1);
+    expect(value.repository.listRecoveryEvents(mission.id).map(event => event.eventType))
+      .toContain("NON_IDEMPOTENT_OPERATION_REQUIRES_USER_DECISION");
+    expect(value.recovery.activeRecoveryCount()).toBe(0);
+    value.database.close();
+  });
+
+  test("a legacy live RECOVERING safe plan is converged before it can resume a prepared non-idempotent operation", () => {
+    const value = fixture();
+    const mission = value.repository.getMission(value.context.mission.id)!;
+    const operation = value.repository.prepareOperation({ missionId: mission.id, stepId: value.context.step.id,
+      attemptId: value.context.attempt.id, operationKey: "legacy-prepared-send", toolName: "send_email",
+      safetyClass: "NON_IDEMPOTENT_SIDE_EFFECT", operationInput: { to: "test@example.invalid" } }, mission.fencingToken);
+    value.repository.transitionMission(mission.id, "RECOVERING", mission.fencingToken);
+    value.repository.recordRecoveryEvent(mission.id, mission.fencingToken, "RECOVERY_PLAN_CREATED", {
+      missionId: mission.id, recommendedAction: "RESUME_SAFE", retryableOperations: [operation.id],
+    });
+
+    const scan = value.recovery.scan(new Date());
+    const plan = scan.plans.find(candidate => candidate.missionId === mission.id)!;
+    expect(plan.recommendedAction).toBe("WAITING_USER");
+    expect(value.repository.getMission(mission.id)?.status).toBe("WAITING_USER");
+    expect(value.repository.getOperation(operation.id)?.status).toBe("PREPARED");
+    expect(value.repository.getOperation(operation.id)?.dispatchStartedAt).toBeNull();
     value.database.close();
   });
 });

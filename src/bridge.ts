@@ -1,6 +1,6 @@
 import type { AdapterEvent, CodexMessagePhase, CodexProviderContinuationState, CodexUsage } from "./types";
 import { adapterFailureFromMessage, classifyError, type CodexErrorPayload } from "./lib/errors";
-import { encodeCompactionSummary } from "./responses/compaction";
+import { encodeCompactionSummary, type CompactionToolLedgerEntry } from "./responses/compaction";
 import { encodeReasoningEnvelope, type ReasoningEnvelope } from "./responses/reasoning-envelope";
 import { resolveStallTimeoutSec } from "./stall-timeout";
 import { usageDisplayTotalTokens } from "./usage/totals";
@@ -114,6 +114,8 @@ export function bridgeToResponsesSSE(
      * response.completed — codex-rs collect_compaction_output requires exactly one.
      */
     compaction?: boolean;
+    /** Structurally preserved terminal tool evidence for a remote compaction replay. */
+    compactionToolLedger?: readonly CompactionToolLedgerEntry[];
     /** One-shot: first non-empty text/thinking/raw-reasoning delta observed (WP4 TTFT). */
     onFirstOutput?: () => void;
     onTerminal?: (status: ResponsesTerminalStatus) => void;
@@ -698,7 +700,7 @@ export function bridgeToResponsesSSE(
                 // Exactly one compaction item per turn; codex-rs takes the first and fatals on 0.
                 const item = {
                   type: "compaction", id: `cmp_${uuid()}`,
-                  encrypted_content: encodeCompactionSummary(compactionText),
+                  encrypted_content: encodeCompactionSummary(compactionText, options?.compactionToolLedger),
                 };
                 emit("response.output_item.done", { output_index: outputIndex, item });
                 finishedItems.push(item as OutputItem);
@@ -967,6 +969,8 @@ export function buildResponseJSON(
     toolSearchToolNames?: Set<string>;
     /** Remote compaction v2 turn — append one synthetic compaction output item (see bridgeToResponsesSSE). */
     compaction?: boolean;
+    /** Structurally preserved terminal tool evidence for a remote compaction replay. */
+    compactionToolLedger?: readonly CompactionToolLedgerEntry[];
     onProviderState?: (state: CodexProviderContinuationState) => void;
   },
 ): Record<string, unknown> {
@@ -1183,7 +1187,10 @@ export function buildResponseJSON(
   // A truncated turn must never be installed as replacement history: emit the
   // compaction item only when the turn actually completed (#422).
   if (options?.compaction && !errorEvent && !incompleteEvent && stopReason !== "max_tokens") {
-    output.push({ type: "compaction", id: `cmp_${uuid()}`, encrypted_content: encodeCompactionSummary(compactionText) });
+    output.push({
+      type: "compaction", id: `cmp_${uuid()}`,
+      encrypted_content: encodeCompactionSummary(compactionText, options?.compactionToolLedger),
+    });
   }
 
   const failure = errorEvent ? adapterFailureFromEvent(errorEvent) : undefined;

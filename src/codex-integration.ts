@@ -6,7 +6,11 @@ import type { AppConfig } from "./config";
 import { atomicWriteFile, expandUserPath, getConfigDir } from "./config";
 
 const MANAGED_COMMENT = "# Managed by codex-chatgpt-web; `codex-chatgpt-web uninstall` restores prior values.";
+const MANAGED_REMOTE_COMPACTION_VALUE = "true";
 const MANAGED_REMOTE_COMPACTION_LINE =
+  "remote_compaction_v2 = true # Managed by codex-chatgpt-web: enables native Codex context lifecycle.";
+const LEGACY_MANAGED_REMOTE_COMPACTION_VALUE = "false";
+const LEGACY_MANAGED_REMOTE_COMPACTION_LINE =
   "remote_compaction_v2 = false # Managed by codex-chatgpt-web: bounds retained Web image history.";
 const MANAGED_MULTI_AGENT_LINE =
   "multi_agent = true # Managed by codex-chatgpt-web: enables routed Web subagents.";
@@ -90,7 +94,7 @@ export interface CodexIntegrationJournal {
   installed: {
     openai_base_url: string;
     model_provider: typeof MANAGED_OPENAI_PROVIDER;
-    remote_compaction_v2: false;
+    remote_compaction_v2: true | false;
     multi_agent: true;
     multi_agent_v2: false;
   };
@@ -894,12 +898,22 @@ function verifyInstalledFeatures(
     | LegacyCodexIntegrationJournalV7
     | LegacyCodexIntegrationJournalV6
     | LegacyCodexIntegrationJournalV5,
+  options: { allowLegacyV8ManagedCompaction?: boolean } = {},
 ): void {
+  const allowLegacyV8ManagedCompaction = journal.version === 8
+    && options.allowLegacyV8ManagedCompaction === true
+    && journal.installed.remote_compaction_v2 === false;
+  const remoteCompactionValue = journal.version === 8 && !allowLegacyV8ManagedCompaction
+    ? MANAGED_REMOTE_COMPACTION_VALUE
+    : LEGACY_MANAGED_REMOTE_COMPACTION_VALUE;
+  const remoteCompactionLine = journal.version === 8 && !allowLegacyV8ManagedCompaction
+    ? MANAGED_REMOTE_COMPACTION_LINE
+    : LEGACY_MANAGED_REMOTE_COMPACTION_LINE;
   verifyInstalledBooleanFeature(
     text,
     "remote_compaction_v2",
-    "false",
-    MANAGED_REMOTE_COMPACTION_LINE,
+    remoteCompactionValue,
+    remoteCompactionLine,
   );
   verifyInstalledBooleanFeature(text, "multi_agent", "true", MANAGED_MULTI_AGENT_LINE);
   if (journal.version === 6 || journal.version === 7 || journal.version === 8) {
@@ -928,8 +942,12 @@ function restoreManagedFeatures(
   return restoreBooleanFeature(
     withoutMultiAgent,
     "remote_compaction_v2",
-    "false",
-    MANAGED_REMOTE_COMPACTION_LINE,
+    journal.version === 8 && journal.installed.remote_compaction_v2 === true
+      ? MANAGED_REMOTE_COMPACTION_VALUE
+      : LEGACY_MANAGED_REMOTE_COMPACTION_VALUE,
+    journal.version === 8 && journal.installed.remote_compaction_v2 === true
+      ? MANAGED_REMOTE_COMPACTION_LINE
+      : LEGACY_MANAGED_REMOTE_COMPACTION_LINE,
     journal.previousRemoteCompactionV2,
   );
 }
@@ -1414,7 +1432,11 @@ function verifyPreviousFeatures(
   }
 }
 
-function verifyInstalledV8Route(text: string, journal: CodexIntegrationJournal): void {
+function verifyInstalledV8Route(
+  text: string,
+  journal: CodexIntegrationJournal,
+  options: { allowLegacyManagedCompaction?: boolean } = {},
+): void {
   const lines = splitLines(text);
   const current = managedAssignments(lines);
   if (current.model_provider.value !== MANAGED_OPENAI_PROVIDER
@@ -1432,7 +1454,9 @@ function verifyInstalledV8Route(text: string, journal: CodexIntegrationJournal):
   if (!lines.includes(MANAGED_COMMENT)) {
     throw new Error("Managed Codex route marker changed after setup; refusing to overwrite it");
   }
-  verifyInstalledFeatures(text, journal);
+  verifyInstalledFeatures(text, journal, {
+    allowLegacyV8ManagedCompaction: options.allowLegacyManagedCompaction,
+  });
 }
 
 function verifyRestoredV8Route(text: string, journal: CodexIntegrationJournal): void {
@@ -1518,12 +1542,12 @@ function restoreV8Route(text: string, journal: CodexIntegrationJournal): string 
 }
 
 function updateV8RouteUrl(text: string, journal: CodexIntegrationJournal, installedUrl: string): string {
-  verifyInstalledV8Route(text, journal);
+  verifyInstalledV8Route(text, journal, { allowLegacyManagedCompaction: true });
   const document = parseDocument(text);
   const current = findTopLevelAssignment(document.lines, "openai_base_url");
   if (current.index === undefined) throw new Error("Managed Codex openai_base_url is missing");
   document.lines[current.index] = managedOpenAiBaseUrlLine(installedUrl);
-  return renderDocument(document);
+  return installManagedFeatures(renderDocument(document)).text;
 }
 
 function v8Journal(
@@ -1539,7 +1563,7 @@ function v8Journal(
     installed: {
       openai_base_url: installedUrl,
       model_provider: MANAGED_OPENAI_PROVIDER,
-      remote_compaction_v2: false,
+      remote_compaction_v2: true,
       multi_agent: true,
       multi_agent_v2: false,
     },
@@ -1713,7 +1737,9 @@ export function preflightCodexIntegration(
   const installedUrl = routeUrl(config);
   if (existing) assertJournalTargetsConfig(existing, configPath);
   if (existing?.version === 8) {
-    if (existing.active) verifyInstalledV8Route(currentText, existing);
+    if (existing.active) verifyInstalledV8Route(currentText, existing, {
+      allowLegacyManagedCompaction: existing.installed.remote_compaction_v2 === false,
+    });
     else verifyRestoredV8Route(currentText, existing);
     return;
   }
@@ -1747,6 +1773,7 @@ export function installCodexIntegration(
         installed: {
           ...existing.installed,
           openai_base_url: installedUrl,
+          remote_compaction_v2: true,
         },
       };
     } else {
@@ -1760,6 +1787,7 @@ export function installCodexIntegration(
         installed: {
           ...existing.installed,
           openai_base_url: installedUrl,
+          remote_compaction_v2: true,
         },
         previous: patched.previous,
         previousRemoteCompactionV2: patched.previousRemoteCompactionV2,
@@ -1856,7 +1884,23 @@ export function activateCodexIntegration(): SetCodexIntegrationActiveResult {
   const current = readFileSync(existing.configPath, "utf8");
   if (existing.version === 8) {
     if (existing.active) {
-      verifyInstalledV8Route(current, existing);
+      const allowLegacyManagedCompaction = existing.installed.remote_compaction_v2 === false;
+      verifyInstalledV8Route(current, existing, { allowLegacyManagedCompaction });
+      if (allowLegacyManagedCompaction) {
+        const reconnected = updateV8RouteUrl(current, existing, existing.installed.openai_base_url);
+        const updated: CodexIntegrationJournal = {
+          ...existing,
+          installed: {
+            ...existing.installed,
+            remote_compaction_v2: true,
+          },
+        };
+        writeFilesWithCompensation([
+          { path: existing.configPath, data: reconnected },
+          { path: getCodexJournalPath(), data: `${JSON.stringify(updated, null, 2)}\n` },
+        ], [getCodexModelsCachePath()]);
+        return { changed: true, active: true };
+      }
       return { changed: false, active: true };
     }
     verifyRestoredV8Route(current, existing);
@@ -1865,6 +1909,10 @@ export function activateCodexIntegration(): SetCodexIntegrationActiveResult {
     const connected: CodexIntegrationJournal = {
       ...existing,
       active: true,
+      installed: {
+        ...existing.installed,
+        remote_compaction_v2: true,
+      },
       previous: patched.previous,
       previousRemoteCompactionV2: patched.previousRemoteCompactionV2,
       previousMultiAgent: patched.previousMultiAgent,
@@ -1894,6 +1942,15 @@ export function activateCodexIntegration(): SetCodexIntegrationActiveResult {
     { path: getCodexJournalPath(), data: `${JSON.stringify(connected, null, 2)}\n` },
   ], [getCodexModelsCachePath()]);
   return { changed: true, active: true };
+}
+
+export function reconcileCodexIntegrationOnRuntimeStart(): SetCodexIntegrationActiveResult {
+  const status = inspectCodexIntegration();
+  if (!status.installed || !status.active) return { changed: false, active: status.active };
+  if (status.errors.length > 0) {
+    throw new Error(`Codex integration startup reconcile failed: ${status.errors.join("; ")}`);
+  }
+  return activateCodexIntegration();
 }
 
 export function uninstallCodexIntegration(): UninstallCodexIntegrationResult {
@@ -1969,7 +2026,9 @@ export function inspectCodexIntegration(): {
       assertJournalTargetsConfig(journal, getCodexConfigPath());
       const text = readFileSync(journal.configPath, "utf8");
       if (journal.version === 8) {
-        if (journal.active) verifyInstalledV8Route(text, journal);
+        if (journal.active) verifyInstalledV8Route(text, journal, {
+          allowLegacyManagedCompaction: journal.installed.remote_compaction_v2 === false,
+        });
         else verifyRestoredV8Route(text, journal);
         catalogActive = journal.active
           && findTopLevelAssignment(splitLines(text), "model_provider").value === MANAGED_OPENAI_PROVIDER

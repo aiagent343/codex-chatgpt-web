@@ -11,6 +11,7 @@ import {
   activateCodexIntegration,
   deactivateCodexIntegration,
   inspectCodexIntegration,
+  reconcileCodexIntegrationOnRuntimeStart,
   uninstallCodexIntegration,
 } from "./codex-integration";
 import { formatDoctorReport, runDoctor } from "./doctor";
@@ -374,6 +375,8 @@ async function main(): Promise<void> {
   } else if (command === "serve") {
     assertNoArgs(args);
     applySystemProxyEnvironment();
+    const reconciled = reconcileCodexIntegrationOnRuntimeStart();
+    if (reconciled.changed) stdout.write("Codex route reconciled for runtime startup.\n");
     const config = loadConfig();
     let workbench: WorkbenchServerHandle | undefined;
     const server = startServer(config, { onShutdown: () => workbench?.stop() });

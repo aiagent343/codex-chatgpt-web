@@ -12,7 +12,7 @@ import type {
 } from "../types";
 import { namespacedToolName } from "../types";
 import { responsesRequestSchema } from "./schema";
-import { compactionItemToText } from "./compaction";
+import { compactionItemToText, decodeCompactionEnvelope } from "./compaction";
 import { previousResponseReplayPrefixLength } from "./state";
 import { decodeReasoningEnvelope } from "./reasoning-envelope";
 import { extractHostedWebSearch, WEB_SEARCH_TOOL_NAME } from "../web-search/synthetic-tool";
@@ -303,11 +303,47 @@ export function parseRequest(body: unknown): CodexParsedRequest {
         const encrypted = (item as { encrypted_content?: unknown }).encrypted_content;
         if (effectiveType === "context_compaction" && typeof encrypted !== "string") continue;
         pendingReasoning.length = 0;
+        const envelope = typeof encrypted === "string" ? decodeCompactionEnvelope(encrypted) : null;
         messages.push({
           role: "user",
           content: compactionItemToText(typeof encrypted === "string" ? encrypted : undefined),
           timestamp: now,
         });
+        // The model-authored summary remains the semantic compaction result. This small sidecar is
+        // only a lossless replay of the terminal completed tool batch, so the resumed model sees
+        // authoritative evidence that a just-finished operation already ran instead of repeating it.
+        for (const entry of envelope?.completedToolLedger ?? []) {
+          const existing = findToolById(messages, entry.callId);
+          if (!existing.name) {
+            let argumentsValue: Record<string, unknown> = {};
+            if (entry.kind === "function" && entry.arguments) {
+              try {
+                const decoded = JSON.parse(entry.arguments);
+                if (isObj(decoded)) argumentsValue = decoded;
+              } catch {
+                // Keep the evidence replayable even if a historical non-JSON function payload was
+                // accepted by a previous Codex build; the original output remains authoritative.
+              }
+            }
+            assistantHolderWithReasoning().content.push({
+              type: "toolCall",
+              id: entry.callId,
+              name: entry.name,
+              arguments: entry.kind === "custom" ? { input: entry.input ?? "" } : argumentsValue,
+              ...(entry.kind === "custom" ? { customWireName: entry.name } : {}),
+              ...(entry.namespace ? { namespace: entry.namespace } : {}),
+            });
+          }
+          messages.push({
+            role: "toolResult",
+            toolCallId: entry.callId,
+            toolName: entry.name,
+            ...(entry.namespace ? { toolNamespace: entry.namespace } : {}),
+            content: outputToToolResultContent(entry.output),
+            isError: false,
+            timestamp: now,
+          });
+        }
         continue;
       }
 
