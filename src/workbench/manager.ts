@@ -19,6 +19,7 @@ import type { AutonomousTurnDecision } from "./autonomous/controller";
 import type { AutonomousContinuationInput } from "./autonomous/turn-pump";
 import type { AutonomousVerificationCoordinator } from "./autonomous/verification-coordinator";
 import { MissionRecoveryController } from "./autonomous/recovery-controller";
+import { ModelGenerationRecoveryController } from "./model-generation-recovery";
 
 const MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
 const MAX_PROMPT_CHARS = 64 * 1024;
@@ -81,6 +82,7 @@ export class ConversationManager {
   private readonly subscribers = new Map<string, Set<Subscriber>>();
   private readonly completion: MissionCompletionCoordinator | AutonomousVerificationCoordinator | null;
   private readonly missionRecoveryController: MissionRecoveryController | null;
+  private readonly modelGenerationRecovery: ModelGenerationRecoveryController | null;
 
   constructor(
     readonly database: WorkbenchDatabase,
@@ -90,12 +92,15 @@ export class ConversationManager {
     readonly missionRecovery?: PostToolRecoveryCoordinator,
     readonly processRecovery?: MissionRecoveryCoordinator,
     readonly autonomousMode?: AutonomousModeController,
+    modelGenerationRecovery?: ModelGenerationRecoveryController,
   ) {
     this.completion = missionRecovery
       ? autonomousMode?.enabled ? autonomousMode.verification : new MissionCompletionCoordinator(missionRecovery)
       : null;
     this.missionRecoveryController = autonomousMode?.missionRecovery
       ?? (missionRecovery ? new MissionRecoveryController(missionRecovery) : null);
+    this.modelGenerationRecovery = modelGenerationRecovery
+      ?? (missionRecovery ? new ModelGenerationRecoveryController(missionRecovery) : null);
   }
 
   activeTurnCount(): number {
@@ -717,6 +722,65 @@ export class ConversationManager {
         return;
       }
       const failureDomain = classifyMissionFailure(error);
+      if (failureDomain === "GENERATION_TRANSIENT" && activeMissionId && this.modelGenerationRecovery) {
+        try {
+          const recovery = await this.modelGenerationRecovery.recover(activeMissionId, content);
+          if (recovery.action === "RESUME") {
+            if (this.active?.runId === runId) this.active = null;
+            const threadId = recovery.context.attempt.codexThreadId ?? conversation.codexThreadId;
+            if (!threadId) throw new Error("Codex thread unavailable after Model Generation Recovery");
+            this.scheduleContinuation(conversation, { missionId: activeMissionId, kind: "RECOVERY",
+              stepId: recovery.context.step.id, attemptId: recovery.context.attempt.id, threadId }, () => {
+              const nextRunId = randomUUID();
+              const nextController = new AbortController();
+              this.active = { conversationId: conversation.id, controller: nextController, runId: nextRunId,
+                artifact: null, missionId: activeMissionId, attemptId: recovery.context.attempt.id };
+              this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
+              this.publishStatus(conversation.id,
+                recovery.retry === 2
+                  ? "Transient model generation failed; continuing in a new model turn on the same Codex thread."
+                  : "Transient model generation persisted; the model session was reinitialized and the same Codex thread is continuing.",
+                "model_generation_recovery", { missionId: activeMissionId, runId: nextRunId,
+                  retry: recovery.retry, strategy: recovery.strategy, sameCodexThread: true,
+                  lastSuccessfulToolOperationId: recovery.ledger.last_successful_tool_operation_id,
+                  duplicateToolExecutionAllowed: false });
+              this.logger.write("info", "turn.model_generation_recovery_started", {
+                conversationId: conversation.id, missionId: activeMissionId, previousRunId: runId,
+                runId: nextRunId, retry: recovery.retry, strategy: recovery.strategy,
+                codexThreadId: threadId, sameCodexThread: true,
+                missionCheckpointSeq: recovery.ledger.mission_checkpoint_seq,
+                lastSuccessfulToolOperationId: recovery.ledger.last_successful_tool_operation_id,
+                lastSuccessfulToolOutputHash: recovery.ledger.last_successful_tool_output_hash,
+                duplicateToolExecutionAllowed: false,
+              });
+              void this.executeTurn({ ...conversation, codexThreadId: threadId }, recovery.prompt,
+                nextRunId, nextController, null);
+            });
+            return;
+          }
+          this.database.updateConversation(conversation.id, { status: "idle" });
+          this.publishStatus(conversation.id,
+            "Transient model generation recovery reached its bounded safety limit. The Mission is paused for user direction.",
+            "model_generation_recovery_waiting_user", { missionId: activeMissionId, runId,
+              reasonCode: recovery.reasonCode, attemptCount: recovery.ledger.attempt_count,
+              lastSuccessfulToolOperationId: recovery.ledger.last_successful_tool_operation_id,
+              duplicateToolExecutionAllowed: false });
+          this.logger.write("warn", "turn.model_generation_recovery_waiting_user", {
+            conversationId: conversation.id, missionId: activeMissionId, runId,
+            reasonCode: recovery.reasonCode, attemptCount: recovery.ledger.attempt_count,
+            codexThreadId: recovery.ledger.codex_thread_id,
+            lastSuccessfulToolOperationId: recovery.ledger.last_successful_tool_operation_id,
+            lastSuccessfulToolOutputHash: recovery.ledger.last_successful_tool_output_hash,
+            duplicateToolExecutionAllowed: false,
+          });
+          return;
+        } catch (recoveryError) {
+          this.logger.write("error", "turn.model_generation_recovery_failed", {
+            conversationId: conversation.id, missionId: activeMissionId, runId,
+            message: recoveryError instanceof Error ? recoveryError.message : String(recoveryError),
+          });
+        }
+      }
       if (failureDomain === "CONTEXT_WINDOW_EXHAUSTED" && activeMissionId
         && this.missionRecovery && this.missionRecoveryController) {
         try {
