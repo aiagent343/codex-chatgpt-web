@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import type { Page } from "playwright-core";
 import { ChatGptWebAdapterError } from "../src/adapters/chatgpt-web/adapter-error";
-import { CHATGPT_BROWSER_NODE_FAILOVER_LIMIT, CHATGPT_EMPTY_RESPONSE_ERROR, CHATGPT_PROMPT_INSERT_CHUNK_CHARS, ChatGptBrowserTurnReadiness, ChatGptBrowserWorker, ChatGptTurnActivityTracker, ChatGptTurnDomHealthTracker, ChatGptVisibleTraceTracker, MAX_CHATGPT_BROWSER_TABS, assertChatGptWebInputWithinContextWindow, browserDiagnosticCheckpoint, chatGptSubmissionEvidence, isRetryableChatGptBrowserNodeAvailabilityError, isRetryableChatGptEmptyResponse, isChatGptTraceControl, redactChatGptUiDiagnostic, resolveBrowserConfig, resolveChatGptToolConfirmation, runChatGptBrowserTurnWithEmptyResponseRetry, runChatGptBrowserTurnWithNodeFailoverRetry, throwIfChatGptRateLimitDialog, throwIfChatGptSessionFailureAlert, throwIfChatGptTerminalErrorAlert } from "../src/adapters/chatgpt-web/browser-worker";
+import { CHATGPT_BROWSER_NODE_FAILOVER_LIMIT, CHATGPT_BROWSER_SESSION_RECOVERY_LIMIT, CHATGPT_EMPTY_RESPONSE_ERROR, CHATGPT_PROMPT_INSERT_CHUNK_CHARS, ChatGptBrowserTurnReadiness, ChatGptBrowserWorker, ChatGptTurnActivityTracker, ChatGptTurnDomHealthTracker, ChatGptVisibleTraceTracker, MAX_CHATGPT_BROWSER_TABS, assertChatGptWebInputWithinContextWindow, browserDiagnosticCheckpoint, chatGptSubmissionEvidence, classifyChatGptBrowserSessionFailure, isRetryableChatGptBrowserNodeAvailabilityError, isRetryableChatGptEmptyResponse, isChatGptTraceControl, redactChatGptUiDiagnostic, resolveBrowserConfig, resolveChatGptToolConfirmation, runChatGptBrowserTurnWithEmptyResponseRetry, runChatGptBrowserTurnWithNodeFailoverRetry, runChatGptBrowserTurnWithSessionRecovery, throwIfChatGptRateLimitDialog, throwIfChatGptSessionFailureAlert, throwIfChatGptTerminalErrorAlert } from "../src/adapters/chatgpt-web/browser-worker";
 import { defaultChromeExecutable } from "../src/config";
 
 test("Codex context uses the owned CDP composer transport, never the operating-system clipboard", () => {
@@ -1200,11 +1200,95 @@ test("browser node failover never retries semantic or authentication failures", 
   expect(attempts).toBe(1);
 });
 
+test("browser session recovery distinguishes transport, model response, and tool failures", () => {
+  const transport = new ChatGptWebAdapterError("browser disconnected", {
+    status: 502,
+    errorType: "server_error",
+    code: "chatgpt_browser_transport_error",
+    retryable: true,
+  });
+  const modelResponse = new ChatGptWebAdapterError("Something went wrong", {
+    status: 502,
+    errorType: "server_error",
+    code: "chatgpt_transient_generation_error",
+    retryable: true,
+  });
+  const toolFailure = new ChatGptWebAdapterError("PowerShell exited with code 1", {
+    status: 400,
+    errorType: "invalid_request_error",
+    code: "tool_execution_failed",
+    retryable: false,
+  });
+
+  expect(classifyChatGptBrowserSessionFailure(transport)).toBe("browser_transport_failure");
+  expect(classifyChatGptBrowserSessionFailure(modelResponse)).toBe("model_response_failure");
+  expect(classifyChatGptBrowserSessionFailure(toolFailure)).toBeNull();
+});
+
+test("browser session recovery resets once and resumes the same logical BrowserTurn", async () => {
+  const physicalTurns: string[] = [];
+  const recoveries: Array<{ attempt: number; failureKind: string; code: string }> = [];
+  const turn = { traceId: "trace-session-v2" };
+  const result = await runChatGptBrowserTurnWithSessionRecovery(
+    turn,
+    async attemptTurn => {
+      physicalTurns.push(attemptTurn.traceId);
+      if (physicalTurns.length === 1) {
+        throw new ChatGptWebAdapterError("Something went wrong", {
+          status: 502,
+          errorType: "server_error",
+          code: "chatgpt_transient_generation_error",
+          retryable: true,
+        });
+      }
+      return "RECOVERED";
+    },
+    async (attempt, failureKind, error) => {
+      recoveries.push({ attempt, failureKind, code: error.code });
+    },
+  );
+
+  expect(result).toBe("RECOVERED");
+  expect(physicalTurns).toEqual(["trace-session-v2", "trace-session-v2-session-r1"]);
+  expect(recoveries).toEqual([{
+    attempt: 1,
+    failureKind: "model_response_failure",
+    code: "chatgpt_transient_generation_error",
+  }]);
+});
+
+test("browser session recovery is bounded and emits a distinct exhaustion failure", async () => {
+  let physicalTurns = 0;
+  let resets = 0;
+  await expect(runChatGptBrowserTurnWithSessionRecovery(
+    { traceId: "trace-session-exhausted" },
+    async () => {
+      physicalTurns += 1;
+      throw new ChatGptWebAdapterError("browser disconnected", {
+        status: 502,
+        errorType: "server_error",
+        code: "chatgpt_browser_transport_error",
+        retryable: true,
+      });
+    },
+    async () => { resets += 1; },
+  )).rejects.toMatchObject({
+    code: "chatgpt_browser_session_recovery_exhausted",
+    retryable: false,
+    metadata: {
+      failureKind: "browser_transport_failure",
+      completedBrowserTurns: CHATGPT_BROWSER_SESSION_RECOVERY_LIMIT + 1,
+    },
+  });
+  expect(physicalTurns).toBe(CHATGPT_BROWSER_SESSION_RECOVERY_LIMIT + 1);
+  expect(resets).toBe(CHATGPT_BROWSER_SESSION_RECOVERY_LIMIT);
+});
+
 test("launcher-hosted empty-response retry is owned only by the browser helper", () => {
   const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
   const helperSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-helper-main.ts", import.meta.url), "utf8");
   expect(workerSource).toContain('process.env.CODEX_CHATGPT_WEB_BROWSER_HELPER_PROCESS === "1"');
-  expect(workerSource).toContain("if (useHelper) return this.launcherHelper!.run(turn)");
+  expect(workerSource).toContain("if (useHelper) return this.launcherHelper!.run(attemptTurn)");
   expect(workerSource).toContain("if (isLauncherBrowserHelper) {");
   expect(helperSource).toContain("ChatGptBrowserWorker.forProvider(provider).run(turn)");
 });

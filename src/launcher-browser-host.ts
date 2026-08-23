@@ -277,12 +277,22 @@ export interface LauncherBrowserNodeRecovery {
   reasonCode: string;
 }
 
+export type LauncherBrowserSessionFailureKind = "browser_transport_failure" | "model_response_failure";
+
+export interface LauncherBrowserSessionRecovery {
+  traceId: string;
+  helperPid: number;
+  attempt: number;
+  failureKind: LauncherBrowserSessionFailureKind;
+}
+
 // Turn admission proves that the persistent ChatGPT page and authenticated session are ready.
 // A cold Electron surface can require a real navigation, so the control request must outlive the
 // old five-second allocation-only budget without changing the model/provider request contract.
 export const LAUNCHER_TURN_START_TIMEOUT_MS = 120_000;
 export const LAUNCHER_TURN_END_TIMEOUT_MS = 15_000;
 export const LAUNCHER_BROWSER_NODE_RECOVERY_TIMEOUT_MS = 300_000;
+export const LAUNCHER_BROWSER_SESSION_RECOVERY_TIMEOUT_MS = 300_000;
 
 export async function notifyLauncherTurn(
   descriptorPath: string,
@@ -352,6 +362,60 @@ export async function recoverLauncherBrowserNode(
   } catch (error) {
     throw new Error(
       `Launcher browser node recovery failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function recoverLauncherBrowserSession(
+  descriptorPath: string,
+  recovery: LauncherBrowserSessionRecovery,
+  timeoutMs = LAUNCHER_BROWSER_SESSION_RECOVERY_TIMEOUT_MS,
+): Promise<{
+  browser_ready: true;
+  page_ready: true;
+  auth_ready: true;
+  instance_reset: true;
+  session_healthy: true;
+  failure_kind: LauncherBrowserSessionFailureKind;
+}> {
+  const descriptor = readLauncherBrowserHostDescriptor(descriptorPath);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(`${descriptor.control.endpoint}/v1/session/recover`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.control.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(recovery),
+      signal: controller.signal,
+    });
+    const body = await response.json().catch(() => ({})) as Record<string, unknown>;
+    if (!response.ok) {
+      throw new Error(typeof body.error === "string" ? body.error : `HTTP ${response.status}`);
+    }
+    if (body.browser_ready !== true
+      || body.page_ready !== true
+      || body.auth_ready !== true
+      || body.instance_reset !== true
+      || body.session_healthy !== true
+      || body.failure_kind !== recovery.failureKind) {
+      throw new Error("Launcher browser session recovery did not prove instance, page, and authentication readiness");
+    }
+    return {
+      browser_ready: true,
+      page_ready: true,
+      auth_ready: true,
+      instance_reset: true,
+      session_healthy: true,
+      failure_kind: recovery.failureKind,
+    };
+  } catch (error) {
+    throw new Error(
+      `Launcher browser session recovery failed: ${error instanceof Error ? error.message : String(error)}`,
     );
   } finally {
     clearTimeout(timer);

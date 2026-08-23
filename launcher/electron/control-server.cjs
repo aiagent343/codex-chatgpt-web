@@ -92,8 +92,9 @@ class BrowserControlServer {
     }
     const isTurn = request.url === "/v1/turn/start" || request.url === "/v1/turn/end";
     const isNodeRecovery = request.url === "/v1/node/recover";
+    const isSessionRecovery = request.url === "/v1/session/recover";
     const isSessionInspect = request.url === "/v1/session/inspect";
-    if (request.method !== "POST" || (!isTurn && !isNodeRecovery && !isSessionInspect)) {
+    if (request.method !== "POST" || (!isTurn && !isNodeRecovery && !isSessionRecovery && !isSessionInspect)) {
       writeJson(response, 404, { error: "not_found" });
       return;
     }
@@ -129,6 +130,27 @@ class BrowserControlServer {
           traceId: body.traceId,
           attempt: body.attempt,
           reasonCode: body.reasonCode,
+        });
+        writeJson(response, 200, readiness);
+        return;
+      }
+      if (isSessionRecovery) {
+        if (!Number.isInteger(body.attempt) || body.attempt < 1 || body.attempt > 5) {
+          throw new Error("browser session recovery attempt is invalid");
+        }
+        if (body.failureKind !== "browser_transport_failure" && body.failureKind !== "model_response_failure") {
+          throw new Error("browser session recovery failure kind is invalid");
+        }
+        const readiness = await host.recoverBrowserSession(
+          body.traceId,
+          body.helperPid,
+          body.attempt,
+          body.failureKind,
+        );
+        this.logger.info("browser.session_recovered", {
+          traceId: body.traceId,
+          attempt: body.attempt,
+          failureKind: body.failureKind,
         });
         writeJson(response, 200, readiness);
         return;

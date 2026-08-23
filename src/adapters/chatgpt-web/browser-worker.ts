@@ -47,6 +47,8 @@ import {
   connectLauncherBrowserHost,
   notifyLauncherTurn,
   recoverLauncherBrowserNode,
+  recoverLauncherBrowserSession,
+  type LauncherBrowserSessionFailureKind,
 } from "../../launcher-browser-host";
 import { resolveChatGptWebContextLimits } from "../../chatgpt-web-models";
 import { LauncherBrowserHelperClient } from "./launcher-helper-client";
@@ -86,6 +88,7 @@ export const CHATGPT_COMPLETION_SETTLE_MS = 2_000;
 export const CHATGPT_RESPONSE_IDLE_TIMEOUT_MS = 90_000;
 export const CHATGPT_EMPTY_RESPONSE_RETRY_LIMIT = 1;
 export const CHATGPT_BROWSER_NODE_FAILOVER_LIMIT = 2;
+export const CHATGPT_BROWSER_SESSION_RECOVERY_LIMIT = 2;
 export const CHATGPT_EMPTY_RESPONSE_ERROR = "ChatGPT generation stopped after producing an empty response";
 export const CHATGPT_TOOL_CONFIRMATION_TIMEOUT_MS = 60_000;
 /**
@@ -470,6 +473,23 @@ export function isRetryableChatGptBrowserNodeAvailabilityError(error: unknown): 
     && CHATGPT_BROWSER_NODE_AVAILABILITY_CODES.has(error.code);
 }
 
+export type ChatGptBrowserSessionFailureKind = LauncherBrowserSessionFailureKind;
+
+export function classifyChatGptBrowserSessionFailure(
+  error: unknown,
+): ChatGptBrowserSessionFailureKind | null {
+  if (!(error instanceof ChatGptWebAdapterError) || !error.retryable) return null;
+  if (error.code === "chatgpt_transient_generation_error"
+    || error.code === "chatgpt_browser_idle_timeout") {
+    return "model_response_failure";
+  }
+  if (error.code === "chatgpt_browser_transport_error"
+    || CHATGPT_BROWSER_NODE_AVAILABILITY_CODES.has(error.code)) {
+    return "browser_transport_failure";
+  }
+  return null;
+}
+
 function browserNodeId(traceId: string): string {
   const suffix = /-node-r(\d+)$/.exec(traceId)?.[1];
   return suffix ? `browser-node-${Number(suffix) + 1}` : "browser-node-1";
@@ -603,6 +623,57 @@ export async function runChatGptBrowserTurnWithNodeFailoverRetry<T extends {
     }
   }
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
+}
+
+export async function runChatGptBrowserTurnWithSessionRecovery<T extends {
+  traceId: string;
+  abortSignal?: AbortSignal;
+}>(
+  turn: T,
+  runAttempt: (attemptTurn: T) => Promise<string>,
+  onRecovery: (
+    attempt: number,
+    failureKind: ChatGptBrowserSessionFailureKind,
+    error: ChatGptWebAdapterError,
+  ) => void | Promise<void>,
+  limit = CHATGPT_BROWSER_SESSION_RECOVERY_LIMIT,
+): Promise<string> {
+  let lastError: ChatGptWebAdapterError | undefined;
+  for (let attempt = 0; attempt <= limit; attempt += 1) {
+    const attemptTurn = attempt === 0
+      ? turn
+      : { ...turn, traceId: `${turn.traceId}-session-r${attempt}` };
+    try {
+      return await runAttempt(attemptTurn);
+    } catch (error) {
+      const failureKind = classifyChatGptBrowserSessionFailure(error);
+      if (!failureKind || !(error instanceof ChatGptWebAdapterError) || turn.abortSignal?.aborted) throw error;
+      lastError = error;
+      if (attempt >= limit) {
+        throw new ChatGptWebAdapterError(
+          `ChatGPT browser session recovery remained unsuccessful after ${attempt + 1} completed BrowserTurns`
+          + ` (trace=${turn.traceId}, failureKind=${failureKind}, lastCode=${error.code})`,
+          {
+            status: error.status,
+            errorType: "server_error",
+            code: "chatgpt_browser_session_recovery_exhausted",
+            retryable: false,
+            metadata: {
+              ...(error.metadata ?? {}),
+              traceId: turn.traceId,
+              browserTurnId: attemptTurn.traceId,
+              failureKind,
+              sessionRecoveryAttempts: attempt,
+              completedBrowserTurns: attempt + 1,
+              lastFailureCode: error.code,
+            },
+          },
+        );
+      }
+      await onRecovery(attempt + 1, failureKind, error);
+    }
+  }
+  throw lastError ?? new Error("ChatGPT browser session recovery loop exited unexpectedly");
 }
 
 export const CHATGPT_BROWSER_READINESS_STATES = [
@@ -1249,52 +1320,119 @@ export class ChatGptBrowserWorker {
     if (useHelper) {
       this.launcherHelper ??= new LauncherBrowserHelperClient(this.config);
     }
-    const run = Promise.resolve().then(() => {
-      if (useHelper) return this.launcherHelper!.run(turn);
-      if (isLauncherBrowserHelper) {
-        return runChatGptBrowserTurnWithNodeFailoverRetry(
-          turn,
-          attemptTurn => runChatGptBrowserTurnWithEmptyResponseRetry(
+    const run = Promise.resolve().then(() => runChatGptBrowserTurnWithSessionRecovery(
+      turn,
+      attemptTurn => {
+        if (useHelper) return this.launcherHelper!.run(attemptTurn);
+        if (isLauncherBrowserHelper) {
+          return runChatGptBrowserTurnWithNodeFailoverRetry(
             attemptTurn,
-            emptyAttemptTurn => this.runExclusive(emptyAttemptTurn),
-            attempt => console.warn(
-              `[chatgpt-web] browser turn ${attemptTurn.traceId} produced an empty response;`
-              + ` retrying in a fresh Temporary Chat attempt=${attempt}/${CHATGPT_EMPTY_RESPONSE_RETRY_LIMIT}`,
+            nodeAttemptTurn => runChatGptBrowserTurnWithEmptyResponseRetry(
+              nodeAttemptTurn,
+              emptyAttemptTurn => this.runExclusive(emptyAttemptTurn),
+              attempt => console.warn(
+                `[chatgpt-web] browser turn ${nodeAttemptTurn.traceId} produced an empty response;`
+                + ` retrying in a fresh Temporary Chat attempt=${attempt}/${CHATGPT_EMPTY_RESPONSE_RETRY_LIMIT}`,
+              ),
             ),
+            async (attempt, error) => {
+              console.warn(
+                `[chatgpt-web] browser turn ${attemptTurn.traceId} node failover`
+                + ` attempt=${attempt}/${CHATGPT_BROWSER_NODE_FAILOVER_LIMIT}`
+                + ` code=${error.code}`,
+              );
+              const evidence = await recoverLauncherBrowserNode(
+                this.config.browserHostDescriptorPath!,
+                { traceId: attemptTurn.traceId, helperPid: process.pid, attempt, reasonCode: error.code },
+              );
+              console.info(`[chatgpt-web] browser node recovery ${JSON.stringify({
+                traceId: attemptTurn.traceId,
+                attempt,
+                ...evidence,
+              })}`);
+            },
+          );
+        }
+        return runChatGptBrowserTurnWithNodeFailoverRetry(
+          attemptTurn,
+          nodeAttemptTurn => this.runExclusive(nodeAttemptTurn),
+          (attempt, error) => console.warn(
+            `[chatgpt-web] browser turn ${attemptTurn.traceId} node failover`
+            + ` attempt=${attempt}/${CHATGPT_BROWSER_NODE_FAILOVER_LIMIT}`
+            + ` code=${error.code}`,
           ),
-          async (attempt, error) => {
-            console.warn(
-              `[chatgpt-web] browser turn ${turn.traceId} node failover`
-              + ` attempt=${attempt}/${CHATGPT_BROWSER_NODE_FAILOVER_LIMIT}`
-              + ` code=${error.code}`,
-            );
-            const evidence = await recoverLauncherBrowserNode(
-              this.config.browserHostDescriptorPath!,
-              { traceId: turn.traceId, helperPid: process.pid, attempt, reasonCode: error.code },
-            );
-            console.info(`[chatgpt-web] browser node recovery ${JSON.stringify({
-              traceId: turn.traceId,
-              attempt,
-              ...evidence,
-            })}`);
-          },
         );
-      }
-      return runChatGptBrowserTurnWithNodeFailoverRetry(
-        turn,
-        attemptTurn => this.runExclusive(attemptTurn),
-        (attempt, error) => console.warn(
-          `[chatgpt-web] browser turn ${turn.traceId} node failover`
-          + ` attempt=${attempt}/${CHATGPT_BROWSER_NODE_FAILOVER_LIMIT}`
-          + ` code=${error.code}`,
-        ),
-      );
-    });
+      },
+      async (attempt, failureKind, error) => {
+        console.warn(`[chatgpt-web] browser session recovery v2 scheduled ${JSON.stringify({
+          traceId: turn.traceId,
+          attempt,
+          maxAttempts: CHATGPT_BROWSER_SESSION_RECOVERY_LIMIT,
+          failureKind,
+          failureCode: error.code,
+        })}`);
+        try {
+          await this.recoverSession({ traceId: turn.traceId, attempt, failureKind });
+        } catch (recoveryError) {
+          throw new ChatGptWebAdapterError(
+            `ChatGPT browser instance reset or session health check failed`
+            + ` (trace=${turn.traceId}, attempt=${attempt}, failureKind=${failureKind}): `
+            + `${recoveryError instanceof Error ? recoveryError.message : String(recoveryError)}`,
+            {
+              status: 503,
+              errorType: "server_error",
+              code: "chatgpt_browser_session_recovery_failed",
+              retryable: true,
+              metadata: {
+                traceId: turn.traceId,
+                browserTurnId: turn.traceId,
+                recoveryAttempt: attempt,
+                failureKind,
+                originalFailureCode: error.code,
+              },
+            },
+          );
+        }
+      },
+    ));
     this.activeRuns.set(turn.traceId, run);
     void run.finally(() => {
       if (this.activeRuns.get(turn.traceId) === run) this.activeRuns.delete(turn.traceId);
     }).catch(() => {});
     return run;
+  }
+
+  async recoverSession(input: {
+    traceId: string;
+    attempt: number;
+    failureKind: LauncherBrowserSessionFailureKind;
+  }): Promise<void> {
+    if (this.activeRuns.size > 1) {
+      throw new Error("ChatGPT browser session recovery cannot reset a shared session while another BrowserTurn is active");
+    }
+    if (this.config.browserHost !== "launcher") {
+      const browser = this.browser;
+      this.browser = undefined;
+      this.context = undefined;
+      this.page = undefined;
+      this.managedBrowserReady = undefined;
+      if (browser) await browser.close();
+      console.info(`[chatgpt-web] managed browser session reset ${JSON.stringify(input)}`);
+      return;
+    }
+    const evidence = await recoverLauncherBrowserSession(
+      this.config.browserHostDescriptorPath!,
+      {
+        traceId: input.traceId,
+        helperPid: process.pid,
+        attempt: input.attempt,
+        failureKind: input.failureKind,
+      },
+    );
+    console.info(`[chatgpt-web] browser session recovery v2 ${JSON.stringify({
+      ...input,
+      ...evidence,
+    })}`);
   }
 
   verifyConnector(): Promise<string> {

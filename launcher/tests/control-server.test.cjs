@@ -16,6 +16,17 @@ test("browser control server authenticates and owns turn visibility", async () =
       calls.push(["recover", ...args]);
       return { browser_ready: true, page_ready: true, auth_ready: true };
     },
+    recoverBrowserSession: async (...args) => {
+      calls.push(["session-recover", ...args]);
+      return {
+        browser_ready: true,
+        page_ready: true,
+        auth_ready: true,
+        instance_reset: true,
+        session_healthy: true,
+        failure_kind: args[3],
+      };
+    },
   };
   const server = await new BrowserControlServer({
     logger: {
@@ -61,6 +72,26 @@ test("browser control server authenticates and owns turn visibility", async () =
     assert.equal(recovery.status, 200);
     assert.deepEqual(await recovery.json(), { browser_ready: true, page_ready: true, auth_ready: true });
 
+    const sessionRecovery = await fetch(`${descriptor.endpoint}/v1/session/recover`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${descriptor.token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        traceId: "abcdef123456",
+        helperPid: process.pid,
+        attempt: 1,
+        failureKind: "model_response_failure",
+      }),
+    });
+    assert.equal(sessionRecovery.status, 200);
+    assert.deepEqual(await sessionRecovery.json(), {
+      browser_ready: true,
+      page_ready: true,
+      auth_ready: true,
+      instance_reset: true,
+      session_healthy: true,
+      failure_kind: "model_response_failure",
+    });
+
     const ownerlessEnd = await fetch(`${descriptor.endpoint}/v1/turn/end`, {
       method: "POST",
       headers: { authorization: `Bearer ${descriptor.token}`, "content-type": "application/json" },
@@ -83,11 +114,13 @@ test("browser control server authenticates and owns turn visibility", async () =
       ["admission-ready"],
       ["start", "abcdef123456", true, process.pid],
       ["recover", "abcdef123456", process.pid, 1, "chatgpt_browser_navigation_timeout"],
+      ["session-recover", "abcdef123456", process.pid, 1, "model_response_failure"],
       ["end", "abcdef123456", process.pid, "completed", true, undefined],
     ]);
     assert.equal(logs.some(([, event]) => event === "browser.turn_started"), true);
     assert.equal(logs.some(([, event]) => event === "browser.turn_ended"), true);
     assert.equal(logs.some(([, event]) => event === "browser.node_recovered"), true);
+    assert.equal(logs.some(([, event]) => event === "browser.session_recovered"), true);
   } finally {
     await server.close();
   }

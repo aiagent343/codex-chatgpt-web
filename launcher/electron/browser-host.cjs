@@ -210,21 +210,8 @@ class BrowserHost {
       canGoBack: false,
       canGoForward: false,
     };
-    this.view = new WebContentsView({
-      webPreferences: {
-        partition: CHATGPT_PARTITION,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-        spellcheck: true,
-        backgroundThrottling: true,
-      },
-    });
-    window.contentView.addChildView(this.view);
-    this.view.setBounds(this.bounds);
-    this.view.setVisible(false);
+    this.view = this.createHomeBrowserInstance();
     this.bindChatGptBackendRecovery();
-    this.bindWebContents();
     void this.view.webContents.loadURL(IDLE_BROWSER_URL).catch((error) => {
       const currentUrl = this.view.webContents.getURL();
       if (initializationNavigationWasSuperseded(error, IDLE_BROWSER_URL, currentUrl)) {
@@ -235,6 +222,25 @@ class BrowserHost {
       this.setState({ status: "error", message: "Embedded browser failed to initialize" });
     });
     this.writeDescriptor();
+  }
+
+  createHomeBrowserInstance() {
+    const view = new WebContentsView({
+      webPreferences: {
+        partition: CHATGPT_PARTITION,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        spellcheck: true,
+        backgroundThrottling: true,
+      },
+    });
+    this.window.contentView.addChildView(view);
+    view.setBounds(this.bounds);
+    view.setVisible(false);
+    this.view = view;
+    this.bindWebContents();
+    return view;
   }
 
   get activeTraceId() {
@@ -906,6 +912,74 @@ class BrowserHost {
       }
     }
     throw lastError instanceof Error ? lastError : new Error("ChatGPT browser node recovery did not regain network readiness");
+  }
+
+  async recoverBrowserSession(traceId, helperPid, attempt, failureKind) {
+    if (this.activeTraceId) {
+      throw new Error(`Cannot reset the shared ChatGPT browser session while turn ${this.activeTraceId} is active`);
+    }
+    if (this.manualOperation) {
+      throw new Error(`Cannot reset the shared ChatGPT browser session during ${this.manualOperation}`);
+    }
+    if (failureKind !== "browser_transport_failure" && failureKind !== "model_response_failure") {
+      throw new Error("ChatGPT browser session recovery failure kind is invalid");
+    }
+
+    this.manualOperation = "browser session recovery";
+    this.turnAdmissionReadyAt = 0;
+    this.turnAdmissionReadiness = null;
+    this.activateHomeSurface();
+    const previousView = this.view;
+    const browserSession = previousView.webContents.session;
+    this.logger.warn("browser.session_recovery_started", {
+      traceId, helperPid, attempt, failureKind, previousWebContentsId: previousView.webContents.id,
+    });
+    try {
+      if (typeof browserSession.closeAllConnections === "function") {
+        await browserSession.closeAllConnections();
+      }
+      if (typeof browserSession.clearHostResolverCache === "function") {
+        await browserSession.clearHostResolverCache();
+      }
+      this.closeAuthView(this.authView, true);
+      try { this.window.contentView.removeChildView(previousView); } catch {}
+      if (!previousView.webContents.isDestroyed()) previousView.webContents.close();
+
+      const replacement = this.createHomeBrowserInstance();
+      await replacement.webContents.loadURL(TEMPORARY_CHAT_URL);
+      this.turnAdmissionReadyAt = 0;
+      const sessionEvidence = await this.runSessionInspection(false);
+      if (!sessionEvidence || sessionEvidence.authenticated !== true || sessionEvidence.temporary !== true) {
+        throw new Error("ChatGPT browser session reset did not prove an authenticated Temporary Chat page");
+      }
+      this.turnAdmissionReadyAt = Date.now();
+      const readiness = { browser_ready: true, page_ready: true, auth_ready: true };
+      const evidence = {
+        ...readiness,
+        instance_reset: true,
+        session_healthy: true,
+        failure_kind: failureKind,
+      };
+      this.logger.info("browser.session_recovery_ready", {
+        traceId, helperPid, attempt, failureKind,
+        previousWebContentsId: previousView.webContents.id,
+        replacementWebContentsId: replacement.webContents.id,
+        ...evidence,
+      });
+      return evidence;
+    } catch (error) {
+      this.turnAdmissionReadyAt = 0;
+      this.logger.error("browser.session_recovery_failed", {
+        traceId, helperPid, attempt, failureKind,
+        message: error instanceof Error ? error.message : String(error),
+      });
+      throw error;
+    } finally {
+      this.manualOperation = null;
+      this.syncViewVisibility();
+      this.publishState?.(this.snapshot());
+      this.writeDescriptor();
+    }
   }
 
   async endTurn(traceId, helperPid, status, hideAfterTurn, message) {

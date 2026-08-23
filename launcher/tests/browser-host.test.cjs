@@ -988,6 +988,85 @@ test("browser node recovery never trusts a stale authenticated DOM as network re
   assert.equal(logs.filter(([event]) => event === "browser.node_recovery_ready").length, 1);
 });
 
+test("browser session recovery replaces the browser instance and proves authentication before reuse", async () => {
+  const order = [];
+  const oldContents = {
+    id: 41,
+    session: {
+      closeAllConnections: async () => order.push("connections-closed"),
+      clearHostResolverCache: async () => order.push("dns-cleared"),
+    },
+    isDestroyed: () => false,
+    close: () => order.push("old-instance-closed"),
+  };
+  const replacement = {
+    webContents: {
+      id: 42,
+      loadURL: async (url) => order.push(["replacement-navigation", url]),
+    },
+  };
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    turnTabs: new Map(),
+    manualOperation: null,
+    turnAdmissionReadyAt: Date.now(),
+    turnAdmissionReadiness: null,
+    authView: null,
+    view: { webContents: oldContents },
+    window: { contentView: { removeChildView: () => order.push("old-instance-removed") } },
+    activateHomeSurface: () => order.push("home-activated"),
+    closeAuthView: () => order.push("auth-view-closed"),
+    createHomeBrowserInstance() {
+      this.view = replacement;
+      order.push("replacement-created");
+      return replacement;
+    },
+    runSessionInspection: async () => {
+      order.push("session-inspected");
+      return { authenticated: true, temporary: true, url: "https://chatgpt.com/?temporary-chat=true" };
+    },
+    syncViewVisibility: () => {},
+    snapshot: () => ({}),
+    publishState: () => {},
+    writeDescriptor: () => {},
+    logger: {
+      warn: (event) => order.push(event),
+      info: (event) => order.push(event),
+      error: (event) => order.push(event),
+    },
+  });
+
+  const result = await BrowserHost.prototype.recoverBrowserSession.call(
+    fixture,
+    "trace_session_recovery",
+    process.pid,
+    1,
+    "model_response_failure",
+  );
+
+  assert.deepEqual(result, {
+    browser_ready: true,
+    page_ready: true,
+    auth_ready: true,
+    instance_reset: true,
+    session_healthy: true,
+    failure_kind: "model_response_failure",
+  });
+  assert.deepEqual(order.slice(0, 10), [
+    "home-activated",
+    "browser.session_recovery_started",
+    "connections-closed",
+    "dns-cleared",
+    "auth-view-closed",
+    "old-instance-removed",
+    "old-instance-closed",
+    "replacement-created",
+    ["replacement-navigation", "https://chatgpt.com/?temporary-chat=true"],
+    "session-inspected",
+  ]);
+  assert.equal(order.includes("browser.session_recovery_ready"), true);
+  assert.equal(fixture.manualOperation, null);
+});
+
 test("a replacement helper takes over only after the previous owner exited", () => {
   const deadPid = 2_147_483_647;
   const tab = {
