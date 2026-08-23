@@ -72,6 +72,7 @@ const PACKAGED_RENDERER_URL = pathToFileURL(path.join(__dirname, "..", "dist", "
 const APP_ICON_PATH = path.join(__dirname, "..", "assets", "icon.png");
 const PRODUCT_DISPLAY_NAME = "智罗盘AI";
 const LEGACY_USER_DATA_NAME = "Codex Web GPT";
+const MANUAL_AUTH_SAFE_MODE = true;
 
 app.setName(PRODUCT_DISPLAY_NAME);
 if (process.platform === "win32") app.setAppUserModelId("dev.codexwebgpt.launcher");
@@ -481,6 +482,14 @@ function registerIpc({ logger, stateStore }) {
     }
     return browser;
   });
+  handle("launcher:browser-auth-complete", async () => {
+    const browser = await browserHost.confirmManualAuthentication(runtimeHost.mcpConnectorName());
+    if (browser.authenticated) {
+      const state = stateStore.update({ sessionRefreshReminderAt: nextSessionRefreshReminderAt() });
+      send("launcher:state-changed", state);
+    }
+    return browser;
+  });
   handle("launcher:browser-logout", async () => {
     const browser = await browserHost.logout();
     const state = stateStore.update({ sessionRefreshReminderAt: nextSessionRefreshReminderAt() });
@@ -764,6 +773,7 @@ async function start() {
     logger,
     lifecycle,
     publishState: (state) => send("launcher:browser-state", state),
+    manualAuthSafeMode: MANUAL_AUTH_SAFE_MODE,
   });
   runtimeSupervisor = new RuntimeSupervisor({
     app,

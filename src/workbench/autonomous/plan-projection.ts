@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { MissionContext, PostToolRecoveryCoordinator } from "../mission/post-tool-recovery";
 import { AUTONOMOUS_PATCH_FORMAT_REPAIR_POLICY } from "./repair-escalation";
+import { MISSION_CHECKPOINT_PLAN_CONTRACT } from "./mission-checkpoint-resume";
 
 const MAX_PLAN_ITEMS = 32;
 const MAX_FIELD_CHARS = 2_000;
@@ -209,6 +210,7 @@ export class CodexPlanProjectionCoordinator {
         "Now execute that plan using the normal Codex agent loop: inspect, edit, run tests, repair failures, retest, and provide a complete final answer.",
         "Do not ask the user to type continue. The controller does not choose commands, paths, implementation details, or repair strategy.",
         AUTONOMOUS_PATCH_FORMAT_REPAIR_POLICY,
+        MISSION_CHECKPOINT_PLAN_CONTRACT,
       ].join("\n"),
     };
   }
@@ -219,6 +221,7 @@ export class CodexPlanProjectionCoordinator {
       "For a multi-step task, generate and maintain the technical plan through Codex's native update_plan mechanism, then inspect, implement, test, repair failures, retest, and finish without asking the user to type continue.",
       "You, the Codex agent, choose every technical phase, step, command, path, and repair strategy. The controller only projects native plan fields verbatim and never generates a technical plan.",
       AUTONOMOUS_PATCH_FORMAT_REPAIR_POLICY,
+      MISSION_CHECKPOINT_PLAN_CONTRACT,
       "If the native plan mechanism is unavailable, return the following nonce-framed plan as a planning-only final; the controller will resume this same thread to execute it.",
       "The fallback uses 2 to 32 PLAN_ITEM blocks. PROGRESS is PENDING. Keep every field concise and omit text outside the frame.",
       `<ZLP_CODEX_PLAN nonce="${nonce}">`,

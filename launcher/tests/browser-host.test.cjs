@@ -112,6 +112,139 @@ test("the idle home browser performs one bounded reload for a Cloudflare challen
   assert.equal(fixture.cloudflareChallengeRecoveryArmed, true);
 });
 
+test("manual-auth safe mode records a challenge without reloading or retrying", () => {
+  const calls = [];
+  let state = { authState: "MANUAL_AUTH_IN_PROGRESS", authenticated: false };
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    manualAuthSafeMode: true,
+    state,
+    turnTabs: new Map(),
+    manualOperation: null,
+    postAuthAttachCount: 0,
+    turnAdmissionReadyAt: 1,
+    turnAdmissionReadiness: null,
+    cloudflareChallengeRecoveryArmed: true,
+    authReadinessAbortController: { abort: () => calls.push(["abort"]) },
+    descriptorPath: path.join(process.cwd(), "missing-manual-auth-descriptor.json"),
+    view: {
+      webContents: {
+        id: 42,
+        getURL: () => "https://chatgpt.com/?temporary-chat=true",
+        isDestroyed: () => false,
+        loadURL: async (url) => calls.push(["loadURL", url]),
+      },
+    },
+    logger: { warn: (event, detail) => calls.push(["warn", event, detail]) },
+    setState(patch) {
+      state = { ...state, ...patch };
+      this.state = state;
+      calls.push(["setState", patch]);
+    },
+  });
+
+  assert.equal(BrowserHost.prototype.handleChatGptBackendResponse.call(fixture, {
+    statusCode: 403,
+    url: "https://chatgpt.com/backend-api/settings/is_adult",
+    webContentsId: 42,
+    responseHeaders: { "cf-mitigated": ["challenge"] },
+  }), true);
+
+  assert.equal(calls.some(([name]) => name === "loadURL"), false);
+  assert.equal(state.authState, "AUTH_CHALLENGE_REQUIRED");
+  assert.equal(state.authenticated, false);
+  assert.equal(calls.filter(([name]) => name === "abort").length, 1);
+  const diagnostic = calls.find(([, event]) => event === "browser.manual_auth_challenge_required");
+  assert.equal(diagnostic[2].classification, "AUTOMATION_TRIGGERED_SECURITY_CHALLENGE");
+  assert.equal(diagnostic[2].retryCount, 0);
+});
+
+test("manual-auth startup performs no browser-worker attach, DOM probe, or automatic navigation", async (context) => {
+  const root = fs.mkdtempSync(path.join(process.cwd(), ".manual-auth-safe-mode-"));
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const descriptorPath = path.join(root, "launcher-browser.json");
+  fs.writeFileSync(descriptorPath, `${JSON.stringify({ pid: process.pid })}\n`);
+  const calls = [];
+  let state = { authenticated: false, authState: "MANUAL_AUTH_REQUIRED" };
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    manualAuthSafeMode: true,
+    descriptorPath,
+    state,
+    snapshot: () => state,
+    logger: { info: (event, detail) => calls.push([event, detail]) },
+    setState(patch) {
+      state = { ...state, ...patch };
+      this.state = state;
+    },
+    view: { webContents: { loadURL: () => calls.push(["loadURL"]), executeJavaScript: () => calls.push(["domProbe"]) } },
+    verifyManualAuthReadinessWithBrowserHelper: () => calls.push(["worker"]),
+  });
+
+  const result = await BrowserHost.prototype.refreshAuthentication.call(fixture);
+
+  assert.equal(fs.existsSync(descriptorPath), false);
+  assert.equal(calls.some(([name]) => ["loadURL", "domProbe", "worker"].includes(name)), false);
+  assert.equal(result.authState, "MANUAL_AUTH_REQUIRED");
+  assert.deepEqual(calls.at(-1), ["browser.manual_auth_safe_mode_initialized", {
+    browserWorkerStarts: 0,
+    cdpAttaches: 0,
+    automaticNavigations: 0,
+  }]);
+});
+
+test("manual-auth confirmation performs one bounded readiness attach and never submits a message", async () => {
+  const calls = [];
+  let state = { authenticated: false, authState: "MANUAL_AUTH_IN_PROGRESS" };
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    manualAuthSafeMode: true,
+    state,
+    turnTabs: new Map(),
+    manualOperation: null,
+    authReadinessAbortController: null,
+    postAuthAttachCount: 0,
+    helper: { executable: "/runtime/electron", script: "/runtime/browser-helper.cjs" },
+    descriptorPath: "/runtime/launcher-browser.json",
+    logger: {
+      info: (event, detail) => calls.push(["info", event, detail]),
+      warn: (event, detail) => calls.push(["warn", event, detail]),
+    },
+    view: {
+      webContents: {
+        getURL: () => "https://chatgpt.com/?temporary-chat=true",
+        getTitle: () => "ChatGPT",
+        isLoading: () => false,
+      },
+    },
+    markOwnedSurface: async () => calls.push(["mark"]),
+    writeDescriptor: (options) => calls.push(["descriptor", options]),
+    removeDescriptor: () => calls.push(["descriptor-removed"]),
+    verifyManualAuthReadinessWithBrowserHelper: async (options) => {
+      calls.push(["attach", options.timeoutMs]);
+      return {
+        authenticated: true,
+        composerReady: true,
+        modelSelectorReady: true,
+        url: "https://chatgpt.com/?temporary-chat=true",
+      };
+    },
+    setState(patch) {
+      state = { ...state, ...patch };
+      this.state = state;
+    },
+    snapshot: () => state,
+  });
+
+  const result = await BrowserHost.prototype.confirmManualAuthentication.call(fixture, "Codex Native");
+  const second = await BrowserHost.prototype.confirmManualAuthentication.call(fixture, "Codex Native");
+
+  assert.equal(result.authState, "AUTH_READY");
+  assert.equal(second.authState, "AUTH_READY");
+  assert.deepEqual(calls.filter(([name]) => name === "attach"), [["attach", 15_000]]);
+  assert.equal(calls.some(([name]) => /submit|message|mission/i.test(name)), false);
+  const completed = calls.find(([, event]) => event === "browser.manual_auth_readiness_attach_completed");
+  assert.equal(completed[2].messageSubmitted, false);
+  assert.equal(completed[2].conversationCreated, false);
+});
+
 function createContents() {
   const calls = [];
   const history = {

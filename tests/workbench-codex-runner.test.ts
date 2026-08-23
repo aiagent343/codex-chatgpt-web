@@ -27,6 +27,19 @@ describe("Workbench Codex runner contract", () => {
     ]);
   });
 
+  test("applies a per-run native auto-compaction limit only for checkpoint resumes", () => {
+    const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b09082e";
+    const normal = buildCodexArguments({ ...base, threadId });
+    const checkpoint = buildCodexArguments({ ...base, threadId, modelAutoCompactTokenLimit: 32_000 });
+    expect(normal).not.toContain("model_auto_compact_token_limit=32000");
+    expect(checkpoint).toContain("model_auto_compact_token_limit=32000");
+    expect(checkpoint.slice(checkpoint.indexOf("exec"))).toEqual([
+      "exec", "resume", "--json", "--skip-git-repo-check", threadId, "-",
+    ]);
+    expect(() => buildCodexArguments({ ...base, threadId, modelAutoCompactTokenLimit: 0 }))
+      .toThrow("positive integer");
+  });
+
   test("rejects malformed thread ids, efforts, and sandbox modes", () => {
     expect(() => buildCodexArguments({ ...base, threadId: "--last" })).toThrow("invalid Codex thread id");
     expect(() => buildCodexArguments({ ...base, effort: "infinite" })).toThrow("Unsupported reasoning effort");

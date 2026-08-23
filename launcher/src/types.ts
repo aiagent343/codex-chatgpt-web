@@ -30,6 +30,11 @@ export interface BrowserState {
   url: string;
   title: string;
   authenticated: boolean;
+  authState?: "LEGACY_AUTH" | "MANUAL_AUTH_REQUIRED" | "MANUAL_AUTH_IN_PROGRESS" | "AUTH_READINESS_CHECK" | "AUTH_READY" | "AUTH_CHALLENGE_REQUIRED";
+  manualAuthSafeMode?: boolean;
+  postAuthAttachCount?: number;
+  challengeAt?: string;
+  challengeUrl?: string;
   visible: boolean;
   surfaceActive: boolean;
   loading: boolean;
@@ -115,6 +120,7 @@ export interface LauncherApi {
   selectBrowserTab(tabId: string): Promise<BrowserState>;
   closeBrowserTab(tabId: string): Promise<BrowserState>;
   openLogin(): Promise<BrowserState>;
+  completeManualAuth(): Promise<BrowserState>;
   logoutChatGpt(): Promise<{ browser: BrowserState; state: LauncherState }>;
   dismissSessionReminder(): Promise<LauncherState>;
   smokeTest(): Promise<{ ok: boolean; effort: string; response: string }>;

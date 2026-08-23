@@ -7,6 +7,8 @@ import { AutonomousVerificationCoordinator } from "./verification-coordinator";
 import { MissionRecoveryController, type ContextOverflowRecoveryDecision,
   type MissionRecoveryLedgerEntry } from "./recovery-controller";
 import type { MissionOperationRecord } from "../mission/types";
+import { MissionCheckpointResumeController, MISSION_CHECKPOINT_PLAN_CONTRACT,
+  type MissionCheckpointResumePlan } from "./mission-checkpoint-resume";
 
 export const AUTONOMOUS_ENGINEER_MODE_ENV = "AUTONOMOUS_ENGINEER_MODE";
 
@@ -37,6 +39,7 @@ export class AutonomousModeController {
   readonly planProjection: CodexPlanProjectionCoordinator;
   readonly verification: AutonomousVerificationCoordinator;
   readonly missionRecovery: MissionRecoveryController;
+  readonly checkpointResume: MissionCheckpointResumeController;
 
   constructor(readonly recovery: PostToolRecoveryCoordinator, readonly enabled = false,
     turnPump?: AutonomousTurnPump) {
@@ -44,6 +47,7 @@ export class AutonomousModeController {
     this.planProjection = new CodexPlanProjectionCoordinator(recovery);
     this.verification = new AutonomousVerificationCoordinator(recovery);
     this.missionRecovery = new MissionRecoveryController(recovery);
+    this.checkpointResume = new MissionCheckpointResumeController(recovery);
   }
 
   createMission(input: AutonomousMissionInput): MissionContext {
@@ -85,12 +89,35 @@ export class AutonomousModeController {
 
   onCodexTurnCompleted(missionId: string, assistantText: string): AutonomousTurnDecision {
     if (!this.enabled) return { action: "CANDIDATE_FINAL" };
+    this.checkpointResume.captureCodexMilestones(missionId);
     this.planProjection.projectNativePlan(missionId);
     if (this.planProjection.pending(missionId)) {
       const projection = this.planProjection.project(missionId, assistantText);
       if (projection) return { action: "PLAN", ...this.planProjection.prepareExecution(missionId, projection) };
     }
-    return this.turnPump.decideAfterCompletedTurn(missionId, assistantText);
+    const decision = this.turnPump.decideAfterCompletedTurn(missionId, assistantText);
+    if (decision.action === "HANDOFF" && decision.outcome.action === "CONTINUE") {
+      return { ...decision, outcome: { ...decision.outcome,
+        prompt: `${decision.outcome.prompt}\n\n${MISSION_CHECKPOINT_PLAN_CONTRACT}` } };
+    }
+    return decision;
+  }
+
+  checkpointAutoCompactTokenLimit(missionId: string): number | undefined {
+    return this.enabled ? this.checkpointResume.autoCompactTokenLimit(missionId) : undefined;
+  }
+
+  prepareCheckpointModelRecovery(missionId: string, recoveryPrompt: string): MissionCheckpointResumePlan | null {
+    return this.enabled ? this.checkpointResume.prepareModelRecovery(missionId, recoveryPrompt) : null;
+  }
+
+  recordVerificationCheckpoint(missionId: string): void {
+    if (!this.enabled) return;
+    this.checkpointResume.recordVerificationComplete(missionId);
+  }
+
+  checkpointContract(): string {
+    return MISSION_CHECKPOINT_PLAN_CONTRACT;
   }
 
   dispatchContinuation<T>(input: AutonomousContinuationInput, dispatch: () => T | Promise<T>): Promise<{

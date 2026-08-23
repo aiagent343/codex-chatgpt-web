@@ -523,6 +523,10 @@ export class ConversationManager {
         effort: conversation.effort,
         ...(conversation.codexThreadId ? { threadId: conversation.codexThreadId } : {}),
         ...(artifact ? { artifactNonce: artifact.request.nonce } : {}),
+        ...(this.active?.runId === runId && this.active.missionId
+          ? { modelAutoCompactTokenLimit: this.autonomousMode
+            ?.checkpointAutoCompactTokenLimit(this.active.missionId) }
+          : {}),
       }, async event => {
         if (event.type === "thread.started" && typeof event.thread_id === "string") {
           if (this.active?.runId === runId && this.active.missionId && this.active.attemptId) {
@@ -729,6 +733,8 @@ export class ConversationManager {
             if (this.active?.runId === runId) this.active = null;
             const threadId = recovery.context.attempt.codexThreadId ?? conversation.codexThreadId;
             if (!threadId) throw new Error("Codex thread unavailable after Model Generation Recovery");
+            const checkpointResume = this.autonomousMode
+              ?.prepareCheckpointModelRecovery(activeMissionId, recovery.prompt) ?? null;
             this.scheduleContinuation(conversation, { missionId: activeMissionId, kind: "RECOVERY",
               stepId: recovery.context.step.id, attemptId: recovery.context.attempt.id, threadId }, () => {
               const nextRunId = randomUUID();
@@ -752,8 +758,11 @@ export class ConversationManager {
                 lastSuccessfulToolOperationId: recovery.ledger.last_successful_tool_operation_id,
                 lastSuccessfulToolOutputHash: recovery.ledger.last_successful_tool_output_hash,
                 duplicateToolExecutionAllowed: false,
+                checkpointResume: Boolean(checkpointResume),
+                checkpointPhase: checkpointResume?.checkpoint.currentPhase ?? null,
+                checkpointSha256: checkpointResume?.checkpoint.checkpointSha256 ?? null,
               });
-              void this.executeTurn({ ...conversation, codexThreadId: threadId }, recovery.prompt,
+              void this.executeTurn({ ...conversation, codexThreadId: threadId }, checkpointResume?.prompt ?? recovery.prompt,
                 nextRunId, nextController, null);
             });
             return;
@@ -1112,6 +1121,7 @@ export class ConversationManager {
       }
     }
     if (outcome.action === "COMPLETE") {
+      this.autonomousMode?.recordVerificationCheckpoint(outcome.result.missionId);
       this.publishStatus(conversation.id, "验证通过，任务已完成。", "mission_verification_passed", { runId,
         verificationId: outcome.result.verificationId });
       this.publishAssistant(conversation.id, outcome.candidateFinal, itemId);

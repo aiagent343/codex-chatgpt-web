@@ -177,6 +177,16 @@ export async function assertAuthenticatedChatGptWebPage(page: Page): Promise<voi
   }
 }
 
+const CHATGPT_SECURITY_CHALLENGE_URL = /(?:challenges\.cloudflare\.com|\/cdn-cgi\/challenge|\/challenge-platform\/)/i;
+const CHATGPT_SECURITY_CHALLENGE_TEXT = /(?:verify you are human|security check|checking your browser|just a moment|请验证您是真人|安全检查|正在验证)/i;
+
+export interface ChatGptManualAuthReadiness {
+  authenticated: true;
+  composerReady: true;
+  modelSelectorReady: true;
+  url: string;
+}
+
 const chatGptTerminalErrorAlert = (scope: ChatGptTextScope): Locator => scope
   .getByText(/Something went wrong[\s\S]*help\.openai\.com/i)
   .last();
@@ -1463,6 +1473,17 @@ export class ChatGptBrowserWorker {
     return verification;
   }
 
+  verifyManualAuthReadiness(): Promise<ChatGptManualAuthReadiness> {
+    const verification = this.verificationTail.then(() => {
+      if (this.activeRuns.size > 0) {
+        throw new Error("ChatGPT manual-auth readiness requires all browser turns to finish");
+      }
+      return this.verifyManualAuthReadinessExclusive();
+    });
+    this.verificationTail = verification.then(() => undefined, () => undefined);
+    return verification;
+  }
+
   async close(): Promise<void> {
     if (this.launcherHelper) {
       const helper = this.launcherHelper;
@@ -2105,6 +2126,30 @@ export class ChatGptBrowserWorker {
     await assertTemporaryChatPage(page);
     await this.selectConnector(page);
     return this.config.appName;
+  }
+
+  private async verifyManualAuthReadinessExclusive(): Promise<ChatGptManualAuthReadiness> {
+    const page = await this.ensurePage();
+    const url = page.url();
+    const challengeText = await page.locator("body").innerText({ timeout: 2_000 }).catch(() => "");
+    if (CHATGPT_SECURITY_CHALLENGE_URL.test(url) || CHATGPT_SECURITY_CHALLENGE_TEXT.test(challengeText)) {
+      throw new Error("AUTOMATION_TRIGGERED_SECURITY_CHALLENGE");
+    }
+    if (!url.startsWith("https://chatgpt.com/")) {
+      throw new Error(`ChatGPT manual-auth readiness is on an unexpected page (${url})`);
+    }
+    await this.activeComposer(page, 10_000);
+    await assertAuthenticatedChatGptWebPage(page);
+    const modelControls = page.locator(CHATGPT_EFFORT_CONTROL_SELECTOR).filter({ visible: true });
+    if (await modelControls.count() < 1) {
+      throw new Error("ChatGPT manual-auth readiness did not expose a model selector");
+    }
+    return {
+      authenticated: true,
+      composerReady: true,
+      modelSelectorReady: true,
+      url,
+    };
   }
 
   private async attachFiles(

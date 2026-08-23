@@ -701,6 +701,8 @@ function BrowserSurface({
 }) {
   const visible = browser?.visible === true;
   const navigationLocked = browser?.status === "running" || browser?.status === "testing";
+  const [authBusy, setAuthBusy] = useState(false);
+  const manualAuthPending = browser?.manualAuthSafeMode === true && browser.authState !== "AUTH_READY";
   const navigate = async (action: "back" | "forward" | "reload") => {
     try {
       await api!.navigateBrowser(action);
@@ -711,6 +713,7 @@ function BrowserSurface({
   const toggle = async () => {
     try {
       if (visible) await api!.hideBrowser();
+      else if (browser?.manualAuthSafeMode && browser.authState === "MANUAL_AUTH_REQUIRED") await api!.openLogin();
       else await api!.showBrowser();
     } catch (cause) {
       setError(messageOf(cause));
@@ -728,6 +731,18 @@ function BrowserSurface({
       await api!.closeBrowserTab(tabId);
     } catch (cause) {
       setError(messageOf(cause));
+    }
+  };
+  const completeManualAuth = async () => {
+    if (authBusy) return;
+    setAuthBusy(true);
+    setError(null);
+    try {
+      await api!.completeManualAuth();
+    } catch (cause) {
+      setError(messageOf(cause));
+    } finally {
+      setAuthBusy(false);
     }
   };
 
@@ -789,6 +804,14 @@ function BrowserSurface({
         </button>
         {browser?.loading ? <i className="browser-loading-line" /> : null}
       </div>
+      {manualAuthPending ? (
+        <div className={`manual-auth-banner${browser?.authState === "AUTH_CHALLENGE_REQUIRED" ? " is-challenge" : ""}`}>
+          <span>{browser?.authState === "AUTH_CHALLENGE_REQUIRED" ? copy.authChallengeRequired : copy.manualAuthInstruction}</span>
+          <button disabled={authBusy || browser?.authState === "AUTH_READINESS_CHECK"} onClick={() => void completeManualAuth()} type="button">
+            {copy.authComplete}
+          </button>
+        </div>
+      ) : null}
       <div className="browser-viewport" ref={browserSlotRef}>
         {!visible ? (
           <div className="browser-empty">
@@ -947,6 +970,10 @@ function SetupSurface({
     await activateBrowser();
     await api!.openLogin();
   });
+  const completeManualAuth = () => run(async () => {
+    await activateBrowser();
+    await api!.completeManualAuth();
+  });
   const smoke = () => run(async () => {
     await activateBrowser();
     await api!.smokeTest();
@@ -968,12 +995,18 @@ function SetupSurface({
         <SetupRow
           action={browser?.authenticated
             ? copy.signedIn
-            : browser?.status === "loading" ? copy.checkingSignIn : copy.signIn}
+            : browser?.authState === "AUTH_READINESS_CHECK"
+              ? copy.checkingSignIn
+              : browser?.authState === "MANUAL_AUTH_IN_PROGRESS" || browser?.authState === "AUTH_CHALLENGE_REQUIRED"
+                ? copy.authComplete
+                : copy.signIn}
           complete={browser?.authenticated === true}
-          description={copy.stepAccountBody}
+          description={browser?.manualAuthSafeMode ? copy.manualAuthInstruction : copy.stepAccountBody}
           disabled={busy}
           index={1}
-          onAction={openLogin}
+          onAction={browser?.authState === "MANUAL_AUTH_IN_PROGRESS" || browser?.authState === "AUTH_CHALLENGE_REQUIRED"
+            ? completeManualAuth
+            : openLogin}
           title={copy.stepAccount}
         />
         <SetupRow

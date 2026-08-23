@@ -82,6 +82,18 @@ test("embedded ChatGPT is measured after its animated surface mounts", () => {
   assert.match(appSource, /ref=\{browserSlotRef\}/);
 });
 
+test("manual-auth safe mode requires explicit user confirmation before one readiness attach", () => {
+  assert.match(electronMain, /const MANUAL_AUTH_SAFE_MODE = true/);
+  assert.match(electronMain, /launcher:browser-auth-complete/);
+  assert.match(browserHostSource, /MANUAL_AUTH_REQUIRED/);
+  assert.match(browserHostSource, /AUTH_CHALLENGE_REQUIRED/);
+  assert.match(browserHostSource, /AUTOMATION_TRIGGERED_SECURITY_CHALLENGE/);
+  assert.match(browserHostSource, /MANUAL_AUTH_READINESS_TIMEOUT_MS = 15_000/);
+  assert.match(appSource, /copy\.authComplete/);
+  assert.match(i18nSource, /登录已经完成/);
+  assert.match(i18nSource, /请在浏览器中手动登录并完成安全验证/);
+});
+
 test("launcher keeps browser chrome flush and MCP instructions below the video", () => {
   assert.match(styles, /\.workspace\s*\{[^}]*padding-top:\s*0/s);
   assert.match(styles, /\.content-surface\s*\{[^}]*padding-top:\s*var\(--height-titlebar\)/s);
@@ -268,9 +280,10 @@ test("MCP verification has one primary action and exposes live progress", () => 
   );
 });
 
-test("launcher refreshes persisted ChatGPT authentication before presenting setup", () => {
+test("launcher initializes manual-auth safe mode before presenting setup", () => {
   assert.match(electronMain, /browserHost\.refreshAuthentication\(\)/);
-  assert.match(appSource, /browser\?\.status === "loading" \? copy\.checkingSignIn/);
+  assert.match(appSource, /browser\?\.authState === "AUTH_READINESS_CHECK"/);
+  assert.match(appSource, /browser\?\.authState === "MANUAL_AUTH_IN_PROGRESS"/);
   assert.match(i18nSource, /checkingSignIn: "Checking saved session"/);
 });
 

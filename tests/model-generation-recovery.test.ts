@@ -12,6 +12,9 @@ import {
 import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
 import { MissionRepository } from "../src/workbench/mission/repository";
 import type { CodexJsonEvent, CodexRunner, RunTurnOptions } from "../src/workbench/types";
+import { AutonomousModeController } from "../src/workbench/autonomous/controller";
+import { MISSION_CHECKPOINT_AUTO_COMPACT_TOKEN_LIMIT } from
+  "../src/workbench/autonomous/mission-checkpoint-resume";
 
 const THREAD_ID = "01a02df0-fa81-7471-b88d-7a366758fac5";
 const TRANSIENT = "stream disconnected before completion: ChatGPT browser session recovery remained unsuccessful "
@@ -26,7 +29,7 @@ async function waitFor(predicate: () => boolean, label: string): Promise<void> {
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-function fixture(runTurn: CodexRunner["runTurn"]) {
+function fixture(runTurn: CodexRunner["runTurn"], autonomousEnabled = false) {
   const root = mkdtempSync(join(tmpdir(), "cww-model-generation-recovery-"));
   const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
   const repository = new MissionRepository(database);
@@ -37,8 +40,9 @@ function fixture(runTurn: CodexRunner["runTurn"]) {
     modelSessionResets += 1;
   });
   const runner: CodexRunner = { cliVersion: "0.146.1", runTurn };
+  const autonomous = autonomousEnabled ? new AutonomousModeController(recovery, true) : undefined;
   const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(root, "workbench.log")),
-    undefined, recovery, undefined, undefined, modelRecovery);
+    undefined, recovery, undefined, autonomous, modelRecovery);
   const conversation = manager.createConversation({ cwd: root, model: "chatgpt-web/high" });
   return { root, database, repository, recovery, modelRecovery, manager, conversation,
     modelSessionResets: () => modelSessionResets };
@@ -157,6 +161,86 @@ describe("Model Generation Recovery", () => {
         metadata: { code: "model_generation_recovery_waiting_user",
           reasonCode: "MODEL_GENERATION_RECOVERY_EXHAUSTED", duplicateToolExecutionAllowed: false },
       });
+    } finally {
+      value.database.close();
+      rmSync(value.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+
+  test("a Codex-authored phase checkpoint makes generation recovery compact and resume the same thread", async () => {
+    const turns: RunTurnOptions[] = [];
+    let repositoryRef: MissionRepository | null = null;
+    const value = fixture(async (options, emit) => {
+      turns.push(options);
+      await emit({ type: "thread.started", thread_id: THREAD_ID });
+      const mission = repositoryRef!.latestMissionForConversation(options.conversationId)!;
+      const step = repositoryRef!.listSteps(mission.id).find(candidate => candidate.id === mission.currentStepId)!;
+      const attempt = repositoryRef!.listAttempts(mission.id).find(candidate => candidate.id === step.currentAttemptId)!;
+      if (turns.length === 1) {
+        let tool = repositoryRef!.prepareOperation({ missionId: mission.id, stepId: step.id, attemptId: attempt.id,
+          operationKey: "checkpoint-scan-tool", toolName: "shell_command", safetyClass: "READ_ONLY",
+          operationInput: { command: "Get-ChildItem" } }, mission.fencingToken);
+        tool = repositoryRef!.transitionOperation(tool.id, "DISPATCHING", mission.fencingToken);
+        tool = repositoryRef!.transitionOperation(tool.id, "DISPATCHED", mission.fencingToken);
+        repositoryRef!.transitionOperation(tool.id, "COMPLETED", mission.fencingToken,
+          { output: { stdout: "project scan complete", exitCode: 0 } });
+        let plan = repositoryRef!.prepareOperation({ missionId: mission.id, stepId: step.id, attemptId: attempt.id,
+          operationKey: "checkpoint-native-plan", toolName: "update_plan", safetyClass: "READ_ONLY",
+          operationInput: { explanation: "ZLP_MISSION_CHECKPOINT_V1 " + JSON.stringify({
+            phase: "PROJECT_SCAN_COMPLETE", completed_actions: ["Scanned project files"],
+            next_action: "Analyze source files", important_files: ["F:\\project\\main.py"],
+          }), plan: [{ step: "Scan project", status: "completed" },
+            { step: "Analyze files", status: "in_progress" }] } }, mission.fencingToken);
+        plan = repositoryRef!.transitionOperation(plan.id, "DISPATCHING", mission.fencingToken);
+        plan = repositoryRef!.transitionOperation(plan.id, "DISPATCHED", mission.fencingToken);
+        repositoryRef!.transitionOperation(plan.id, "COMPLETED", mission.fencingToken, { output: { accepted: true } });
+        await emit({ type: "error", message: TRANSIENT });
+        return { exitCode: 1, threadId: THREAD_ID, stderr: TRANSIENT, cancelled: false };
+      }
+      if (turns.length === 2) {
+        expect(options.threadId).toBe(THREAD_ID);
+        expect(options.modelAutoCompactTokenLimit).toBe(MISSION_CHECKPOINT_AUTO_COMPACT_TOKEN_LIMIT);
+        expect(options.prompt).toContain("<mission_checkpoint_resume>");
+        expect(options.prompt).toContain("PROJECT_SCAN_COMPLETE");
+        expect(options.prompt).toContain("project scan complete");
+        await emit({ type: "error", message: TRANSIENT });
+        return { exitCode: 1, threadId: THREAD_ID, stderr: TRANSIENT, cancelled: false };
+      }
+      if (turns.length === 3) {
+        expect(options.threadId).toBe(THREAD_ID);
+        expect(options.modelAutoCompactTokenLimit).toBe(MISSION_CHECKPOINT_AUTO_COMPACT_TOKEN_LIMIT);
+        expect(options.prompt).toContain("<mission_checkpoint_resume>");
+        expect(options.prompt).toContain("PROJECT_SCAN_COMPLETE");
+        expect(options.prompt).toContain("project scan complete");
+        await emit({ type: "item.completed", item: { id: "final", type: "agent_message",
+          text: "Completed from the durable Mission checkpoint." } });
+        await emit({ type: "turn.completed" });
+        return { exitCode: 0, threadId: THREAD_ID, stderr: "", cancelled: false };
+      }
+      const nonce = /<ZLP_VERIFY nonce="([a-f0-9]{32})">/.exec(options.prompt)?.[1];
+      if (!nonce) throw new Error("verifier nonce missing");
+      await emit({ type: "item.completed", item: { id: "verified", type: "agent_message",
+        text: `<ZLP_VERIFY nonce="${nonce}"><RESULT>PASS</RESULT><REASON_CODE>checkpoint_recovered</REASON_CODE><GAPS>NONE</GAPS></ZLP_VERIFY nonce="${nonce}">` } });
+      await emit({ type: "turn.completed" });
+      return { exitCode: 0, threadId: THREAD_ID, stderr: "", cancelled: false };
+    }, true);
+    repositoryRef = value.repository;
+    try {
+      await value.manager.submitTurn(value.conversation.id, "Analyze and repair a long project");
+      await waitFor(() => value.repository.latestMissionForConversation(value.conversation.id)?.status === "COMPLETED",
+        "checkpoint Mission completion");
+      const mission = value.repository.latestMissionForConversation(value.conversation.id)!;
+      expect(turns).toHaveLength(4);
+      expect(value.modelSessionResets()).toBe(1);
+      expect(value.repository.listOperations(mission.id).filter(operation => operation.toolName === "shell_command"))
+        .toHaveLength(1);
+      expect(value.repository.listAttempts(mission.id).every(attempt => !attempt.codexThreadId
+        || attempt.codexThreadId === THREAD_ID)).toBe(true);
+      expect(value.repository.listCheckpoints(mission.id).some(checkpoint => {
+        const state = checkpoint.state as Record<string, unknown>;
+        return state?.missionEvent === "MISSION_STAGE_CHECKPOINT_RECORDED"
+          && state.currentPhase === "PROJECT_SCAN_COMPLETE";
+      })).toBe(true);
     } finally {
       value.database.close();
       rmSync(value.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

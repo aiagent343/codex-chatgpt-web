@@ -35,7 +35,16 @@ interface VerifyMessage {
   };
 }
 
-type InputMessage = RunMessage | VerifyMessage | { type: "abort"; id: string } | { type: "shutdown" };
+interface ManualAuthReadinessMessage {
+  type: "manual-auth-readiness";
+  id: string;
+  config: {
+    appName: string;
+    browserHostDescriptorPath: string;
+  };
+}
+
+type InputMessage = RunMessage | VerifyMessage | ManualAuthReadinessMessage | { type: "abort"; id: string } | { type: "shutdown" };
 
 let outputFailure: Error | undefined;
 const handleOutputFailure = (error: Error): void => {
@@ -189,6 +198,37 @@ async function verify(message: VerifyMessage): Promise<void> {
   }
 }
 
+async function verifyManualAuthReadiness(message: ManualAuthReadinessMessage): Promise<void> {
+  if (!/^[A-Za-z0-9_-]{6,128}$/.test(message.id)) {
+    throw new Error("Browser helper manual-auth readiness identity is invalid");
+  }
+  const appName = message.config.appName?.trim();
+  const browserHostDescriptorPath = message.config.browserHostDescriptorPath?.trim();
+  if (!appName || appName.length > 80 || !browserHostDescriptorPath) {
+    throw new Error("Browser helper manual-auth readiness config is invalid");
+  }
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: "https://chatgpt.com",
+    chatgptWeb: {
+      appName,
+      browserHost: "launcher",
+      browserHostDescriptorPath,
+    },
+  };
+  try {
+    const readiness = await ChatGptBrowserWorker.forProvider(provider).verifyManualAuthReadiness();
+    writeProtocol({ type: "result", id: message.id, readiness });
+  } catch (error) {
+    writeProtocol({
+      type: "error",
+      id: message.id,
+      name: error instanceof Error ? error.name : "Error",
+      message: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 const input = createInterface({ input: stdin, crlfDelay: Infinity });
 input.on("line", line => {
   if (shuttingDown) return;
@@ -203,6 +243,12 @@ input.on("line", line => {
     void requestShutdown();
   } else if (message.type === "verify") {
     void verify(message).catch(error => writeProtocol({
+      type: "error",
+      id: message.id,
+      message: error instanceof Error ? error.message : String(error),
+    }));
+  } else if (message.type === "manual-auth-readiness") {
+    void verifyManualAuthReadiness(message).catch(error => writeProtocol({
       type: "error",
       id: message.id,
       message: error instanceof Error ? error.message : String(error),

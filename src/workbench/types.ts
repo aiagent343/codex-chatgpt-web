@@ -130,6 +130,8 @@ export interface RunTurnOptions {
   effort: string;
   threadId?: string;
   artifactNonce?: string;
+  /** Per-run native Codex compaction threshold used only by durable checkpoint resumes. */
+  modelAutoCompactTokenLimit?: number;
 }
 
 export interface CodexRunResult {

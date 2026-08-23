@@ -693,6 +693,38 @@ code {
   animation: browserProgress 1.25s var(--ease-enter) infinite;
 }
 
+.manual-auth-banner {
+  display: flex;
+  min-height: 44px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--color-border);
+  background: color-mix(in srgb, var(--color-background-status-warning) 68%, var(--color-background-elevated));
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+}
+
+.manual-auth-banner.is-challenge {
+  background: color-mix(in srgb, var(--color-background-status-error) 62%, var(--color-background-elevated));
+}
+
+.manual-auth-banner button {
+  min-width: max-content;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--color-border-light);
+  border-radius: var(--radius-sm);
+  background: var(--color-background-control);
+  color: var(--color-text-primary);
+}
+
+.manual-auth-banner button:disabled {
+  opacity: 0.55;
+}
+
 @keyframes browserProgress {
   from {
     transform: translateX(-110%);

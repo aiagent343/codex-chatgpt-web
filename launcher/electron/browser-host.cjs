@@ -3,7 +3,10 @@ const path = require("node:path");
 const { randomBytes } = require("node:crypto");
 const { WebContentsView, shell } = require("electron");
 const { writePrivateFileAtomic } = require("./atomic-file.cjs");
-const { verifyConnectorWithBrowserHelper } = require("./browser-helper-verifier.cjs");
+const {
+  verifyConnectorWithBrowserHelper,
+  verifyManualAuthReadinessWithBrowserHelper,
+} = require("./browser-helper-verifier.cjs");
 const { processRunning } = require("./process-tree.cjs");
 const {
   dispatchTrustedClick,
@@ -33,6 +36,8 @@ const CHATGPT_PARTITION = "persist:codex-web-gpt-chatgpt";
 const CHATGPT_BACKEND_REQUEST_FILTER = { urls: [`${CHATGPT_ORIGIN}/backend-api/*`] };
 const CLOUDFLARE_CHALLENGE_RECOVERY_DELAY_MS = 500;
 const CLOUDFLARE_CHALLENGE_RECOVERY_SETTLE_MS = 1_000;
+const MANUAL_AUTH_READINESS_TIMEOUT_MS = 15_000;
+const MANUAL_AUTH_REQUIRED_MESSAGE = "Please sign in and complete the security check manually, then click Login completed";
 const COMPOSER_SELECTOR = [
   '[data-testid="prompt-textarea"]',
   "#prompt-textarea",
@@ -167,7 +172,17 @@ function isChatGptCloudflareChallengeResponse(details) {
 }
 
 class BrowserHost {
-  constructor({ window, descriptorPath, cdpPort, control, helper, logger, lifecycle, publishState }) {
+  constructor({
+    window,
+    descriptorPath,
+    cdpPort,
+    control,
+    helper,
+    logger,
+    lifecycle,
+    publishState,
+    manualAuthSafeMode = false,
+  }) {
     this.window = window;
     this.descriptorPath = descriptorPath;
     this.cdpPort = cdpPort;
@@ -180,6 +195,10 @@ class BrowserHost {
     this.dispatchTrustedKey = dispatchTrustedKey;
     this.evaluatePage = evaluatePage;
     this.verifyConnectorWithBrowserHelper = verifyConnectorWithBrowserHelper;
+    this.verifyManualAuthReadinessWithBrowserHelper = verifyManualAuthReadinessWithBrowserHelper;
+    this.manualAuthSafeMode = manualAuthSafeMode === true;
+    this.authReadinessAbortController = null;
+    this.postAuthAttachCount = 0;
     this.surfaceId = randomBytes(24).toString("base64url");
     this.visible = false;
     this.surfaceActive = true;
@@ -204,6 +223,9 @@ class BrowserHost {
       url: "about:blank",
       title: "ChatGPT",
       authenticated: false,
+      authState: this.manualAuthSafeMode ? "MANUAL_AUTH_REQUIRED" : "LEGACY_AUTH",
+      manualAuthSafeMode: this.manualAuthSafeMode,
+      postAuthAttachCount: 0,
       visible: false,
       surfaceActive: true,
       loading: false,
@@ -410,6 +432,7 @@ class BrowserHost {
     });
     contents.on("did-finish-load", () => {
       this.setState({ url: contents.getURL(), loading: false });
+      if (this.manualAuthSafeMode && this.state.authState !== "AUTH_READY") return;
       void this.applyViewportCss();
       void this.markOwnedSurface()
         .then(() => this.probeAuthentication())
@@ -457,6 +480,10 @@ class BrowserHost {
       return false;
     }
     if (!isChatGptCloudflareChallengeResponse(details)) return false;
+    if (this.manualAuthSafeMode) {
+      this.enterAuthChallengeRequired(details, "chatgpt-backend-response");
+      return true;
+    }
     if (this.cloudflareChallengeRecovery) {
       this.cloudflareChallengeRecoveryArmed = false;
       return true;
@@ -511,6 +538,36 @@ class BrowserHost {
     }
     await this.probeAuthentication();
     this.logger.info("browser.cloudflare_challenge_recovered", { url });
+  }
+
+  enterAuthChallengeRequired(details, trigger) {
+    const challengeAt = new Date().toISOString();
+    const contents = this.view?.webContents;
+    const pageUrl = contents && !contents.isDestroyed() ? contents.getURL() : this.state.url;
+    this.turnAdmissionReadyAt = 0;
+    this.turnAdmissionReadiness = null;
+    this.cloudflareChallengeRecoveryArmed = false;
+    this.authReadinessAbortController?.abort();
+    this.authReadinessAbortController = null;
+    this.removeDescriptor(true);
+    this.logger.warn("browser.manual_auth_challenge_required", {
+      classification: "AUTOMATION_TRIGGERED_SECURITY_CHALLENGE",
+      trigger,
+      challengeAt,
+      challengeUrl: details?.url || pageUrl,
+      pageUrl,
+      postAuthAttachCount: this.postAuthAttachCount,
+      retryCount: 0,
+    });
+    this.setState({
+      status: "error",
+      message: MANUAL_AUTH_REQUIRED_MESSAGE,
+      authenticated: false,
+      authState: "AUTH_CHALLENGE_REQUIRED",
+      challengeAt,
+      challengeUrl: details?.url || pageUrl,
+      loading: false,
+    });
   }
 
   snapshot() {
@@ -654,6 +711,7 @@ class BrowserHost {
     contents.on("did-stop-loading", () => this.setState({ loading: false }));
     contents.on("did-finish-load", () => {
       this.setState({ url: contents.getURL(), loading: false });
+      if (this.manualAuthSafeMode && this.state.authState !== "AUTH_READY") return;
       void this.probeAuthentication();
     });
     contents.on("page-title-updated", (_event, title) => {
@@ -782,6 +840,9 @@ class BrowserHost {
   }
 
   beginTurn(traceId, reveal, helperPid) {
+    if (this.manualAuthSafeMode && this.state.authState !== "AUTH_READY") {
+      throw new Error("Manual ChatGPT authentication must be confirmed before starting a browser turn");
+    }
     if (this.manualOperation) {
       throw new Error(`ChatGPT browser is busy with ${this.manualOperation}`);
     }
@@ -824,6 +885,9 @@ class BrowserHost {
   }
 
   async ensureTurnAdmissionReady(force = false) {
+    if (this.manualAuthSafeMode && this.state.authState !== "AUTH_READY") {
+      throw new Error("Manual ChatGPT authentication must be confirmed before starting a browser turn");
+    }
     if (!force
       && this.turnAdmissionReadyAt > 0
       && Date.now() - this.turnAdmissionReadyAt < TURN_ADMISSION_READY_TTL_MS
@@ -1030,6 +1094,7 @@ class BrowserHost {
   }
 
   openLogin() {
+    if (this.manualAuthSafeMode) return this.openManualAuthWindow();
     if (this.state.authenticated) {
       this.activateHomeSurface();
       this.show();
@@ -1057,6 +1122,136 @@ class BrowserHost {
     return tracked;
   }
 
+  async openManualAuthWindow() {
+    this.activateHomeSurface();
+    this.show();
+    const contents = this.view.webContents;
+    const current = contents.getURL();
+    this.logger.info("browser.manual_auth_window_opened", {
+      url: current,
+      descriptorPublished: fs.existsSync(this.descriptorPath),
+    });
+    if (current === IDLE_BROWSER_URL || !allowedAuthUrl(current)) {
+      await contents.loadURL(TEMPORARY_CHAT_URL);
+    }
+    this.setState({
+      status: "signed-out",
+      message: MANUAL_AUTH_REQUIRED_MESSAGE,
+      authenticated: false,
+      authState: "MANUAL_AUTH_IN_PROGRESS",
+      url: contents.getURL(),
+    });
+    this.removeDescriptor(true);
+    return this.snapshot();
+  }
+
+  async confirmManualAuthentication(appName) {
+    if (!this.manualAuthSafeMode) return await this.refreshAuthentication();
+    if (this.state.authState === "AUTH_READY" && this.state.authenticated === true) return this.snapshot();
+    if (this.activeTraceId) {
+      throw new Error(`Cannot verify manual authentication while turn ${this.activeTraceId} is active`);
+    }
+    if (this.manualOperation) {
+      throw new Error(`ChatGPT browser is already busy with ${this.manualOperation}`);
+    }
+    if (this.authReadinessAbortController) {
+      throw new Error("ChatGPT manual-auth readiness is already running");
+    }
+    if (typeof appName !== "string" || !appName.trim() || appName.length > 80) {
+      throw new Error("Manual-auth readiness connector name is invalid");
+    }
+    const contents = this.view.webContents;
+    const preAttach = {
+      url: contents.getURL(),
+      title: contents.getTitle(),
+      loading: contents.isLoading(),
+      authState: this.state.authState,
+      at: new Date().toISOString(),
+    };
+    this.postAuthAttachCount += 1;
+    const attachCount = this.postAuthAttachCount;
+    const controller = new AbortController();
+    this.authReadinessAbortController = controller;
+    this.manualOperation = "manual authentication readiness";
+    this.setState({
+      status: "testing",
+      message: "Checking the manually completed ChatGPT login",
+      authenticated: false,
+      authState: "AUTH_READINESS_CHECK",
+      postAuthAttachCount: attachCount,
+    });
+    this.logger.info("browser.manual_auth_readiness_attach_started", {
+      attachCount,
+      timeoutMs: MANUAL_AUTH_READINESS_TIMEOUT_MS,
+      preAttach,
+    });
+    try {
+      await this.markOwnedSurface();
+      if (controller.signal.aborted || this.state.authState === "AUTH_CHALLENGE_REQUIRED") {
+        throw new Error("AUTOMATION_TRIGGERED_SECURITY_CHALLENGE");
+      }
+      this.writeDescriptor({ allowManualAuthProbe: true });
+      const readiness = await this.verifyManualAuthReadinessWithBrowserHelper({
+        helper: this.helper,
+        descriptorPath: this.descriptorPath,
+        appName: appName.trim(),
+        logger: this.logger,
+        timeoutMs: MANUAL_AUTH_READINESS_TIMEOUT_MS,
+        signal: controller.signal,
+      });
+      if (this.state.authState === "AUTH_CHALLENGE_REQUIRED") {
+        throw new Error("AUTOMATION_TRIGGERED_SECURITY_CHALLENGE");
+      }
+      const postAttach = {
+        url: readiness.url,
+        composerReady: readiness.composerReady,
+        modelSelectorReady: readiness.modelSelectorReady,
+        at: new Date().toISOString(),
+      };
+      this.setState({
+        status: "ready",
+        message: "ChatGPT is ready",
+        authenticated: true,
+        authState: "AUTH_READY",
+        url: readiness.url,
+        loading: false,
+      });
+      this.writeDescriptor();
+      this.logger.info("browser.manual_auth_readiness_attach_completed", {
+        attachCount,
+        preAttach,
+        postAttach,
+        messageSubmitted: false,
+        conversationCreated: false,
+      });
+      return this.snapshot();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/AUTOMATION_TRIGGERED_SECURITY_CHALLENGE|verify you are human|security check/i.test(message)) {
+        this.enterAuthChallengeRequired({ url: contents.getURL() }, "bounded-readiness-attach");
+      } else if (this.state.authState !== "AUTH_CHALLENGE_REQUIRED") {
+        this.removeDescriptor(true);
+        this.setState({
+          status: "signed-out",
+          message: MANUAL_AUTH_REQUIRED_MESSAGE,
+          authenticated: false,
+          authState: "MANUAL_AUTH_IN_PROGRESS",
+          loading: false,
+        });
+        this.logger.warn("browser.manual_auth_readiness_attach_failed", {
+          attachCount,
+          message,
+          retryCount: 0,
+          postAttachUrl: contents.getURL(),
+        });
+      }
+      throw error;
+    } finally {
+      if (this.authReadinessAbortController === controller) this.authReadinessAbortController = null;
+      this.manualOperation = null;
+    }
+  }
+
   async logout() {
     return await this.withManualOperation("ChatGPT logout", async () => {
       if (this.authView) this.closeAuthView(this.authView, true, false);
@@ -1081,6 +1276,21 @@ class BrowserHost {
   }
 
   async refreshAuthentication() {
+    if (this.manualAuthSafeMode) {
+      this.removeDescriptor(true);
+      this.setState({
+        status: "signed-out",
+        message: MANUAL_AUTH_REQUIRED_MESSAGE,
+        authenticated: false,
+        authState: "MANUAL_AUTH_REQUIRED",
+      });
+      this.logger.info("browser.manual_auth_safe_mode_initialized", {
+        browserWorkerStarts: 0,
+        cdpAttaches: 0,
+        automaticNavigations: 0,
+      });
+      return this.snapshot();
+    }
     return await this.withManualOperation("session refresh", async () => {
       this.setState({ status: "loading", message: "Checking saved ChatGPT session" });
       if (!isTemporaryChatUrl(this.view.webContents.getURL())) {
@@ -1092,6 +1302,7 @@ class BrowserHost {
 
   async probeAuthentication() {
     if (!this.view || this.view.webContents.isDestroyed()) return this.snapshot();
+    if (this.manualAuthSafeMode && this.state.authState !== "AUTH_READY") return this.snapshot();
     let url = this.view.webContents.getURL();
     if (url === IDLE_BROWSER_URL) {
       this.setState({
@@ -1154,6 +1365,10 @@ class BrowserHost {
   }
 
   async waitForAuthenticated(timeoutMs = 180_000) {
+    if (this.manualAuthSafeMode) {
+      if (this.state.authState === "AUTH_READY" && this.state.authenticated) return this.snapshot();
+      throw new Error("Complete manual ChatGPT authentication before continuing");
+    }
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const state = await this.probeAuthentication();
@@ -1825,6 +2040,9 @@ class BrowserHost {
   }
 
   async runSessionInspection(detectPro = false) {
+    if (this.manualAuthSafeMode && this.state.authState !== "AUTH_READY") {
+      throw new Error("Manual ChatGPT authentication must be confirmed before session inspection");
+    }
     const initialUrl = this.view.webContents.getURL();
     const startedIdle = initialUrl === IDLE_BROWSER_URL;
     if (!isTemporaryChatUrl(initialUrl)) await this.view.webContents.loadURL(TEMPORARY_CHAT_URL);
@@ -1884,7 +2102,20 @@ class BrowserHost {
     }
   }
 
-  writeDescriptor() {
+  removeDescriptor(force = false) {
+    try {
+      const current = JSON.parse(fs.readFileSync(this.descriptorPath, "utf8"));
+      if (force || current.pid === process.pid) fs.rmSync(this.descriptorPath, { force: true });
+    } catch {}
+  }
+
+  writeDescriptor({ allowManualAuthProbe = false } = {}) {
+    if (this.manualAuthSafeMode
+      && this.state.authState !== "AUTH_READY"
+      && allowManualAuthProbe !== true) {
+      this.removeDescriptor(true);
+      return false;
+    }
     const descriptor = {
       version: 1,
       kind: "codex-web-gpt-launcher",
@@ -1896,15 +2127,17 @@ class BrowserHost {
       idleUrl: IDLE_BROWSER_URL,
       surfaceId: this.surfaceId,
       createdAt: new Date().toISOString(),
+      manualAuthSafeMode: this.manualAuthSafeMode,
+      authState: this.state.authState,
+      readinessProbeOnly: allowManualAuthProbe === true,
     };
     writePrivateFileAtomic(this.descriptorPath, `${JSON.stringify(descriptor, null, 2)}\n`);
+    return true;
   }
 
   destroy() {
-    try {
-      const current = JSON.parse(fs.readFileSync(this.descriptorPath, "utf8"));
-      if (current.pid === process.pid) fs.rmSync(this.descriptorPath, { force: true });
-    } catch {}
+    this.authReadinessAbortController?.abort();
+    this.removeDescriptor();
     this.closeAuthView(this.authView, true);
     for (const tab of this.turnTabs.values()) {
       try { this.window.contentView.removeChildView(tab.view); } catch {}

@@ -63,12 +63,19 @@ export function buildCodexArguments(options: RunTurnOptions, sandbox = "danger-f
   if (!["read-only", "workspace-write", "danger-full-access"].includes(sandbox)) {
     throw new Error(`Unsupported Workbench sandbox mode: ${sandbox}`);
   }
+  if (options.modelAutoCompactTokenLimit !== undefined
+    && (!Number.isSafeInteger(options.modelAutoCompactTokenLimit) || options.modelAutoCompactTokenLimit <= 0)) {
+    throw new Error("modelAutoCompactTokenLimit must be a positive integer");
+  }
   return [
     "-m", options.model,
     "-a", "never",
     "-s", sandbox,
     "-C", options.cwd,
     "-c", `model_reasoning_effort=\"${options.effort}\"`,
+    ...(options.modelAutoCompactTokenLimit !== undefined
+      ? ["-c", `model_auto_compact_token_limit=${options.modelAutoCompactTokenLimit}`]
+      : []),
     "exec",
     ...(options.threadId ? ["resume"] : []),
     "--json",

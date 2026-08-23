@@ -47,7 +47,18 @@ async function stopChild(child) {
   }
 }
 
-async function verifyConnectorWithBrowserHelper({ helper, descriptorPath, appName, logger }) {
+async function runBrowserHelperVerification({
+  helper,
+  descriptorPath,
+  appName,
+  logger,
+  mode,
+  timeoutMs = VERIFY_TIMEOUT_MS,
+  signal,
+}) {
+  if (signal?.aborted) {
+    throw new Error("Browser helper manual-auth readiness was disconnected");
+  }
   if (!helper || typeof helper.executable !== "string" || typeof helper.script !== "string") {
     throw new Error("Browser helper verification command is invalid");
   }
@@ -67,6 +78,7 @@ async function verifyConnectorWithBrowserHelper({ helper, descriptorPath, appNam
   let completed = false;
   let sent = false;
   let timer;
+  let abortListener;
   const output = createInterface({ input: child.stdout });
   const errors = createInterface({ input: child.stderr });
   errors.on("line", (line) => logger?.info("browser.connector_helper", { message: line.slice(0, 2_000) }));
@@ -79,6 +91,8 @@ async function verifyConnectorWithBrowserHelper({ helper, descriptorPath, appNam
       if (error) reject(error);
       else resolve(value);
     };
+    abortListener = () => finish(new Error("Browser helper manual-auth readiness was disconnected"));
+    signal?.addEventListener("abort", abortListener, { once: true });
     // A callback on write() does not consume the stream's separate `error` event. On Windows,
     // closing the helper's read side can therefore surface ERROR_BROKEN_PIPE/EOF as an uncaught
     // exception in Electron's main process even when the write promise is already handled.
@@ -105,7 +119,7 @@ async function verifyConnectorWithBrowserHelper({ helper, descriptorPath, appNam
         }
         sent = true;
         void writeMessage(child, {
-          type: "verify",
+          type: mode,
           id,
           config: { appName, browserHostDescriptorPath: descriptorPath },
         }).catch(error => finish(error instanceof Error ? error : new Error(String(error))));
@@ -116,11 +130,23 @@ async function verifyConnectorWithBrowserHelper({ helper, descriptorPath, appNam
         return;
       }
       if (message.type === "result") {
-        if (message.text !== appName) {
-          finish(new Error("Browser helper verified a different ChatGPT connector"));
-          return;
+        if (mode === "verify") {
+          if (message.text !== appName) {
+            finish(new Error("Browser helper verified a different ChatGPT connector"));
+            return;
+          }
+          finish(null, { ok: true, appName });
+        } else {
+          const readiness = message.readiness;
+          if (readiness?.authenticated !== true
+            || readiness?.composerReady !== true
+            || readiness?.modelSelectorReady !== true
+            || typeof readiness?.url !== "string") {
+            finish(new Error("Browser helper manual-auth readiness response is invalid"));
+            return;
+          }
+          finish(null, readiness);
         }
-        finish(null, { ok: true, appName });
         return;
       }
       if (message.type === "error" && typeof message.message === "string") {
@@ -133,7 +159,11 @@ async function verifyConnectorWithBrowserHelper({ helper, descriptorPath, appNam
     child.once("exit", (code, signal) => finish(new Error(
       `Browser helper verification exited ${signal ? `from signal ${signal}` : `with status ${code ?? 1}`}`,
     )));
-    timer = setTimeout(() => finish(new Error("Browser helper connector verification timed out")), VERIFY_TIMEOUT_MS);
+    timer = setTimeout(() => finish(new Error(
+      mode === "verify"
+        ? "Browser helper connector verification timed out"
+        : "Browser helper manual-auth readiness timed out",
+    )), timeoutMs);
   });
 
   let value;
@@ -150,6 +180,7 @@ async function verifyConnectorWithBrowserHelper({ helper, descriptorPath, appNam
     if (primaryError) throw new Error(`${primaryError.message}; browser helper cleanup failed: ${cleanup}`);
     throw cleanupError;
   } finally {
+    if (abortListener) signal?.removeEventListener("abort", abortListener);
     output.close();
     errors.close();
   }
@@ -157,4 +188,12 @@ async function verifyConnectorWithBrowserHelper({ helper, descriptorPath, appNam
   return value;
 }
 
-module.exports = { verifyConnectorWithBrowserHelper };
+async function verifyConnectorWithBrowserHelper(options) {
+  return await runBrowserHelperVerification({ ...options, mode: "verify" });
+}
+
+async function verifyManualAuthReadinessWithBrowserHelper(options) {
+  return await runBrowserHelperVerification({ ...options, mode: "manual-auth-readiness" });
+}
+
+module.exports = { verifyConnectorWithBrowserHelper, verifyManualAuthReadinessWithBrowserHelper };
