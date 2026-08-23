@@ -394,6 +394,50 @@ describe("ConversationManager", () => {
     database.close();
   });
 
+  test("an ambiguous native relay envelope waits for user without tool dispatch or component recovery", async () => {
+    const path = mkdtempSync(join(tmpdir(), "cww-manager-native-envelope-"));
+    temporaryDirectories.push(path);
+    const database = new WorkbenchDatabase(join(path, "workbench.sqlite"));
+    const repository = new MissionRepository(database);
+    const postTool = new PostToolRecoveryCoordinator(repository, { instanceId: "manager-native-envelope" });
+    const processRecovery = new MissionRecoveryCoordinator(repository,
+      new MissionJournalFlusher(database, join(path, "mission.jsonl")), {
+        instanceId: "manager-native-envelope",
+        sleep: async () => {},
+      });
+    const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b0908dd";
+    let physicalTurns = 0;
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn(_options, emit) {
+      physicalTurns += 1;
+      await emit({ type: "thread.started", thread_id: threadId });
+      await emit({ type: "error", message: "[native_tool_relay_invalid_envelope] ChatGPT native tool relay remained malformed after 3 completed attempts" });
+      return { exitCode: 1, threadId, stderr: "native relay rejected", cancelled: false };
+    } };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(path, "workbench.log")),
+      undefined, postTool, processRecovery);
+    const conversation = manager.createConversation({ cwd: path, model: "chatgpt-web/high" });
+
+    await manager.submitTurn(conversation.id, "Produce one strict native relay decision.");
+    await waitFor(() => manager.activeTurnCount() === 0, 5_000);
+
+    const mission = repository.latestMissionForConversation(conversation.id)!;
+    expect(physicalTurns).toBe(1);
+    expect(mission.status).toBe("WAITING_USER");
+    expect(mission.recoveryCount).toBe(0);
+    expect(repository.listOperations(mission.id)).toHaveLength(0);
+    expect(repository.listAttempts(mission.id).at(-1)).toMatchObject({
+      status: "FAILED_RECOVERABLE",
+      failureCode: "native_tool_relay_unsafe_to_execute",
+    });
+    expect(repository.listRecoveryEvents(mission.id)
+      .filter(event => event.eventType.startsWith("COMPONENT_RESTART"))).toHaveLength(0);
+    expect(database.listMessages(conversation.id).at(-1)).toMatchObject({
+      eventType: "SYSTEM_STATUS",
+      metadata: { code: "native_relay_waiting_user", duplicateExecutionAllowed: false },
+    });
+    database.close();
+  });
+
   test("namespaces reset CLI item ids across multiple resumed turns", async () => {
     const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b09082e";
     const toolTurn = (output: string): Script => async (_options, emit) => {

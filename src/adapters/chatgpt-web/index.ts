@@ -14,7 +14,13 @@ import type { ProviderAdapter } from "../base";
 import { parseDataUrl } from "../image";
 import { ChatGptWebAdapterError } from "./adapter-error";
 import { ChatGptBrowserWorker } from "./browser-worker";
-import { createNativeRelayNonce, NativeToolRelayFrameError, parseNativeToolRelayFrame } from "./native-relay-frame";
+import {
+  createNativeRelayNonce,
+  NATIVE_RELAY_FRAME_VERSION,
+  NativeToolRelayFrameError,
+  parseNativeToolRelayFrame,
+  parseNativeToolRelayFrameTolerant,
+} from "./native-relay-frame";
 import { countNativeToolOutputs, NativeRelayStateMachine, type NativeRelayStateEvent } from "./native-relay-state";
 import type { NativeToolDecision } from "./native-tool-decision";
 import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity } from "./environment";
@@ -542,16 +548,40 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                   attempt,
                   retryAttempt,
                   generationComplete: true,
-                  wireFormat: "nonce-frame-v1",
+                  wireFormat: `nonce-frame-v${NATIVE_RELAY_FRAME_VERSION}`,
                   visibleText: summarizeNativeVisibleText(rawAnswer),
                 },
               );
               try {
-                const decision = parseNativeToolRelayFrame(
-                  rawAnswer,
-                  relayNonce,
-                  parsed,
-                );
+                let decision: NativeToolDecision;
+                try {
+                  decision = parseNativeToolRelayFrame(rawAnswer, relayNonce, parsed);
+                } catch (strictError) {
+                  if (!(strictError instanceof NativeToolRelayFrameError)) throw strictError;
+                  const recovered = parseNativeToolRelayFrameTolerant(rawAnswer, relayNonce, parsed);
+                  const malformed = summarizeMalformedNativeRelay(rawAnswer, strictError);
+                  const repairEvidence = recovered.repairs.map(repair => ({
+                    kind: repair.kind,
+                    position: repair.position,
+                    expected: repair.expected.replace(/:[a-f0-9]{32}(?=\])/gi, ":<nonce>"),
+                    actual: repair.actual.replace(/:[a-f0-9]{32}(?=\])/gi, ":<nonce>"),
+                  }));
+                  const toleranceDiagnostic = {
+                    traceId,
+                    browserTurnId,
+                    generationComplete: true,
+                    attempt,
+                    retryAttempt,
+                    ...malformed,
+                    recovered: true,
+                    repairCount: repairEvidence.length,
+                    repairs: repairEvidence,
+                  };
+                  logMalformedNativeRelayDiagnostic(toleranceDiagnostic);
+                  logNativeResponsesDiagnostic("tolerant_envelope_recovery", toleranceDiagnostic);
+                  console.info(`[chatgpt-web] native relay tolerant recovery ${JSON.stringify(toleranceDiagnostic)}`);
+                  decision = recovered.decision;
+                }
                 if (recoveryEnvelope) missionRecovery?.finishRecovery(recoveryEnvelope, true);
                 logNativeResponsesDiagnostic(
                   "decision",
@@ -628,15 +658,24 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                 logMalformedNativeRelayDiagnostic(malformedDiagnostic);
 
                 if (attempt < maxAttempts) continue;
-                relayState.fatal("native_tool_relay_invalid_envelope");
+                relayState.fatal("native_tool_relay_unsafe_to_execute");
                 throw new ChatGptWebAdapterError(
-                  `ChatGPT native tool relay remained malformed after ${attempt} completed attempts`
+                  `[native_tool_relay_unsafe_to_execute] ChatGPT native tool relay remained ambiguous after ${attempt} completed attempts; no tool was dispatched`
                   + ` (trace=${traceId}, rawChars=${String(malformed.rawChars)}, parseError=${String(malformed.parseError)})`,
                   {
-                    status: 502,
-                    errorType: "server_error",
-                    code: "native_tool_relay_invalid_envelope",
+                    status: 422,
+                    errorType: "invalid_request_error",
+                    code: "native_tool_relay_unsafe_to_execute",
                     retryable: false,
+                    metadata: {
+                      traceId,
+                      attempts: attempt,
+                      rawChars: typeof malformed.rawChars === "number" ? malformed.rawChars : undefined,
+                      rawSha256: typeof malformed.rawSha256 === "string" ? malformed.rawSha256 : undefined,
+                      parsePosition: typeof malformed.parsePosition === "number" ? malformed.parsePosition : undefined,
+                      expected: typeof malformed.expected === "string" ? malformed.expected : undefined,
+                      actual: typeof malformed.actual === "string" ? malformed.actual : undefined,
+                    },
                   },
                 );
               }

@@ -887,6 +887,107 @@ test("a live helper retains exclusive ownership of its running turn", () => {
   );
 });
 
+test("turn admission requires an authenticated Temporary Chat page and caches fresh readiness", async () => {
+  const logs = [];
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    state: { authenticated: false },
+    turnAdmissionReadiness: null,
+    turnAdmissionReadyAt: 0,
+    view: { webContents: { isDestroyed: () => false } },
+    withManualOperation: async (_name, action) => await action(),
+    runSessionInspection: async () => {
+      fixture.state.authenticated = true;
+      return { authenticated: true, temporary: true, url: "https://chatgpt.com/?temporary-chat=true" };
+    },
+    logger: {
+      info: (event, detail) => logs.push([event, detail]),
+      warn: (event, detail) => logs.push([event, detail]),
+    },
+  });
+
+  const first = await BrowserHost.prototype.ensureTurnAdmissionReady.call(fixture);
+  const second = await BrowserHost.prototype.ensureTurnAdmissionReady.call(fixture);
+  assert.deepEqual(first, { browser_ready: true, page_ready: true, auth_ready: true });
+  assert.deepEqual(second, first);
+  assert.equal(logs.filter(([event]) => event === "browser.turn_admission_ready").length, 1);
+});
+
+test("browser node recovery resets shared network connections before proving readiness", async () => {
+  const order = [];
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    turnTabs: new Map(),
+    turnAdmissionReadyAt: Date.now(),
+    view: { webContents: {
+      loadURL: async () => order.push("network-probed"),
+      session: {
+        closeAllConnections: async () => order.push("connections-closed"),
+        clearHostResolverCache: async () => order.push("dns-cleared"),
+      },
+    } },
+    ensureTurnAdmissionReady: async (force) => {
+      order.push(`admission:${force}`);
+      return { browser_ready: true, page_ready: true, auth_ready: true };
+    },
+    logger: { info: (event) => order.push(event) },
+  });
+
+  const result = await BrowserHost.prototype.recoverBrowserNode.call(
+    fixture,
+    "trace_node_recovery",
+    process.pid,
+    1,
+    "chatgpt_browser_navigation_timeout",
+    0,
+  );
+  assert.deepEqual(result, { browser_ready: true, page_ready: true, auth_ready: true });
+  assert.deepEqual(order, [
+    "connections-closed",
+    "dns-cleared",
+    "browser.node_recovery_started",
+    "network-probed",
+    "admission:true",
+    "browser.node_recovery_ready",
+  ]);
+});
+
+test("browser node recovery never trusts a stale authenticated DOM as network readiness", async () => {
+  const logs = [];
+  let probes = 0;
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    turnTabs: new Map(),
+    turnAdmissionReadyAt: Date.now(),
+    view: { webContents: {
+      loadURL: async () => {
+        probes += 1;
+        if (probes < 3) throw new Error("ERR_CONNECTION_CLOSED");
+      },
+      session: {
+        closeAllConnections: async () => {},
+        clearHostResolverCache: async () => {},
+      },
+    } },
+    ensureTurnAdmissionReady: async () => ({ browser_ready: true, page_ready: true, auth_ready: true }),
+    logger: {
+      info: (event, detail) => logs.push([event, detail]),
+      warn: (event, detail) => logs.push([event, detail]),
+    },
+  });
+
+  const result = await BrowserHost.prototype.recoverBrowserNode.call(
+    fixture,
+    "trace_node_recovery_ladder",
+    process.pid,
+    1,
+    "chatgpt_browser_navigation_timeout",
+    0,
+    3,
+  );
+  assert.deepEqual(result, { browser_ready: true, page_ready: true, auth_ready: true });
+  assert.equal(probes, 3);
+  assert.equal(logs.filter(([event]) => event === "browser.node_recovery_probe_failed").length, 2);
+  assert.equal(logs.filter(([event]) => event === "browser.node_recovery_ready").length, 1);
+});
+
 test("a replacement helper takes over only after the previous owner exited", () => {
   const deadPid = 2_147_483_647;
   const tab = {

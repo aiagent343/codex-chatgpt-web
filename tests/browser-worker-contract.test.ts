@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import type { Page } from "playwright-core";
 import { ChatGptWebAdapterError } from "../src/adapters/chatgpt-web/adapter-error";
-import { CHATGPT_BROWSER_NODE_FAILOVER_LIMIT, CHATGPT_EMPTY_RESPONSE_ERROR, CHATGPT_PROMPT_INSERT_CHUNK_CHARS, ChatGptBrowserWorker, ChatGptTurnActivityTracker, ChatGptTurnDomHealthTracker, ChatGptVisibleTraceTracker, MAX_CHATGPT_BROWSER_TABS, assertChatGptWebInputWithinContextWindow, browserDiagnosticCheckpoint, chatGptSubmissionEvidence, isRetryableChatGptBrowserNodeAvailabilityError, isRetryableChatGptEmptyResponse, isChatGptTraceControl, redactChatGptUiDiagnostic, resolveBrowserConfig, resolveChatGptToolConfirmation, runChatGptBrowserTurnWithEmptyResponseRetry, runChatGptBrowserTurnWithNodeFailoverRetry, throwIfChatGptRateLimitDialog, throwIfChatGptSessionFailureAlert, throwIfChatGptTerminalErrorAlert } from "../src/adapters/chatgpt-web/browser-worker";
+import { CHATGPT_BROWSER_NODE_FAILOVER_LIMIT, CHATGPT_EMPTY_RESPONSE_ERROR, CHATGPT_PROMPT_INSERT_CHUNK_CHARS, ChatGptBrowserTurnReadiness, ChatGptBrowserWorker, ChatGptTurnActivityTracker, ChatGptTurnDomHealthTracker, ChatGptVisibleTraceTracker, MAX_CHATGPT_BROWSER_TABS, assertChatGptWebInputWithinContextWindow, browserDiagnosticCheckpoint, chatGptSubmissionEvidence, isRetryableChatGptBrowserNodeAvailabilityError, isRetryableChatGptEmptyResponse, isChatGptTraceControl, redactChatGptUiDiagnostic, resolveBrowserConfig, resolveChatGptToolConfirmation, runChatGptBrowserTurnWithEmptyResponseRetry, runChatGptBrowserTurnWithNodeFailoverRetry, throwIfChatGptRateLimitDialog, throwIfChatGptSessionFailureAlert, throwIfChatGptTerminalErrorAlert } from "../src/adapters/chatgpt-web/browser-worker";
 import { defaultChromeExecutable } from "../src/config";
 
 test("Codex context uses the owned CDP composer transport, never the operating-system clipboard", () => {
@@ -1092,6 +1092,12 @@ test("browser node availability failover is exact, bounded, and diagnostic", asy
     metadata: { traceId: "nr-node", browserNodeId: "browser-node-1" },
   });
   expect(isRetryableChatGptBrowserNodeAvailabilityError(navigationTimeout)).toBe(true);
+  expect(isRetryableChatGptBrowserNodeAvailabilityError(new ChatGptWebAdapterError("selector", {
+    errorType: "server_error",
+    code: "chatgpt_model_selector_timeout",
+    status: 504,
+    retryable: true,
+  }))).toBe(true);
   expect(isRetryableChatGptBrowserNodeAvailabilityError(new ChatGptWebAdapterError("auth", {
     errorType: "authentication_error",
     code: "chatgpt_auth_session_invalid",
@@ -1101,20 +1107,36 @@ test("browser node availability failover is exact, bounded, and diagnostic", asy
 
   const attempts: string[] = [];
   const retries: Array<{ attempt: number; code: string }> = [];
+  const ordering: string[] = [];
   const answer = await runChatGptBrowserTurnWithNodeFailoverRetry(
     { traceId: "nr-node" },
     async turn => {
+      ordering.push(`run:${turn.traceId}`);
       attempts.push(turn.traceId);
       if (attempts.length < 3) throw navigationTimeout;
       return "recovered";
     },
-    (attempt, error) => retries.push({ attempt, code: error.code }),
+    async (attempt, error) => {
+      retries.push({ attempt, code: error.code });
+      ordering.push(`recover:${attempt}:started`);
+      await Promise.resolve();
+      ordering.push(`recover:${attempt}:ready`);
+    },
   );
   expect(answer).toBe("recovered");
   expect(attempts).toEqual(["nr-node", "nr-node-node-r1", "nr-node-node-r2"]);
   expect(retries).toEqual([
     { attempt: 1, code: "chatgpt_browser_navigation_timeout" },
     { attempt: 2, code: "chatgpt_browser_navigation_timeout" },
+  ]);
+  expect(ordering).toEqual([
+    "run:nr-node",
+    "recover:1:started",
+    "recover:1:ready",
+    "run:nr-node-node-r1",
+    "recover:2:started",
+    "recover:2:ready",
+    "run:nr-node-node-r2",
   ]);
 
   let terminalAttempts = 0;
@@ -1126,6 +1148,38 @@ test("browser node availability failover is exact, bounded, and diagnostic", asy
     },
   )).rejects.toThrow("page.goto");
   expect(terminalAttempts).toBe(3);
+});
+
+test("browser transport readiness is ordered and submission is fail-closed", () => {
+  const transitions: string[] = [];
+  const readiness = new ChatGptBrowserTurnReadiness("trace-readiness", (state, snapshot) => {
+    transitions.push(state);
+    expect(snapshot[state]).toBe(true);
+  });
+  expect(() => readiness.assertTurnReady()).toThrow("cannot submit before transport readiness");
+  readiness.transition("browser_ready");
+  readiness.transition("page_ready");
+  readiness.transition("auth_ready");
+  readiness.transition("model_selector_ready");
+  readiness.transition("turn_ready");
+  expect(() => readiness.assertTurnReady()).not.toThrow();
+  expect(transitions).toEqual([
+    "browser_ready",
+    "page_ready",
+    "auth_ready",
+    "model_selector_ready",
+    "turn_ready",
+  ]);
+  expect(readiness.snapshot()).toEqual({
+    browser_ready: true,
+    page_ready: true,
+    auth_ready: true,
+    model_selector_ready: true,
+    turn_ready: true,
+  });
+
+  const invalid = new ChatGptBrowserTurnReadiness("trace-invalid");
+  expect(() => invalid.transition("auth_ready")).toThrow("out of order");
 });
 
 test("browser node failover never retries semantic or authentication failures", async () => {

@@ -27,6 +27,8 @@ const SMOKE_RESPONSE_TIMEOUT_MS = 120_000;
 const SMOKE_COMPLETION_SETTLE_MS = 1_500;
 const MAX_BROWSER_VIEW_DIMENSION = 16_384;
 const MAX_BROWSER_TABS = 5;
+const TURN_ADMISSION_READY_TTL_MS = 120_000;
+const BROWSER_NODE_RECOVERY_DELAYS_MS = [2_000, 10_000, 20_000, 30_000, 45_000, 60_000];
 const CHATGPT_PARTITION = "persist:codex-web-gpt-chatgpt";
 const CHATGPT_BACKEND_REQUEST_FILTER = { urls: [`${CHATGPT_ORIGIN}/backend-api/*`] };
 const CLOUDFLARE_CHALLENGE_RECOVERY_DELAY_MS = 500;
@@ -186,6 +188,8 @@ class BrowserHost {
     this.selectedTabId = "home";
     this.manualOperation = null;
     this.loginOperation = null;
+    this.turnAdmissionReadiness = null;
+    this.turnAdmissionReadyAt = 0;
     this.cloudflareChallengeRecovery = null;
     this.cloudflareChallengeRecoveryArmed = true;
     this.cloudflareChallengeRecoveryDelayMs = CLOUDFLARE_CHALLENGE_RECOVERY_DELAY_MS;
@@ -811,6 +815,97 @@ class BrowserHost {
     this.publishState?.(this.snapshot());
     this.logger.info("browser.tab_created", { tabId: tab.id, traceId, tabCount: this.turnTabs.size });
     return { surfaceId: tab.surfaceId, tabId: tab.id };
+  }
+
+  async ensureTurnAdmissionReady(force = false) {
+    if (!force
+      && this.turnAdmissionReadyAt > 0
+      && Date.now() - this.turnAdmissionReadyAt < TURN_ADMISSION_READY_TTL_MS
+      && this.state.authenticated === true) {
+      return { browser_ready: true, page_ready: true, auth_ready: true };
+    }
+    if (this.turnAdmissionReadiness) return await this.turnAdmissionReadiness;
+    const operation = (async () => {
+      if (!this.view || this.view.webContents.isDestroyed()) {
+        throw new Error("ChatGPT browser surface is not available");
+      }
+      const result = await this.withManualOperation(
+        "turn admission readiness",
+        () => this.runSessionInspection(false),
+      );
+      if (!result || result.authenticated !== true || result.temporary !== true) {
+        throw new Error("ChatGPT turn admission did not prove an authenticated Temporary Chat page");
+      }
+      this.turnAdmissionReadyAt = Date.now();
+      const readiness = { browser_ready: true, page_ready: true, auth_ready: true };
+      this.logger.info("browser.turn_admission_ready", readiness);
+      return readiness;
+    })();
+    this.turnAdmissionReadiness = operation;
+    try {
+      return await operation;
+    } catch (error) {
+      this.turnAdmissionReadyAt = 0;
+      this.logger.warn("browser.turn_admission_not_ready", {
+        message: error instanceof Error ? error.message : String(error),
+      });
+      throw error;
+    } finally {
+      if (this.turnAdmissionReadiness === operation) this.turnAdmissionReadiness = null;
+    }
+  }
+
+  async recoverBrowserNode(traceId, helperPid, attempt, reasonCode, recoveryDelayMs, recoveryProbeLimit) {
+    if (this.activeTraceId) {
+      throw new Error(`Cannot recover the shared ChatGPT browser node while turn ${this.activeTraceId} is active`);
+    }
+    this.turnAdmissionReadyAt = 0;
+    const browserSession = this.view.webContents.session;
+    const probeLimit = Number.isInteger(recoveryProbeLimit) && recoveryProbeLimit >= 1
+      ? Math.min(recoveryProbeLimit, BROWSER_NODE_RECOVERY_DELAYS_MS.length)
+      : BROWSER_NODE_RECOVERY_DELAYS_MS.length;
+    const delays = Number.isFinite(recoveryDelayMs) && recoveryDelayMs >= 0
+      ? Array.from({ length: probeLimit }, () => recoveryDelayMs)
+      : BROWSER_NODE_RECOVERY_DELAYS_MS.slice(0, probeLimit);
+    let lastError;
+    for (let probe = 0; probe < delays.length; probe += 1) {
+      const delayMs = delays[probe];
+      if (typeof browserSession.closeAllConnections === "function") {
+        await browserSession.closeAllConnections();
+      }
+      if (typeof browserSession.clearHostResolverCache === "function") {
+        await browserSession.clearHostResolverCache();
+      }
+      this.logger.info("browser.node_recovery_started", {
+        traceId, helperPid, attempt, reasonCode, probe: probe + 1, probeLimit, delayMs,
+      });
+      await sleep(delayMs);
+      try {
+        // A cached authenticated DOM does not prove that a new BrowserTurn can reach ChatGPT.
+        // Force a real navigation before claiming that the replacement node is ready.
+        await this.view.webContents.loadURL(TEMPORARY_CHAT_URL);
+        this.turnAdmissionReadyAt = 0;
+        const readiness = await this.ensureTurnAdmissionReady(true);
+        this.logger.info("browser.node_recovery_ready", {
+          traceId, helperPid, attempt, reasonCode, probe: probe + 1, probeLimit, delayMs, ...readiness,
+        });
+        return readiness;
+      } catch (error) {
+        lastError = error;
+        this.turnAdmissionReadyAt = 0;
+        this.logger.warn("browser.node_recovery_probe_failed", {
+          traceId,
+          helperPid,
+          attempt,
+          reasonCode,
+          probe: probe + 1,
+          probeLimit,
+          delayMs,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error("ChatGPT browser node recovery did not regain network readiness");
   }
 
   async endTurn(traceId, helperPid, status, hideAfterTurn, message) {

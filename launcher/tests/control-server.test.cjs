@@ -11,6 +11,11 @@ test("browser control server authenticates and owns turn visibility", async () =
       return { surfaceId: "launcher_surface_id_0123456789AB", tabId: "tab-1" };
     },
     endTurn: (...args) => calls.push(["end", ...args]),
+    ensureTurnAdmissionReady: async () => calls.push(["admission-ready"]),
+    recoverBrowserNode: async (...args) => {
+      calls.push(["recover", ...args]);
+      return { browser_ready: true, page_ready: true, auth_ready: true };
+    },
   };
   const server = await new BrowserControlServer({
     logger: {
@@ -43,6 +48,19 @@ test("browser control server authenticates and owns turn visibility", async () =
     });
     assert.equal(start.status, 200);
 
+    const recovery = await fetch(`${descriptor.endpoint}/v1/node/recover`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${descriptor.token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        traceId: "abcdef123456",
+        helperPid: process.pid,
+        attempt: 1,
+        reasonCode: "chatgpt_browser_navigation_timeout",
+      }),
+    });
+    assert.equal(recovery.status, 200);
+    assert.deepEqual(await recovery.json(), { browser_ready: true, page_ready: true, auth_ready: true });
+
     const ownerlessEnd = await fetch(`${descriptor.endpoint}/v1/turn/end`, {
       method: "POST",
       headers: { authorization: `Bearer ${descriptor.token}`, "content-type": "application/json" },
@@ -62,11 +80,14 @@ test("browser control server authenticates and owns turn visibility", async () =
     });
     assert.equal(end.status, 200);
     assert.deepEqual(calls, [
+      ["admission-ready"],
       ["start", "abcdef123456", true, process.pid],
+      ["recover", "abcdef123456", process.pid, 1, "chatgpt_browser_navigation_timeout"],
       ["end", "abcdef123456", process.pid, "completed", true, undefined],
     ]);
     assert.equal(logs.some(([, event]) => event === "browser.turn_started"), true);
     assert.equal(logs.some(([, event]) => event === "browser.turn_ended"), true);
+    assert.equal(logs.some(([, event]) => event === "browser.node_recovered"), true);
   } finally {
     await server.close();
   }

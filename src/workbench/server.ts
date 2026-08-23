@@ -18,6 +18,7 @@ import { MissionRepository } from "./mission/repository";
 import { installPostToolRecoveryCoordinator, phase3RuntimeInstanceId, PostToolRecoveryCoordinator } from "./mission/post-tool-recovery";
 import { existingAbsoluteDirectory, resolveNewConversationCwd } from "./cwd";
 import { resolveWindowsKnownFolderAsync } from "./known-folders";
+import { AutonomousModeController, autonomousEngineerModeEnabled } from "./autonomous/controller";
 
 const MAX_JSON_BODY_BYTES = 128 * 1024;
 const SESSION_COOKIE = "cww_session";
@@ -38,6 +39,7 @@ export interface WorkbenchServerOptions {
   artifactService?: ArtifactService;
   defaultCwd?: string;
   homeDirectory?: string;
+  autonomousEngineerMode?: boolean;
 }
 
 export interface WorkbenchServerHandle {
@@ -171,8 +173,10 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
   const missionRecoveryCoordinator = new MissionRecoveryCoordinator(missionRepository, missionJournal, {
     instanceId: phase3RuntimeInstanceId, leaseMs: postToolRecovery.leaseMs,
   });
+  const autonomousMode = new AutonomousModeController(postToolRecovery,
+    options.autonomousEngineerMode ?? autonomousEngineerModeEnabled());
   const manager = options.manager ?? new ConversationManager(database, runner, logger, artifacts, postToolRecovery,
-    missionRecoveryCoordinator);
+    missionRecoveryCoordinator, autonomousMode);
   const missionRecovery = missionRecoveryCoordinator.scan();
   logger.write("info", "mission.recovery_scan_completed", {
     instanceId: missionRecovery.instanceId,
@@ -286,6 +290,7 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
             efforts: ["low", "medium", "high", "xhigh", "ultra"],
             limits: WORKBENCH_LIMITS,
             activeConversationId: manager.activeConversationId(),
+            autonomousEngineerMode: manager.autonomousEngineerModeEnabled(),
             health: health(),
           });
         }

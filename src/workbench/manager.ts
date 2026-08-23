@@ -14,6 +14,11 @@ import { missionPublicState, missionResumePhase } from "./mission/control";
 import type { MissionPublicState } from "./mission/types";
 import { KnownFolderResolutionError, resolveWindowsKnownFolderAsync } from "./known-folders";
 import { parseCodexAgentLoopHandoff } from "./mission/agent-loop-handoff";
+import { AutonomousModeController } from "./autonomous/controller";
+import type { AutonomousTurnDecision } from "./autonomous/controller";
+import type { AutonomousContinuationInput } from "./autonomous/turn-pump";
+import type { AutonomousVerificationCoordinator } from "./autonomous/verification-coordinator";
+import { MissionRecoveryController } from "./autonomous/recovery-controller";
 
 const MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
 const MAX_PROMPT_CHARS = 64 * 1024;
@@ -61,11 +66,21 @@ export function formatVerificationGap(value: VerificationGap): string {
   return `- ${value.requirementId} ${value.requirementType ?? "UNKNOWN"}${target}: ${value.reason ?? value.actual}; actual=${value.actual}`;
 }
 
+export function isFatalNativeRelayEnvelopeFailure(error: unknown): boolean {
+  const value = error as { code?: unknown; message?: unknown };
+  const code = typeof value?.code === "string" ? value.code : "";
+  const message = typeof value?.message === "string" ? value.message : String(error ?? "");
+  return code === "native_tool_relay_invalid_envelope"
+    || code === "native_tool_relay_unsafe_to_execute"
+    || /native_tool_relay_(?:invalid_envelope|unsafe_to_execute)|native tool relay remained (?:malformed|ambiguous)/i.test(message);
+}
+
 export class ConversationManager {
   private active: { conversationId: string; controller: AbortController; runId: string; artifact: PreparedArtifact | null;
     missionId?: string; attemptId?: string } | null = null;
   private readonly subscribers = new Map<string, Set<Subscriber>>();
-  private readonly completion: MissionCompletionCoordinator | null;
+  private readonly completion: MissionCompletionCoordinator | AutonomousVerificationCoordinator | null;
+  private readonly missionRecoveryController: MissionRecoveryController | null;
 
   constructor(
     readonly database: WorkbenchDatabase,
@@ -74,8 +89,13 @@ export class ConversationManager {
     readonly artifacts?: ArtifactService,
     readonly missionRecovery?: PostToolRecoveryCoordinator,
     readonly processRecovery?: MissionRecoveryCoordinator,
+    readonly autonomousMode?: AutonomousModeController,
   ) {
-    this.completion = missionRecovery ? new MissionCompletionCoordinator(missionRecovery) : null;
+    this.completion = missionRecovery
+      ? autonomousMode?.enabled ? autonomousMode.verification : new MissionCompletionCoordinator(missionRecovery)
+      : null;
+    this.missionRecoveryController = autonomousMode?.missionRecovery
+      ?? (missionRecovery ? new MissionRecoveryController(missionRecovery) : null);
   }
 
   activeTurnCount(): number {
@@ -84,6 +104,10 @@ export class ConversationManager {
 
   activeConversationId(): string | null {
     return this.active?.conversationId ?? null;
+  }
+
+  autonomousEngineerModeEnabled(): boolean {
+    return this.autonomousMode?.enabled ?? false;
   }
 
   missionState(conversationId: string): MissionPublicState | null {
@@ -182,16 +206,20 @@ export class ConversationManager {
     mission = repository.getMission(mission.id)!;
     if (mission.status === "RUNNING") mission = repository.transitionMission(mission.id, "VERIFYING", mission.fencingToken);
     const repair = this.missionRecovery.prepareVerificationGapRepair(mission.id, result);
-    const runId = randomUUID();
-    const controller = new AbortController();
-    const artifact = this.artifacts?.isPresentationRequest(mission.goal) ? this.artifacts.prepare(conversation.id, runId) : null;
-    this.active = { conversationId: conversation.id, controller, runId, artifact,
-      missionId: mission.id, attemptId: repair.context.attempt.id };
-    this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
     const threadId = repair.context.attempt.codexThreadId ?? conversation.codexThreadId;
-    void this.executeTurn({ ...conversation, ...(threadId ? { codexThreadId: threadId } : {}) },
-      repair.prompt, runId, controller, artifact);
-    return true;
+    return this.scheduleContinuation(conversation, { missionId: mission.id, kind: "REPAIR",
+      stepId: repair.context.step.id, attemptId: repair.context.attempt.id,
+      ...(threadId ? { threadId } : {}) }, () => {
+      const runId = randomUUID();
+      const controller = new AbortController();
+      const artifact = this.artifacts?.isPresentationRequest(mission.goal)
+        ? this.artifacts.prepare(conversation.id, runId) : null;
+      this.active = { conversationId: conversation.id, controller, runId, artifact,
+        missionId: mission.id, attemptId: repair.context.attempt.id };
+      this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
+      void this.executeTurn({ ...conversation, ...(threadId ? { codexThreadId: threadId } : {}) },
+        repair.prompt, runId, controller, artifact);
+    });
   }
 
   subscriberCount(): number {
@@ -333,14 +361,17 @@ export class ConversationManager {
     }
     let missionContext;
     try {
-      missionContext = this.missionRecovery?.createTurnMission({
+      const missionInput = {
         conversationId: conversation.id,
         title: deterministicTitle(prompt),
         goal: prompt,
         cwd: conversation.cwd,
         ...(conversation.codexThreadId ? { threadId: conversation.codexThreadId } : {}),
         ...(desktop ? { knownFolder: () => desktop.path } : {}),
-      });
+      };
+      missionContext = this.autonomousMode?.enabled
+        ? this.autonomousMode.createMission(missionInput)
+        : this.missionRecovery?.createTurnMission(missionInput);
     } catch (error) {
       throw new WorkbenchError(`Acceptance target resolution failed: ${error instanceof Error ? error.message : String(error)}`,
         503, "acceptance_target_resolution_failed");
@@ -349,7 +380,10 @@ export class ConversationManager {
       ...(missionContext ? { missionId: missionContext.mission.id, attemptId: missionContext.attempt.id } : {}) };
     this.database.updateConversation(conversationId, { status: "running", lastTurnAt: new Date().toISOString() });
     this.logger.write("info", "turn.started", { conversationId, runId, resumed: Boolean(conversation.codexThreadId) });
-    void this.executeTurn(this.database.getConversation(conversationId)!, prompt, runId, controller, artifact);
+    const initialPrompt = missionContext && this.autonomousMode?.enabled
+      ? this.autonomousMode.initialTurnPrompt(missionContext.mission.id, prompt)
+      : prompt;
+    void this.executeTurn(this.database.getConversation(conversationId)!, initialPrompt, runId, controller, artifact);
     return { runId, userMessage };
   }
 
@@ -367,19 +401,22 @@ export class ConversationManager {
     if (!resumed) return false;
     const conversation = this.database.getConversation(resumed.context.mission.conversationId);
     if (!conversation || !resumed.context.attempt.codexThreadId) return false;
-    const runId = randomUUID();
-    const controller = new AbortController();
-    this.active = { conversationId: conversation.id, controller, runId, artifact: null,
-      missionId: missionId, attemptId: resumed.context.attempt.id };
-    this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
-    const message = this.database.appendMessage(conversation.id, "SYSTEM_STATUS", "Recovering durable post-tool continuation after restart.", {
-      role: "system", metadata: { code: "post_tool_restart_recovery", runId, missionId },
+    return this.scheduleContinuation(conversation, { missionId, kind: "RECOVERY", stepId: resumed.context.step.id,
+      attemptId: resumed.context.attempt.id, threadId: resumed.context.attempt.codexThreadId }, () => {
+      const runId = randomUUID();
+      const controller = new AbortController();
+      this.active = { conversationId: conversation.id, controller, runId, artifact: null,
+        missionId, attemptId: resumed.context.attempt.id };
+      this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
+      const message = this.database.appendMessage(conversation.id, "SYSTEM_STATUS",
+        "Recovering durable post-tool continuation after restart.", {
+          role: "system", metadata: { code: "post_tool_restart_recovery", runId, missionId },
+        });
+      this.publish(message);
+      this.logger.write("info", "turn.post_tool_restart_recovery_started", { conversationId: conversation.id, runId, missionId });
+      void this.executeTurn({ ...conversation, codexThreadId: resumed.context.attempt.codexThreadId },
+        resumed.prompt, runId, controller, null);
     });
-    this.publish(message);
-    this.logger.write("info", "turn.post_tool_restart_recovery_started", { conversationId: conversation.id, runId, missionId });
-    void this.executeTurn({ ...conversation, codexThreadId: resumed.context.attempt.codexThreadId },
-      resumed.prompt, runId, controller, null);
-    return true;
   }
 
   resumePhase4Mission(missionId: string, recoveryReason: string): boolean {
@@ -394,19 +431,23 @@ export class ConversationManager {
     if (!resumed) return false;
     const conversation = this.database.getConversation(resumed.context.mission.conversationId);
     if (!conversation || !resumed.context.attempt.codexThreadId) return false;
-    const runId = randomUUID();
-    const controller = new AbortController();
-    this.active = { conversationId: conversation.id, controller, runId, artifact: null,
-      missionId, attemptId: resumed.context.attempt.id };
-    this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
-    const message = this.database.appendMessage(conversation.id, "SYSTEM_STATUS", "Recovering Mission after a component failure.", {
-      role: "system", metadata: { code: "phase4_component_recovery", runId, missionId, recoveryReason },
+    return this.scheduleContinuation(conversation, { missionId, kind: "RECOVERY", stepId: resumed.context.step.id,
+      attemptId: resumed.context.attempt.id, threadId: resumed.context.attempt.codexThreadId }, () => {
+      const runId = randomUUID();
+      const controller = new AbortController();
+      this.active = { conversationId: conversation.id, controller, runId, artifact: null,
+        missionId, attemptId: resumed.context.attempt.id };
+      this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
+      const message = this.database.appendMessage(conversation.id, "SYSTEM_STATUS", "Recovering Mission after a component failure.", {
+        role: "system", metadata: { code: "phase4_component_recovery", runId, missionId, recoveryReason },
+      });
+      this.publish(message);
+      this.logger.write("info", "turn.phase4_component_recovery_started", {
+        conversationId: conversation.id, runId, missionId, recoveryReason,
+      });
+      void this.executeTurn({ ...conversation, codexThreadId: resumed.context.attempt.codexThreadId },
+        resumed.prompt, runId, controller, null);
     });
-    this.publish(message);
-    this.logger.write("info", "turn.phase4_component_recovery_started", { conversationId: conversation.id, runId, missionId, recoveryReason });
-    void this.executeTurn({ ...conversation, codexThreadId: resumed.context.attempt.codexThreadId },
-      resumed.prompt, runId, controller, null);
-    return true;
   }
 
   resumeVerification(missionId: string): boolean {
@@ -414,12 +455,17 @@ export class ConversationManager {
     const mission = this.missionRecovery.repository.getMission(missionId);
     const conversation = mission ? this.database.getConversation(mission.conversationId) : null;
     if (!mission || !conversation) return false;
-    const runId = randomUUID();
-    const controller = new AbortController();
-    this.active = { conversationId: conversation.id, controller, runId, artifact: null, missionId };
-    this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
-    this.publishStatus(conversation.id, "正在恢复任务完成验证…", "verification_restart_recovery", { runId, missionId });
-    void (async () => {
+    const lastAttempt = this.missionRecovery.repository.listAttempts(missionId).at(-1);
+    return this.scheduleContinuation(conversation, { missionId, kind: "RECOVERY",
+      ...(mission.currentStepId ? { stepId: mission.currentStepId } : {}),
+      ...(lastAttempt ? { attemptId: lastAttempt.id } : {}),
+      ...(lastAttempt?.codexThreadId ? { threadId: lastAttempt.codexThreadId } : {}) }, () => {
+      const runId = randomUUID();
+      const controller = new AbortController();
+      this.active = { conversationId: conversation.id, controller, runId, artifact: null, missionId };
+      this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
+      this.publishStatus(conversation.id, "正在恢复任务完成验证…", "verification_restart_recovery", { runId, missionId });
+      void (async () => {
       try {
         const outcome = this.completion!.resume(missionId, conversation.cwd);
         const scheduled = await this.handleCompletionOutcome(conversation, runId, controller, outcome);
@@ -450,8 +496,8 @@ export class ConversationManager {
           }
         }
       }
-    })();
-    return true;
+      })();
+    });
   }
 
   private async executeTurn(
@@ -475,7 +521,11 @@ export class ConversationManager {
       }, async event => {
         if (event.type === "thread.started" && typeof event.thread_id === "string") {
           if (this.active?.runId === runId && this.active.missionId && this.active.attemptId) {
-            this.missionRecovery?.bindThread(this.active.missionId, this.active.attemptId, event.thread_id);
+            if (this.autonomousMode?.enabled) {
+              this.autonomousMode.bindCodexThread(this.active.missionId, this.active.attemptId, event.thread_id);
+            } else {
+              this.missionRecovery?.bindThread(this.active.missionId, this.active.attemptId, event.thread_id);
+            }
             this.pauseAtSafeBoundary(this.active.missionId, conversation.id, runId);
           }
           this.database.upsertSessionLink({
@@ -509,11 +559,14 @@ export class ConversationManager {
           } else {
             const rawOutput = typeof event.item.aggregated_output === "string" ? event.item.aggregated_output : "";
             if (this.active?.runId === runId && this.active.missionId) {
-              this.missionRecovery?.completeTool(this.active.missionId, command, {
+              const completedOperation = this.missionRecovery?.completeTool(this.active.missionId, command, {
                 output: rawOutput,
                 status: typeof event.item.status === "string" ? event.item.status : "completed",
                 exitCode: typeof event.item.exit_code === "number" ? event.item.exit_code : null,
               });
+              if (completedOperation) {
+                this.missionRecoveryController?.recordToolResult(this.active.missionId, completedOperation);
+              }
               this.pauseAtSafeBoundary(this.active.missionId, conversation.id, runId);
             }
             if (artifact && this.artifacts) {
@@ -554,7 +607,9 @@ export class ConversationManager {
         if (event.type === "item.completed" && event.item?.type === "agent_message"
           && typeof event.item.text === "string") {
           let assistantText = event.item.text;
-          if (artifact && this.artifacts) {
+          const activeMissionId = this.active?.runId === runId ? this.active.missionId : undefined;
+          const framedPlan = activeMissionId ? this.autonomousMode?.isFramedPlan(activeMissionId, assistantText) : false;
+          if (!framedPlan && artifact && this.artifacts) {
             const completion = await this.artifacts.finishFromAssistant(artifact, assistantText);
             assistantText = completion.displayText || `PPTX 已生成：${completion.record.filename}`;
             this.logger.write("info", "artifact.completed", {
@@ -609,6 +664,22 @@ export class ConversationManager {
         throw new Error("Codex CLI completed without a final assistant message");
       } else {
         const acceptedCandidate = candidateFinal as { text: string; itemId: string | null };
+        const activeMissionId = this.active?.runId === runId ? this.active.missionId : undefined;
+        if (activeMissionId && this.autonomousMode?.enabled) {
+          const decision = this.autonomousMode.onCodexTurnCompleted(activeMissionId, acceptedCandidate.text);
+          if (decision.action === "PLAN") {
+            this.handleCodexPlanProjection(conversation, runId, activeMissionId, decision);
+            return;
+          }
+          if (decision.action === "REPAIR_WAITING_USER") {
+            this.handleAutonomousRepairWaitingUser(conversation, runId, activeMissionId, decision);
+            return;
+          }
+          if (decision.action === "HANDOFF") {
+            this.handlePreparedCodexAgentLoopHandoff(conversation, runId, activeMissionId, decision);
+            return;
+          }
+        }
         const agentLoopHandoff = parseCodexAgentLoopHandoff(acceptedCandidate.text);
         if (agentLoopHandoff) {
           this.handleCodexAgentLoopHandoff(conversation, runId, agentLoopHandoff);
@@ -617,7 +688,6 @@ export class ConversationManager {
         if (artifact && this.artifacts) {
           this.artifacts.failIfPending(artifact, "Codex completed without invoking the PPTX artifact generator.");
         }
-        const activeMissionId = this.active?.runId === runId ? this.active.missionId : undefined;
         if (activeMissionId && this.completion) {
           this.publishStatus(conversation.id, "正在验证任务完成情况…", "mission_verifying", { runId, missionId: activeMissionId });
           const outcome = this.completion.begin(activeMissionId, acceptedCandidate.text, conversation.cwd);
@@ -647,7 +717,119 @@ export class ConversationManager {
         return;
       }
       const failureDomain = classifyMissionFailure(error);
-      if (activeMissionId && this.missionRecovery && this.processRecovery) {
+      if (failureDomain === "CONTEXT_WINDOW_EXHAUSTED" && activeMissionId
+        && this.missionRecovery && this.missionRecoveryController) {
+        try {
+          const recovery = this.missionRecoveryController.prepareContextOverflowRecovery(
+            activeMissionId, conversation.cwd, content);
+          if (recovery?.action === "RESUME") {
+            if (this.active?.runId === runId) this.active = null;
+            const threadId = recovery.context.attempt.codexThreadId ?? conversation.codexThreadId;
+            if (!threadId) throw new Error("Codex thread unavailable after context recovery capsule creation");
+            this.scheduleContinuation(conversation, { missionId: activeMissionId, kind: "RECOVERY",
+              stepId: recovery.context.step.id, attemptId: recovery.context.attempt.id, threadId }, () => {
+              const nextRunId = randomUUID();
+              const nextController = new AbortController();
+              this.active = { conversationId: conversation.id, controller: nextController, runId: nextRunId,
+                artifact: null, missionId: activeMissionId, attemptId: recovery.context.attempt.id };
+              this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
+              this.publishStatus(conversation.id, "Codex is resuming from a bounded Mission Recovery Capsule.",
+                "mission_context_recovery", { missionId: activeMissionId, runId: nextRunId,
+                  attemptCount: recovery.ledger.attempt_count,
+                  capsuleSha256: recovery.ledger.capsule_sha256,
+                  sameCodexThread: true });
+              this.logger.write("info", "autonomous.context_recovery_started", {
+                conversationId: conversation.id, missionId: activeMissionId, previousRunId: runId,
+                runId: nextRunId, attemptCount: recovery.ledger.attempt_count,
+                capsuleSha256: recovery.ledger.capsule_sha256, sameCodexThread: true,
+              });
+              void this.executeTurn({ ...conversation, codexThreadId: threadId }, recovery.prompt,
+                nextRunId, nextController, null);
+            });
+            return;
+          }
+          if (recovery?.action === "WAITING_USER") {
+            this.database.updateConversation(conversation.id, { status: "idle" });
+            this.publishStatus(conversation.id,
+              "Context recovery reached a safety boundary. User direction is required before another Codex turn.",
+              "mission_context_recovery_waiting_user", { missionId: activeMissionId, runId,
+                reasonCode: recovery.reasonCode, attemptCount: recovery.ledger.attempt_count });
+            this.logger.write("warn", "autonomous.context_recovery_waiting_user", {
+              conversationId: conversation.id, missionId: activeMissionId, runId,
+              reasonCode: recovery.reasonCode, attemptCount: recovery.ledger.attempt_count,
+            });
+            return;
+          }
+        } catch (recoveryError) {
+          this.logger.write("error", "autonomous.context_recovery_failed", {
+            conversationId: conversation.id, missionId: activeMissionId, runId,
+            message: recoveryError instanceof Error ? recoveryError.message : String(recoveryError),
+          });
+        }
+      }
+      const fatalNativeRelayEnvelope = isFatalNativeRelayEnvelopeFailure(error);
+      if (fatalNativeRelayEnvelope) {
+        this.logger.write("error", "turn.native_relay_invalid_envelope", {
+          conversationId: conversation.id,
+          runId,
+          ...(activeMissionId ? { missionId: activeMissionId } : {}),
+          recoveryScheduled: false,
+          duplicateExecutionAllowed: false,
+          message: content,
+        });
+      }
+      if (fatalNativeRelayEnvelope && activeMissionId && this.missionRecovery) {
+        const repository = this.missionRecovery.repository;
+        this.missionRecovery.failSafeInFlightOperations(activeMissionId);
+        let mission = repository.getMission(activeMissionId);
+        const step = mission?.currentStepId
+          ? repository.listSteps(activeMissionId).find(candidate => candidate.id === mission!.currentStepId)
+          : undefined;
+        const attempt = step?.currentAttemptId
+          ? repository.listAttempts(activeMissionId).find(candidate => candidate.id === step.currentAttemptId)
+          : repository.listAttempts(activeMissionId).at(-1);
+        if (mission && attempt && ["CREATED", "STARTED", "ACTIVE"].includes(attempt.status)) {
+          repository.markAttemptFailure(attempt.id, "FAILED_RECOVERABLE", mission.fencingToken, {
+            failureClass: "MODEL_STALL",
+            failureCode: "native_tool_relay_unsafe_to_execute",
+            failureSummary: content,
+          });
+        }
+        if (mission) {
+          repository.checkpoint({ missionId: mission.id,
+            ...(step ? { stepId: step.id } : {}), ...(attempt ? { attemptId: attempt.id } : {}),
+            eventType: "MODEL_CONTINUATION", state: {
+              schemaVersion: 1,
+              missionEvent: "NATIVE_TOOL_RELAY_WAITING_USER",
+              reasonCode: "NATIVE_TOOL_ARGUMENTS_AMBIGUOUS",
+              toolDispatched: false,
+              componentRecoveryScheduled: false,
+            } }, mission.fencingToken);
+        }
+        if (mission && step && ["RUNNING", "RECOVERING", "VERIFYING"].includes(step.status)) {
+          repository.transitionStep(step.id, "WAITING_USER", mission.fencingToken);
+        }
+        mission = repository.getMission(activeMissionId);
+        if (mission && ["PLANNING", "RUNNING", "RECOVERING", "VERIFYING"].includes(mission.status)) {
+          repository.transitionMission(activeMissionId, "WAITING_USER", mission.fencingToken);
+        }
+        this.database.updateConversation(conversation.id, { status: "idle" });
+        this.publishStatus(conversation.id,
+          "The model tool envelope remained ambiguous after bounded recovery. No tool was executed; user direction is required.",
+          "native_relay_waiting_user", {
+            missionId: activeMissionId, runId,
+            reasonCode: "NATIVE_TOOL_ARGUMENTS_AMBIGUOUS",
+            duplicateExecutionAllowed: false,
+          });
+        this.logger.write("warn", "turn.native_relay_waiting_user", {
+          conversationId: conversation.id, runId, missionId: activeMissionId,
+          reasonCode: "NATIVE_TOOL_ARGUMENTS_AMBIGUOUS",
+          componentRecoveryScheduled: false,
+          toolDispatched: false,
+        });
+        return;
+      }
+      if (!fatalNativeRelayEnvelope && activeMissionId && this.missionRecovery && this.processRecovery) {
         try {
           if (this.active?.runId === runId) this.active = null;
           this.missionRecovery.markActiveAttemptFailure(activeMissionId, failureDomain, content);
@@ -678,7 +860,7 @@ export class ConversationManager {
       this.database.updateConversation(conversation.id, { status: "error" });
       const message = this.database.appendMessage(conversation.id, "ERROR", content, {
         role: "system",
-        metadata: { code: "codex_turn_failed", runId },
+        metadata: { code: fatalNativeRelayEnvelope ? "native_tool_relay_invalid_envelope" : "codex_turn_failed", runId },
       });
       this.publish(message);
       this.logger.write("error", "turn.failed", { conversationId: conversation.id, runId, message: content });
@@ -698,6 +880,64 @@ export class ConversationManager {
       throw new Error("Codex agent-loop handoff does not match the active Mission");
     }
     const outcome = this.missionRecovery.prepareCodexAgentLoopTurn(activeMissionId, handoff.operationIds);
+    this.handlePreparedCodexAgentLoopHandoff(conversation, runId, activeMissionId,
+      { action: "HANDOFF", handoff, outcome, repairEscalation: null });
+  }
+
+  private handleAutonomousRepairWaitingUser(conversation: ConversationRecord, runId: string,
+    activeMissionId: string, decision: Extract<AutonomousTurnDecision, { action: "REPAIR_WAITING_USER" }>): void {
+    this.database.updateConversation(conversation.id, { status: "idle" });
+    this.publishStatus(conversation.id,
+      "Autonomous repair exhausted its bounded structural strategies. User direction is required before any further mutation.",
+      "autonomous_repair_waiting_user", { missionId: activeMissionId, runId,
+        repairLevel: decision.repairEscalation.level,
+        sourceOperationId: decision.repairEscalation.sourceOperationId,
+        toolName: decision.repairEscalation.toolName,
+        errorClass: decision.repairEscalation.errorClass,
+        sameFailureCount: decision.repairEscalation.sameFailureCount,
+        reasonCode: decision.repairEscalation.reasonCode,
+        semanticDecisionOwner: "CODEX" });
+    this.logger.write("warn", "autonomous.repair_waiting_user", {
+      conversationId: conversation.id, runId, missionId: activeMissionId,
+      repairLevel: decision.repairEscalation.level,
+      sourceOperationId: decision.repairEscalation.sourceOperationId,
+      toolName: decision.repairEscalation.toolName,
+      errorClass: decision.repairEscalation.errorClass,
+      sameFailureCount: decision.repairEscalation.sameFailureCount,
+      reasonCode: decision.repairEscalation.reasonCode,
+    });
+  }
+
+  private handleCodexPlanProjection(conversation: ConversationRecord, runId: string,
+    activeMissionId: string, decision: Extract<AutonomousTurnDecision, { action: "PLAN" }>): void {
+    const threadId = decision.context.attempt.codexThreadId ?? conversation.codexThreadId;
+    if (!threadId) throw new Error("Codex thread unavailable after plan projection");
+    this.scheduleContinuation(conversation, { missionId: activeMissionId, kind: "PLAN",
+      stepId: decision.context.step.id, attemptId: decision.context.attempt.id, threadId }, () => {
+      const nextRunId = randomUUID();
+      const nextController = new AbortController();
+      const artifact = this.artifacts?.isPresentationRequest(decision.context.mission.goal)
+        ? this.artifacts.prepare(conversation.id, nextRunId) : null;
+      this.active = { conversationId: conversation.id, controller: nextController, runId: nextRunId, artifact,
+        missionId: activeMissionId, attemptId: decision.context.attempt.id };
+      this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
+      this.publishStatus(conversation.id, "Codex 已生成执行计划，正在同一线程中自动执行。",
+        "autonomous_codex_plan_projected", { missionId: activeMissionId, runId: nextRunId,
+          planSource: "CODEX", runtimeGeneratedPlan: false, planSha256: decision.projection.sha256,
+          planItems: decision.projection.items.length });
+      this.logger.write("info", "autonomous.codex_plan_execution_started", {
+        conversationId: conversation.id, previousRunId: runId, runId: nextRunId,
+        missionId: activeMissionId, planSource: "CODEX", runtimeGeneratedPlan: false,
+        planSha256: decision.projection.sha256, planItems: decision.projection.items.length,
+      });
+      void this.executeTurn({ ...conversation, codexThreadId: threadId },
+        decision.prompt, nextRunId, nextController, artifact);
+    });
+  }
+
+  private handlePreparedCodexAgentLoopHandoff(conversation: ConversationRecord, runId: string,
+    activeMissionId: string, decision: Extract<AutonomousTurnDecision, { action: "HANDOFF" }>): void {
+    const { handoff, outcome, repairEscalation } = decision;
     if (outcome.action === "NO_PROGRESS_TERMINAL") {
       this.database.updateConversation(conversation.id, { status: "error" });
       this.publishStatus(conversation.id,
@@ -719,38 +959,47 @@ export class ConversationManager {
       });
       return;
     }
-    const nextRunId = randomUUID();
-    const nextController = new AbortController();
-    const artifact = this.artifacts?.isPresentationRequest(outcome.context.mission.goal)
-      ? this.artifacts.prepare(conversation.id, nextRunId) : null;
-    this.active = { conversationId: conversation.id, controller: nextController, runId: nextRunId, artifact,
-      missionId: activeMissionId, attemptId: outcome.context.attempt.id };
-    this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
-    this.publishStatus(conversation.id, "Codex is continuing from the authoritative completed Tool Result.",
-      "mission_agent_loop_handoff", { missionId: activeMissionId, runId: nextRunId,
-        turnOrdinal: outcome.turnOrdinal, operationCount: handoff.operationIds.length,
+    const threadId = outcome.context.attempt.codexThreadId ?? conversation.codexThreadId;
+    if (!threadId) throw new Error("Codex thread unavailable after agent-loop handoff");
+    this.scheduleContinuation(conversation, { missionId: activeMissionId, kind: "TOOL_RESULT",
+      stepId: outcome.context.step.id, attemptId: outcome.context.attempt.id, threadId }, () => {
+      const nextRunId = randomUUID();
+      const nextController = new AbortController();
+      const artifact = this.artifacts?.isPresentationRequest(outcome.context.mission.goal)
+        ? this.artifacts.prepare(conversation.id, nextRunId) : null;
+      this.active = { conversationId: conversation.id, controller: nextController, runId: nextRunId, artifact,
+        missionId: activeMissionId, attemptId: outcome.context.attempt.id };
+      this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
+      this.publishStatus(conversation.id, "Codex is continuing from the authoritative completed Tool Result.",
+        "mission_agent_loop_handoff", { missionId: activeMissionId, runId: nextRunId,
+          turnOrdinal: outcome.turnOrdinal, operationCount: handoff.operationIds.length,
+          handoffOrdinal: outcome.progress.totalHandoffs + 1,
+          continuationMode: outcome.progress.mode,
+          noProgressHandoffStreak: outcome.progress.noProgressHandoffStreak,
+          progressReset: outcome.progress.progressReset,
+          lastMeaningfulProgressAt: outcome.progress.lastMeaningfulProgressAt,
+          lastMeaningfulProgressSequence: outcome.progress.lastMeaningfulProgressSequence,
+          progressAgeMs: outcome.progress.progressAgeMs,
+          ...(repairEscalation ? { repairEscalationLevel: repairEscalation.level,
+            repairErrorClass: repairEscalation.errorClass,
+            repairSourceOperationId: repairEscalation.sourceOperationId } : {}) });
+      this.logger.write("info", "turn.codex_agent_loop_handoff_started", {
+        conversationId: conversation.id, previousRunId: runId, runId: nextRunId, missionId: activeMissionId,
+        turnOrdinal: outcome.turnOrdinal, operationCount: handoff.operationIds.length, traceId: handoff.traceId,
         handoffOrdinal: outcome.progress.totalHandoffs + 1,
         continuationMode: outcome.progress.mode,
         noProgressHandoffStreak: outcome.progress.noProgressHandoffStreak,
         progressReset: outcome.progress.progressReset,
         lastMeaningfulProgressAt: outcome.progress.lastMeaningfulProgressAt,
         lastMeaningfulProgressSequence: outcome.progress.lastMeaningfulProgressSequence,
-        progressAgeMs: outcome.progress.progressAgeMs });
-    this.logger.write("info", "turn.codex_agent_loop_handoff_started", {
-      conversationId: conversation.id, previousRunId: runId, runId: nextRunId, missionId: activeMissionId,
-      turnOrdinal: outcome.turnOrdinal, operationCount: handoff.operationIds.length, traceId: handoff.traceId,
-      handoffOrdinal: outcome.progress.totalHandoffs + 1,
-      continuationMode: outcome.progress.mode,
-      noProgressHandoffStreak: outcome.progress.noProgressHandoffStreak,
-      progressReset: outcome.progress.progressReset,
-      lastMeaningfulProgressAt: outcome.progress.lastMeaningfulProgressAt,
-      lastMeaningfulProgressSequence: outcome.progress.lastMeaningfulProgressSequence,
-      progressAgeMs: outcome.progress.progressAgeMs,
+        progressAgeMs: outcome.progress.progressAgeMs,
+        ...(repairEscalation ? { repairEscalationLevel: repairEscalation.level,
+          repairErrorClass: repairEscalation.errorClass,
+          repairSourceOperationId: repairEscalation.sourceOperationId } : {}),
+      });
+      void this.executeTurn({ ...conversation, codexThreadId: threadId },
+        outcome.prompt, nextRunId, nextController, artifact);
     });
-    const threadId = outcome.context.attempt.codexThreadId ?? conversation.codexThreadId;
-    if (!threadId) throw new Error("Codex thread unavailable after agent-loop handoff");
-    void this.executeTurn({ ...conversation, codexThreadId: threadId },
-      outcome.prompt, nextRunId, nextController, artifact);
   }
 
   private async handleCompletionOutcome(conversation: ConversationRecord, runId: string, controller: AbortController,
@@ -758,28 +1007,45 @@ export class ConversationManager {
     let outcome = initial;
     if (outcome.action === "MODEL_VERIFY") {
       if (!this.completion || !this.active?.missionId) throw new Error("Model verifier lost its Mission context");
-      this.active.attemptId = outcome.context.attempt.id;
-      let verifierText: string | null = null;
-      let verifierError: string | null = null;
-      const threadId = outcome.context.attempt.codexThreadId ?? conversation.codexThreadId ?? undefined;
-      const verifierRun = await this.runner.runTurn({ conversationId: conversation.id, prompt: outcome.prompt,
-        cwd: conversation.cwd, model: conversation.model, effort: conversation.effort, ...(threadId ? { threadId } : {}) }, event => {
-        if (event.type === "thread.started" && typeof event.thread_id === "string" && this.active?.missionId && this.active.attemptId) {
-          this.missionRecovery?.bindThread(this.active.missionId, this.active.attemptId, event.thread_id);
+      const verification = outcome;
+      const missionId = this.active.missionId;
+      this.active.attemptId = verification.context.attempt.id;
+      const threadId = verification.context.attempt.codexThreadId ?? conversation.codexThreadId ?? undefined;
+      const runVerifier = async (): Promise<CompletionGateOutcome> => {
+        let verifierText: string | null = null;
+        let verifierError: string | null = null;
+        const verifierRun = await this.runner.runTurn({ conversationId: conversation.id, prompt: verification.prompt,
+          cwd: conversation.cwd, model: conversation.model, effort: conversation.effort,
+          ...(threadId ? { threadId } : {}) }, event => {
+          if (event.type === "thread.started" && typeof event.thread_id === "string"
+            && this.active?.missionId && this.active.attemptId) {
+            if (this.autonomousMode?.enabled) {
+              this.autonomousMode.bindCodexThread(this.active.missionId, this.active.attemptId, event.thread_id);
+            } else {
+              this.missionRecovery?.bindThread(this.active.missionId, this.active.attemptId, event.thread_id);
+            }
+          }
+          if ((event.type === "item.started" || event.type === "item.completed") && event.item?.type === "command_execution") {
+            throw new Error("Mission verifier attempted to execute a tool");
+          }
+          if (event.type === "item.completed" && event.item?.type === "agent_message" && typeof event.item.text === "string") {
+            verifierText = event.item.text;
+          }
+          if (event.type === "error") verifierError = typeof event.message === "string" ? event.message : "Verifier BrowserTurn failed";
+        }, controller.signal);
+        if (verifierRun.cancelled || verifierRun.exitCode !== 0 || verifierError || !verifierText) {
+          throw new Error(verifierError || verifierRun.stderr || "Verifier BrowserTurn completed without a decision");
         }
-        if ((event.type === "item.started" || event.type === "item.completed") && event.item?.type === "command_execution") {
-          throw new Error("Mission verifier attempted to execute a tool");
-        }
-        if (event.type === "item.completed" && event.item?.type === "agent_message" && typeof event.item.text === "string") {
-          verifierText = event.item.text;
-        }
-        if (event.type === "error") verifierError = typeof event.message === "string" ? event.message : "Verifier BrowserTurn failed";
-      }, controller.signal);
-      if (verifierRun.cancelled || verifierRun.exitCode !== 0 || verifierError || !verifierText) {
-        throw new Error(verifierError || verifierRun.stderr || "Verifier BrowserTurn completed without a decision");
+        const decision = parseModelVerifierDecision(verifierText, verification.nonce);
+        return this.completion!.finishModel(missionId, verification, decision);
+      };
+      if (this.autonomousMode?.enabled) {
+        outcome = (await this.autonomousMode.dispatchContinuation({ missionId, kind: "VERIFICATION",
+          stepId: verification.context.step.id, attemptId: verification.context.attempt.id,
+          ...(threadId ? { threadId } : {}) }, runVerifier)).value;
+      } else {
+        outcome = await runVerifier();
       }
-      const decision = parseModelVerifierDecision(verifierText, outcome.nonce);
-      outcome = this.completion.finishModel(this.active.missionId, outcome, decision);
     }
     if (outcome.action === "COMPLETE") {
       this.publishStatus(conversation.id, "验证通过，任务已完成。", "mission_verification_passed", { runId,
@@ -804,19 +1070,48 @@ export class ConversationManager {
     if (outcome.action === "REPAIR") {
       this.publishStatus(conversation.id, `发现未完成项，继续处理：\n${outcome.result.gaps.map(formatVerificationGap).join("\n")}`,
         "mission_gap_repair", { runId, verificationId: outcome.result.verificationId });
-      const nextRunId = randomUUID();
-      const nextController = new AbortController();
-      const repairArtifact = this.artifacts && this.missionRecovery
-        && this.artifacts.isPresentationRequest(outcome.context.mission.goal)
-        ? this.artifacts.prepare(conversation.id, nextRunId) : null;
-      this.active = { conversationId: conversation.id, controller: nextController, runId: nextRunId, artifact: repairArtifact,
-        missionId: outcome.context.mission.id, attemptId: outcome.context.attempt.id };
       const threadId = outcome.context.attempt.codexThreadId ?? conversation.codexThreadId;
-      void this.executeTurn({ ...conversation, ...(threadId ? { codexThreadId: threadId } : {}) },
-        outcome.prompt, nextRunId, nextController, repairArtifact);
-      return true;
+      return this.scheduleContinuation(conversation, { missionId: outcome.context.mission.id, kind: "REPAIR",
+        stepId: outcome.context.step.id, attemptId: outcome.context.attempt.id,
+        ...(threadId ? { threadId } : {}) }, () => {
+        const nextRunId = randomUUID();
+        const nextController = new AbortController();
+        const repairArtifact = this.artifacts && this.missionRecovery
+          && this.artifacts.isPresentationRequest(outcome.context.mission.goal)
+          ? this.artifacts.prepare(conversation.id, nextRunId) : null;
+        this.active = { conversationId: conversation.id, controller: nextController, runId: nextRunId,
+          artifact: repairArtifact, missionId: outcome.context.mission.id, attemptId: outcome.context.attempt.id };
+        void this.executeTurn({ ...conversation, ...(threadId ? { codexThreadId: threadId } : {}) },
+          outcome.prompt, nextRunId, nextController, repairArtifact);
+      });
     }
     return false;
+  }
+
+  private scheduleContinuation(conversation: ConversationRecord, input: AutonomousContinuationInput,
+    schedule: () => void): boolean {
+    if (!this.autonomousMode?.enabled) {
+      schedule();
+      return true;
+    }
+    void this.autonomousMode.dispatchContinuation(input, () => {
+      schedule();
+      return true;
+    }).catch(error => {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.write("error", "autonomous.continuation_dispatch_failed", {
+        conversationId: conversation.id,
+        missionId: input.missionId,
+        continuationKind: input.kind,
+        message: redactWorkbenchText(message),
+      });
+      if (!this.active) {
+        this.database.updateConversation(conversation.id, { status: "error" });
+        this.publishStatus(conversation.id, "Autonomous continuation could not be dispatched from its durable event.",
+          "autonomous_continuation_dispatch_failed", { missionId: input.missionId, continuationKind: input.kind });
+      }
+    });
+    return true;
   }
 
   private publishAssistant(conversationId: string, text: string, itemId: string | null): void {

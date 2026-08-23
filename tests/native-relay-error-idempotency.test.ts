@@ -8,7 +8,7 @@ import { parseRequest } from "../src/responses/parser";
 import type { AdapterEvent, CodexParsedRequest, CodexProviderConfig } from "../src/types";
 
 function relayNonceFromPrompt(prompt: string): string {
-  const match = prompt.match(/\[\[\[JDCLOUD_NATIVE_RELAY_V1_BEGIN:([a-f0-9]{32})\]\]\]/);
+  const match = prompt.match(/\[\[\[JDCLOUD_NATIVE_RELAY_V2_BEGIN:([a-f0-9]{32})\]\]\]/);
   if (!match) throw new Error("Native relay nonce missing from prompt");
   return match[1]!;
 }
@@ -822,7 +822,44 @@ test("completed malformed Native relay regenerates the entire decision and then 
   }
 });
 
-test("malformed Native relay exhausts two semantic regenerations with one cached structured failure", async () => {
+test("a uniquely recoverable completed relay frame dispatches one tool without regeneration", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-tolerant-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let browserStarts = 0;
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    browserStarts += 1;
+    const prepared = await turn.prepare();
+    try {
+      return frameForPrompt(prepared.text, {
+        decision: "tool_call",
+        calls: [{ name: "exec_command", arguments: { command: "Get-Date" } }],
+      }).replace("[[[ARGUMENTS_END]]]", "[[[ARGUMENTS_BEGIN]]]");
+    } finally {
+      prepared.release();
+    }
+  };
+  const adapter = createChatGptWebAdapter(provider);
+  const events: AdapterEvent[] = [];
+  try {
+    await adapter.runTurn!(nativeRelayRequest(), { headers: new Headers() }, event => events.push(event));
+    expect(browserStarts).toBe(1);
+    expect(events.filter(event => event.type === "tool_call_start")).toHaveLength(1);
+    expect(events.find(event => event.type === "tool_call_start")).toMatchObject({ name: "exec_command" });
+    expect(events.find(event => event.type === "tool_call_delta")).toMatchObject({
+      arguments: JSON.stringify({ command: "Get-Date" }),
+    });
+  } finally {
+    chatGptNativeRelayRuns.clear();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+test("ambiguous Native relay exhausts two semantic regenerations with one cached safe refusal", async () => {
   const provider: CodexProviderConfig = {
     adapter: "chatgpt-web",
     baseUrl: `browser://native-relay-malformed-exhausted-${process.pid}-${Date.now()}`,
@@ -849,12 +886,13 @@ test("malformed Native relay exhausts two semantic regenerations with one cached
     expect(replay).toEqual(first);
     expect(first.at(-1)).toMatchObject({
       type: "error",
-      status: 502,
-      errorType: "server_error",
-      code: "native_tool_relay_invalid_envelope",
+      status: 422,
+      errorType: "invalid_request_error",
+      code: "native_tool_relay_unsafe_to_execute",
       retryable: false,
     });
-    expect((first.at(-1) as Extract<AdapterEvent, { type: "error" }>).message).toContain("after 3 completed attempts");
+    expect((first.at(-1) as Extract<AdapterEvent, { type: "error" }>).message)
+      .toContain("no tool was dispatched");
   } finally {
     chatGptNativeRelayRuns.clear();
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;

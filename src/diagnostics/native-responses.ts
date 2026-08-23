@@ -314,6 +314,16 @@ function safeJsonParseMessage(error: unknown): string {
     .slice(0, 240);
 }
 
+function safeProtocolEvidence(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  if (value === "EOF" || value === "NON_MARKER" || value === "FRAMED_VALUE"
+    || value === "STRICT_JSON_VALUE" || value === "NEXT_PROTOCOL_MARKER") return value;
+  if (/^\[\[\[?[A-Z0-9_]+(?::[a-f0-9]{32})?\]\]\]?$/i.test(value)) {
+    return value.replace(/:[a-f0-9]{32}(?=\])/gi, ":<nonce>");
+  }
+  return safeRelayFragmentShape(value.slice(0, 96));
+}
+
 export function summarizeMalformedNativeRelay(
   text: string,
   error: unknown,
@@ -323,12 +333,33 @@ export function summarizeMalformedNativeRelay(
     ? error.parsePosition
     : undefined;
   const fragmentChars = 96;
+  const parseWindow = parsePosition === undefined
+    ? ""
+    : text.slice(parsePosition, parsePosition + 32);
+  const expected = error !== null && typeof error === "object" && "expected" in error
+    ? safeProtocolEvidence(error.expected)
+    : undefined;
+  const actual = error !== null && typeof error === "object" && "actual" in error
+    ? safeProtocolEvidence(error.actual)
+    : undefined;
   return {
     rawChars: text.length,
     rawBytes: Buffer.byteLength(text, "utf8"),
     rawSha256: createHash("sha256").update(text).digest("hex"),
     parseError: safeJsonParseMessage(error),
     ...(parsePosition !== undefined ? { parsePosition } : {}),
+    ...(error !== null && typeof error === "object"
+      && "code" in error && typeof error.code === "string"
+      ? { parseErrorCode: error.code }
+      : {}),
+    ...(expected ? { expected } : {}),
+    ...(actual ? { actual } : {}),
+    ...(parsePosition !== undefined ? {
+      parseWindowSafeFragment: safeRelayFragmentShape(parseWindow),
+      parseWindowCodePoints: [...parseWindow]
+        .map(char => `U+${char.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}`)
+        .join(" "),
+    } : {}),
     headSafeFragment: safeRelayFragmentShape(text.slice(0, fragmentChars)),
     tailSafeFragment: safeRelayFragmentShape(text.slice(-fragmentChars)),
   };

@@ -1,0 +1,372 @@
+import { describe, expect, test } from "bun:test";
+import { WorkbenchDatabase } from "../src/workbench/database";
+import { encodeCodexAgentLoopHandoff } from "../src/workbench/mission/agent-loop-handoff";
+import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
+import { MissionRepository } from "../src/workbench/mission/repository";
+import { AutonomousTurnPump } from "../src/workbench/autonomous/turn-pump";
+import { AUTONOMOUS_PATCH_FORMAT_REPAIR_POLICY } from "../src/workbench/autonomous/repair-escalation";
+import { classifyRepairDiagnostic, classifyRepairFailure, repairOperationStrategy,
+  repairOperationTargetKeys, isSuccessfulRepairVerification } from "../src/workbench/autonomous/repair-evidence-analyzer";
+import type { OperationSafetyClass } from "../src/workbench/mission/types";
+
+function harness() {
+  const database = new WorkbenchDatabase(":memory:");
+  const conversation = database.createConversation({ cwd: process.cwd(), model: "chatgpt-web/high", effort: "high" });
+  const repository = new MissionRepository(database);
+  const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "repair-escalation-test" });
+  const context = recovery.createTurnMission({ conversationId: conversation.id, title: "repair",
+    goal: "Create and verify a calculator project", threadId: "thread-repair-escalation" });
+  return { database, repository, recovery, pump: new AutonomousTurnPump(recovery), context };
+}
+
+function completeOperation(value: ReturnType<typeof harness>, ordinal: number, input: {
+  toolName: string;
+  output: unknown;
+  safetyClass?: OperationSafetyClass;
+  operationInput?: unknown;
+}) {
+  const mission = value.repository.getMission(value.context.mission.id)!;
+  const step = value.repository.listSteps(mission.id).find(candidate => candidate.id === mission.currentStepId)!;
+  const attempt = value.repository.listAttempts(mission.id).find(candidate => candidate.id === step.currentAttemptId)!;
+  let operation = value.repository.prepareOperation({ missionId: mission.id, stepId: step.id, attemptId: attempt.id,
+    operationKey: `repair-operation-${ordinal}`, toolName: input.toolName,
+    safetyClass: input.safetyClass ?? "VERIFIABLE_SIDE_EFFECT",
+    operationInput: input.operationInput ?? { ordinal, payload: `operation-${ordinal}` } }, mission.fencingToken);
+  operation = value.repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
+  operation = value.repository.transitionOperation(operation.id, "DISPATCHED", mission.fencingToken);
+  return value.repository.transitionOperation(operation.id, "COMPLETED", mission.fencingToken, { output: input.output });
+}
+
+function decide(value: ReturnType<typeof harness>, operationId: string, ordinal: number) {
+  return value.pump.decideAfterCompletedTurn(value.context.mission.id,
+    encodeCodexAgentLoopHandoff({ schemaVersion: 1, kind: "COMPLETED_OPERATION_RECONCILIATION",
+      missionId: value.context.mission.id, operationIds: [operationId], traceId: `repair-${ordinal}` }));
+}
+
+const MALFORMED_PATCH = {
+  type: "custom_tool_call_output",
+  output: "apply_patch verification failed: invalid hunk at line 7, '' is not a valid hunk header",
+};
+
+describe("Autonomous repair strategy escalation", () => {
+  test("the native-turn policy prohibits a third patch-format retry without choosing code semantics", () => {
+    expect(AUTONOMOUS_PATCH_FORMAT_REPAIR_POLICY).toContain("first apply_patch format failure");
+    expect(AUTONOMOUS_PATCH_FORMAT_REPAIR_POLICY).toContain("second apply_patch format failure");
+    expect(AUTONOMOUS_PATCH_FORMAT_REPAIR_POLICY).toContain("apply_patch is prohibited");
+    expect(AUTONOMOUS_PATCH_FORMAT_REPAIR_POLICY).toContain("use Get-Content");
+    expect(AUTONOMOUS_PATCH_FORMAT_REPAIR_POLICY).toContain("whole-file rewrite or a Python file-editing script");
+    expect(AUTONOMOUS_PATCH_FORMAT_REPAIR_POLICY).toContain("Do not make a third apply_patch call");
+    expect(AUTONOMOUS_PATCH_FORMAT_REPAIR_POLICY).toContain("two failures with the same authoritative diagnostic");
+    expect(AUTONOMOUS_PATCH_FORMAT_REPAIR_POLICY).toContain("without literal leading-space runs");
+    expect(AUTONOMOUS_PATCH_FORMAT_REPAIR_POLICY).toContain("escaped character sequences, encoded bytes, or runtime repetition");
+    expect(AUTONOMOUS_PATCH_FORMAT_REPAIR_POLICY).toContain("zero tests executed is not successful verification");
+    expect(AUTONOMOUS_PATCH_FORMAT_REPAIR_POLICY).not.toContain("calculator.py");
+  });
+
+  test("escalates repeated repair failures through three bounded same-thread strategies", () => {
+    const value = harness();
+    try {
+      const first = completeOperation(value, 1, { toolName: "apply_patch", output: MALFORMED_PATCH });
+      const level1 = decide(value, first.id, 1);
+      expect(level1.action).toBe("HANDOFF");
+      if (level1.action !== "HANDOFF" || level1.outcome.action !== "CONTINUE") throw new Error("Level 1 missing");
+      expect(level1.repairEscalation).toMatchObject({ level: 1, errorClass: "PATCH_FORMAT_REJECTED",
+        sourceOperationId: first.id });
+      expect(level1.outcome.prompt).toContain("Use a patch-level repair once");
+      expect(level1.outcome.context.attempt.codexThreadId).toBe("thread-repair-escalation");
+
+      const duplicate = decide(value, first.id, 2);
+      expect(duplicate.action).toBe("HANDOFF");
+      if (duplicate.action === "HANDOFF") expect(duplicate.repairEscalation).toBeNull();
+
+      const second = completeOperation(value, 2, { toolName: "apply_patch", output: MALFORMED_PATCH });
+      const level2 = decide(value, second.id, 3);
+      expect(level2.action).toBe("HANDOFF");
+      if (level2.action !== "HANDOFF" || level2.outcome.action !== "CONTINUE") throw new Error("Level 2 missing");
+      expect(level2.repairEscalation).toMatchObject({ level: 2, sameFailureCount: 2 });
+      expect(level2.repairEscalation).toMatchObject({ patchRetryAllowed: false,
+        prohibitedToolNames: ["apply_patch"] });
+      expect(level2.outcome.prompt).toContain("apply_patch is prohibited");
+      expect(level2.outcome.prompt).toContain("use Get-Content");
+      expect(level2.outcome.prompt).toContain("whole-file rewrite or a Python file-editing script");
+
+      const read = completeOperation(value, 3, { toolName: "shell_command", safetyClass: "READ_ONLY",
+        output: { output: "current file contents", exitCode: 0 } });
+      const afterRead = decide(value, read.id, 4);
+      expect(afterRead.action).toBe("HANDOFF");
+      if (afterRead.action === "HANDOFF") expect(afterRead.repairEscalation).toBeNull();
+
+      const third = completeOperation(value, 4, { toolName: "apply_patch", output: MALFORMED_PATCH });
+      const level3 = decide(value, third.id, 5);
+      expect(level3.action).toBe("HANDOFF");
+      if (level3.action !== "HANDOFF" || level3.outcome.action !== "CONTINUE") throw new Error("Level 3 missing");
+      expect(level3.repairEscalation).toMatchObject({ level: 3, sameFailureCount: 3 });
+      expect(level3.outcome.prompt).toContain("apply_patch remains prohibited");
+      expect(level3.outcome.prompt).toContain("whole-file rewrite or a Python file-editing script");
+      expect(level3.outcome.prompt).toContain("Codex must choose all content, commands, paths");
+
+      const checkpoints = value.repository.listCheckpoints(value.context.mission.id).filter(checkpoint =>
+        (checkpoint.state as Record<string, unknown>)?.missionEvent === "AUTONOMOUS_REPAIR_ESCALATED");
+      expect(checkpoints.map(checkpoint => (checkpoint.state as Record<string, unknown>).repairLevel)).toEqual([1, 2, 3]);
+      expect(checkpoints.every(checkpoint =>
+        (checkpoint.state as Record<string, unknown>).semanticDecisionOwner === "CODEX")).toBe(true);
+    } finally { value.database.close(); }
+  });
+
+  test("a successful side-effect operation records convergence and resets the bounded sequence", () => {
+    const value = harness();
+    try {
+      const failed = completeOperation(value, 1, { toolName: "apply_patch", output: MALFORMED_PATCH });
+      decide(value, failed.id, 1);
+      const rewrite = completeOperation(value, 2, { toolName: "shell_command", safetyClass: "VERIFIABLE_SIDE_EFFECT",
+        operationInput: { command: "rewrite calculator.py; python -m unittest test_calculator.py" },
+        output: { output: "calculator.py rewritten\nRan 2 tests\nOK", exitCode: 0 } });
+      const converged = decide(value, rewrite.id, 2);
+      expect(converged.action).toBe("HANDOFF");
+      if (converged.action === "HANDOFF") expect(converged.repairEscalation).toBeNull();
+      expect(value.repository.listCheckpoints(value.context.mission.id).some(checkpoint => {
+        const state = checkpoint.state as Record<string, unknown>;
+        return state?.missionEvent === "AUTONOMOUS_REPAIR_CONVERGED"
+          && state.sourceOperationId === rewrite.id && state.semanticDecisionOwner === "CODEX";
+      })).toBe(true);
+
+      const laterFailure = completeOperation(value, 3, { toolName: "apply_patch", output: MALFORMED_PATCH });
+      const restarted = decide(value, laterFailure.id, 3);
+      expect(restarted.action).toBe("HANDOFF");
+      if (restarted.action === "HANDOFF") expect(restarted.repairEscalation?.level).toBe(1);
+    } finally { value.database.close(); }
+  });
+
+  test("a successful repair that proceeds directly to final still records convergence", () => {
+    const value = harness();
+    try {
+      const failed = completeOperation(value, 1, { toolName: "apply_patch", output: MALFORMED_PATCH });
+      decide(value, failed.id, 1);
+      const rewrite = completeOperation(value, 2, { toolName: "shell_command", safetyClass: "VERIFIABLE_SIDE_EFFECT",
+        operationInput: { command: "rewrite calculator.py; python -m unittest test_calculator.py" },
+        output: { output: "project files written\nRan 2 tests\nOK", exitCode: 0 } });
+      expect(value.pump.decideAfterCompletedTurn(value.context.mission.id, "Calculator created and tests pass."))
+        .toEqual({ action: "CANDIDATE_FINAL" });
+      expect(value.repository.listCheckpoints(value.context.mission.id).some(checkpoint => {
+        const state = checkpoint.state as Record<string, unknown>;
+        return state?.missionEvent === "AUTONOMOUS_REPAIR_CONVERGED" && state.sourceOperationId === rewrite.id;
+      })).toBe(true);
+    } finally { value.database.close(); }
+  });
+
+  test("a completed native turn retrospectively persists a two-failure patch policy and convergence", () => {
+    const value = harness();
+    try {
+      completeOperation(value, 1, { toolName: "apply_patch", output: MALFORMED_PATCH });
+      completeOperation(value, 2, { toolName: "apply_patch", output: MALFORMED_PATCH });
+      completeOperation(value, 3, { toolName: "shell_command", safetyClass: "READ_ONLY",
+        operationInput: { command: "Get-Content calculator.py" },
+        output: { exitCode: 0, output: "current calculator.py" } });
+      completeOperation(value, 4, { toolName: "shell_command", safetyClass: "VERIFIABLE_SIDE_EFFECT",
+        operationInput: { command: "python rewrite.py" }, output: { exitCode: 0, output: "file rewritten" } });
+      const tests = completeOperation(value, 5, { toolName: "shell_command", safetyClass: "READ_ONLY",
+        operationInput: { command: "python -m unittest -v" },
+        output: { exitCode: 0, output: "Ran 3 tests in 0.010s\nOK" } });
+
+      expect(value.pump.decideAfterCompletedTurn(value.context.mission.id, "Calculator complete."))
+        .toEqual({ action: "CANDIDATE_FINAL" });
+      const repairStates = value.repository.listCheckpoints(value.context.mission.id)
+        .map(checkpoint => checkpoint.state as Record<string, unknown>)
+        .filter(state => ["AUTONOMOUS_REPAIR_ESCALATED", "AUTONOMOUS_REPAIR_CONVERGED"]
+          .includes(String(state.missionEvent)));
+      expect(repairStates).toHaveLength(2);
+      expect(repairStates[0]).toMatchObject({ missionEvent: "AUTONOMOUS_REPAIR_ESCALATED",
+        repairLevel: 2, patchRetryAllowed: false, prohibitedToolNames: ["apply_patch"] });
+      expect(repairStates[1]).toMatchObject({ missionEvent: "AUTONOMOUS_REPAIR_CONVERGED",
+        sourceOperationId: tests.id, priorRepairLevel: 2 });
+    } finally { value.database.close(); }
+  });
+
+  test("a fourth failed repair becomes WAITING_USER without dispatching or erasing operation history", () => {
+    const value = harness();
+    try {
+      for (let ordinal = 1; ordinal <= 3; ordinal += 1) {
+        const operation = completeOperation(value, ordinal, { toolName: "apply_patch", output: MALFORMED_PATCH });
+        const decision = decide(value, operation.id, ordinal);
+        expect(decision.action).toBe("HANDOFF");
+      }
+      const fourth = completeOperation(value, 4, { toolName: "apply_patch", output: MALFORMED_PATCH });
+      const stopped = decide(value, fourth.id, 4);
+      expect(stopped).toMatchObject({ action: "REPAIR_WAITING_USER", repairEscalation: {
+        level: 4, sourceOperationId: fourth.id, reasonCode: "REPAIR_STRATEGY_ESCALATION_EXHAUSTED",
+      } });
+      expect(value.repository.getMission(value.context.mission.id)?.status).toBe("WAITING_USER");
+      expect(value.repository.listSteps(value.context.mission.id).at(-1)?.status).toBe("WAITING_USER");
+      expect(value.repository.listAttempts(value.context.mission.id).at(-1)).toMatchObject({
+        status: "FAILED_RECOVERABLE", failureCode: "REPAIR_STRATEGY_ESCALATION_EXHAUSTED",
+      });
+      expect(value.repository.listOperations(value.context.mission.id)).toHaveLength(4);
+      expect(value.repository.listOperations(value.context.mission.id).every(operation =>
+        operation.status === "COMPLETED")).toBe(true);
+      const dispatches = value.repository.listCheckpoints(value.context.mission.id).filter(checkpoint =>
+        checkpoint.eventType === "TOOL_DISPATCHED");
+      expect(new Set(dispatches.map(checkpoint => checkpoint.operationId)).size).toBe(4);
+    } finally { value.database.close(); }
+  });
+
+  test("Level 3 evidence collection does not exhaust the mutation budget before Codex can repair", () => {
+    const value = harness();
+    try {
+      const rewrite1 = completeOperation(value, 1, { toolName: "shell_command",
+        operationInput: { command: "python rewrite.py" },
+        output: { exitCode: 1, output: "IndentationError: expected an indented block in calculator.py" } });
+      decide(value, rewrite1.id, 1);
+      const rewrite2 = completeOperation(value, 2, { toolName: "shell_command",
+        operationInput: { command: "python rewrite-again.py" },
+        output: { exitCode: 1, output: "IndentationError: expected an indented block in calculator.py" } });
+      decide(value, rewrite2.id, 2);
+      const rewrite3 = completeOperation(value, 3, { toolName: "shell_command",
+        operationInput: { command: "Set-Content calculator.py $content" },
+        output: { exitCode: 1, output: "IndentationError: expected an indented block in calculator.py" } });
+      const level3 = decide(value, rewrite3.id, 3);
+      expect(level3.action).toBe("HANDOFF");
+      if (level3.action !== "HANDOFF") throw new Error("Level 3 missing");
+      expect(level3.repairEscalation).toMatchObject({ level: 3 });
+      expect(level3.outcome.action === "CONTINUE" ? level3.outcome.prompt : "")
+        .toContain("whitespace-preserving serialization mechanism");
+      expect(level3.outcome.action === "CONTINUE" ? level3.outcome.prompt : "")
+        .toContain("without literal leading-space runs");
+      expect(level3.outcome.action === "CONTINUE" ? level3.outcome.prompt : "")
+        .toContain("escaped character sequences, encoded bytes, or runtime repetition");
+
+      const evidence = completeOperation(value, 4, { toolName: "shell_command", safetyClass: "READ_ONLY",
+        operationInput: { command: "Get-Content calculator.py; python -m unittest" },
+        output: { exitCode: 1, output: "calculator.py current state\nIndentationError: expected an indented block" } });
+      const afterEvidence = decide(value, evidence.id, 4);
+      expect(afterEvidence.action).toBe("HANDOFF");
+      if (afterEvidence.action !== "HANDOFF") throw new Error("Evidence continuation missing");
+      expect(afterEvidence.repairEscalation).toMatchObject({ level: 3, strategy: "TEST_EXECUTION",
+        fileStateRead: true, verificationRerun: true });
+      expect(value.repository.getMission(value.context.mission.id)?.status).not.toBe("WAITING_USER");
+
+      const failedMutation = completeOperation(value, 5, { toolName: "shell_command",
+        operationInput: { command: "Set-Content calculator.py $otherContent" },
+        output: { exitCode: 1, output: "IndentationError: expected an indented block in calculator.py" } });
+      expect(decide(value, failedMutation.id, 5).action).toBe("REPAIR_WAITING_USER");
+    } finally { value.database.close(); }
+  });
+
+  test("same file, diagnostic, and patch mechanism forces evidence refresh and a different structural level", () => {
+    const value = harness();
+    try {
+      const patchInput = { input: "*** Begin Patch\n*** Update File: calculator.py\n@@ bad\n*** End Patch" };
+      const first = completeOperation(value, 1, { toolName: "apply_patch", operationInput: patchInput,
+        output: MALFORMED_PATCH });
+      decide(value, first.id, 1);
+      const second = completeOperation(value, 2, { toolName: "apply_patch", operationInput: patchInput,
+        output: MALFORMED_PATCH });
+      const decision = decide(value, second.id, 2);
+      expect(decision.action).toBe("HANDOFF");
+      if (decision.action !== "HANDOFF" || decision.outcome.action !== "CONTINUE") throw new Error("handoff missing");
+      expect(decision.repairEscalation).toMatchObject({ level: 2, diagnosticClass: "PATCH_FORMAT_ERROR",
+        strategy: "PATCH", targetKeys: ["calculator.py"], sameFailureCount: 2,
+        fileStateRead: false, verificationRerun: false, patchRetryAllowed: false,
+        prohibitedToolNames: ["apply_patch"] });
+      expect(decision.outcome.prompt).toContain("Latest file state reacquired since the prior failed repair: false");
+      expect(decision.outcome.prompt).toContain("Latest verification rerun since the prior failed repair: false");
+      expect(decision.outcome.prompt).toContain("apply_patch is prohibited");
+    } finally { value.database.close(); }
+  });
+
+  test("three patch-format failures inside one Codex turn immediately require non-patch Level 3", () => {
+    const value = harness();
+    try {
+      let latest = completeOperation(value, 1, { toolName: "apply_patch", output: MALFORMED_PATCH });
+      latest = completeOperation(value, 2, { toolName: "apply_patch", output: MALFORMED_PATCH });
+      latest = completeOperation(value, 3, { toolName: "apply_patch", output: MALFORMED_PATCH });
+      const decision = decide(value, latest.id, 1);
+      expect(decision.action).toBe("HANDOFF");
+      if (decision.action !== "HANDOFF") throw new Error("handoff missing");
+      expect(decision.repairEscalation).toMatchObject({ level: 3, sameFailureCount: 3,
+        patchRetryAllowed: false, prohibitedToolNames: ["apply_patch"] });
+      expect(decision.outcome.action === "CONTINUE" ? decision.outcome.prompt : "")
+        .toContain("apply_patch remains prohibited");
+      expect(decision.outcome.action === "CONTINUE" ? decision.outcome.prompt : "")
+        .toContain("whole-file rewrite or a Python file-editing script");
+    } finally { value.database.close(); }
+  });
+
+  test("zero-test success cannot reset patch failure policy or hide a supplied patch failure", () => {
+    const value = harness();
+    try {
+      const first = completeOperation(value, 1, { toolName: "apply_patch", output: MALFORMED_PATCH });
+      decide(value, first.id, 1);
+      const second = completeOperation(value, 2, { toolName: "apply_patch", output: MALFORMED_PATCH });
+      const zeroTests = completeOperation(value, 3, { toolName: "shell_command", safetyClass: "READ_ONLY",
+        operationInput: { command: "Get-Content calculator.py; python -m unittest -v" },
+        output: { exitCode: 0, output: "Ran 0 tests in 0.000s\nOK" } });
+      expect(isSuccessfulRepairVerification(zeroTests)).toBe(false);
+      const combined = value.pump.decideAfterCompletedTurn(value.context.mission.id,
+        encodeCodexAgentLoopHandoff({ schemaVersion: 1, kind: "COMPLETED_OPERATION_RECONCILIATION",
+          missionId: value.context.mission.id, operationIds: [second.id, zeroTests.id], traceId: "zero-test" }));
+      expect(combined.action).toBe("HANDOFF");
+      if (combined.action !== "HANDOFF") throw new Error("handoff missing");
+      expect(combined.repairEscalation).toMatchObject({ level: 2, sourceOperationId: second.id,
+        sameFailureCount: 2, patchRetryAllowed: false, prohibitedToolNames: ["apply_patch"] });
+      expect(value.repository.listCheckpoints(value.context.mission.id).some(checkpoint =>
+        (checkpoint.state as Record<string, unknown>)?.missionEvent === "AUTONOMOUS_REPAIR_CONVERGED")).toBe(false);
+    } finally { value.database.close(); }
+  });
+
+  test("a new indentation diagnostic starts a new repair sequence instead of exhausting the patch sequence", () => {
+    const value = harness();
+    try {
+      for (let ordinal = 1; ordinal <= 3; ordinal += 1) {
+        const operation = completeOperation(value, ordinal, { toolName: "apply_patch", output: MALFORMED_PATCH });
+        decide(value, operation.id, ordinal);
+      }
+      const testFailure = completeOperation(value, 4, { toolName: "shell_command", safetyClass: "READ_ONLY",
+        operationInput: { command: "python -m unittest test_calculator.py" },
+        output: { exitCode: 1, output: "File 'test_calculator.py', line 6\nIndentationError: expected an indented block" } });
+      const reset = decide(value, testFailure.id, 4);
+      expect(reset.action).toBe("HANDOFF");
+      if (reset.action !== "HANDOFF") throw new Error("handoff missing");
+      expect(reset.repairEscalation).toMatchObject({ level: 1, diagnosticClass: "INDENTATION_ERROR",
+        strategy: "TEST_EXECUTION", targetKeys: ["test_calculator.py"] });
+      expect(value.repository.getMission(value.context.mission.id)?.status).not.toBe("WAITING_USER");
+    } finally { value.database.close(); }
+  });
+
+  test("a successful write alone does not converge; only a passing verification does", () => {
+    const value = harness();
+    try {
+      const failed = completeOperation(value, 1, { toolName: "shell_command", safetyClass: "READ_ONLY",
+        operationInput: { command: "python -m unittest test_calculator.py" },
+        output: { exitCode: 1, output: "IndentationError: expected an indented block in test_calculator.py" } });
+      decide(value, failed.id, 1);
+      const write = completeOperation(value, 2, { toolName: "shell_command", safetyClass: "VERIFIABLE_SIDE_EFFECT",
+        operationInput: { command: "Set-Content test_calculator.py $content" },
+        output: { exitCode: 0, output: "file written" } });
+      const afterWrite = decide(value, write.id, 2);
+      expect(afterWrite.action).toBe("HANDOFF");
+      expect(value.repository.listCheckpoints(value.context.mission.id).some(checkpoint =>
+        (checkpoint.state as Record<string, unknown>)?.missionEvent === "AUTONOMOUS_REPAIR_CONVERGED")).toBe(false);
+
+      const testPass = completeOperation(value, 3, { toolName: "shell_command", safetyClass: "READ_ONLY",
+        operationInput: { command: "python -m unittest test_calculator.py" },
+        output: { exitCode: 0, output: "Ran 2 tests\nOK" } });
+      decide(value, testPass.id, 3);
+      expect(value.repository.listCheckpoints(value.context.mission.id).some(checkpoint =>
+        (checkpoint.state as Record<string, unknown>)?.missionEvent === "AUTONOMOUS_REPAIR_CONVERGED")).toBe(true);
+    } finally { value.database.close(); }
+  });
+
+  test("classifies diagnostic and strategy evidence without interpreting source code", () => {
+    const value = harness();
+    try {
+      const operation = completeOperation(value, 1, { toolName: "shell_command", safetyClass: "READ_ONLY",
+        operationInput: { command: "Get-Content calculator.py; python -m unittest test_calculator.py" },
+        output: { exitCode: 1, output: "File 'test_calculator.py', line 6\nIndentationError: expected an indented block" } });
+      expect(classifyRepairDiagnostic(JSON.stringify(operation.output))).toBe("INDENTATION_ERROR");
+      expect(repairOperationStrategy(operation)).toBe("TEST_EXECUTION");
+      expect(repairOperationTargetKeys(operation)).toEqual(["calculator.py", "test_calculator.py"]);
+      expect(classifyRepairFailure(operation)).toMatchObject({ diagnosticClass: "INDENTATION_ERROR",
+        strategy: "TEST_EXECUTION" });
+    } finally { value.database.close(); }
+  });
+});

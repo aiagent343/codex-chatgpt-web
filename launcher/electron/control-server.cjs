@@ -91,8 +91,9 @@ class BrowserControlServer {
       return;
     }
     const isTurn = request.url === "/v1/turn/start" || request.url === "/v1/turn/end";
+    const isNodeRecovery = request.url === "/v1/node/recover";
     const isSessionInspect = request.url === "/v1/session/inspect";
-    if (request.method !== "POST" || (!isTurn && !isSessionInspect)) {
+    if (request.method !== "POST" || (!isTurn && !isNodeRecovery && !isSessionInspect)) {
       writeJson(response, 404, { error: "not_found" });
       return;
     }
@@ -111,8 +112,32 @@ class BrowserControlServer {
       if (!Number.isInteger(body.helperPid) || body.helperPid < 1) {
         throw new Error("browser helper pid is invalid");
       }
+      if (isNodeRecovery) {
+        if (!Number.isInteger(body.attempt) || body.attempt < 1 || body.attempt > 5) {
+          throw new Error("browser node recovery attempt is invalid");
+        }
+        if (typeof body.reasonCode !== "string" || !/^[a-z0-9_]{3,80}$/.test(body.reasonCode)) {
+          throw new Error("browser node recovery reason code is invalid");
+        }
+        const readiness = await host.recoverBrowserNode(
+          body.traceId,
+          body.helperPid,
+          body.attempt,
+          body.reasonCode,
+        );
+        this.logger.info("browser.node_recovered", {
+          traceId: body.traceId,
+          attempt: body.attempt,
+          reasonCode: body.reasonCode,
+        });
+        writeJson(response, 200, readiness);
+        return;
+      }
       const preferences = this.getPreferences();
       if (request.url === "/v1/turn/start") {
+        if (typeof host.ensureTurnAdmissionReady === "function") {
+          await host.ensureTurnAdmissionReady();
+        }
         const lease = host.beginTurn(body.traceId, preferences.showBrowserDuringTurns === true, body.helperPid);
         this.logger.info("browser.turn_started", { traceId: body.traceId });
         writeJson(response, 200, { ok: true, ...lease });

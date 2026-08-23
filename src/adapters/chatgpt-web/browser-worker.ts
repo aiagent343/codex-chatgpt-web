@@ -43,7 +43,11 @@ import {
   selectChatGptEffortSliderIndex,
 } from "../../chatgpt-session";
 import { loginVerificationMarkerPath } from "../../browser-login";
-import { connectLauncherBrowserHost, notifyLauncherTurn } from "../../launcher-browser-host";
+import {
+  connectLauncherBrowserHost,
+  notifyLauncherTurn,
+  recoverLauncherBrowserNode,
+} from "../../launcher-browser-host";
 import { resolveChatGptWebContextLimits } from "../../chatgpt-web-models";
 import { LauncherBrowserHelperClient } from "./launcher-helper-client";
 import { MAX_CHATGPT_BROWSER_TABS } from "./concurrency";
@@ -456,6 +460,8 @@ const CHATGPT_BROWSER_NODE_AVAILABILITY_CODES = new Set([
   "chatgpt_network_unreachable",
   "chatgpt_composer_not_ready",
   "chatgpt_prompt_integrity_failure",
+  "chatgpt_model_selector_timeout",
+  "chatgpt_effort_selector_timeout",
 ]);
 
 export function isRetryableChatGptBrowserNodeAvailabilityError(error: unknown): error is ChatGptWebAdapterError {
@@ -576,7 +582,7 @@ export async function runChatGptBrowserTurnWithNodeFailoverRetry<T extends {
 }>(
   turn: T,
   runAttempt: (attemptTurn: T) => Promise<string>,
-  onRetry?: (attempt: number, error: ChatGptWebAdapterError) => void,
+  onRetry?: (attempt: number, error: ChatGptWebAdapterError) => void | Promise<void>,
   limit = CHATGPT_BROWSER_NODE_FAILOVER_LIMIT,
 ): Promise<string> {
   let lastError: unknown;
@@ -593,10 +599,63 @@ export async function runChatGptBrowserTurnWithNodeFailoverRetry<T extends {
         || !isRetryableChatGptBrowserNodeAvailabilityError(error)) {
         throw error;
       }
-      onRetry?.(attempt + 1, error);
+      await onRetry?.(attempt + 1, error);
     }
   }
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
+}
+
+export const CHATGPT_BROWSER_READINESS_STATES = [
+  "browser_ready",
+  "page_ready",
+  "auth_ready",
+  "model_selector_ready",
+  "turn_ready",
+] as const;
+
+export type ChatGptBrowserReadinessState = typeof CHATGPT_BROWSER_READINESS_STATES[number];
+
+export class ChatGptBrowserTurnReadiness {
+  private stateIndex = -1;
+
+  constructor(
+    readonly traceId: string,
+    private readonly onTransition?: (
+      state: ChatGptBrowserReadinessState,
+      snapshot: Readonly<Record<ChatGptBrowserReadinessState, boolean>>,
+    ) => void,
+  ) {}
+
+  transition(state: ChatGptBrowserReadinessState): void {
+    const nextIndex = CHATGPT_BROWSER_READINESS_STATES.indexOf(state);
+    if (nextIndex !== this.stateIndex + 1) {
+      throw new Error(
+        `ChatGPT browser readiness transition was out of order`
+        + ` (trace=${this.traceId}; current=${this.current ?? "created"}; next=${state})`,
+      );
+    }
+    this.stateIndex = nextIndex;
+    this.onTransition?.(state, this.snapshot());
+  }
+
+  get current(): ChatGptBrowserReadinessState | undefined {
+    return CHATGPT_BROWSER_READINESS_STATES[this.stateIndex];
+  }
+
+  snapshot(): Readonly<Record<ChatGptBrowserReadinessState, boolean>> {
+    return Object.freeze(Object.fromEntries(
+      CHATGPT_BROWSER_READINESS_STATES.map((state, index) => [state, index <= this.stateIndex]),
+    ) as Record<ChatGptBrowserReadinessState, boolean>);
+  }
+
+  assertTurnReady(): void {
+    if (this.current !== "turn_ready") {
+      throw new Error(
+        `ChatGPT browser turn cannot submit before transport readiness`
+        + ` (trace=${this.traceId}; current=${this.current ?? "created"})`,
+      );
+    }
+  }
 }
 
 export interface ChatGptVisibleTraceBlock {
@@ -1203,11 +1262,22 @@ export class ChatGptBrowserWorker {
               + ` retrying in a fresh Temporary Chat attempt=${attempt}/${CHATGPT_EMPTY_RESPONSE_RETRY_LIMIT}`,
             ),
           ),
-          (attempt, error) => console.warn(
-            `[chatgpt-web] browser turn ${turn.traceId} node failover`
-            + ` attempt=${attempt}/${CHATGPT_BROWSER_NODE_FAILOVER_LIMIT}`
-            + ` code=${error.code}`,
-          ),
+          async (attempt, error) => {
+            console.warn(
+              `[chatgpt-web] browser turn ${turn.traceId} node failover`
+              + ` attempt=${attempt}/${CHATGPT_BROWSER_NODE_FAILOVER_LIMIT}`
+              + ` code=${error.code}`,
+            );
+            const evidence = await recoverLauncherBrowserNode(
+              this.config.browserHostDescriptorPath!,
+              { traceId: turn.traceId, helperPid: process.pid, attempt, reasonCode: error.code },
+            );
+            console.info(`[chatgpt-web] browser node recovery ${JSON.stringify({
+              traceId: turn.traceId,
+              attempt,
+              ...evidence,
+            })}`);
+          },
         );
       }
       return runChatGptBrowserTurnWithNodeFailoverRetry(
@@ -2246,6 +2316,10 @@ export class ChatGptBrowserWorker {
     let outboundRequestPage: Page | undefined;
     let outboundRequestListener: ((request: Request) => void) | undefined;
     const outboundRequests: ChatGptOutboundRequestEvidence[] = [];
+    const readiness = new ChatGptBrowserTurnReadiness(turn.traceId, (state, snapshot) => {
+      console.info(`[chatgpt-web] browser readiness ${JSON.stringify({ traceId: turn.traceId, state, ...snapshot })}`);
+      diagnostics.record(`readiness-${state}`, snapshot);
+    });
     try {
       if (turn.abortSignal?.aborted) throw new DOMException("ChatGPT web turn aborted", "AbortError");
       const estimatedInputTokens = estimateCompiledChatGptWebInputTokens(prepared, turn.modelId);
@@ -2278,6 +2352,7 @@ export class ChatGptBrowserWorker {
       if (!launcherSurfaceId) managedPage = page;
       if (launcherSurfaceId) await ensureChatGptOperationalViewport(page);
       diagnosticPage = page;
+      readiness.transition("browser_ready");
       await diagnostics.capture(page, "browser-page-acquired");
       let transportPlan = createLosslessTransportPlan(prepared.text, turn.traceId);
       if (
@@ -2327,6 +2402,7 @@ export class ChatGptBrowserWorker {
         throw classifyPreSubmitBrowserError(error, turn.traceId, "composer_ready");
       }
       await diagnostics.capture(page, "composer-ready");
+      readiness.transition("page_ready");
       await this.runStage(turn.traceId, "session_verification", browserStageTimeouts.sessionVerification, async () => {
         try {
           await throwIfChatGptSessionFailureAlert(page);
@@ -2337,6 +2413,7 @@ export class ChatGptBrowserWorker {
         }
       });
       await diagnostics.capture(page, "session-verified");
+      readiness.transition("auth_ready");
       let mode = await this.runStage(turn.traceId, "effort_selection", browserStageTimeouts.effortSelection, () => (
         this.selectModelAndEffort(
           page,
@@ -2347,6 +2424,7 @@ export class ChatGptBrowserWorker {
         )
       ));
       await diagnostics.capture(page, "effort-selection-complete");
+      readiness.transition("model_selector_ready");
       await this.runStage(
         turn.traceId,
         "lossless_transport",
@@ -2419,6 +2497,8 @@ export class ChatGptBrowserWorker {
         await settleChatGptUi();
         await diagnostics.capture(page, "send-ready");
         await throwIfChatGptSessionFailureAlert(page);
+        readiness.transition("turn_ready");
+        readiness.assertTurnReady();
         await sendButton.press("Enter");
         const evidence = await this.waitForSubmissionAccepted(
           page,

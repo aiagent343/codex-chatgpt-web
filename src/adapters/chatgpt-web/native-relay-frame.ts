@@ -6,7 +6,7 @@ import {
 } from "./native-tool-decision";
 
 const NONCE_PATTERN = /^[a-f0-9]{32}$/;
-export const NATIVE_RELAY_FRAME_VERSION = 1;
+export const NATIVE_RELAY_FRAME_VERSION = 2;
 export const NATIVE_RELAY_MAX_FRAME_CHARS = 4_000_000;
 const MAX_RAW_STRING_CHARS = 2_000_000;
 const MAX_CONTAINER_ITEMS = 4_096;
@@ -22,13 +22,40 @@ export type NativeRelayFrameSemantic =
 export class NativeToolRelayFrameError extends Error {
   readonly code: string;
   readonly parsePosition: number;
+  readonly expected?: string;
+  readonly actual?: string;
 
-  constructor(message: string, code: string, parsePosition: number) {
+  constructor(message: string, code: string, parsePosition: number, expected?: string, actual?: string) {
     super(`ChatGPT native tool relay returned malformed envelope: ${message}`);
     this.name = "NativeToolRelayFrameError";
     this.code = code;
     this.parsePosition = parsePosition;
+    this.expected = expected;
+    this.actual = actual;
   }
+}
+
+export type NativeRelayToleranceRepairKind =
+  | "INSERT_MISSING_END"
+  | "REPLACE_OPEN_WITH_END"
+  | "NORMALIZE_BRACKET_WIDTH"
+  | "NORMALIZE_INTERNAL_NONCE"
+  | "REMOVE_DUPLICATE_FRAME"
+  | "WRAP_IMPLICIT_OBJECT"
+  | "PARSE_STRICT_JSON_VALUE";
+
+export interface NativeRelayToleranceRepair {
+  kind: NativeRelayToleranceRepairKind;
+  position: number;
+  expected: string;
+  actual: string;
+}
+
+export interface NativeRelayTolerantParseResult {
+  decision: NativeToolDecision;
+  recovered: boolean;
+  repairs: NativeRelayToleranceRepair[];
+  strictError?: NativeToolRelayFrameError;
 }
 
 export function createNativeRelayNonce(): string {
@@ -48,8 +75,8 @@ class FrameCursor {
     readonly nonce: string,
   ) {}
 
-  fail(message: string, code = "invalid_envelope"): never {
-    throw new NativeToolRelayFrameError(message, code, this.offset);
+  fail(message: string, code = "invalid_envelope", expected?: string, actual?: string): never {
+    throw new NativeToolRelayFrameError(message, code, this.offset, expected, actual);
   }
 
   skipWhitespace(): void {
@@ -66,7 +93,7 @@ class FrameCursor {
   consume(token: string, code = "unexpected_token"): void {
     this.skipWhitespace();
     if (!this.source.startsWith(token, this.offset)) {
-      this.fail(`expected ${token}`, code);
+      this.fail(`expected ${token}`, code, token, markerAt(this.source, this.offset));
     }
     this.offset += token.length;
   }
@@ -76,7 +103,8 @@ class FrameCursor {
     const close = marker(`${kind}_END`, this.nonce);
     this.consume(open, "missing_open_delimiter");
     const end = this.source.indexOf(close, this.offset);
-    if (end < 0) this.fail(`missing ${close}`, "missing_close_delimiter");
+    if (end < 0) this.fail(`missing ${close}`, "missing_close_delimiter", close,
+      nextMarkerAtOrAfter(this.source, this.offset));
     const raw = this.source.slice(this.offset, end);
     if (raw.length > maxChars) this.fail(`${kind} exceeds ${maxChars} characters`, "limit_exceeded");
     this.offset = end + close.length;
@@ -96,6 +124,23 @@ class FrameCursor {
       this.fail("content exists outside the single relay envelope", "trailing_content");
     }
   }
+}
+
+const PROTOCOL_MARKER_AT = /^\[\[\[[A-Z0-9_]+(?::[a-f0-9]{32})?\]\]\]/;
+const DOUBLE_PROTOCOL_MARKER_AT = /^\[\[[A-Z0-9_]+(?::[a-f0-9]{32})?\]\]/;
+
+function markerAt(source: string, position: number): string {
+  const remaining = source.slice(position);
+  if (!remaining) return "EOF";
+  return PROTOCOL_MARKER_AT.exec(remaining)?.[0]
+    ?? DOUBLE_PROTOCOL_MARKER_AT.exec(remaining)?.[0]
+    ?? "NON_MARKER";
+}
+
+function nextMarkerAtOrAfter(source: string, position: number): string {
+  const remaining = source.slice(position);
+  const match = /\[\[\[[A-Z0-9_]+(?::[a-f0-9]{32})?\]\]\]/.exec(remaining);
+  return match?.[0] ?? (remaining ? "NON_MARKER" : "EOF");
 }
 
 function parseNumber(cursor: FrameCursor): number {
@@ -149,7 +194,6 @@ function parseValue(cursor: FrameCursor, depth: number): unknown {
     cursor.consume(marker("ARRAY_BEGIN"));
     const array: unknown[] = [];
     while (!cursor.startsWith(marker("ARRAY_END"))) {
-      cursor.consume(marker("ITEM"));
       array.push(parseValue(cursor, depth + 1));
     }
     cursor.consume(marker("ARRAY_END"));
@@ -227,6 +271,282 @@ export function parseNativeToolRelayFrame(
   return normalizeNativeToolDecision(value, parsed);
 }
 
+interface RelayRepairCandidate {
+  text: string;
+  repair: NativeRelayToleranceRepair;
+}
+
+interface RelayRepairPath {
+  text: string;
+  repairs: NativeRelayToleranceRepair[];
+  error: NativeToolRelayFrameError;
+}
+
+const MAX_TOLERANT_REPAIRS = 4;
+const MAX_TOLERANT_CANDIDATES_PER_LEVEL = 64;
+
+function replaceRange(source: string, start: number, end: number, replacement: string): string {
+  return `${source.slice(0, start)}${replacement}${source.slice(end)}`;
+}
+
+function protocolMarkerInner(value: string): string | null {
+  const triple = /^\[\[\[([A-Z0-9_]+(?::[a-f0-9]{32})?)\]\]\]$/.exec(value);
+  if (triple) return triple[1]!;
+  return /^\[\[([A-Z0-9_]+(?::[a-f0-9]{32})?)\]\]$/.exec(value)?.[1] ?? null;
+}
+
+function candidate(source: string, repair: NativeRelayToleranceRepair,
+  start: number, end: number, replacement: string): RelayRepairCandidate {
+  return { text: replaceRange(source, start, end, replacement), repair };
+}
+
+function expectedEndCandidate(source: string, error: NativeToolRelayFrameError): RelayRepairCandidate[] {
+  const expected = error.expected;
+  if (!expected || !/_END(?::[a-f0-9]{32})?\]\]\]$/.test(expected)) return [];
+  const position = error.parsePosition;
+  const actual = markerAt(source, position);
+  const output: RelayRepairCandidate[] = [];
+  const expectedInner = protocolMarkerInner(expected);
+  const actualInner = protocolMarkerInner(actual);
+
+  if (expectedInner && actualInner
+    && actualInner === expectedInner.replace("_END", "_BEGIN")) {
+    output.push(candidate(source, {
+      kind: "REPLACE_OPEN_WITH_END", position, expected, actual,
+    }, position, position + actual.length, expected));
+  }
+
+  if (actual !== "EOF" && actual !== "NON_MARKER") {
+    output.push(candidate(source, {
+      kind: "INSERT_MISSING_END", position, expected, actual,
+    }, position, position, expected));
+  }
+
+  if (actualInner === expectedInner && actual.startsWith("[[") && !actual.startsWith("[[[")) {
+    output.push(candidate(source, {
+      kind: "NORMALIZE_BRACKET_WIDTH", position, expected, actual,
+    }, position, position + actual.length, expected));
+  }
+  return output;
+}
+
+function alternateNonceCandidate(source: string, error: NativeToolRelayFrameError,
+  expectedNonce: string): RelayRepairCandidate[] {
+  const position = error.parsePosition;
+  const remaining = source.slice(position);
+  const begin = /^\[\[\[(STRING|NUMBER|FIELD|TOOL|FINAL)_BEGIN:([a-f0-9]{32})\]\]\]/.exec(remaining);
+  if (!begin || begin[2] === expectedNonce) return [];
+  const kind = begin[1]!;
+  const alternateNonce = begin[2]!;
+  const open = begin[0];
+  const close = marker(`${kind}_END`, alternateNonce);
+  const closeAt = source.indexOf(close, position + open.length);
+  if (closeAt < 0) return [];
+  const normalizedOpen = marker(`${kind}_BEGIN`, expectedNonce);
+  const normalizedClose = marker(`${kind}_END`, expectedNonce);
+  const withClose = replaceRange(source, closeAt, closeAt + close.length, normalizedClose);
+  return [candidate(withClose, {
+    kind: "NORMALIZE_INTERNAL_NONCE", position,
+    expected: normalizedOpen, actual: open,
+  }, position, position + open.length, normalizedOpen)];
+}
+
+function doubleWidthValueCandidate(source: string, error: NativeToolRelayFrameError,
+  expectedNonce: string): RelayRepairCandidate[] {
+  if (error.code !== "invalid_value") return [];
+  const position = error.parsePosition;
+  const remaining = source.slice(position);
+  const begin = new RegExp(`^\\[\\[(STRING|NUMBER)_BEGIN:${expectedNonce}\\]\\]`).exec(remaining);
+  if (!begin) return [];
+  const kind = begin[1]!;
+  const open = begin[0];
+  const close = `[[${kind}_END:${expectedNonce}]]`;
+  const closeAt = source.indexOf(close, position + open.length);
+  if (closeAt < 0) return [];
+  const normalizedOpen = marker(`${kind}_BEGIN`, expectedNonce);
+  const normalizedClose = marker(`${kind}_END`, expectedNonce);
+  const withClose = replaceRange(source, closeAt, closeAt + close.length, normalizedClose);
+  return [candidate(withClose, {
+    kind: "NORMALIZE_BRACKET_WIDTH", position,
+    expected: normalizedOpen, actual: open,
+  }, position, position + open.length, normalizedOpen)];
+}
+
+function missingRawCloseCandidates(source: string, error: NativeToolRelayFrameError): RelayRepairCandidate[] {
+  if (error.code !== "missing_close_delimiter" || !error.expected) return [];
+  const expected = error.expected;
+  const expectedInner = protocolMarkerInner(expected);
+  if (!expectedInner) return [];
+  const position = error.parsePosition;
+  const output: RelayRepairCandidate[] = [];
+  const kind = expectedInner.split("_END:", 1)[0];
+  if (kind) {
+    const wrongNonce = new RegExp(`\\[\\[\\[${kind}_END:([a-f0-9]{32})\\]\\]\\]`, "g");
+    wrongNonce.lastIndex = position;
+    const match = wrongNonce.exec(source);
+    if (match && match[0] !== expected) {
+      output.push(candidate(source, {
+        kind: "NORMALIZE_INTERNAL_NONCE", position: match.index,
+        expected, actual: match[0],
+      }, match.index, match.index + match[0].length, expected));
+    }
+  }
+
+  const doubleClose = `[[${expectedInner}]]`;
+  const doubleAt = source.indexOf(doubleClose, position);
+  if (doubleAt >= 0) {
+    output.push(candidate(source, {
+      kind: "NORMALIZE_BRACKET_WIDTH", position: doubleAt,
+      expected, actual: doubleClose,
+    }, doubleAt, doubleAt + doubleClose.length, expected));
+  }
+
+  const markerPattern = /\[\[\[[A-Z0-9_]+(?::[a-f0-9]{32})?\]\]\]/g;
+  markerPattern.lastIndex = position;
+  for (let match = markerPattern.exec(source);
+    match && output.length < MAX_TOLERANT_CANDIDATES_PER_LEVEL;
+    match = markerPattern.exec(source)) {
+    output.push(candidate(source, {
+      kind: "INSERT_MISSING_END", position: match.index,
+      expected, actual: match[0],
+    }, match.index, match.index, expected));
+  }
+  if (!source.slice(position)) {
+    output.push(candidate(source, {
+      kind: "INSERT_MISSING_END", position,
+      expected, actual: "EOF",
+    }, position, position, expected));
+  }
+  return output;
+}
+
+function duplicateFrameCandidate(source: string, error: NativeToolRelayFrameError): RelayRepairCandidate[] {
+  const position = error.parsePosition;
+  const actual = markerAt(source, position);
+  if (actual === "EOF" || actual === "NON_MARKER") return [];
+  const before = source.slice(0, position).trimEnd();
+  if (!before.endsWith(actual)) return [];
+  return [candidate(source, {
+    kind: "REMOVE_DUPLICATE_FRAME", position,
+    expected: error.expected ?? "NEXT_PROTOCOL_MARKER", actual,
+  }, position, position + actual.length, "")];
+}
+
+function implicitObjectCandidate(source: string, error: NativeToolRelayFrameError,
+  expectedNonce: string): RelayRepairCandidate[] {
+  if (error.code !== "invalid_value") return [];
+  const position = error.parsePosition;
+  if (!source.startsWith(marker("FIELD_BEGIN", expectedNonce), position)) return [];
+  const argumentsEnd = source.indexOf(marker("ARGUMENTS_END"), position);
+  if (argumentsEnd < 0) return [];
+  const withEnd = replaceRange(source, argumentsEnd, argumentsEnd, marker("OBJECT_END"));
+  return [candidate(withEnd, {
+    kind: "WRAP_IMPLICIT_OBJECT", position,
+    expected: marker("OBJECT_BEGIN"), actual: marker("FIELD_BEGIN", expectedNonce),
+  }, position, position, marker("OBJECT_BEGIN"))];
+}
+
+function strictJsonValueCandidate(source: string, error: NativeToolRelayFrameError,
+  expectedNonce: string): RelayRepairCandidate[] {
+  if (error.code !== "invalid_value") return [];
+  const position = error.parsePosition;
+  const argumentsEnd = source.indexOf(marker("ARGUMENTS_END"), position);
+  if (argumentsEnd < 0) return [];
+  const raw = source.slice(position, argumentsEnd).trim();
+  if (!raw || !"{[\"-0123456789tfn".includes(raw[0]!)) return [];
+  try {
+    const value = JSON.parse(raw) as unknown;
+    const encoded = encodeValue(value, expectedNonce, 0);
+    return [candidate(source, {
+      kind: "PARSE_STRICT_JSON_VALUE", position,
+      expected: "FRAMED_VALUE", actual: "STRICT_JSON_VALUE",
+    }, position, argumentsEnd, encoded)];
+  } catch {
+    return [];
+  }
+}
+
+function generateRepairCandidates(source: string, error: NativeToolRelayFrameError,
+  expectedNonce: string): RelayRepairCandidate[] {
+  const candidates = [
+    ...expectedEndCandidate(source, error),
+    ...alternateNonceCandidate(source, error, expectedNonce),
+    ...doubleWidthValueCandidate(source, error, expectedNonce),
+    ...missingRawCloseCandidates(source, error),
+    ...duplicateFrameCandidate(source, error),
+    ...implicitObjectCandidate(source, error, expectedNonce),
+    ...strictJsonValueCandidate(source, error, expectedNonce),
+  ];
+  const seen = new Set<string>();
+  return candidates.filter(value => {
+    if (value.text === source || seen.has(value.text)) return false;
+    seen.add(value.text);
+    return true;
+  }).slice(0, MAX_TOLERANT_CANDIDATES_PER_LEVEL);
+}
+
+/**
+ * Strict-first compatibility parsing for small, deterministic framing mistakes. A repair is
+ * accepted only when the complete repaired envelope passes the strict parser and every successful
+ * minimum-edit candidate produces the same normalized decision. Ambiguous tool arguments remain
+ * unexecutable.
+ */
+export function parseNativeToolRelayFrameTolerant(
+  text: string,
+  expectedNonce: string,
+  parsed: CodexParsedRequest,
+): NativeRelayTolerantParseResult {
+  try {
+    return { decision: parseNativeToolRelayFrame(text, expectedNonce, parsed), recovered: false, repairs: [] };
+  } catch (error) {
+    if (!(error instanceof NativeToolRelayFrameError)) throw error;
+    const strictError = error;
+    let level: RelayRepairPath[] = [{ text, repairs: [], error }];
+    const visited = new Set([text]);
+
+    for (let depth = 1; depth <= MAX_TOLERANT_REPAIRS; depth += 1) {
+      const next: RelayRepairPath[] = [];
+      const successes: Array<{ decision: NativeToolDecision; repairs: NativeRelayToleranceRepair[] }> = [];
+      for (const path of level) {
+        for (const item of generateRepairCandidates(path.text, path.error, expectedNonce)) {
+          if (visited.has(item.text)) continue;
+          visited.add(item.text);
+          const repairs = [...path.repairs, item.repair];
+          try {
+            successes.push({ decision: parseNativeToolRelayFrame(item.text, expectedNonce, parsed), repairs });
+          } catch (candidateError) {
+            if (candidateError instanceof NativeToolRelayFrameError
+              && next.length < MAX_TOLERANT_CANDIDATES_PER_LEVEL) {
+              next.push({ text: item.text, repairs, error: candidateError });
+            }
+          }
+        }
+      }
+      if (successes.length) {
+        const semantics = new Map<string, typeof successes[number]>();
+        for (const success of successes) {
+          const key = JSON.stringify(success.decision);
+          if (!semantics.has(key)) semantics.set(key, success);
+        }
+        if (semantics.size === 1) {
+          const recovered = semantics.values().next().value as typeof successes[number];
+          return { ...recovered, recovered: true, strictError };
+        }
+        throw new NativeToolRelayFrameError(
+          "tolerant recovery produced ambiguous tool arguments",
+          "ambiguous_recovery",
+          strictError.parsePosition,
+          strictError.expected,
+          strictError.actual,
+        );
+      }
+      if (!next.length) break;
+      level = next;
+    }
+    throw strictError;
+  }
+}
+
 export function nativeRelayFrameMarkers(nonce: string): Record<string, string> {
   if (!NONCE_PATTERN.test(nonce)) throw new Error("Native relay nonce is invalid");
   return {
@@ -258,7 +578,7 @@ function encodeValue(value: unknown, nonce: string, depth: number): string {
   if (value === null) return marker("NULL");
   if (Array.isArray(value)) {
     return marker("ARRAY_BEGIN")
-      + value.map(item => marker("ITEM") + encodeValue(item, nonce, depth + 1)).join("")
+      + value.map(item => encodeValue(item, nonce, depth + 1)).join("")
       + marker("ARRAY_END");
   }
   if (value !== null && typeof value === "object") {

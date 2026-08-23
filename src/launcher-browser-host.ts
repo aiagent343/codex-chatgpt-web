@@ -270,8 +270,19 @@ export type LauncherTurnActivity =
       message?: string;
     };
 
-export const LAUNCHER_TURN_START_TIMEOUT_MS = 5_000;
+export interface LauncherBrowserNodeRecovery {
+  traceId: string;
+  helperPid: number;
+  attempt: number;
+  reasonCode: string;
+}
+
+// Turn admission proves that the persistent ChatGPT page and authenticated session are ready.
+// A cold Electron surface can require a real navigation, so the control request must outlive the
+// old five-second allocation-only budget without changing the model/provider request contract.
+export const LAUNCHER_TURN_START_TIMEOUT_MS = 120_000;
 export const LAUNCHER_TURN_END_TIMEOUT_MS = 15_000;
+export const LAUNCHER_BROWSER_NODE_RECOVERY_TIMEOUT_MS = 300_000;
 
 export async function notifyLauncherTurn(
   descriptorPath: string,
@@ -307,6 +318,41 @@ export async function notifyLauncherTurn(
     return {};
   } catch (error) {
     throw new Error(`Launcher browser control channel failed: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function recoverLauncherBrowserNode(
+  descriptorPath: string,
+  recovery: LauncherBrowserNodeRecovery,
+  timeoutMs = LAUNCHER_BROWSER_NODE_RECOVERY_TIMEOUT_MS,
+): Promise<{ browser_ready: true; page_ready: true; auth_ready: true }> {
+  const descriptor = readLauncherBrowserHostDescriptor(descriptorPath);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(`${descriptor.control.endpoint}/v1/node/recover`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.control.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(recovery),
+      signal: controller.signal,
+    });
+    const body = await response.json().catch(() => ({})) as Record<string, unknown>;
+    if (!response.ok) {
+      throw new Error(typeof body.error === "string" ? body.error : `HTTP ${response.status}`);
+    }
+    if (body.browser_ready !== true || body.page_ready !== true || body.auth_ready !== true) {
+      throw new Error("Launcher browser node recovery did not prove page and authentication readiness");
+    }
+    return { browser_ready: true, page_ready: true, auth_ready: true };
+  } catch (error) {
+    throw new Error(
+      `Launcher browser node recovery failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
   } finally {
     clearTimeout(timer);
   }

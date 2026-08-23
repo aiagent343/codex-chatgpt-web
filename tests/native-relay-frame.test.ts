@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
   encodeNativeToolRelayFrame,
   parseNativeToolRelayFrame,
+  parseNativeToolRelayFrameTolerant,
 } from "../src/adapters/chatgpt-web/native-relay-frame";
 import type { CodexParsedRequest } from "../src/types";
 
@@ -127,6 +128,29 @@ test("framed values preserve nested arrays, objects, scalars, and parallel calls
   ]);
 });
 
+test("v2 arrays are strictly self-delimiting and reject the malformed legacy ITEM marker", () => {
+  const frame = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name: "array_probe", arguments: { items: ["alpha", "beta"] } }],
+  }, nonce);
+
+  expect(frame).toContain(`[[[JDCLOUD_NATIVE_RELAY_V2_BEGIN:${nonce}]]]`);
+  expect(frame).toContain("[[[ARRAY_BEGIN]]]");
+  expect(frame).not.toContain("[[[ITEM]]]");
+  expect(parseNativeToolRelayFrame(frame, nonce, parsedWithTools("array_probe"))).toMatchObject({
+    type: "tool_calls",
+    requests: [{ wireName: "array_probe", arguments: { items: ["alpha", "beta"] } }],
+  });
+
+  const firstValue = `[[[STRING_BEGIN:${nonce}]]]alpha`;
+  const malformed = frame.replace(firstValue, `[[ITEM]]${firstValue}`);
+  expect(() => parseNativeToolRelayFrame(
+    malformed,
+    nonce,
+    parsedWithTools("array_probe"),
+  )).toThrow("expected a framed STRING");
+});
+
 test("final answers use an explicit raw block and preserve content exactly", () => {
   const content = "## Final\r\n\r\nQuotes \" ' \\ and [[[CALL_BEGIN]]] remain ordinary answer text.";
   const decision = parseNativeToolRelayFrame(
@@ -191,4 +215,107 @@ test("framed object fields cannot mutate the parser object's prototype", () => {
   expect(parsed.requests[0]!.arguments?.["command"]).toBe(command);
   expect(parsed.requests[0]!.arguments?.["__proto__"]).toBe("literal");
   expect(parsed.requests[0]!.arguments?.["constructor"]).toBe("literal");
+});
+
+test("tolerant parser recovers an unambiguous ARGUMENTS end marker typo", () => {
+  const valid = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name: "shell_command", arguments: { command: "Get-Date" } }],
+  }, nonce);
+  const malformed = valid.replace("[[[ARGUMENTS_END]]]", "[[[ARGUMENTS_BEGIN]]]");
+
+  expect(() => parseNativeToolRelayFrame(malformed, nonce, parsedWithTools("shell_command"))).toThrow();
+  const recovered = parseNativeToolRelayFrameTolerant(malformed, nonce, parsedWithTools("shell_command"));
+  expect(recovered).toMatchObject({
+    recovered: true,
+    decision: { type: "tool_calls", requests: [{ arguments: { command: "Get-Date" } }] },
+    repairs: [{ kind: "REPLACE_OPEN_WITH_END", expected: "[[[ARGUMENTS_END]]]", actual: "[[[ARGUMENTS_BEGIN]]]" }],
+  });
+});
+
+test("tolerant parser accepts a paired internal nonce without weakening the outer turn nonce", () => {
+  const alternate = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const valid = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name: "shell_command", arguments: { command: String.raw`Get-Item C:\Users\PC\.ssh\key` } }],
+  }, nonce);
+  const malformed = valid
+    .replace(`[[[STRING_BEGIN:${nonce}]]]`, `[[[STRING_BEGIN:${alternate}]]]`)
+    .replace(`[[[STRING_END:${nonce}]]]`, `[[[STRING_END:${alternate}]]]`);
+
+  const recovered = parseNativeToolRelayFrameTolerant(malformed, nonce, parsedWithTools("shell_command"));
+  expect(recovered.recovered).toBe(true);
+  expect(recovered.repairs.map(value => value.kind)).toEqual(["NORMALIZE_INTERNAL_NONCE"]);
+  expect((recovered.decision as Extract<typeof recovered.decision, { type: "tool_calls" }>)
+    .requests[0]?.arguments?.command).toBe(String.raw`Get-Item C:\Users\PC\.ssh\key`);
+
+  const wrongOuter = malformed.replace(
+    `[[[JDCLOUD_NATIVE_RELAY_V2_BEGIN:${nonce}]]]`,
+    `[[[JDCLOUD_NATIVE_RELAY_V2_BEGIN:${alternate}]]]`,
+  );
+  expect(() => parseNativeToolRelayFrameTolerant(
+    wrongOuter, nonce, parsedWithTools("shell_command"),
+  )).toThrow();
+});
+
+test("tolerant parser restores one uniquely located missing STRING end marker", () => {
+  const command = `Get-Date | ForEach-Object { $_.ToString("yyyy-MM-dd HH:mm:ss") }`;
+  const valid = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name: "shell_command", arguments: { command } }],
+  }, nonce);
+  const malformed = valid.replace(`[[[STRING_END:${nonce}]]]`, "");
+  const recovered = parseNativeToolRelayFrameTolerant(malformed, nonce, parsedWithTools("shell_command"));
+
+  expect(recovered.recovered).toBe(true);
+  expect(recovered.repairs.map(value => value.kind)).toEqual(["INSERT_MISSING_END"]);
+  expect((recovered.decision as Extract<typeof recovered.decision, { type: "tool_calls" }>)
+    .requests[0]?.arguments?.command).toBe(command);
+});
+
+test("tolerant parser normalizes consistent double-width raw string framing", () => {
+  const valid = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name: "shell_command", arguments: { command: "Get-Date" } }],
+  }, nonce);
+  const malformed = valid
+    .replace(`[[[STRING_BEGIN:${nonce}]]]`, `[[STRING_BEGIN:${nonce}]]`)
+    .replace(`[[[STRING_END:${nonce}]]]`, `[[STRING_END:${nonce}]]`);
+  const recovered = parseNativeToolRelayFrameTolerant(malformed, nonce, parsedWithTools("shell_command"));
+
+  expect(recovered.recovered).toBe(true);
+  expect(recovered.repairs.map(value => value.kind)).toEqual(["NORMALIZE_BRACKET_WIDTH"]);
+  expect((recovered.decision as Extract<typeof recovered.decision, { type: "tool_calls" }>)
+    .requests[0]?.arguments?.command).toBe("Get-Date");
+});
+
+test("tolerant parser deterministically frames strict JSON string escapes without loose JSON parsing", () => {
+  const valid = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name: "shell_command", arguments: { command: "placeholder" } }],
+  }, nonce);
+  const objectStart = valid.indexOf("[[[OBJECT_BEGIN]]]", valid.indexOf("[[[ARGUMENTS_BEGIN]]]"));
+  const argumentsEnd = valid.indexOf("[[[ARGUMENTS_END]]]", objectStart);
+  const rawJson = JSON.stringify({
+    command: "Write-Output \"中文\"\r\nGet-Item C:\\A\\.hidden\\file",
+  });
+  const malformed = `${valid.slice(0, objectStart)}${rawJson}${valid.slice(argumentsEnd)}`;
+  const recovered = parseNativeToolRelayFrameTolerant(malformed, nonce, parsedWithTools("shell_command"));
+
+  expect(recovered.recovered).toBe(true);
+  expect(recovered.repairs.map(value => value.kind)).toEqual(["PARSE_STRICT_JSON_VALUE"]);
+  expect((recovered.decision as Extract<typeof recovered.decision, { type: "tool_calls" }>)
+    .requests[0]?.arguments?.command).toBe("Write-Output \"中文\"\r\nGet-Item C:\\A\\.hidden\\file");
+});
+
+test("tolerant parser refuses a truncated string when complete tool arguments cannot be proven", () => {
+  const valid = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name: "shell_command", arguments: { command: "Get-Date" } }],
+  }, nonce);
+  const stringStart = valid.indexOf(`[[[STRING_BEGIN:${nonce}]]]`);
+  const malformed = `${valid.slice(0, stringStart)}[[[STRING_BEGIN:${nonce}]]]incomplete command`;
+  expect(() => parseNativeToolRelayFrameTolerant(
+    malformed, nonce, parsedWithTools("shell_command"),
+  )).toThrow("malformed envelope");
 });

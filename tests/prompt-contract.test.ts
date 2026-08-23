@@ -77,8 +77,10 @@ test("native relay prompts require nonce framing and raw lossless strings withou
   );
 
   expect(compiled.text).toContain("This internal relay is NOT JSON");
-  expect(compiled.text).toContain("JDCLOUD_NATIVE_RELAY_V1_BEGIN:0123456789abcdef0123456789abcdef");
+  expect(compiled.text).toContain("JDCLOUD_NATIVE_RELAY_V2_BEGIN:0123456789abcdef0123456789abcdef");
   expect(compiled.text).toContain("RAW_STRING is copied verbatim");
+  expect(compiled.text).toContain("There is no ITEM delimiter");
+  expect(compiled.text).not.toContain("[[[ITEM]]]");
   expect(compiled.text).toContain('Get-Date | ForEach-Object { $_.ToString("yyyy-MM-dd HH:mm:ss") }');
   expect(compiled.text).not.toContain("prefer one simple read-only command per tool call");
   expect(compiled.text).toContain("Preserve every tool argument exactly");

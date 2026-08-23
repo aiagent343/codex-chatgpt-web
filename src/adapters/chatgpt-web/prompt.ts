@@ -265,7 +265,7 @@ export function compileChatGptWebPrompt(
       "For one call use [[[DECISION_TOOL_CALL]]]; for multiple parallel calls use [[[DECISION_TOOL_CALLS]]]. Then wrap all calls in [[[CALLS_BEGIN]]] ... [[[CALLS_END]]].",
       `Each call is [[[CALL_BEGIN]]][[[TOOL_BEGIN:${nativeRelayNonce}]]]EXACT_TOOL_NAME[[[TOOL_END:${nativeRelayNonce}]]][[[ARGUMENTS_BEGIN]]]OBJECT_VALUE[[[ARGUMENTS_END]]][[[CALL_END]]].`,
       `An object is [[[OBJECT_BEGIN]]] followed by zero or more fields. Each field starts with [[[FIELD_BEGIN:${nativeRelayNonce}]]]FIELD_NAME[[[FIELD_END:${nativeRelayNonce}]]] followed immediately by one framed value, then the object ends with [[[OBJECT_END]]].`,
-      "An array is [[[ARRAY_BEGIN]]] followed by [[[ITEM]]]VALUE for each item, then [[[ARRAY_END]]].",
+      "An array is [[[ARRAY_BEGIN]]] followed directly by zero or more framed values, then [[[ARRAY_END]]]. There is no ITEM delimiter.",
       `A string value is ${relayMarkers!.stringBegin}RAW_STRING${relayMarkers!.stringEnd}. RAW_STRING is copied verbatim and may contain quotes, backslashes, newlines, PowerShell syntax, braces, or Markdown without escaping.`,
       `A number is [[[NUMBER_BEGIN:${nativeRelayNonce}]]]123[[[NUMBER_END:${nativeRelayNonce}]]]. Booleans are [[[BOOLEAN_TRUE]]] or [[[BOOLEAN_FALSE]]]. Null is [[[NULL]]].`,
       `For a freeform tool, use an OBJECT with field input whose value is a raw STRING block.`,

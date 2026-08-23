@@ -89,11 +89,36 @@ test("malformed relay diagnostics persist exact size and SHA-256 with content-sa
   expect(encoded).not.toContain(secret);
   expect(summary.headSafeFragment).toBeString();
   expect(summary.tailSafeFragment).toBeString();
+  expect(summary.parseWindowSafeFragment).toBeString();
+  expect(summary.parseWindowCodePoints).toBeString();
+});
+
+test("malformed relay diagnostics identify a missing delimiter by safe code points", () => {
+  const raw = "[[[ARRAY_BEGIN]]][[ITEM]][[[ARRAY_END]]]";
+  const parsePosition = "[[[ARRAY_BEGIN]]]".length;
+  const error = Object.assign(new Error("expected a framed value"), {
+    code: "invalid_value",
+    parsePosition,
+    expected: "[[[STRING_BEGIN:0123456789abcdef0123456789abcdef]]]",
+    actual: "[[STRING_BEGIN:fedcba9876543210fedcba9876543210]]",
+  });
+  const summary = summarizeMalformedNativeRelay(raw, error);
+
+  expect(summary).toMatchObject({
+    parsePosition,
+    parseErrorCode: "invalid_value",
+    parseWindowSafeFragment: "[[aaaa]][[[aaaaa_aaa]]]",
+    expected: "[[[STRING_BEGIN:<nonce>]]]",
+    actual: "[[STRING_BEGIN:<nonce>]]",
+  });
+  expect(JSON.stringify(summary)).not.toContain("0123456789abcdef0123456789abcdef");
+  expect(JSON.stringify(summary)).not.toContain("fedcba9876543210fedcba9876543210");
+  expect(summary.parseWindowCodePoints).toStartWith("U+005B U+005B U+0049 U+0054 U+0045 U+004D");
 });
 
 test("malformed relay diagnostics redact the per-attempt framing nonce", () => {
   const nonce = "0123456789abcdef0123456789abcdef";
-  const raw = `[[[JDCLOUD_NATIVE_RELAY_V1_BEGIN:${nonce}]]]BROKEN`;
+  const raw = `[[[JDCLOUD_NATIVE_RELAY_V2_BEGIN:${nonce}]]]BROKEN`;
   const summary = summarizeMalformedNativeRelay(
     raw,
     Object.assign(
