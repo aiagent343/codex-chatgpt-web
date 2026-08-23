@@ -990,6 +990,7 @@ test("browser node recovery never trusts a stale authenticated DOM as network re
 
 test("browser session recovery replaces the browser instance and proves authentication before reuse", async () => {
   const order = [];
+  const logDetails = [];
   const oldContents = {
     id: 41,
     session: {
@@ -997,7 +998,10 @@ test("browser session recovery replaces the browser instance and proves authenti
       clearHostResolverCache: async () => order.push("dns-cleared"),
     },
     isDestroyed: () => false,
-    close: () => order.push("old-instance-closed"),
+    close() {
+      order.push("old-instance-closed");
+      delete this.id;
+    },
   };
   const replacement = {
     webContents: {
@@ -1029,9 +1033,9 @@ test("browser session recovery replaces the browser instance and proves authenti
     publishState: () => {},
     writeDescriptor: () => {},
     logger: {
-      warn: (event) => order.push(event),
-      info: (event) => order.push(event),
-      error: (event) => order.push(event),
+      warn: (event, detail) => { order.push(event); logDetails.push([event, detail]); },
+      info: (event, detail) => { order.push(event); logDetails.push([event, detail]); },
+      error: (event, detail) => { order.push(event); logDetails.push([event, detail]); },
     },
   });
 
@@ -1064,6 +1068,20 @@ test("browser session recovery replaces the browser instance and proves authenti
     "session-inspected",
   ]);
   assert.equal(order.includes("browser.session_recovery_ready"), true);
+  assert.deepEqual(logDetails.find(([event]) => event === "browser.session_recovery_ready")[1], {
+    traceId: "trace_session_recovery",
+    helperPid: process.pid,
+    attempt: 1,
+    failureKind: "model_response_failure",
+    previousWebContentsId: 41,
+    replacementWebContentsId: 42,
+    browser_ready: true,
+    page_ready: true,
+    auth_ready: true,
+    instance_reset: true,
+    session_healthy: true,
+    failure_kind: "model_response_failure",
+  });
   assert.equal(fixture.manualOperation, null);
 });
 

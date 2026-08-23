@@ -931,8 +931,11 @@ class BrowserHost {
     this.activateHomeSurface();
     const previousView = this.view;
     const browserSession = previousView.webContents.session;
+    // Electron invalidates WebContents properties as soon as close() destroys the
+    // old instance. Capture durable diagnostics before replacing it.
+    const previousWebContentsId = previousView.webContents.id;
     this.logger.warn("browser.session_recovery_started", {
-      traceId, helperPid, attempt, failureKind, previousWebContentsId: previousView.webContents.id,
+      traceId, helperPid, attempt, failureKind, previousWebContentsId,
     });
     try {
       if (typeof browserSession.closeAllConnections === "function") {
@@ -962,7 +965,7 @@ class BrowserHost {
       };
       this.logger.info("browser.session_recovery_ready", {
         traceId, helperPid, attempt, failureKind,
-        previousWebContentsId: previousView.webContents.id,
+        previousWebContentsId,
         replacementWebContentsId: replacement.webContents.id,
         ...evidence,
       });

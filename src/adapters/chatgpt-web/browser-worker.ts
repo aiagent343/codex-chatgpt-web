@@ -475,6 +475,11 @@ export function isRetryableChatGptBrowserNodeAvailabilityError(error: unknown): 
 
 export type ChatGptBrowserSessionFailureKind = LauncherBrowserSessionFailureKind;
 
+export function isChatGptBrowserTransportFailureMessage(message: string): boolean {
+  return /tab was closed|target (?:page, context or browser|page|context|browser) (?:has been|was) closed|browser helper exited|browser disconnected|page crashed/i
+    .test(message);
+}
+
 export function classifyChatGptBrowserSessionFailure(
   error: unknown,
 ): ChatGptBrowserSessionFailureKind | null {
@@ -519,6 +524,18 @@ function classifyPreSubmitBrowserError(
     });
   }
   const message = error instanceof Error ? error.message : String(error);
+  if (isChatGptBrowserTransportFailureMessage(message)) {
+    return new ChatGptWebAdapterError(
+      `ChatGPT browser transport became unavailable during ${phase}: ${message}`,
+      {
+        status: 502,
+        errorType: "server_error",
+        code: "chatgpt_browser_transport_error",
+        retryable: true,
+        metadata: { traceId, browserTurnId: traceId, phase, browserNodeId: browserNodeId(traceId) },
+      },
+    );
+  }
   if (/ERR_NAME_NOT_RESOLVED|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED|ERR_TUNNEL_CONNECTION_FAILED|ENOTFOUND/i.test(message)) {
     return new ChatGptWebAdapterError(
       `ChatGPT network is unreachable during ${phase}: ${message}`,
@@ -2881,7 +2898,7 @@ export class ChatGptBrowserWorker {
         const message = error instanceof Error ? error.message : String(error);
         if (error instanceof DOMException && error.name === "AbortError") {
           activeSupervisor.abandon("caller aborted BrowserTurn");
-        } else if (/tab was closed|browser helper exited|browser disconnected|page crashed/i.test(message)) {
+        } else if (isChatGptBrowserTransportFailureMessage(message)) {
           activeSupervisor.transportError("browser transport became unavailable");
           if (!(error instanceof ChatGptWebAdapterError)) {
             const snapshot = activeSupervisor.currentSnapshot();
