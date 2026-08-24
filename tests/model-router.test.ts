@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { WorkbenchDatabase } from "../src/workbench/database";
 import { WorkbenchLogger } from "../src/workbench/logging";
 import { ConversationManager } from "../src/workbench/manager";
-import { MODEL_FALLBACK_MAX_ATTEMPTS, MODEL_FALLBACK_POLICY,
+import { MODEL_CAPACITY_RETRY_DELAYS_MS, MODEL_FALLBACK_MAX_ATTEMPTS, MODEL_FALLBACK_POLICY,
   nextCapacityFallbackModel } from "../src/workbench/model-router";
 import { MissionRepository } from "../src/workbench/mission/repository";
 import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
@@ -39,21 +39,27 @@ function capacityEvent() {
       message: "Selected model is at capacity. Please try a different model." } };
 }
 
-describe("Model Router capacity fallback", () => {
-  test("uses only real routes in deterministic descending order with a hard limit of three", () => {
+const immediateCapacityRetry = (_delayMs: number, callback: () => void): (() => void) => {
+  queueMicrotask(callback);
+  return () => {};
+};
+
+describe("Model Router capacity recovery", () => {
+  test("does not misrepresent effort variants of one backend model as distinct fallbacks", () => {
     expect(MODEL_FALLBACK_POLICY).toEqual([
       "chatgpt-web/pro", "chatgpt-web/extra-high", "chatgpt-web/high",
       "chatgpt-web/medium", "chatgpt-web/light",
     ]);
     expect(MODEL_FALLBACK_MAX_ATTEMPTS).toBe(3);
-    expect(nextCapacityFallbackModel("chatgpt-web/pro")).toBe("chatgpt-web/extra-high");
-    expect(nextCapacityFallbackModel("chatgpt-web/high")).toBe("chatgpt-web/medium");
-    expect(nextCapacityFallbackModel("chatgpt-web/medium")).toBe("chatgpt-web/light");
+    expect(MODEL_CAPACITY_RETRY_DELAYS_MS).toEqual([60_000, 300_000, 900_000]);
+    expect(nextCapacityFallbackModel("chatgpt-web/pro")).toBeNull();
+    expect(nextCapacityFallbackModel("chatgpt-web/high")).toBeNull();
+    expect(nextCapacityFallbackModel("chatgpt-web/medium")).toBeNull();
     expect(nextCapacityFallbackModel("chatgpt-web/light")).toBeNull();
     expect(nextCapacityFallbackModel("gpt-5.5")).toBeNull();
   });
 
-  test("capacity fallback preserves one user task and the same Codex thread through completion", async () => {
+  test("bounded cooldown preserves one user task and the same Codex thread through completion", async () => {
     const root = mkdtempSync(join(tmpdir(), "zlp-model-router-success-"));
     roots.push(root);
     const sentinel = join(root, "user-file.txt");
@@ -86,7 +92,7 @@ describe("Model Router capacity fallback", () => {
       }
       if (calls.length === 2) {
         await emit({ type: "item.completed", item: { id: "final", type: "agent_message",
-          text: "The preserved read-only task completed on the fallback model." } });
+          text: "The preserved read-only task completed after the capacity cooldown." } });
       } else {
         const nonce = /<ZLP_VERIFY nonce="([a-f0-9]{32})">/.exec(options.prompt)?.[1];
         if (!nonce) throw new Error("verifier nonce missing");
@@ -97,7 +103,7 @@ describe("Model Router capacity fallback", () => {
       return { exitCode: 0, threadId, stderr: "", cancelled: false };
     } };
     const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(root, "workbench.log")),
-      undefined, postTool);
+      undefined, postTool, undefined, undefined, undefined, immediateCapacityRetry);
     const conversation = manager.createConversation({ cwd: root, model: "chatgpt-web/high" });
     const task = "Inspect this task without changing user files";
     await manager.submitTurn(conversation.id, task);
@@ -109,32 +115,34 @@ describe("Model Router capacity fallback", () => {
     const messages = database.listMessages(conversation.id);
     expect(calls).toHaveLength(3);
     expect(calls[0]?.model).toBe("chatgpt-web/high");
-    expect(calls[1]).toMatchObject({ model: "chatgpt-web/medium", effort: "medium", threadId });
-    expect(calls[1]?.prompt).toContain("model_fallback_checkpoint");
-    expect(calls[2]).toMatchObject({ model: "chatgpt-web/medium", threadId });
+    expect(calls[1]).toMatchObject({ model: "chatgpt-web/high", effort: "high", threadId });
+    expect(calls[1]?.prompt).toContain("model_capacity_retry_checkpoint");
+    expect(calls[2]).toMatchObject({ model: "chatgpt-web/high", threadId });
     expect(messages.filter(message => message.eventType === "USER")).toHaveLength(1);
     expect(mission.goal).toBe(task);
-    expect(database.getConversation(conversation.id)).toMatchObject({ model: "chatgpt-web/medium", effort: "medium" });
-    expect(events.filter(event => event.eventType === "MODEL_FALLBACK_CHECKPOINT_SAVED")).toHaveLength(1);
-    expect(events.filter(event => event.eventType === "MODEL_FALLBACK_STARTED")).toHaveLength(1);
+    expect(database.getConversation(conversation.id)).toMatchObject({ model: "chatgpt-web/high", effort: "high" });
+    expect(events.filter(event => event.eventType === "MODEL_CAPACITY_COOLDOWN_CHECKPOINT_SAVED")).toHaveLength(1);
+    expect(events.filter(event => event.eventType === "MODEL_CAPACITY_COOLDOWN_STARTED")).toHaveLength(1);
+    expect(events.filter(event => event.eventType === "MODEL_FALLBACK_STARTED")).toHaveLength(0);
     expect(events.some(event => event.eventType === "RECOVERY_PLAN_CREATED")).toBe(false);
     expect(repository.listAttempts(mission.id).filter(attempt => attempt.codexThreadId)
       .every(attempt => attempt.codexThreadId === threadId)).toBe(true);
     const operations = repository.listOperations(mission.id);
     expect(operations).toHaveLength(1);
     expect(operations[0]).toMatchObject({ toolName: "shell_command", status: "COMPLETED" });
-    expect(fallbackCompletedIds(events)).toEqual([operations[0]!.id]);
+    expect(capacityRetryCompletedIds(events)).toEqual([operations[0]!.id]);
     expect(readFileSync(sentinel, "utf8")).toBe("unchanged");
-    const status = messages.find(message => message.metadata.code === "model_capacity_fallback");
-    expect(status?.content).toContain("正在切换备用模型");
-    expect(status?.content).toContain("ChatGPT Web — High");
-    expect(status?.content).toContain("ChatGPT Web — Medium");
-    expect(status?.metadata).toMatchObject({ fallbackAttempt: 1, maxFallbackAttempts: 3,
-      checkpointSaved: true, sameCodexThread: true, duplicateToolExecutionAllowed: false });
+    const status = messages.find(message => message.metadata.code === "model_capacity_cooldown");
+    expect(status?.content).toContain("模型容量不足，任务已保存");
+    expect(status?.content).toContain("没有把同一模型的推理强度当作备用模型");
+    expect(status?.content).not.toContain("正在切换备用模型");
+    expect(status?.metadata).toMatchObject({ retryAttempt: 1, maxRetryAttempts: 3,
+      retryAfterMs: 60_000, checkpointSaved: true, sameCodexThread: true,
+      trueModelFallbackAvailable: false, duplicateToolExecutionAllowed: false });
     await closeDatabase(database);
   });
 
-  test("three fallbacks are bounded and exhaustion produces the existing final diagnostic", async () => {
+  test("three same-model cooldowns are bounded and exhaustion produces the final diagnostic", async () => {
     const root = mkdtempSync(join(tmpdir(), "zlp-model-router-exhausted-"));
     roots.push(root);
     const sentinel = join(root, "user-file.txt");
@@ -151,7 +159,7 @@ describe("Model Router capacity fallback", () => {
       return { exitCode: 1, threadId, stderr: "external_model_capacity", cancelled: false };
     } };
     const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(root, "workbench.log")),
-      undefined, postTool);
+      undefined, postTool, undefined, undefined, undefined, immediateCapacityRetry);
     const conversation = manager.createConversation({ cwd: root, model: "chatgpt-web/pro" });
     await manager.submitTurn(conversation.id, "Preserve this task while model routes are unavailable");
     await waitFor(() => repository.latestMissionForConversation(conversation.id)?.status === "WAITING_USER", "WAITING_USER");
@@ -160,9 +168,10 @@ describe("Model Router capacity fallback", () => {
     const mission = repository.latestMissionForConversation(conversation.id)!;
     const events = repository.listRecoveryEvents(mission.id);
     const messages = database.listMessages(conversation.id);
-    expect(models).toEqual(["chatgpt-web/pro", "chatgpt-web/extra-high", "chatgpt-web/high", "chatgpt-web/medium"]);
-    expect(events.filter(event => event.eventType === "MODEL_FALLBACK_STARTED")).toHaveLength(3);
-    expect(events.filter(event => event.eventType === "MODEL_FALLBACK_CHECKPOINT_SAVED")).toHaveLength(3);
+    expect(models).toEqual(["chatgpt-web/pro", "chatgpt-web/pro", "chatgpt-web/pro", "chatgpt-web/pro"]);
+    expect(events.filter(event => event.eventType === "MODEL_FALLBACK_STARTED")).toHaveLength(0);
+    expect(events.filter(event => event.eventType === "MODEL_CAPACITY_COOLDOWN_STARTED")).toHaveLength(3);
+    expect(events.filter(event => event.eventType === "MODEL_CAPACITY_COOLDOWN_CHECKPOINT_SAVED")).toHaveLength(3);
     expect(events.filter(event => event.eventType === "MODEL_CAPACITY_WAITING_USER")).toHaveLength(1);
     expect(events.some(event => event.eventType === "RECOVERY_PLAN_CREATED")).toBe(false);
     expect(messages.filter(message => message.eventType === "USER")).toHaveLength(1);
@@ -174,8 +183,8 @@ describe("Model Router capacity fallback", () => {
   });
 });
 
-function fallbackCompletedIds(events: ReturnType<MissionRepository["listRecoveryEvents"]>): string[] {
-  const event = events.find(value => value.eventType === "MODEL_FALLBACK_CHECKPOINT_SAVED");
+function capacityRetryCompletedIds(events: ReturnType<MissionRepository["listRecoveryEvents"]>): string[] {
+  const event = events.find(value => value.eventType === "MODEL_CAPACITY_COOLDOWN_CHECKPOINT_SAVED");
   const plan = event?.plan as { completedOperationIds?: unknown } | undefined;
   return Array.isArray(plan?.completedOperationIds)
     ? plan.completedOperationIds.filter((value): value is string => typeof value === "string") : [];

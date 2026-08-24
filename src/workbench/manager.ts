@@ -34,6 +34,22 @@ const MAX_MODEL_VERIFIER_PROTOCOL_ATTEMPTS = 3;
 
 type Subscriber = (message: MessageRecord) => void;
 
+export type CapacityRetryScheduler = (delayMs: number, callback: () => void) => () => void;
+
+function scheduleCapacityRetry(delayMs: number, callback: () => void): () => void {
+  const timer = setTimeout(callback, delayMs);
+  timer.unref?.();
+  return () => clearTimeout(timer);
+}
+
+interface PendingCapacityRetry {
+  conversationId: string;
+  missionId: string;
+  runId: string;
+  controller: AbortController;
+  cancel: () => void;
+}
+
 export class WorkbenchError extends Error {
   constructor(message: string, readonly status = 400, readonly code = "workbench_error",
     readonly details?: Record<string, unknown>) {
@@ -119,6 +135,7 @@ export class ConversationManager {
   private readonly modelGenerationRecovery: ModelGenerationRecoveryController | null;
   private readonly failureDiagnostics: MissionFailureDiagnosticController | null;
   private readonly modelRouter: ModelRouter | null;
+  private readonly pendingCapacityRetries = new Map<string, PendingCapacityRetry>();
 
   constructor(
     readonly database: WorkbenchDatabase,
@@ -129,6 +146,7 @@ export class ConversationManager {
     readonly processRecovery?: MissionRecoveryCoordinator,
     readonly autonomousMode?: AutonomousModeController,
     modelGenerationRecovery?: ModelGenerationRecoveryController,
+    readonly capacityRetryScheduler: CapacityRetryScheduler = scheduleCapacityRetry,
   ) {
     this.completion = missionRecovery
       ? autonomousMode?.enabled ? autonomousMode.verification : new MissionCompletionCoordinator(missionRecovery)
@@ -143,11 +161,11 @@ export class ConversationManager {
   }
 
   activeTurnCount(): number {
-    return this.active ? 1 : 0;
+    return this.active ? 1 : this.pendingCapacityRetries.size;
   }
 
   activeConversationId(): string | null {
-    return this.active?.conversationId ?? null;
+    return this.active?.conversationId ?? this.pendingCapacityRetries.values().next().value?.conversationId ?? null;
   }
 
   autonomousEngineerModeEnabled(): boolean {
@@ -432,7 +450,17 @@ export class ConversationManager {
   }
 
   stopTurn(conversationId: string): boolean {
-    if (!this.active || this.active.conversationId !== conversationId) return false;
+    if (!this.active || this.active.conversationId !== conversationId) {
+      const pending = [...this.pendingCapacityRetries.values()]
+        .find(value => value.conversationId === conversationId);
+      if (!pending) return false;
+      this.database.updateConversation(conversationId, { status: "stopping" });
+      this.logger.write("info", "turn.model_capacity_cooldown_stop_requested", {
+        conversationId, runId: pending.runId, missionId: pending.missionId,
+      });
+      pending.controller.abort();
+      return true;
+    }
     this.database.updateConversation(conversationId, { status: "stopping" });
     this.logger.write("info", "turn.stop_requested", { conversationId, runId: this.active.runId });
     this.active.controller.abort();
@@ -481,6 +509,111 @@ export class ConversationManager {
         provider: normalized.provider,
         lastState: this.missionRecovery.repository.getMission(missionId)?.status ?? "UNKNOWN",
       });
+      if (fallback?.action === "RETRY_AFTER_COOLDOWN") {
+        const pendingRunId = randomUUID();
+        const pendingController = new AbortController();
+        const pending: PendingCapacityRetry = {
+          conversationId: conversation.id,
+          missionId,
+          runId: pendingRunId,
+          controller: pendingController,
+          cancel: () => {},
+        };
+        this.pendingCapacityRetries.set(missionId, pending);
+        pendingController.signal.addEventListener("abort", () => {
+          const current = this.pendingCapacityRetries.get(missionId);
+          if (!current || current.runId !== pendingRunId) return;
+          current.cancel();
+          this.pendingCapacityRetries.delete(missionId);
+          const repository = this.missionRecovery!.repository;
+          let mission = repository.getMission(missionId);
+          const step = mission?.currentStepId
+            ? repository.listSteps(missionId).find(value => value.id === mission!.currentStepId) : null;
+          const attempt = repository.listAttempts(missionId)
+            .find(value => value.id === fallback.context.attempt.id);
+          if (mission && attempt && ["CREATED", "STARTED", "ACTIVE"].includes(attempt.status)) {
+            repository.markAttemptFailure(attempt.id, "FAILED_RECOVERABLE", mission.fencingToken, {
+              failureClass: "EXTERNAL_MODEL_CAPACITY",
+              failureCode: "model_capacity_cooldown_cancelled",
+              failureSummary: "Bounded model-capacity cooldown was stopped by the user or application shutdown.",
+            });
+          }
+          mission = repository.getMission(missionId);
+          if (mission && step && ["RUNNING", "RECOVERING", "VERIFYING"].includes(step.status)) {
+            repository.transitionStep(step.id, "WAITING_USER", mission.fencingToken);
+          }
+          mission = repository.getMission(missionId);
+          if (mission && ["PLANNING", "RUNNING", "RECOVERING", "VERIFYING"].includes(mission.status)) {
+            repository.transitionMission(mission.id, "WAITING_USER", mission.fencingToken);
+          }
+          this.database.updateConversation(conversation.id, { status: "idle" });
+          this.publishStatus(conversation.id, "模型容量等待已停止；任务检查点仍然保留。",
+            "model_capacity_cooldown_cancelled", { missionId, runId: pendingRunId,
+              retryAttempt: fallback.retryAttempt, duplicateToolExecutionAllowed: false });
+        }, { once: true });
+        try {
+          pending.cancel = this.capacityRetryScheduler(fallback.retryAfterMs, () => {
+            const current = this.pendingCapacityRetries.get(missionId);
+            if (!current || current.runId !== pendingRunId || pendingController.signal.aborted) return;
+            const mission = this.missionRecovery!.repository.getMission(missionId);
+            if (!mission || !["PLANNING", "RUNNING", "RECOVERING", "VERIFYING"].includes(mission.status)) {
+              this.pendingCapacityRetries.delete(missionId);
+              return;
+            }
+            this.scheduleContinuation(conversation, { missionId, kind: "MODEL_CAPACITY_RETRY",
+              stepId: fallback.context.step.id, attemptId: fallback.context.attempt.id,
+              ...(fallback.threadId ? { threadId: fallback.threadId } : {}) }, () => {
+              const scheduled = this.pendingCapacityRetries.get(missionId);
+              if (!scheduled || scheduled.runId !== pendingRunId || pendingController.signal.aborted) return;
+              this.pendingCapacityRetries.delete(missionId);
+              this.active = { conversationId: conversation.id, controller: pendingController, runId: pendingRunId,
+                artifact: null, missionId, attemptId: fallback.context.attempt.id };
+              this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
+              this.publishStatus(conversation.id, "模型容量冷却结束，正在同一 Codex 线程继续任务。",
+                "model_capacity_retry_started", { missionId, runId: pendingRunId,
+                  model: fallback.model, backendModelId: fallback.backendModelId,
+                  retryAttempt: fallback.retryAttempt, sameCodexThread: Boolean(fallback.threadId),
+                  duplicateToolExecutionAllowed: false });
+              this.logger.write("info", "mission.model_capacity_retry_started", {
+                conversationId: conversation.id, missionId, runId: pendingRunId,
+                model: fallback.model, backendModelId: fallback.backendModelId,
+                retryAttempt: fallback.retryAttempt, sameCodexThread: Boolean(fallback.threadId),
+                completedOperationIds: fallback.completedOperationIds,
+                duplicateToolExecutionAllowed: false,
+              });
+              void this.executeTurn({ ...conversation,
+                ...(fallback.threadId ? { codexThreadId: fallback.threadId } : {}) },
+              fallback.prompt, pendingRunId, pendingController, null);
+            }, () => pendingController.abort());
+          });
+        } catch (scheduleError) {
+          pendingController.abort();
+          throw scheduleError;
+        }
+        this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
+        const waitMinutes = fallback.retryAfterMs < 60_000
+          ? `${Math.ceil(fallback.retryAfterMs / 1_000)} 秒`
+          : `${Math.ceil(fallback.retryAfterMs / 60_000)} 分钟`;
+        this.publishStatus(conversation.id, ["模型容量不足，任务已保存。", "",
+          `当前模型：${fallback.backendModelId}`, "没有把同一模型的推理强度当作备用模型。", "",
+          `将在 ${waitMinutes} 后自动重试（${fallback.retryAttempt}/${fallback.maxRetryAttempts}）。`].join("\n"),
+        "model_capacity_cooldown", { missionId, runId, ERROR_REPORT: fallback.diagnostic.ERROR_REPORT,
+          model: fallback.model, backendModelId: fallback.backendModelId,
+          retryAttempt: fallback.retryAttempt, maxRetryAttempts: fallback.maxRetryAttempts,
+          retryAfterMs: fallback.retryAfterMs, retryAt: fallback.retryAt,
+          checkpointSaved: true, sameCodexThread: Boolean(fallback.threadId),
+          trueModelFallbackAvailable: false, duplicateToolExecutionAllowed: false });
+        this.logger.write("warn", "mission.model_capacity_cooldown_started", {
+          conversationId: conversation.id, runId, missionId,
+          model: fallback.model, backendModelId: fallback.backendModelId,
+          retryAttempt: fallback.retryAttempt, maxRetryAttempts: fallback.maxRetryAttempts,
+          retryAfterMs: fallback.retryAfterMs, retryAt: fallback.retryAt,
+          checkpointSaved: true, sameCodexThread: Boolean(fallback.threadId),
+          trueModelFallbackAvailable: false, completedOperationIds: fallback.completedOperationIds,
+          duplicateToolExecutionAllowed: false,
+        });
+        return true;
+      }
       if (fallback?.action === "FALLBACK") {
         const updated = this.database.updateConversation(conversation.id, {
           model: fallback.toModel,
@@ -1408,7 +1541,7 @@ export class ConversationManager {
   }
 
   private scheduleContinuation(conversation: ConversationRecord, input: AutonomousContinuationInput,
-    schedule: () => void): boolean {
+    schedule: () => void, onFailure?: (error: unknown) => void): boolean {
     if (!this.autonomousMode?.enabled) {
       schedule();
       return true;
@@ -1417,6 +1550,7 @@ export class ConversationManager {
       schedule();
       return true;
     }).catch(error => {
+      onFailure?.(error);
       const message = error instanceof Error ? error.message : String(error);
       this.logger.write("error", "autonomous.continuation_dispatch_failed", {
         conversationId: conversation.id,

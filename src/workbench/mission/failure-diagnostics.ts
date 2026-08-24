@@ -1,4 +1,5 @@
 import type { PostToolRecoveryCoordinator } from "./post-tool-recovery";
+import { backendModelIdForChatGptWebRoute, CHATGPT_WEB_MODEL_ROUTES } from "../../chatgpt-web-models";
 
 export const MISSION_ERROR_TYPES = [
   "MODEL_CAPACITY_ERROR",
@@ -235,8 +236,11 @@ function componentFor(errorType: MissionErrorType): string {
 }
 
 function alternateModels(model: string): string[] {
-  const ordered = ["chatgpt-web/medium", "chatgpt-web/light"];
-  return ordered.filter(candidate => candidate !== model);
+  let backendModelId: string;
+  try { backendModelId = backendModelIdForChatGptWebRoute(model); } catch { return []; }
+  return CHATGPT_WEB_MODEL_ROUTES
+    .filter(candidate => candidate.slug !== model && candidate.backendModelId !== backendModelId)
+    .map(candidate => candidate.slug);
 }
 
 function capacityModelName(model: string): string {

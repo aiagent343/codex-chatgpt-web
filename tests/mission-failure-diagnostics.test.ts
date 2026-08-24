@@ -142,10 +142,11 @@ describe("Mission failure diagnostics", () => {
       last_state: "RUNNING",
     });
     expect(result.checkpointSaved).toBe(true);
-    expect(result.alternateModels).toEqual(["chatgpt-web/medium", "chatgpt-web/light"]);
+    expect(result.alternateModels).toEqual([]);
     expect(result.userMessage).toContain("任务失败\n\n原因：\n当前模型容量不足");
     expect(result.userMessage).toContain("模型：\nGPT-5.6 Sol High");
     expect(result.userMessage).toContain("影响：\n未修改任何文件。");
+    expect(result.userMessage).toContain("建议：\n请稍后重试当前模型。");
     expect(result.userMessage).not.toContain("Recovering Mission after a component failure");
     expect(value.repository.getMission(value.context.mission.id)?.status).toBe("WAITING_USER");
     expect(value.repository.listSteps(value.context.mission.id).at(-1)?.status).toBe("WAITING_USER");
@@ -187,8 +188,12 @@ describe("Mission failure diagnostics", () => {
       },
     };
     const autonomous = new AutonomousModeController(postTool, true);
+    const immediateCapacityRetry = (_delayMs: number, callback: () => void): (() => void) => {
+      queueMicrotask(callback);
+      return () => {};
+    };
     const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(root, "workbench.log")),
-      undefined, postTool, processRecovery, autonomous);
+      undefined, postTool, processRecovery, autonomous, undefined, immediateCapacityRetry);
     const conversation = manager.createConversation({ cwd: root, model: "chatgpt-web/light" });
 
     await manager.submitTurn(conversation.id, "Run a capacity diagnostic without changing files");
@@ -199,8 +204,10 @@ describe("Mission failure diagnostics", () => {
     const events = repository.listRecoveryEvents(mission.id);
     const messages = database.listMessages(conversation.id);
     const status = messages.findLast(message => message.metadata.code === "model_capacity_waiting_user");
-    expect(turns).toBe(1);
-    expect(events.filter(event => event.eventType === "ERROR_REPORT_GENERATED")).toHaveLength(1);
+    expect(turns).toBe(4);
+    expect(events.filter(event => event.eventType === "ERROR_REPORT_GENERATED")).toHaveLength(4);
+    expect(events.filter(event => event.eventType === "MODEL_CAPACITY_COOLDOWN_STARTED")).toHaveLength(3);
+    expect(events.filter(event => event.eventType === "MODEL_FALLBACK_STARTED")).toHaveLength(0);
     expect(events.some(event => event.eventType === "RECOVERY_PLAN_CREATED"
       || event.eventType === "COMPONENT_RESTART_STARTED")).toBe(false);
     expect(mission.recoveryCount).toBe(0);
@@ -212,14 +219,14 @@ describe("Mission failure diagnostics", () => {
     expect(status?.content).not.toContain("Recovering Mission after a component failure");
     expect(status?.metadata).toMatchObject({ retryLimit: 0, automaticRetryScheduled: false,
       checkpointSaved: true, duplicateToolExecutionAllowed: false,
-      ERROR_REPORT: { provider: "browser_chatgpt", error_type: "MODEL_CAPACITY_ERROR", retry_count: 0,
+      ERROR_REPORT: { provider: "browser_chatgpt", error_type: "MODEL_CAPACITY_ERROR", retry_count: 3,
         model: "chatgpt-web/light" } });
     expect(database.getConversation(conversation.id)?.status).toBe("idle");
     expect(repository.listOperations(mission.id)).toHaveLength(0);
     await closeDatabaseAfterWindowsLock(database);
   });
 
-  test("a persisted legacy capacity recovery entry is normalized instead of resumed", async () => {
+  test("a persisted legacy capacity recovery entry becomes a bounded cooldown instead of component recovery", async () => {
     const root = mkdtempSync(join(tmpdir(), "zlp-capacity-legacy-plan-"));
     roots.push(root);
     const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
@@ -233,8 +240,12 @@ describe("Mission failure diagnostics", () => {
         throw new Error("legacy capacity recovery must not start Codex");
       },
     };
+    let scheduledDelay = 0;
     const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(root, "workbench.log")),
-      undefined, postTool);
+      undefined, postTool, undefined, undefined, undefined, (delayMs) => {
+        scheduledDelay = delayMs;
+        return () => {};
+      });
     const conversation = manager.createConversation({ cwd: root, model: "chatgpt-web/light" });
     const context = postTool.createTurnMission({ conversationId: conversation.id, title: "legacy capacity",
       goal: "preserve user files", threadId: "01a03b7d-8df0-7000-8000-000000000003" });
@@ -250,14 +261,18 @@ describe("Mission failure diagnostics", () => {
 
     expect(manager.resumePhase4Mission(mission.id, "EXTERNAL_MODEL_CAPACITY")).toBe(true);
     expect(turns).toBe(0);
-    expect(repository.getMission(mission.id)?.status).toBe("WAITING_USER");
+    expect(repository.getMission(mission.id)?.status).toBe("RUNNING");
+    expect(scheduledDelay).toBe(60_000);
     expect(repository.getMission(mission.id)?.recoveryCount).toBeLessThanOrEqual(1);
     const events = repository.listRecoveryEvents(mission.id);
     expect(events.filter(event => event.eventType === "ERROR_REPORT_GENERATED")).toHaveLength(1);
-    expect(events.filter(event => event.eventType === "MODEL_CAPACITY_WAITING_USER")).toHaveLength(1);
+    expect(events.filter(event => event.eventType === "MODEL_CAPACITY_COOLDOWN_STARTED")).toHaveLength(1);
+    expect(events.filter(event => event.eventType === "MODEL_CAPACITY_WAITING_USER")).toHaveLength(0);
     expect(events.filter(event => event.eventType === "RECOVERY_PLAN_CREATED")).toHaveLength(1);
     expect(database.listMessages(conversation.id).some(message =>
       message.content.includes("Recovering Mission after a component failure"))).toBe(false);
+    expect(manager.stopTurn(conversation.id)).toBe(true);
+    expect(repository.getMission(mission.id)?.status).toBe("WAITING_USER");
     await closeDatabaseAfterWindowsLock(database);
   });
 });

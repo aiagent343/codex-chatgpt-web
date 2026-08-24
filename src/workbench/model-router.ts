@@ -1,14 +1,14 @@
 import { createHash } from "node:crypto";
-import { CHATGPT_WEB_MODEL_ROUTES, codexEffortForChatGptWebModel } from "../chatgpt-web-models";
+import { backendModelIdForChatGptWebRoute, CHATGPT_WEB_MODEL_ROUTES,
+  codexEffortForChatGptWebModel } from "../chatgpt-web-models";
 import type { MissionFailureDiagnosticCapture, MissionFailureDiagnosticController } from "./mission/failure-diagnostics";
 import type { MissionContext, PostToolRecoveryCoordinator } from "./mission/post-tool-recovery";
 
 export const MODEL_FALLBACK_MAX_ATTEMPTS = 3;
+export const MODEL_CAPACITY_RETRY_DELAYS_MS = [60_000, 300_000, 900_000] as const;
 
-/**
- * Capacity fallback follows only real, locally advertised Browser ChatGPT routes. It never invents
- * account capabilities or chooses a technical task strategy.
- */
+/** Ordered route candidates. A route is eligible only when its backendModelId identifies a
+ * genuinely different Browser model; effort variants inside one capacity pool are skipped. */
 export const MODEL_FALLBACK_POLICY = [
   "chatgpt-web/pro",
   "chatgpt-web/extra-high",
@@ -25,10 +25,19 @@ interface ModelFallbackHistoryEntry {
   fallbackAttempt: number;
 }
 
+interface ModelCapacityRetryHistoryEntry {
+  model: string;
+  retryAttempt: number;
+  retryAfterMs: number;
+}
+
 export type ModelFallbackDecision =
   | { action: "FALLBACK"; context: MissionContext; diagnostic: MissionFailureDiagnosticCapture;
     fromModel: string; toModel: string; toEffort: string; fallbackAttempt: number; maxFallbackAttempts: number;
     threadId: string | null; prompt: string; completedOperationIds: string[] }
+  | { action: "RETRY_AFTER_COOLDOWN"; context: MissionContext; diagnostic: MissionFailureDiagnosticCapture;
+    model: string; backendModelId: string; retryAttempt: number; maxRetryAttempts: number; retryAfterMs: number;
+    retryAt: string; threadId: string | null; prompt: string; completedOperationIds: string[] }
   | { action: "WAITING_USER"; reason: "FALLBACK_EXHAUSTED" | "UNSUPPORTED_MODEL" | "UNSAFE_OPERATION"
     | "MISSION_UNAVAILABLE" | "THREAD_UNAVAILABLE"; fallbackAttempt: number; attemptedModels: string[] };
 
@@ -47,12 +56,25 @@ function fallbackHistory(recovery: PostToolRecoveryCoordinator, missionId: strin
   });
 }
 
+function capacityRetryHistory(recovery: PostToolRecoveryCoordinator, missionId: string): ModelCapacityRetryHistoryEntry[] {
+  return recovery.repository.listRecoveryEvents(missionId).flatMap(event => {
+    if (event.eventType !== "MODEL_CAPACITY_COOLDOWN_STARTED" || !event.plan
+      || typeof event.plan !== "object" || Array.isArray(event.plan)) return [];
+    const plan = event.plan as Record<string, unknown>;
+    if (typeof plan.model !== "string" || typeof plan.retryAttempt !== "number"
+      || typeof plan.retryAfterMs !== "number") return [];
+    return [{ model: plan.model, retryAttempt: plan.retryAttempt, retryAfterMs: plan.retryAfterMs }];
+  });
+}
+
 export function nextCapacityFallbackModel(currentModel: string, attemptedModels: readonly string[] = []): string | null {
   const currentIndex = MODEL_FALLBACK_POLICY.indexOf(currentModel as typeof MODEL_FALLBACK_POLICY[number]);
   if (currentIndex < 0) return null;
   const attempted = new Set(attemptedModels);
+  const currentBackendModelId = backendModelIdForChatGptWebRoute(currentModel);
   for (const candidate of MODEL_FALLBACK_POLICY.slice(currentIndex + 1)) {
-    if (ENABLED_MODELS.has(candidate) && !attempted.has(candidate)) return candidate;
+    if (ENABLED_MODELS.has(candidate) && !attempted.has(candidate)
+      && backendModelIdForChatGptWebRoute(candidate) !== currentBackendModelId) return candidate;
   }
   return null;
 }
@@ -84,6 +106,27 @@ function fallbackPrompt(input: { missionGoal: string; fromModel: string; toModel
   return structural.join("\n");
 }
 
+function capacityRetryPrompt(input: { missionGoal: string; model: string; backendModelId: string;
+  retryAttempt: number; completedOperationIds: string[]; threadId: string | null }): string {
+  const structural = [
+    "Continue the same Mission after a bounded model-capacity cooldown.",
+    `The Browser model remains ${input.backendModelId}; no effort-only route was misrepresented as a different model.`,
+    "The native Codex thread remains the sole semantic task context.",
+    "Continue the original user task from native thread history and the authoritative durable Tool Results.",
+    "Do not physically re-execute an already completed operation; the Operation Ledger remains authoritative.",
+    `<model_capacity_retry_checkpoint>${JSON.stringify({ schemaVersion: 1, model: input.model,
+      backendModelId: input.backendModelId, retryAttempt: input.retryAttempt,
+      completedOperationIds: input.completedOperationIds,
+      duplicateToolExecutionAllowed: false })}</model_capacity_retry_checkpoint>`,
+  ];
+  if (!input.threadId) {
+    structural.splice(3, 1,
+      "The capacity failure happened before a Codex thread was available. Start the preserved original user task below.",
+      `<preserved_user_goal>${input.missionGoal}</preserved_user_goal>`);
+  }
+  return structural.join("\n");
+}
+
 /** Reliability-only model router. It never reads Tool Result semantics or generates a task plan. */
 export class ModelRouter {
   constructor(readonly recovery: PostToolRecoveryCoordinator,
@@ -92,13 +135,12 @@ export class ModelRouter {
   routeCapacity(input: { taskId: string; missionId: string; currentModel: string; error: unknown;
     errorMessage: string; provider?: string; lastState: string }): ModelFallbackDecision {
     const history = fallbackHistory(this.recovery, input.missionId);
+    const retries = capacityRetryHistory(this.recovery, input.missionId);
     const fallbackAttempt = history.length + 1;
+    const retryAttempt = retries.length + 1;
     const attemptedModels = [input.currentModel, ...history.flatMap(value => [value.fromModel, value.toModel])];
     if (!ENABLED_MODELS.has(input.currentModel)) {
       return { action: "WAITING_USER", reason: "UNSUPPORTED_MODEL", fallbackAttempt, attemptedModels };
-    }
-    if (history.length >= MODEL_FALLBACK_MAX_ATTEMPTS) {
-      return { action: "WAITING_USER", reason: "FALLBACK_EXHAUSTED", fallbackAttempt, attemptedModels };
     }
     let mission = this.recovery.ensureMissionLease(input.missionId);
     if (!mission || !mission.currentStepId
@@ -109,8 +151,9 @@ export class ModelRouter {
     if (unsafeOperationPresent(this.recovery, mission.id)) {
       return { action: "WAITING_USER", reason: "UNSAFE_OPERATION", fallbackAttempt, attemptedModels };
     }
-    const toModel = nextCapacityFallbackModel(input.currentModel, attemptedModels);
-    if (!toModel) {
+    const toModel = history.length < MODEL_FALLBACK_MAX_ATTEMPTS
+      ? nextCapacityFallbackModel(input.currentModel, attemptedModels) : null;
+    if (!toModel && retryAttempt > MODEL_CAPACITY_RETRY_DELAYS_MS.length) {
       return { action: "WAITING_USER", reason: "FALLBACK_EXHAUSTED", fallbackAttempt, attemptedModels };
     }
     const repository = this.recovery.repository;
@@ -139,12 +182,60 @@ export class ModelRouter {
     mission = repository.getMission(mission.id)!;
     if (mission.status === "RECOVERING") mission = repository.transitionMission(mission.id, "RUNNING", mission.fencingToken);
     step = repository.listSteps(mission.id).find(candidate => candidate.id === step!.id)!;
-    const nextAttempt = repository.createAttempt({ missionId: mission.id, stepId: step.id, component: "model-fallback",
+    const nextAttempt = repository.createAttempt({ missionId: mission.id, stepId: step.id,
+      component: toModel ? "model-fallback" : "model-capacity-cooldown",
       ...(previousAttempt ? { recoveryFromAttemptId: previousAttempt.id } : {}) }, mission.fencingToken);
     repository.transitionAttempt(nextAttempt.id, "STARTED", mission.fencingToken);
     let activeAttempt = repository.transitionAttempt(nextAttempt.id, "ACTIVE", mission.fencingToken);
     if (threadId) activeAttempt = repository.bindAttemptRuntime(activeAttempt.id, mission.fencingToken, { codexThreadId: threadId });
     const completedOperationIds = operations.filter(operation => operation.status === "COMPLETED").map(operation => operation.id);
+    if (!toModel) {
+      const retryAfterMs = MODEL_CAPACITY_RETRY_DELAYS_MS[retryAttempt - 1]!;
+      const retryAt = new Date(Date.now() + retryAfterMs).toISOString();
+      const backendModelId = backendModelIdForChatGptWebRoute(input.currentModel);
+      repository.recordRecoveryEvent(mission.id, mission.fencingToken, "MODEL_CAPACITY_COOLDOWN_CHECKPOINT_SAVED", {
+        ERROR_REPORT: diagnostic.ERROR_REPORT,
+        missionGoalSha256: sha256(mission.goal),
+        model: input.currentModel,
+        backendModelId,
+        retryAttempt,
+        maxRetryAttempts: MODEL_CAPACITY_RETRY_DELAYS_MS.length,
+        retryAfterMs,
+        retryAt,
+        codexThreadId: threadId,
+        completedOperationIds,
+        sameBackendModel: true,
+        duplicateToolExecutionAllowed: false,
+      }, { stepId: step.id, attemptId: activeAttempt.id });
+      repository.recordRecoveryEvent(mission.id, mission.fencingToken, "MODEL_CAPACITY_COOLDOWN_STARTED", {
+        model: input.currentModel,
+        backendModelId,
+        retryAttempt,
+        maxRetryAttempts: MODEL_CAPACITY_RETRY_DELAYS_MS.length,
+        retryAfterMs,
+        retryAt,
+        sameCodexThread: Boolean(threadId),
+        automaticRetryScheduled: true,
+        trueModelFallbackAvailable: false,
+        duplicateToolExecutionAllowed: false,
+      }, { stepId: step.id, attemptId: activeAttempt.id });
+      return {
+        action: "RETRY_AFTER_COOLDOWN",
+        context: { mission: repository.getMission(mission.id)!, step: repository.listSteps(mission.id)
+          .find(candidate => candidate.id === step!.id)!, attempt: activeAttempt },
+        diagnostic,
+        model: input.currentModel,
+        backendModelId,
+        retryAttempt,
+        maxRetryAttempts: MODEL_CAPACITY_RETRY_DELAYS_MS.length,
+        retryAfterMs,
+        retryAt,
+        threadId,
+        completedOperationIds,
+        prompt: capacityRetryPrompt({ missionGoal: mission.goal, model: input.currentModel, backendModelId,
+          retryAttempt, completedOperationIds, threadId }),
+      };
+    }
     repository.recordRecoveryEvent(mission.id, mission.fencingToken, "MODEL_FALLBACK_CHECKPOINT_SAVED", {
       ERROR_REPORT: diagnostic.ERROR_REPORT,
       missionGoalSha256: sha256(mission.goal),

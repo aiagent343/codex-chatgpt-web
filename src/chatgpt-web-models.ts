@@ -34,6 +34,8 @@ export function resolveChatGptWebContextLimits(
 
 export interface ChatGptWebModelRoute {
   slug: string;
+  /** Actual semantic model selected in ChatGPT Web. Effort variants share one capacity pool. */
+  backendModelId: string;
   displayName: string;
   description: string;
   codexEffort: ChatGptWebCodexEffort;
@@ -50,6 +52,7 @@ export interface ChatGptWebModelRoute {
 export const CHATGPT_WEB_MODEL_ROUTES: readonly ChatGptWebModelRoute[] = [
   {
     slug: "chatgpt-web/light",
+    backendModelId: CHATGPT_WEB_BACKEND_MODEL,
     displayName: "ChatGPT Web — Instant",
     description: "ChatGPT Web Instant through the native Codex harness.",
     codexEffort: "low",
@@ -58,6 +61,7 @@ export const CHATGPT_WEB_MODEL_ROUTES: readonly ChatGptWebModelRoute[] = [
   },
   {
     slug: "chatgpt-web/medium",
+    backendModelId: CHATGPT_WEB_BACKEND_MODEL,
     displayName: "ChatGPT Web — Medium",
     description: "ChatGPT Web Medium through the native Codex harness.",
     codexEffort: "medium",
@@ -66,6 +70,7 @@ export const CHATGPT_WEB_MODEL_ROUTES: readonly ChatGptWebModelRoute[] = [
   },
   {
     slug: "chatgpt-web/high",
+    backendModelId: CHATGPT_WEB_BACKEND_MODEL,
     displayName: "ChatGPT Web — High",
     description: "ChatGPT Web High through the native Codex harness.",
     codexEffort: "high",
@@ -74,6 +79,7 @@ export const CHATGPT_WEB_MODEL_ROUTES: readonly ChatGptWebModelRoute[] = [
   },
   {
     slug: "chatgpt-web/extra-high",
+    backendModelId: CHATGPT_WEB_BACKEND_MODEL,
     displayName: "ChatGPT Web — Extra High",
     description: "Account-gated ChatGPT Web Extra High through the native Codex harness.",
     codexEffort: "xhigh",
@@ -82,6 +88,7 @@ export const CHATGPT_WEB_MODEL_ROUTES: readonly ChatGptWebModelRoute[] = [
   },
   {
     slug: "chatgpt-web/pro",
+    backendModelId: CHATGPT_WEB_BACKEND_MODEL,
     displayName: "ChatGPT Web — Pro",
     description: "Account-gated ChatGPT Pro through the native Codex harness. Local tool calls are unavailable in this mode.",
     codexEffort: "ultra",
@@ -100,6 +107,12 @@ export function codexEffortForChatGptWebModel(modelId: string): ChatGptWebCodexE
 
 export function isChatGptWebModelSlug(modelId: string): boolean {
   return modelId.startsWith(CHATGPT_WEB_MODEL_PREFIX);
+}
+
+export function backendModelIdForChatGptWebRoute(modelId: string): string {
+  const route = routesBySlug.get(modelId);
+  if (!route) throw new Error(`ChatGPT web model is not enabled: ${modelId}`);
+  return route.backendModelId;
 }
 
 export function availableChatGptWebModelRoutes(proAvailable: boolean): readonly ChatGptWebModelRoute[] {
