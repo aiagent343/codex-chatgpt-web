@@ -11,7 +11,7 @@ export type AutonomousTurnPumpDecision =
     repairEscalation: Extract<AutonomousRepairEscalationDecision, { action: "WAITING_USER" }> };
 
 export const AUTONOMOUS_CONTINUATION_KINDS = [
-  "PLAN", "TOOL_RESULT", "VERIFICATION", "REPAIR", "RECOVERY",
+  "PLAN", "TOOL_RESULT", "VERIFICATION", "REPAIR", "RECOVERY", "MODEL_FALLBACK",
 ] as const;
 export type AutonomousContinuationKind = typeof AUTONOMOUS_CONTINUATION_KINDS[number];
 

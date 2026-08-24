@@ -23,6 +23,7 @@ import { ModelGenerationRecoveryController } from "./model-generation-recovery";
 import {
   classifyMissionError, MissionFailureDiagnosticController, normalizeModelProviderFailure,
 } from "./mission/failure-diagnostics";
+import { ModelRouter } from "./model-router";
 
 const MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
 const MAX_PROMPT_CHARS = 64 * 1024;
@@ -87,6 +88,7 @@ export class ConversationManager {
   private readonly missionRecoveryController: MissionRecoveryController | null;
   private readonly modelGenerationRecovery: ModelGenerationRecoveryController | null;
   private readonly failureDiagnostics: MissionFailureDiagnosticController | null;
+  private readonly modelRouter: ModelRouter | null;
 
   constructor(
     readonly database: WorkbenchDatabase,
@@ -106,6 +108,8 @@ export class ConversationManager {
     this.modelGenerationRecovery = modelGenerationRecovery
       ?? (missionRecovery ? new ModelGenerationRecoveryController(missionRecovery) : null);
     this.failureDiagnostics = missionRecovery ? new MissionFailureDiagnosticController(missionRecovery) : null;
+    this.modelRouter = missionRecovery && this.failureDiagnostics
+      ? new ModelRouter(missionRecovery, this.failureDiagnostics) : null;
   }
 
   activeTurnCount(): number {
@@ -438,6 +442,72 @@ export class ConversationManager {
         provider: "browser_chatgpt", model: conversation.model,
         message: "Selected model is at capacity. Please try a different model.",
       });
+      const fallback = this.modelRouter?.routeCapacity({
+        taskId: runId,
+        missionId,
+        currentModel: conversation.model,
+        error: normalized,
+        errorMessage: normalized.message,
+        provider: normalized.provider,
+        lastState: this.missionRecovery.repository.getMission(missionId)?.status ?? "UNKNOWN",
+      });
+      if (fallback?.action === "FALLBACK") {
+        const updated = this.database.updateConversation(conversation.id, {
+          model: fallback.toModel,
+          effort: fallback.toEffort,
+          status: "running",
+          lastTurnAt: new Date().toISOString(),
+        });
+        if (!updated) throw new Error("Conversation disappeared while applying a model fallback");
+        const currentLabel = CHATGPT_WEB_MODEL_ROUTES.find(route => route.slug === fallback.fromModel)?.displayName
+          ?? fallback.fromModel;
+        const nextLabel = CHATGPT_WEB_MODEL_ROUTES.find(route => route.slug === fallback.toModel)?.displayName
+          ?? fallback.toModel;
+        this.publishStatus(conversation.id, ["正在切换备用模型：", "", "当前：", currentLabel,
+          "", "原因：", "模型容量不足", "", "下一步：", nextLabel].join("\n"), "model_capacity_fallback", {
+          missionId,
+          runId,
+          ERROR_REPORT: fallback.diagnostic.ERROR_REPORT,
+          currentModel: fallback.fromModel,
+          nextModel: fallback.toModel,
+          fallbackAttempt: fallback.fallbackAttempt,
+          maxFallbackAttempts: fallback.maxFallbackAttempts,
+          checkpointSaved: true,
+          sameCodexThread: Boolean(fallback.threadId),
+          automaticRetryScheduled: true,
+          duplicateToolExecutionAllowed: false,
+        });
+        this.logger.write("warn", "mission.model_capacity_fallback_started", {
+          conversationId: conversation.id,
+          runId,
+          missionId,
+          currentModel: fallback.fromModel,
+          nextModel: fallback.toModel,
+          fallbackAttempt: fallback.fallbackAttempt,
+          maxFallbackAttempts: fallback.maxFallbackAttempts,
+          checkpointSaved: true,
+          sameCodexThread: Boolean(fallback.threadId),
+          completedOperationIds: fallback.completedOperationIds,
+          duplicateToolExecutionAllowed: false,
+        });
+        const mission = this.missionRecovery.repository.getMission(missionId);
+        const verificationFallback = mission?.status === "VERIFYING"
+          || Boolean(this.missionRecovery.repository.latestCandidateFinal(missionId));
+        if (verificationFallback) {
+          queueMicrotask(() => this.resumeVerification(missionId));
+          return true;
+        }
+        return this.scheduleContinuation(updated, { missionId, kind: "MODEL_FALLBACK",
+          stepId: fallback.context.step.id, attemptId: fallback.context.attempt.id,
+          ...(fallback.threadId ? { threadId: fallback.threadId } : {}) }, () => {
+          const nextRunId = randomUUID();
+          const nextController = new AbortController();
+          this.active = { conversationId: updated.id, controller: nextController, runId: nextRunId,
+            artifact: null, missionId, attemptId: fallback.context.attempt.id };
+          void this.executeTurn({ ...updated, ...(fallback.threadId ? { codexThreadId: fallback.threadId } : {}) },
+            fallback.prompt, nextRunId, nextController, null);
+        });
+      }
       const diagnostic = this.failureDiagnostics.handleModelCapacity({
         taskId: runId,
         missionId,
