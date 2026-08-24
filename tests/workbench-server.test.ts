@@ -95,6 +95,8 @@ describe("Workbench HTTP server", () => {
     expect(response.status).toBe(200);
     const payload = await response.json();
     expect(payload.models.map((model: { slug: string }) => model.slug)).toContain("chatgpt-web/medium");
+    expect(payload.models.find((model: { slug: string }) => model.slug === "chatgpt-web/gpt-5.5"))
+      .toMatchObject({ backendModelId: "gpt-5.5", displayName: "ChatGPT Web — GPT-5.5", defaultEffort: "medium" });
     expect(payload.health.codexCliVersion).toBe("0.146.1");
     expect(JSON.stringify(payload)).not.toContain(cookie.split("=")[1]!);
     const toolView = await fetch(`${handle.url}/assets/tool-view.js`);

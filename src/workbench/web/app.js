@@ -480,7 +480,8 @@ async function init() {
     state.bootstrap = await api("/api/bootstrap");
     for (const model of state.bootstrap.models) {
       const effortLabel = ({ low: "Instant", medium: "Medium", high: "High", xhigh: "Extra High", ultra: "Pro" })[model.defaultEffort] || model.defaultEffort;
-      byId("model").append(new Option(`GPT-5.6 Sol · ${effortLabel}`, model.slug));
+      const backendLabel = model.backendModelId === "gpt-5.5" ? "GPT-5.5" : "GPT-5.6 Sol";
+      byId("model").append(new Option(`${backendLabel} · ${effortLabel}`, model.slug));
     }
     byId("cwd").value = state.bootstrap.defaultCwd;
     state.cwdExplicitlyEdited = false;

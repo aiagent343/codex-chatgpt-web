@@ -283,6 +283,7 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
             defaultCwd: currentDefaultCwd(),
             models: CHATGPT_WEB_MODEL_ROUTES.map(route => ({
               slug: route.slug,
+              backendModelId: route.backendModelId,
               displayName: route.displayName,
               defaultEffort: route.codexEffort,
               requiresPro: route.requiresPro,
