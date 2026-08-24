@@ -220,6 +220,90 @@ describe("ConversationManager", () => {
     database.close();
   });
 
+  test("model verifier protocol retries are bounded, strict, and do not enter component recovery", async () => {
+    const path = mkdtempSync(join(tmpdir(), "cww-manager-verifier-protocol-"));
+    temporaryDirectories.push(path);
+    const database = new WorkbenchDatabase(join(path, "workbench.sqlite"));
+    const repository = new MissionRepository(database);
+    const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "manager-verifier-protocol" });
+    const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b0908ab";
+    const prompts: string[] = [];
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn(options, emit) {
+      prompts.push(options.prompt);
+      await emit({ type: "thread.started", thread_id: threadId });
+      if (prompts.length === 1) {
+        await emit({ type: "item.completed", item: { id: "candidate", type: "agent_message", text: "TASK_DONE" } });
+      } else if (prompts.length === 2) {
+        await emit({ type: "item.completed", item: { id: "bare-candidate", type: "agent_message", text: "TASK_DONE" } });
+      } else if (prompts.length === 3) {
+        await emit({ type: "item.completed", item: { id: "stale-frame", type: "agent_message",
+          text: `<ZLP_VERIFY nonce="00000000000000000000000000000000"><RESULT>PASS</RESULT>`
+            + "<REASON_CODE>stale</REASON_CODE><GAPS>NONE</GAPS>"
+            + `</ZLP_VERIFY nonce="00000000000000000000000000000000">` } });
+      } else {
+        const nonce = /<ZLP_VERIFY nonce="([a-f0-9]{32})">/.exec(options.prompt)?.[1];
+        if (!nonce) throw new Error("verifier retry nonce missing");
+        await emit({ type: "item.completed", item: { id: "valid-frame", type: "agent_message",
+          text: `<ZLP_VERIFY nonce="${nonce}"><RESULT>PASS</RESULT><REASON_CODE>verified</REASON_CODE>`
+            + `<GAPS>NONE</GAPS></ZLP_VERIFY nonce="${nonce}">` } });
+      }
+      await emit({ type: "turn.completed" });
+      return { exitCode: 0, threadId, stderr: "", cancelled: false };
+    } };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(path, "workbench.log")),
+      undefined, recovery);
+    const conversation = manager.createConversation({ cwd: path, model: "chatgpt-web/medium" });
+
+    await manager.submitTurn(conversation.id, "Reply exactly TASK_DONE without tools.");
+    await waitFor(() => manager.activeTurnCount() === 0, 4_000);
+
+    const mission = repository.latestMissionForConversation(conversation.id)!;
+    expect(prompts).toHaveLength(4);
+    expect(prompts[2]).toContain("bounded protocol retry 2 of 3");
+    expect(prompts[3]).toContain("bounded protocol retry 3 of 3");
+    expect(mission.status).toBe("COMPLETED");
+    expect(mission.recoveryCount).toBe(0);
+    expect(repository.listRecoveryEvents(mission.id)).toHaveLength(0);
+    expect(repository.listOperations(mission.id)).toHaveLength(0);
+    expect(repository.listAttempts(mission.id).every(attempt => !attempt.codexThreadId || attempt.codexThreadId === threadId))
+      .toBe(true);
+    database.close();
+  });
+
+  test("model verifier protocol exhaustion pauses safely without publishing or recovering", async () => {
+    const path = mkdtempSync(join(tmpdir(), "cww-manager-verifier-exhausted-"));
+    temporaryDirectories.push(path);
+    const database = new WorkbenchDatabase(join(path, "workbench.sqlite"));
+    const repository = new MissionRepository(database);
+    const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "manager-verifier-exhausted" });
+    const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b0908ac";
+    let turns = 0;
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn(_options, emit) {
+      turns += 1;
+      await emit({ type: "thread.started", thread_id: threadId });
+      await emit({ type: "item.completed", item: { id: `answer-${turns}`, type: "agent_message", text: "TASK_DONE" } });
+      await emit({ type: "turn.completed" });
+      return { exitCode: 0, threadId, stderr: "", cancelled: false };
+    } };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(path, "workbench.log")),
+      undefined, recovery);
+    const conversation = manager.createConversation({ cwd: path, model: "chatgpt-web/medium" });
+
+    await manager.submitTurn(conversation.id, "Reply exactly TASK_DONE without tools.");
+    await waitFor(() => manager.activeTurnCount() === 0, 4_000);
+
+    const mission = repository.latestMissionForConversation(conversation.id)!;
+    const result = repository.latestVerificationResult(mission.id)!;
+    expect(turns).toBe(4);
+    expect(mission.status).toBe("WAITING_USER");
+    expect(mission.recoveryCount).toBe(0);
+    expect(repository.listRecoveryEvents(mission.id)).toHaveLength(0);
+    expect(result.reasonCode).toBe("verifier_protocol_invalid");
+    expect(database.listMessages(conversation.id).filter(message => message.eventType === "ASSISTANT")).toHaveLength(0);
+    expect(database.listMessages(conversation.id).some(message => message.metadata.code === "mission_waiting_user")).toBe(true);
+    database.close();
+  });
+
   test("real progress after seven handoffs resets the streak and the Mission completes without user follow-up", async () => {
     const path = mkdtempSync(join(tmpdir(), "cww-manager-progress-aware-"));
     temporaryDirectories.push(path);

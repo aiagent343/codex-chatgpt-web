@@ -30,7 +30,7 @@ async function api(path: string, options: RequestInit = {}): Promise<any> {
 const created = await api("/api/conversations", {
   method: "POST",
   headers: mutation,
-  body: JSON.stringify({ cwd: "F:\\Tools\\repos\\codex-chatgpt-web", model: "chatgpt-web/medium", effort: "high" }),
+  body: JSON.stringify({ cwd: "F:\\Tools\\repos\\codex-chatgpt-web", model: "chatgpt-web/medium", effort: "medium" }),
 });
 const conversationId = created.conversation.id as string;
 const prompts = [
@@ -58,7 +58,8 @@ for (let index = 0; index < requestedTurns; index += 1) {
     if (current.conversation.status === "error") {
       throw new Error(`Real Workbench turn ${index + 1} failed: ${JSON.stringify(current.messages.slice(-3))}`);
     }
-    if (current.conversation.status === "idle" && assistantCount > beforeAssistantCount) break;
+    if (current.conversation.status === "idle" && assistantCount > beforeAssistantCount
+      && current.mission?.status === "COMPLETED") break;
     if (Date.now() > deadline) throw new Error(`Real Workbench turn ${index + 1} timed out`);
     await Bun.sleep(1_000);
   }
@@ -80,7 +81,7 @@ async function createIsolationConversation(): Promise<string> {
   const result = await api("/api/conversations", {
     method: "POST",
     headers: mutation,
-    body: JSON.stringify({ cwd: "F:\\Tools\\repos\\codex-chatgpt-web", model: "chatgpt-web/medium", effort: "high" }),
+    body: JSON.stringify({ cwd: "F:\\Tools\\repos\\codex-chatgpt-web", model: "chatgpt-web/medium", effort: "medium" }),
   });
   return result.conversation.id as string;
 }
@@ -98,7 +99,8 @@ async function completeIsolationTurn(targetId: string, prompt: string): Promise<
     const current = await api(`/api/conversations/${targetId}`);
     const assistantCount = current.messages.filter((message: { eventType: string }) => message.eventType === "ASSISTANT").length;
     if (current.conversation.status === "error") throw new Error(`Isolation turn failed: ${JSON.stringify(current.messages.slice(-3))}`);
-    if (current.conversation.status === "idle" && assistantCount > beforeAssistantCount) return current;
+    if (current.conversation.status === "idle" && assistantCount > beforeAssistantCount
+      && current.mission?.status === "COMPLETED") return current;
     if (Date.now() > deadline) throw new Error("Isolation turn timed out");
     await Bun.sleep(1_000);
   }
@@ -106,8 +108,8 @@ async function completeIsolationTurn(targetId: string, prompt: string): Promise<
 
 const isolationA = await createIsolationConversation();
 const isolationB = await createIsolationConversation();
-await completeIsolationTurn(isolationA, "Remember marker AAA111 for this conversation and reply exactly AAA111_STORED. Do not use tools.");
-await completeIsolationTurn(isolationB, "Remember marker BBB222 for this conversation and reply exactly BBB222_STORED. Do not use tools.");
+await completeIsolationTurn(isolationA, "Remember the exact marker AAA111 for this conversation and reply only STORED. Do not use tools.");
+await completeIsolationTurn(isolationB, "Remember the exact marker BBB222 for this conversation and reply only STORED. Do not use tools.");
 const isolationAFinal = await completeIsolationTurn(isolationA, "Reply with only this conversation's remembered marker. Do not use tools.");
 const isolationBFinal = await completeIsolationTurn(isolationB, "Reply with only this conversation's remembered marker. Do not use tools.");
 const lastAssistant = (state: any) => state.messages.filter((message: { eventType: string }) => message.eventType === "ASSISTANT").at(-1)?.content ?? "";

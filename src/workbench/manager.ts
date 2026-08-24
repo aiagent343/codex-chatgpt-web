@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { deterministicTitle, WorkbenchDatabase } from "./database";
 import { redactWorkbenchText, WorkbenchLogger } from "./logging";
 import type { CodexJsonEvent, CodexRunner, ConversationRecord, MessageRecord } from "./types";
@@ -30,6 +30,7 @@ const MAX_PROMPT_CHARS = 64 * 1024;
 const MAX_TITLE_CHARS = 120;
 const MAX_PATH_CHARS = 2_048;
 const MAX_EVENT_CONTENT_CHARS = 2 * 1024 * 1024;
+const MAX_MODEL_VERIFIER_PROTOCOL_ATTEMPTS = 3;
 
 type Subscriber = (message: MessageRecord) => void;
 
@@ -64,6 +65,35 @@ function effortForModel(model: string): string {
 function boundedContent(value: string): string {
   if (value.length <= MAX_EVENT_CONTENT_CHARS) return value;
   return `${value.slice(0, MAX_EVENT_CONTENT_CHARS)}\n[Workbench display truncated at ${MAX_EVENT_CONTENT_CHARS} characters]`;
+}
+
+function modelVerifierProtocolRetryPrompt(nonce: string, attempt: number): string {
+  return [
+    `The preceding completion-verifier response was invalid (bounded protocol retry ${attempt}`
+      + ` of ${MAX_MODEL_VERIFIER_PROTOCOL_ATTEMPTS}).`,
+    "Re-evaluate the immediately preceding verifier request in this same Codex thread.",
+    "Do not repeat the candidate final answer. Do not use tools. Do not add Markdown or explanatory prose.",
+    "Return exactly one complete frame with this exact nonce:",
+    `<ZLP_VERIFY nonce="${nonce}">`,
+    "<RESULT>PASS|FAIL_RECOVERABLE|WAITING_USER|FAIL_TERMINAL</RESULT>",
+    "<REASON_CODE>short_machine_code</REASON_CODE>",
+    "<GAPS>one concise gap per line, or NONE</GAPS>",
+    `</ZLP_VERIFY nonce="${nonce}">`,
+  ].join("\n");
+}
+
+function modelVerifierProtocolDiagnostics(raw: string, nonce: string): Record<string, unknown> {
+  const expectedOpen = `<ZLP_VERIFY nonce="${nonce}">`;
+  const expectedClose = `</ZLP_VERIFY nonce="${nonce}">`;
+  return {
+    rawChars: raw.length,
+    rawSha256: createHash("sha256").update(raw).digest("hex"),
+    expectedOpenCount: raw.split(expectedOpen).length - 1,
+    expectedCloseCount: raw.split(expectedClose).length - 1,
+    verifierOpenTagCount: (raw.match(/<ZLP_VERIFY(?:\s|>)/g) ?? []).length,
+    verifierCloseTagCount: (raw.match(/<\/ZLP_VERIFY(?:\s|>)/g) ?? []).length,
+    resultTagCount: (raw.match(/<RESULT>/g) ?? []).length,
+  };
 }
 
 export function formatVerificationGap(value: VerificationGap): string {
@@ -1263,37 +1293,69 @@ export class ConversationManager {
       this.active.attemptId = verification.context.attempt.id;
       const threadId = verification.context.attempt.codexThreadId ?? conversation.codexThreadId ?? undefined;
       const runVerifier = async (): Promise<CompletionGateOutcome> => {
-        let verifierText: string | null = null;
-        let verifierError: Error | null = null;
-        const verifierRun = await this.runner.runTurn({ conversationId: conversation.id, prompt: verification.prompt,
-          cwd: conversation.cwd, model: conversation.model, effort: conversation.effort,
-          ...(threadId ? { threadId } : {}) }, event => {
-          if (event.type === "thread.started" && typeof event.thread_id === "string"
-            && this.active?.missionId && this.active.attemptId) {
-            if (this.autonomousMode?.enabled) {
-              this.autonomousMode.bindCodexThread(this.active.missionId, this.active.attemptId, event.thread_id);
-            } else {
-              this.missionRecovery?.bindThread(this.active.missionId, this.active.attemptId, event.thread_id);
+        for (let protocolAttempt = 1; protocolAttempt <= MAX_MODEL_VERIFIER_PROTOCOL_ATTEMPTS; protocolAttempt += 1) {
+          let verifierText: string | null = null;
+          let verifierError: Error | null = null;
+          const prompt = protocolAttempt === 1 ? verification.prompt
+            : modelVerifierProtocolRetryPrompt(verification.nonce, protocolAttempt);
+          const verifierRun = await this.runner.runTurn({ conversationId: conversation.id, prompt,
+            cwd: conversation.cwd, model: conversation.model, effort: conversation.effort,
+            ...(threadId ? { threadId } : {}) }, event => {
+            if (event.type === "thread.started" && typeof event.thread_id === "string"
+              && this.active?.missionId && this.active.attemptId) {
+              if (this.autonomousMode?.enabled) {
+                this.autonomousMode.bindCodexThread(this.active.missionId, this.active.attemptId, event.thread_id);
+              } else {
+                this.missionRecovery?.bindThread(this.active.missionId, this.active.attemptId, event.thread_id);
+              }
+            }
+            if ((event.type === "item.started" || event.type === "item.completed") && event.item?.type === "command_execution") {
+              throw new Error("Mission verifier attempted to execute a tool");
+            }
+            if (event.type === "item.completed" && event.item?.type === "agent_message" && typeof event.item.text === "string") {
+              verifierText = event.item.text;
+            }
+            if (event.type === "error") verifierError = normalizeModelProviderFailure(event, {
+              provider: "browser_chatgpt", model: conversation.model, message: "Verifier BrowserTurn failed",
+            });
+          }, controller.signal);
+          if (verifierRun.cancelled || verifierRun.exitCode !== 0 || verifierError || !verifierText) {
+            throw verifierError ?? normalizeModelProviderFailure({ code: "codex_model_provider_failure",
+              message: verifierRun.stderr || "Verifier BrowserTurn completed without a decision" }, {
+              provider: "browser_chatgpt", model: conversation.model,
+            });
+          }
+          try {
+            const decision = parseModelVerifierDecision(verifierText, verification.nonce);
+            if (protocolAttempt > 1) {
+              this.logger.write("info", "mission.model_verifier_protocol_recovered", {
+                conversationId: conversation.id, missionId, protocolAttempt,
+                maxProtocolAttempts: MAX_MODEL_VERIFIER_PROTOCOL_ATTEMPTS,
+                ...modelVerifierProtocolDiagnostics(verifierText, verification.nonce),
+              });
+            }
+            return this.completion!.finishModel(missionId, verification, decision);
+          } catch (error) {
+            const protocolError = error instanceof Error ? error : new Error(String(error));
+            this.logger.write(protocolAttempt < MAX_MODEL_VERIFIER_PROTOCOL_ATTEMPTS ? "warn" : "error",
+              protocolAttempt < MAX_MODEL_VERIFIER_PROTOCOL_ATTEMPTS
+                ? "mission.model_verifier_protocol_retry" : "mission.model_verifier_protocol_exhausted", {
+                conversationId: conversation.id, missionId, protocolAttempt,
+                maxProtocolAttempts: MAX_MODEL_VERIFIER_PROTOCOL_ATTEMPTS,
+                parseError: redactWorkbenchText(protocolError.message),
+                ...modelVerifierProtocolDiagnostics(verifierText, verification.nonce),
+              });
+            if (protocolAttempt === MAX_MODEL_VERIFIER_PROTOCOL_ATTEMPTS) {
+              return this.completion!.finishModel(missionId, verification, {
+                status: "WAITING_USER",
+                reasonCode: "verifier_protocol_invalid",
+                gaps: [`Completion verifier protocol remained invalid after ${MAX_MODEL_VERIFIER_PROTOCOL_ATTEMPTS}`
+                  + " bounded attempts; no completion decision was accepted."],
+              });
             }
           }
-          if ((event.type === "item.started" || event.type === "item.completed") && event.item?.type === "command_execution") {
-            throw new Error("Mission verifier attempted to execute a tool");
-          }
-          if (event.type === "item.completed" && event.item?.type === "agent_message" && typeof event.item.text === "string") {
-            verifierText = event.item.text;
-          }
-          if (event.type === "error") verifierError = normalizeModelProviderFailure(event, {
-            provider: "browser_chatgpt", model: conversation.model, message: "Verifier BrowserTurn failed",
-          });
-        }, controller.signal);
-        if (verifierRun.cancelled || verifierRun.exitCode !== 0 || verifierError || !verifierText) {
-          throw verifierError ?? normalizeModelProviderFailure({ code: "codex_model_provider_failure",
-            message: verifierRun.stderr || "Verifier BrowserTurn completed without a decision" }, {
-            provider: "browser_chatgpt", model: conversation.model,
-          });
         }
-        const decision = parseModelVerifierDecision(verifierText, verification.nonce);
-        return this.completion!.finishModel(missionId, verification, decision);
+        throw new Error("Unreachable model verifier protocol state");
       };
       if (this.autonomousMode?.enabled) {
         outcome = (await this.autonomousMode.dispatchContinuation({ missionId, kind: "VERIFICATION",
