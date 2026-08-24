@@ -103,6 +103,24 @@ const settleChatGptUi = (): Promise<void> => (
   new Promise(resolveSettle => setTimeout(resolveSettle, CHATGPT_UI_SETTLE_MS))
 );
 
+/**
+ * ChatGPT currently exposes the transition from its compact intelligence picker to the full model
+ * picker as a sibling menu item, rather than nesting it below the active simple-view container.
+ * Keep the decision semantic: the surrounding locator already requires a visible expandable menu
+ * item, while these signals identify only the advanced-options action across the supported UI
+ * languages. The provider still fails closed if no unique action can be identified.
+ */
+export function isChatGptAdvancedViewToggleSignals(signals: Array<string | null | undefined>): boolean {
+  return signals.some(signal => {
+    const normalized = signal?.normalize("NFKC").trim().replace(/\s+/g, " ").toLocaleLowerCase();
+    if (!normalized) return false;
+    return /^(?:show|display|open|expand)(?: the)? advanced(?: options?)?$/.test(normalized)
+      || /^(?:显示|打开|展开)高级(?:选项)?$/.test(normalized)
+      || normalized === "advanced"
+      || normalized === "高级";
+  });
+}
+
 export async function ensureChatGptOperationalViewport(page: Page): Promise<void> {
   const readViewport = () => page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
   let viewport = await readViewport();
@@ -1722,17 +1740,34 @@ export class ChatGptBrowserWorker {
       await openIntelligenceMenu();
       let advanced = activeAdvancedView();
       if (await advanced.isVisible().catch(() => false)) return advanced;
-      const simple = intelligenceMenu
-        .locator('[data-testid="composer-model-picker-slider-simple-view"][data-active="true"]')
-        .filter({ visible: true }).last();
-      const toggle = simple.locator('[role="menuitem"][aria-expanded]').filter({ visible: true });
-      if (await toggle.count() !== 1) {
+      const toggleCandidates = intelligenceMenu
+        .locator('[role="menuitem"][aria-expanded]')
+        .filter({ visible: true });
+      let toggle: Locator | undefined;
+      const rejectedToggleSignals: string[][] = [];
+      for (let index = 0; index < await toggleCandidates.count(); index += 1) {
+        const candidate = toggleCandidates.nth(index);
+        const signals = await readSignals(candidate);
+        if (isChatGptAdvancedViewToggleSignals(signals)) {
+          if (toggle) {
+            throw new ChatGptWebAdapterError(
+              "ChatGPT model selector exposed multiple semantic advanced-view toggles",
+              { status: 502, errorType: "server_error", code: "chatgpt_model_advanced_view_ambiguous", retryable: true },
+            );
+          }
+          toggle = candidate;
+        } else {
+          rejectedToggleSignals.push(signals.filter((value): value is string => Boolean(value)).slice(0, 5));
+        }
+      }
+      if (!toggle) {
         throw new ChatGptWebAdapterError(
-          `ChatGPT model selector did not expose one advanced-view toggle (count=${await toggle.count()})`,
+          `ChatGPT model selector did not expose one semantic advanced-view toggle`
+          + ` (candidates=${await toggleCandidates.count()}; rejected=${JSON.stringify(rejectedToggleSignals.slice(0, 10))})`,
           { status: 502, errorType: "server_error", code: "chatgpt_model_advanced_view_unavailable", retryable: true },
         );
       }
-      await toggle.first().click();
+      await toggle.click();
       advanced = await selectorSupervisor.waitFor("model", async () => {
         const candidate = activeAdvancedView();
         const visible = await candidate.isVisible().catch(() => false);

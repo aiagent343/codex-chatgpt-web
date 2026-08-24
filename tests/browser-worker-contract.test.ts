@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import type { Page } from "playwright-core";
 import { ChatGptWebAdapterError } from "../src/adapters/chatgpt-web/adapter-error";
-import { CHATGPT_BROWSER_NODE_FAILOVER_LIMIT, CHATGPT_BROWSER_SESSION_RECOVERY_LIMIT, CHATGPT_EMPTY_RESPONSE_ERROR, CHATGPT_PROMPT_INSERT_CHUNK_CHARS, ChatGptBrowserTurnReadiness, ChatGptBrowserWorker, ChatGptTurnActivityTracker, ChatGptTurnDomHealthTracker, ChatGptVisibleTraceTracker, MAX_CHATGPT_BROWSER_TABS, assertChatGptWebInputWithinContextWindow, browserDiagnosticCheckpoint, chatGptSubmissionEvidence, classifyChatGptBrowserSessionFailure, isChatGptBrowserTransportFailureMessage, isRetryableChatGptBrowserNodeAvailabilityError, isRetryableChatGptEmptyResponse, isChatGptTraceControl, redactChatGptUiDiagnostic, resolveBrowserConfig, resolveChatGptToolConfirmation, runChatGptBrowserTurnWithEmptyResponseRetry, runChatGptBrowserTurnWithNodeFailoverRetry, runChatGptBrowserTurnWithSessionRecovery, throwIfChatGptRateLimitDialog, throwIfChatGptSessionFailureAlert, throwIfChatGptTerminalErrorAlert } from "../src/adapters/chatgpt-web/browser-worker";
+import { CHATGPT_BROWSER_NODE_FAILOVER_LIMIT, CHATGPT_BROWSER_SESSION_RECOVERY_LIMIT, CHATGPT_EMPTY_RESPONSE_ERROR, CHATGPT_PROMPT_INSERT_CHUNK_CHARS, ChatGptBrowserTurnReadiness, ChatGptBrowserWorker, ChatGptTurnActivityTracker, ChatGptTurnDomHealthTracker, ChatGptVisibleTraceTracker, MAX_CHATGPT_BROWSER_TABS, assertChatGptWebInputWithinContextWindow, browserDiagnosticCheckpoint, chatGptSubmissionEvidence, classifyChatGptBrowserSessionFailure, isChatGptAdvancedViewToggleSignals, isChatGptBrowserTransportFailureMessage, isRetryableChatGptBrowserNodeAvailabilityError, isRetryableChatGptEmptyResponse, isChatGptTraceControl, redactChatGptUiDiagnostic, resolveBrowserConfig, resolveChatGptToolConfirmation, runChatGptBrowserTurnWithEmptyResponseRetry, runChatGptBrowserTurnWithNodeFailoverRetry, runChatGptBrowserTurnWithSessionRecovery, throwIfChatGptRateLimitDialog, throwIfChatGptSessionFailureAlert, throwIfChatGptTerminalErrorAlert } from "../src/adapters/chatgpt-web/browser-worker";
 import { defaultChromeExecutable } from "../src/config";
 
 test("Codex context uses the owned CDP composer transport, never the operating-system clipboard", () => {
@@ -517,6 +517,18 @@ test("effort selection verifies semantic identity and adaptively confirms slider
   expect(workerSource).not.toContain("current +=");
   expect(workerSource).not.toContain("ancestor::*[@role=\"menuitem\"]");
   expect(workerSource).not.toMatch(/getByRole\("button", \{\s*name: "(?:Instant|Medium|High|Extra High|Pro)"/);
+});
+
+test("advanced model view follows the current semantic sibling menu item without fixed DOM nesting", () => {
+  expect(isChatGptAdvancedViewToggleSignals(["高级", "显示高级选项"])).toBeTrue();
+  expect(isChatGptAdvancedViewToggleSignals(["Advanced", "Show advanced options"])).toBeTrue();
+  expect(isChatGptAdvancedViewToggleSignals(["GPT-5.6 Sol", null])).toBeFalse();
+  expect(isChatGptAdvancedViewToggleSignals(["推理强度 高", null])).toBeFalse();
+
+  const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
+  expect(workerSource).toContain("isChatGptAdvancedViewToggleSignals(signals)");
+  expect(workerSource).toContain("toggleCandidates = intelligenceMenu");
+  expect(workerSource).not.toContain("simple.locator('[role=\"menuitem\"][aria-expanded]')");
 });
 
 test("effort selection handles the known ChatGPT rate-limit dialog before trusted pointer activation", () => {
