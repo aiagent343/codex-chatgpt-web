@@ -1147,6 +1147,7 @@ test("turn admission requires an authenticated Temporary Chat page and caches fr
   const logs = [];
   const fixture = Object.assign(Object.create(BrowserHost.prototype), {
     state: { authenticated: false },
+    turnTabs: new Map(),
     turnAdmissionReadiness: null,
     turnAdmissionReadyAt: 0,
     view: { webContents: { isDestroyed: () => false } },
@@ -1166,6 +1167,25 @@ test("turn admission requires an authenticated Temporary Chat page and caches fr
   assert.deepEqual(first, { browser_ready: true, page_ready: true, auth_ready: true });
   assert.deepEqual(second, first);
   assert.equal(logs.filter(([event]) => event === "browser.turn_admission_ready").length, 1);
+});
+
+test("turn admission does not inspect the shared home surface while another isolated turn is active", async () => {
+  const logs = [];
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    state: { authenticated: true, authState: "AUTH_READY" },
+    manualAuthSafeMode: true,
+    turnTabs: new Map([["tab-active", { traceId: "trace_active", status: "running" }]]),
+    turnAdmissionReadiness: null,
+    turnAdmissionReadyAt: 0,
+    runSessionInspection: async () => { throw new Error("shared home inspection must not run"); },
+    logger: { info: (event, detail) => logs.push([event, detail]) },
+  });
+
+  const result = await BrowserHost.prototype.ensureTurnAdmissionReady.call(fixture);
+
+  assert.deepEqual(result, { browser_ready: true, page_ready: true, auth_ready: true });
+  assert.equal(logs[0][0], "browser.turn_admission_ready_from_authenticated_shared_session");
+  assert.equal(logs[0][1].activeTraceId, "trace_active");
 });
 
 test("browser node recovery resets shared network connections before proving readiness", async () => {

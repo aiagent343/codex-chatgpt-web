@@ -924,6 +924,19 @@ class BrowserHost {
     if (this.manualAuthSafeMode && this.state.authState !== "AUTH_READY") {
       throw new Error("Manual ChatGPT authentication must be confirmed before starting a browser turn");
     }
+    // Each Codex BrowserTurn owns an isolated WebContents. When another turn is already using its
+    // own tab, do not activate or inspect the shared home surface: withManualOperation would reject
+    // the healthy concurrent turn and turn admission into a false transport failure. The new tab
+    // performs its own page/auth/composer readiness checks before it can submit anything.
+    if (this.activeTraceId && this.state.authenticated === true
+      && (!this.manualAuthSafeMode || this.state.authState === "AUTH_READY")) {
+      const readiness = { browser_ready: true, page_ready: true, auth_ready: true };
+      this.logger.info("browser.turn_admission_ready_from_authenticated_shared_session", {
+        ...readiness,
+        activeTraceId: this.activeTraceId,
+      });
+      return readiness;
+    }
     if (!force
       && this.turnAdmissionReadyAt > 0
       && Date.now() - this.turnAdmissionReadyAt < TURN_ADMISSION_READY_TTL_MS

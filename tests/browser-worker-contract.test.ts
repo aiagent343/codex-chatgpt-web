@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import type { Page } from "playwright-core";
 import { ChatGptWebAdapterError } from "../src/adapters/chatgpt-web/adapter-error";
-import { CHATGPT_BROWSER_NODE_FAILOVER_LIMIT, CHATGPT_BROWSER_SESSION_RECOVERY_LIMIT, CHATGPT_EMPTY_RESPONSE_ERROR, CHATGPT_PROMPT_INSERT_CHUNK_CHARS, ChatGptBrowserTurnReadiness, ChatGptBrowserWorker, ChatGptTurnActivityTracker, ChatGptTurnDomHealthTracker, ChatGptVisibleTraceTracker, MAX_CHATGPT_BROWSER_TABS, assertChatGptWebInputWithinContextWindow, browserDiagnosticCheckpoint, chatGptSubmissionEvidence, classifyChatGptBrowserSessionFailure, isChatGptAdvancedViewToggleSignals, isChatGptBrowserTransportFailureMessage, isRetryableChatGptBrowserNodeAvailabilityError, isRetryableChatGptEmptyResponse, isChatGptTraceControl, redactChatGptUiDiagnostic, resolveBrowserConfig, resolveChatGptToolConfirmation, runChatGptBrowserTurnWithEmptyResponseRetry, runChatGptBrowserTurnWithNodeFailoverRetry, runChatGptBrowserTurnWithSessionRecovery, throwIfChatGptRateLimitDialog, throwIfChatGptSessionFailureAlert, throwIfChatGptTerminalErrorAlert } from "../src/adapters/chatgpt-web/browser-worker";
+import { CHATGPT_BROWSER_NODE_FAILOVER_LIMIT, CHATGPT_BROWSER_SESSION_RECOVERY_LIMIT, CHATGPT_EMPTY_RESPONSE_ERROR, CHATGPT_PROMPT_INSERT_CHUNK_CHARS, ChatGptBrowserTurnReadiness, ChatGptBrowserWorker, ChatGptTurnActivityTracker, ChatGptTurnDomHealthTracker, ChatGptVisibleTraceTracker, MAX_CHATGPT_BROWSER_TABS, assertChatGptWebInputWithinContextWindow, browserDiagnosticCheckpoint, chatGptSubmissionEvidence, classifyChatGptBrowserSessionFailure, isChatGptAdvancedViewToggleSignals, isChatGptBrowserTransportFailureMessage, isRetryableChatGptBrowserNodeAvailabilityError, isRetryableChatGptEmptyResponse, isChatGptTraceControl, redactChatGptUiDiagnostic, resolveBrowserConfig, resolveChatGptToolConfirmation, runChatGptBrowserTurnWithEmptyResponseRetry, runChatGptBrowserTurnWithNodeFailoverRetry, runChatGptBrowserTurnWithSessionRecovery, selectChatGptBrowserRecoveryStrategy, throwIfChatGptRateLimitDialog, throwIfChatGptSessionFailureAlert, throwIfChatGptTerminalErrorAlert } from "../src/adapters/chatgpt-web/browser-worker";
 import { defaultChromeExecutable } from "../src/config";
 
 test("Codex context uses the owned CDP composer transport, never the operating-system clipboard", () => {
@@ -1280,6 +1280,53 @@ test("browser session recovery resets once and resumes the same logical BrowserT
     failureKind: "model_response_failure",
     code: "chatgpt_transient_generation_error",
   }]);
+});
+
+test("browser recovery isolates model failures and concurrent transport failures", () => {
+  expect(selectChatGptBrowserRecoveryStrategy("model_response_failure", 0))
+    .toBe("shared_session_reset");
+  expect(selectChatGptBrowserRecoveryStrategy("model_response_failure", 2))
+    .toBe("isolated_browser_turn");
+  expect(selectChatGptBrowserRecoveryStrategy("browser_transport_failure", 1))
+    .toBe("isolated_browser_turn");
+  expect(selectChatGptBrowserRecoveryStrategy("browser_transport_failure", 0))
+    .toBe("shared_session_reset");
+});
+
+test("a failed turn never resets the shared browser while an unrelated turn is active", async () => {
+  const pending = new Promise<string>(() => {});
+  const worker = Object.assign(Object.create(ChatGptBrowserWorker.prototype), {
+    config: { browserHost: "launcher", browserHostDescriptorPath: "must-not-be-used" },
+    activeRuns: new Map([
+      ["trace_failed", pending],
+      ["trace_unrelated", pending],
+    ]),
+  }) as ChatGptBrowserWorker;
+  const recoveryWorker = worker as unknown as {
+    recoverSession(input: {
+      traceId: string;
+      attempt: number;
+      failureKind: "model_response_failure" | "browser_transport_failure";
+    }): Promise<void>;
+    recoverNode(input: {
+      ownerTraceId: string;
+      traceId: string;
+      attempt: number;
+      reasonCode: string;
+    }): Promise<void>;
+  };
+
+  await expect(recoveryWorker.recoverSession({
+    traceId: "trace_failed",
+    attempt: 1,
+    failureKind: "model_response_failure",
+  })).resolves.toBeUndefined();
+  await expect(recoveryWorker.recoverNode({
+    ownerTraceId: "trace_failed",
+    traceId: "trace_failed-node-r1",
+    attempt: 1,
+    reasonCode: "chatgpt_browser_navigation_timeout",
+  })).resolves.toBeUndefined();
 });
 
 test("browser session recovery is bounded and emits a distinct exhaustion failure", async () => {

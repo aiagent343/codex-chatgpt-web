@@ -727,6 +727,21 @@ export async function runChatGptBrowserTurnWithSessionRecovery<T extends {
   throw lastError ?? new Error("ChatGPT browser session recovery loop exited unexpectedly");
 }
 
+export type ChatGptBrowserRecoveryStrategy = "isolated_browser_turn" | "shared_session_reset";
+
+export function selectChatGptBrowserRecoveryStrategy(
+  failureKind: ChatGptBrowserSessionFailureKind,
+  concurrentBrowserTurnCount: number,
+): ChatGptBrowserRecoveryStrategy {
+  // Never replace the shared authenticated browser session underneath an unrelated turn. The
+  // bounded recovery loop already creates a fresh isolated BrowserTurn for the failed request.
+  // An exclusive turn keeps the established v2 instance-reset behavior for both supported kinds.
+  if (concurrentBrowserTurnCount > 0) {
+    return "isolated_browser_turn";
+  }
+  return "shared_session_reset";
+}
+
 export const CHATGPT_BROWSER_READINESS_STATES = [
   "browser_ready",
   "page_ready",
@@ -1392,15 +1407,12 @@ export class ChatGptBrowserWorker {
                 + ` attempt=${attempt}/${CHATGPT_BROWSER_NODE_FAILOVER_LIMIT}`
                 + ` code=${error.code}`,
               );
-              const evidence = await recoverLauncherBrowserNode(
-                this.config.browserHostDescriptorPath!,
-                { traceId: attemptTurn.traceId, helperPid: process.pid, attempt, reasonCode: error.code },
-              );
-              console.info(`[chatgpt-web] browser node recovery ${JSON.stringify({
+              await this.recoverNode({
+                ownerTraceId: turn.traceId,
                 traceId: attemptTurn.traceId,
                 attempt,
-                ...evidence,
-              })}`);
+                reasonCode: error.code,
+              });
             },
           );
         }
@@ -1458,8 +1470,16 @@ export class ChatGptBrowserWorker {
     attempt: number;
     failureKind: LauncherBrowserSessionFailureKind;
   }): Promise<void> {
-    if (this.activeRuns.size > 1) {
-      throw new Error("ChatGPT browser session recovery cannot reset a shared session while another BrowserTurn is active");
+    const concurrentTraceIds = [...this.activeRuns.keys()].filter(traceId => traceId !== input.traceId);
+    const strategy = selectChatGptBrowserRecoveryStrategy(input.failureKind, concurrentTraceIds.length);
+    if (strategy === "isolated_browser_turn") {
+      console.info(`[chatgpt-web] browser session recovery using isolated BrowserTurn ${JSON.stringify({
+        ...input,
+        strategy,
+        sharedSessionReset: false,
+        concurrentBrowserTurnCount: concurrentTraceIds.length,
+      })}`);
+      return;
     }
     if (this.config.browserHost !== "launcher") {
       const browser = this.browser;
@@ -1482,6 +1502,43 @@ export class ChatGptBrowserWorker {
     );
     console.info(`[chatgpt-web] browser session recovery v2 ${JSON.stringify({
       ...input,
+      strategy,
+      ...evidence,
+    })}`);
+  }
+
+  private async recoverNode(input: {
+    ownerTraceId: string;
+    traceId: string;
+    attempt: number;
+    reasonCode: string;
+  }): Promise<void> {
+    const concurrentTraceIds = [...this.activeRuns.keys()]
+      .filter(traceId => traceId !== input.ownerTraceId);
+    if (concurrentTraceIds.length > 0) {
+      console.info(`[chatgpt-web] browser node recovery using isolated BrowserTurn ${JSON.stringify({
+        traceId: input.traceId,
+        attempt: input.attempt,
+        reasonCode: input.reasonCode,
+        strategy: "isolated_browser_turn",
+        sharedBrowserNodeReset: false,
+        concurrentBrowserTurnCount: concurrentTraceIds.length,
+      })}`);
+      return;
+    }
+    const evidence = await recoverLauncherBrowserNode(
+      this.config.browserHostDescriptorPath!,
+      {
+        traceId: input.traceId,
+        helperPid: process.pid,
+        attempt: input.attempt,
+        reasonCode: input.reasonCode,
+      },
+    );
+    console.info(`[chatgpt-web] browser node recovery ${JSON.stringify({
+      traceId: input.traceId,
+      attempt: input.attempt,
+      strategy: "shared_browser_node_reset",
       ...evidence,
     })}`);
   }
