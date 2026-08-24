@@ -973,6 +973,68 @@ export class PostToolRecoveryCoordinator {
     return this.ensureLease(missionId);
   }
 
+  cancelConversationMissions(conversationId: string,
+    reason = "USER_STOP_REQUESTED"): { cancelledMissionIds: string[]; waitingUserMissionIds: string[] } {
+    const cancelledMissionIds: string[] = [];
+    const waitingUserMissionIds: string[] = [];
+    const activeStatuses = new Set(["PLANNING", "RUNNING", "RECOVERING", "VERIFYING"]);
+    for (const candidate of this.repository.listMissionsForConversation(conversationId)) {
+      if (!activeStatuses.has(candidate.status) || this.repository.isMissionPaused(candidate.id)) continue;
+      let mission = this.ensureLease(candidate.id);
+      if (!mission || !activeStatuses.has(mission.status)) continue;
+      const operations = this.repository.listOperations(mission.id);
+      const unsafeInFlight = operations.filter(operation =>
+        (operation.status === "DISPATCHING" || operation.status === "DISPATCHED")
+        && operation.safetyClass !== "READ_ONLY" && operation.safetyClass !== "IDEMPOTENT");
+      this.repository.checkpoint({ missionId: mission.id, stepId: mission.currentStepId ?? undefined,
+        eventType: "MISSION_STATE_CHANGE", state: { missionEvent: "MISSION_STOP_RECONCILIATION_STARTED",
+          reason, unsafeOperationIds: unsafeInFlight.map(operation => operation.id) } }, mission.fencingToken);
+
+      for (const operation of operations) {
+        if (operation.status === "PREPARED"
+          || ((operation.status === "DISPATCHING" || operation.status === "DISPATCHED")
+            && (operation.safetyClass === "READ_ONLY" || operation.safetyClass === "IDEMPOTENT"))) {
+          this.repository.transitionOperation(operation.id, "CANCELLED", mission.fencingToken, {
+            output: { cancelled: true, reason },
+          });
+        } else if ((operation.status === "DISPATCHING" || operation.status === "DISPATCHED")
+          && !isOperationTerminal(operation.status)) {
+          this.repository.transitionOperation(operation.id, "UNKNOWN", mission.fencingToken, {
+            output: { reason: "USER_STOPPED_DURING_POSSIBLE_SIDE_EFFECT", requiresUserDecision: true },
+          });
+        }
+      }
+
+      for (const attempt of this.repository.listAttempts(mission.id)) {
+        if (["CREATED", "STARTED", "ACTIVE"].includes(attempt.status)) {
+          this.repository.transitionAttempt(attempt.id, "INTERRUPTED", mission.fencingToken);
+        }
+      }
+      const step = mission.currentStepId
+        ? this.repository.listSteps(mission.id).find(value => value.id === mission!.currentStepId) : null;
+      if (unsafeInFlight.length > 0) {
+        if (step && ["RUNNING", "RECOVERING", "VERIFYING"].includes(step.status)) {
+          this.repository.transitionStep(step.id, "WAITING_USER", mission.fencingToken);
+        }
+        mission = this.repository.getMission(mission.id)!;
+        if (activeStatuses.has(mission.status)) {
+          this.repository.transitionMission(mission.id, "WAITING_USER", mission.fencingToken);
+        }
+        waitingUserMissionIds.push(mission.id);
+      } else {
+        if (step && ["PENDING", "READY", "RUNNING", "RECOVERING", "VERIFYING", "WAITING_USER"].includes(step.status)) {
+          this.repository.transitionStep(step.id, "CANCELLED", mission.fencingToken);
+        }
+        mission = this.repository.getMission(mission.id)!;
+        if (activeStatuses.has(mission.status)) {
+          this.repository.transitionMission(mission.id, "CANCELLED", mission.fencingToken);
+        }
+        cancelledMissionIds.push(mission.id);
+      }
+    }
+    return { cancelledMissionIds, waitingUserMissionIds };
+  }
+
   private ensureLease(missionId: string): MissionRecord | null {
     const mission = this.repository.getMission(missionId);
     if (!mission) return null;

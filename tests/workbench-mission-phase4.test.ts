@@ -190,6 +190,41 @@ describe("Mission Runtime Phase 4 process recovery", () => {
     unsafe.database.close();
   });
 
+  test("explicit user stop settles a durable Mission without dispatching prepared work", () => {
+    const value = fixture();
+    const prepared = value.repository.prepareOperation({ missionId: value.context.mission.id,
+      stepId: value.context.step.id, attemptId: value.context.attempt.id, operationKey: "prepared-read",
+      toolName: "shell_command", safetyClass: "READ_ONLY", operationInput: { command: "Get-Date" } },
+    value.context.mission.fencingToken);
+    const settled = value.postTool.cancelConversationMissions(value.conversation.id);
+    expect(settled.cancelledMissionIds).toEqual([value.context.mission.id]);
+    expect(settled.waitingUserMissionIds).toEqual([]);
+    expect(value.repository.getOperation(prepared.id)?.status).toBe("CANCELLED");
+    expect(value.repository.listAttempts(value.context.mission.id).at(-1)?.status).toBe("INTERRUPTED");
+    expect(value.repository.listSteps(value.context.mission.id).at(-1)?.status).toBe("CANCELLED");
+    expect(value.repository.getMission(value.context.mission.id)?.status).toBe("CANCELLED");
+    expect(value.repository.recoveryHealth().activeMissions).toBe(0);
+    value.database.close();
+  });
+
+  test("explicit user stop preserves an uncertain side effect behind WAITING_USER", () => {
+    const value = fixture();
+    let operation = value.repository.prepareOperation({ missionId: value.context.mission.id,
+      stepId: value.context.step.id, attemptId: value.context.attempt.id, operationKey: "possible-send",
+      toolName: "send_email", safetyClass: "NON_IDEMPOTENT_SIDE_EFFECT",
+      operationInput: { to: "test@example.invalid" } }, value.context.mission.fencingToken);
+    operation = value.repository.transitionOperation(operation.id, "DISPATCHING", value.context.mission.fencingToken);
+    operation = value.repository.transitionOperation(operation.id, "DISPATCHED", value.context.mission.fencingToken);
+    const settled = value.postTool.cancelConversationMissions(value.conversation.id);
+    expect(settled.cancelledMissionIds).toEqual([]);
+    expect(settled.waitingUserMissionIds).toEqual([value.context.mission.id]);
+    expect(value.repository.getOperation(operation.id)?.status).toBe("UNKNOWN");
+    expect(value.repository.listAttempts(value.context.mission.id).at(-1)?.status).toBe("INTERRUPTED");
+    expect(value.repository.listSteps(value.context.mission.id).at(-1)?.status).toBe("WAITING_USER");
+    expect(value.repository.getMission(value.context.mission.id)?.status).toBe("WAITING_USER");
+    value.database.close();
+  });
+
   test("expired lease takeover fences every stale owner mutation", () => {
     const value = fixture();
     const old = value.repository.getMission(value.context.mission.id)!;

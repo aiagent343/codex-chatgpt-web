@@ -32,6 +32,7 @@ const MAX_BROWSER_VIEW_DIMENSION = 16_384;
 const MAX_BROWSER_TABS = 5;
 const TURN_ADMISSION_READY_TTL_MS = 120_000;
 const BROWSER_NODE_RECOVERY_DELAYS_MS = [2_000, 10_000, 20_000, 30_000, 45_000, 60_000];
+const BROWSER_SESSION_RECOVERY_NAVIGATION_DELAYS_MS = [0, 2_000, 5_000];
 const CHATGPT_PARTITION = "persist:codex-web-gpt-chatgpt";
 const CHATGPT_BACKEND_REQUEST_FILTER = { urls: [`${CHATGPT_ORIGIN}/backend-api/*`] };
 const CLOUDFLARE_CHALLENGE_RECOVERY_DELAY_MS = 500;
@@ -223,6 +224,7 @@ class BrowserHost {
     this.loginOperation = null;
     this.turnAdmissionReadiness = null;
     this.turnAdmissionReadyAt = 0;
+    this.sessionRecoveryNavigationDelaysMs = BROWSER_SESSION_RECOVERY_NAVIGATION_DELAYS_MS;
     this.cloudflareChallengeRecovery = null;
     this.cloudflareChallengeRecoveryArmed = true;
     this.cloudflareChallengeRecoveryDelayMs = CLOUDFLARE_CHALLENGE_RECOVERY_DELAY_MS;
@@ -1028,6 +1030,7 @@ class BrowserHost {
     this.turnAdmissionReadiness = null;
     this.activateHomeSurface();
     const previousView = this.view;
+    const previousState = { ...this.state };
     const browserSession = previousView.webContents.session;
     // Electron invalidates WebContents properties as soon as close() destroys the
     // old instance. Capture durable diagnostics before replacing it.
@@ -1036,23 +1039,64 @@ class BrowserHost {
       traceId, helperPid, attempt, failureKind, previousWebContentsId,
     });
     try {
-      if (typeof browserSession.closeAllConnections === "function") {
-        await browserSession.closeAllConnections();
+      const replacement = this.createHomeBrowserInstance();
+      const replacementWebContentsId = replacement.webContents.id;
+      const delays = Array.isArray(this.sessionRecoveryNavigationDelaysMs)
+        && this.sessionRecoveryNavigationDelaysMs.length > 0
+        ? this.sessionRecoveryNavigationDelaysMs : BROWSER_SESSION_RECOVERY_NAVIGATION_DELAYS_MS;
+      let lastError;
+      try {
+        for (let probe = 0; probe < delays.length; probe += 1) {
+          const delayMs = Number.isFinite(delays[probe]) && delays[probe] >= 0 ? delays[probe] : 0;
+          if (typeof browserSession.closeAllConnections === "function") {
+            await browserSession.closeAllConnections();
+          }
+          if (typeof browserSession.clearHostResolverCache === "function") {
+            await browserSession.clearHostResolverCache();
+          }
+          await sleep(delayMs);
+          try {
+            this.logger.info("browser.session_recovery_probe_started", {
+              traceId, helperPid, attempt, failureKind, probe: probe + 1, probeLimit: delays.length, delayMs,
+            });
+            await replacement.webContents.loadURL(TEMPORARY_CHAT_URL);
+            this.turnAdmissionReadyAt = 0;
+            const sessionEvidence = await this.runSessionInspection(false);
+            if (!sessionEvidence || sessionEvidence.authenticated !== true || sessionEvidence.temporary !== true) {
+              throw new Error("ChatGPT browser session reset did not prove an authenticated Temporary Chat page");
+            }
+            lastError = null;
+            break;
+          } catch (error) {
+            lastError = error;
+            this.turnAdmissionReadyAt = 0;
+            this.logger.warn("browser.session_recovery_probe_failed", {
+              traceId, helperPid, attempt, failureKind, probe: probe + 1, probeLimit: delays.length, delayMs,
+              message: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+        if (lastError) throw lastError;
+      } catch (error) {
+        try { this.window.contentView.removeChildView(replacement); } catch {}
+        if (!replacement.webContents.isDestroyed()) replacement.webContents.close();
+        this.view = previousView;
+        this.state = {
+          ...previousState,
+          message: "Browser session recovery failed; the previous authenticated session was preserved",
+        };
+        this.logger.warn("browser.session_recovery_rolled_back", {
+          traceId, helperPid, attempt, failureKind, previousWebContentsId,
+          failedReplacementWebContentsId: replacementWebContentsId,
+          authenticated: previousState.authenticated === true,
+          authState: previousState.authState,
+        });
+        throw error;
       }
-      if (typeof browserSession.clearHostResolverCache === "function") {
-        await browserSession.clearHostResolverCache();
-      }
+
       this.closeAuthView(this.authView, true);
       try { this.window.contentView.removeChildView(previousView); } catch {}
       if (!previousView.webContents.isDestroyed()) previousView.webContents.close();
-
-      const replacement = this.createHomeBrowserInstance();
-      await replacement.webContents.loadURL(TEMPORARY_CHAT_URL);
-      this.turnAdmissionReadyAt = 0;
-      const sessionEvidence = await this.runSessionInspection(false);
-      if (!sessionEvidence || sessionEvidence.authenticated !== true || sessionEvidence.temporary !== true) {
-        throw new Error("ChatGPT browser session reset did not prove an authenticated Temporary Chat page");
-      }
       this.turnAdmissionReadyAt = Date.now();
       const readiness = { browser_ready: true, page_ready: true, auth_ready: true };
       const evidence = {
@@ -1064,7 +1108,7 @@ class BrowserHost {
       this.logger.info("browser.session_recovery_ready", {
         traceId, helperPid, attempt, failureKind,
         previousWebContentsId,
-        replacementWebContentsId: replacement.webContents.id,
+        replacementWebContentsId,
         ...evidence,
       });
       return evidence;

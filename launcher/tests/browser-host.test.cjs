@@ -1263,6 +1263,8 @@ test("browser session recovery replaces the browser instance and proves authenti
     webContents: {
       id: 42,
       loadURL: async (url) => order.push(["replacement-navigation", url]),
+      isDestroyed: () => false,
+      close: () => order.push("replacement-closed"),
     },
   };
   const fixture = Object.assign(Object.create(BrowserHost.prototype), {
@@ -1270,6 +1272,8 @@ test("browser session recovery replaces the browser instance and proves authenti
     manualOperation: null,
     turnAdmissionReadyAt: Date.now(),
     turnAdmissionReadiness: null,
+    sessionRecoveryNavigationDelaysMs: [0],
+    state: { status: "ready", authenticated: true, authState: "AUTH_READY" },
     authView: null,
     view: { webContents: oldContents },
     window: { contentView: { removeChildView: () => order.push("old-instance-removed") } },
@@ -1314,15 +1318,16 @@ test("browser session recovery replaces the browser instance and proves authenti
   assert.deepEqual(order.slice(0, 10), [
     "home-activated",
     "browser.session_recovery_started",
+    "replacement-created",
     "connections-closed",
     "dns-cleared",
-    "auth-view-closed",
-    "old-instance-removed",
-    "old-instance-closed",
-    "replacement-created",
+    "browser.session_recovery_probe_started",
     ["replacement-navigation", "https://chatgpt.com/?temporary-chat=true"],
     "session-inspected",
+    "auth-view-closed",
+    "old-instance-removed",
   ]);
+  assert.equal(order.indexOf("old-instance-closed") > order.indexOf("session-inspected"), true);
   assert.equal(order.includes("browser.session_recovery_ready"), true);
   assert.deepEqual(logDetails.find(([event]) => event === "browser.session_recovery_ready")[1], {
     traceId: "trace_session_recovery",
@@ -1339,6 +1344,74 @@ test("browser session recovery replaces the browser instance and proves authenti
     failure_kind: "model_response_failure",
   });
   assert.equal(fixture.manualOperation, null);
+});
+
+test("browser session recovery rolls back to the authenticated instance after bounded navigation failure", async () => {
+  const logs = [];
+  let probes = 0;
+  let replacementClosed = 0;
+  const oldView = { webContents: {
+    id: 51,
+    session: { closeAllConnections: async () => {}, clearHostResolverCache: async () => {} },
+    isDestroyed: () => false,
+    close: () => { throw new Error("authenticated instance must not close on rollback"); },
+  } };
+  const replacement = { webContents: {
+    id: 52,
+    loadURL: async () => { probes += 1; throw new Error("ERR_CONNECTION_CLOSED"); },
+    isDestroyed: () => false,
+    close: () => { replacementClosed += 1; },
+  } };
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    turnTabs: new Map(), manualOperation: null, turnAdmissionReadyAt: Date.now(), turnAdmissionReadiness: null,
+    sessionRecoveryNavigationDelaysMs: [0, 0, 0], authView: null, view: oldView,
+    state: { status: "ready", message: "Authenticated", authenticated: true, authState: "AUTH_READY" },
+    window: { contentView: { removeChildView: () => {} } }, activateHomeSurface: () => {}, closeAuthView: () => {},
+    createHomeBrowserInstance() { this.view = replacement; return replacement; },
+    runSessionInspection: async () => { throw new Error("must not inspect a failed navigation"); },
+    syncViewVisibility: () => {}, snapshot: () => ({}), publishState: () => {}, writeDescriptor: () => {},
+    logger: { info: (event, detail) => logs.push([event, detail]), warn: (event, detail) => logs.push([event, detail]),
+      error: (event, detail) => logs.push([event, detail]) },
+  });
+
+  await assert.rejects(() => BrowserHost.prototype.recoverBrowserSession.call(
+    fixture, "trace_session_rollback", process.pid, 1, "browser_transport_failure"), /ERR_CONNECTION_CLOSED/);
+  assert.equal(probes, 3);
+  assert.equal(replacementClosed, 1);
+  assert.equal(fixture.view, oldView);
+  assert.equal(fixture.state.authenticated, true);
+  assert.equal(fixture.state.authState, "AUTH_READY");
+  assert.equal(logs.filter(([event]) => event === "browser.session_recovery_probe_failed").length, 3);
+  assert.equal(logs.filter(([event]) => event === "browser.session_recovery_rolled_back").length, 1);
+  assert.equal(fixture.manualOperation, null);
+});
+
+test("browser session recovery tolerates one transient navigation failure before commit", async () => {
+  let probes = 0;
+  let oldClosed = 0;
+  const oldView = { webContents: { id: 61,
+    session: { closeAllConnections: async () => {}, clearHostResolverCache: async () => {} },
+    isDestroyed: () => false, close: () => { oldClosed += 1; } } };
+  const replacement = { webContents: { id: 62,
+    loadURL: async () => { probes += 1; if (probes === 1) throw new Error("ERR_CONNECTION_CLOSED"); },
+    isDestroyed: () => false, close: () => {} } };
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    turnTabs: new Map(), manualOperation: null, turnAdmissionReadyAt: 0, turnAdmissionReadiness: null,
+    sessionRecoveryNavigationDelaysMs: [0, 0], authView: null, view: oldView,
+    state: { status: "ready", authenticated: true, authState: "AUTH_READY" },
+    window: { contentView: { removeChildView: () => {} } }, activateHomeSurface: () => {}, closeAuthView: () => {},
+    createHomeBrowserInstance() { this.view = replacement; return replacement; },
+    runSessionInspection: async () => ({ authenticated: true, temporary: true }),
+    syncViewVisibility: () => {}, snapshot: () => ({}), publishState: () => {}, writeDescriptor: () => {},
+    logger: { info: () => {}, warn: () => {}, error: () => {} },
+  });
+
+  const result = await BrowserHost.prototype.recoverBrowserSession.call(
+    fixture, "trace_session_transient", process.pid, 1, "model_response_failure");
+  assert.equal(probes, 2);
+  assert.equal(oldClosed, 1);
+  assert.equal(fixture.view, replacement);
+  assert.equal(result.session_healthy, true);
 });
 
 test("a replacement helper takes over only after the previous owner exited", () => {

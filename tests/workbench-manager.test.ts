@@ -574,6 +574,51 @@ describe("ConversationManager", () => {
     database.close();
   });
 
+  test("stop converges every active durable Mission in the conversation", async () => {
+    const path = mkdtempSync(join(tmpdir(), "cww-manager-stop-mission-"));
+    temporaryDirectories.push(path);
+    const database = new WorkbenchDatabase(join(path, "workbench.sqlite"));
+    const repository = new MissionRepository(database);
+    const missionRecovery = new PostToolRecoveryCoordinator(repository, { instanceId: "manager-stop" });
+    const runner = new ScriptedRunner([async (_options, emit, signal) => {
+      await emit({ type: "thread.started", thread_id: "019ff0ab-30ef-7220-af3d-2d5c0b0908bb" });
+      while (!signal.aborted) await Bun.sleep(5);
+      return { exitCode: 1, threadId: "019ff0ab-30ef-7220-af3d-2d5c0b0908bb", stderr: "", cancelled: true };
+    }]);
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(path, "workbench.log")),
+      undefined, missionRecovery);
+    const conversation = manager.createConversation({ cwd: path });
+    await manager.submitTurn(conversation.id, "hold until stopped");
+    await waitFor(() => repository.listMissionsForConversation(conversation.id).length === 1);
+    missionRecovery.createTurnMission({ conversationId: conversation.id, title: "orphan", goal: "stale active Mission" });
+    expect(manager.stopTurn(conversation.id)).toBe(true);
+    await waitFor(() => manager.activeTurnCount() === 0);
+    expect(repository.listMissionsForConversation(conversation.id).map(value => value.status)).toEqual([
+      "CANCELLED", "CANCELLED",
+    ]);
+    expect(repository.recoveryHealth().activeMissions).toBe(0);
+    database.close();
+  });
+
+  test("stop settles a durable Mission even after its in-memory Turn is gone", () => {
+    const path = mkdtempSync(join(tmpdir(), "cww-manager-stop-orphan-"));
+    temporaryDirectories.push(path);
+    const database = new WorkbenchDatabase(join(path, "workbench.sqlite"));
+    const repository = new MissionRepository(database);
+    const missionRecovery = new PostToolRecoveryCoordinator(repository, { instanceId: "manager-stop-orphan" });
+    const runner = new ScriptedRunner([]);
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(path, "workbench.log")),
+      undefined, missionRecovery);
+    const conversation = manager.createConversation({ cwd: path });
+    const mission = missionRecovery.createTurnMission({ conversationId: conversation.id, title: "orphan", goal: "stale" });
+    expect(manager.activeTurnCount()).toBe(0);
+    expect(manager.stopTurn(conversation.id)).toBe(true);
+    expect(repository.getMission(mission.mission.id)?.status).toBe("CANCELLED");
+    expect(repository.recoveryHealth().activeMissions).toBe(0);
+    expect(database.getConversation(conversation.id)?.status).toBe("idle");
+    database.close();
+  });
+
   test("rejects parallel turns and transcript-only continuation", async () => {
     const runner = new ScriptedRunner([async (_options, _emit, signal) => {
       while (!signal.aborted) await Bun.sleep(5);

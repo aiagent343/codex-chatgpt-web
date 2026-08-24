@@ -453,7 +453,21 @@ export class ConversationManager {
     if (!this.active || this.active.conversationId !== conversationId) {
       const pending = [...this.pendingCapacityRetries.values()]
         .find(value => value.conversationId === conversationId);
-      if (!pending) return false;
+      if (!pending) {
+        const settled = this.missionRecovery?.cancelConversationMissions(conversationId);
+        const changed = Boolean(settled
+          && (settled.cancelledMissionIds.length > 0 || settled.waitingUserMissionIds.length > 0));
+        if (!changed) return false;
+        this.database.updateConversation(conversationId, { status: "idle" });
+        this.publishStatus(conversationId, "Stopped durable Mission execution.", "mission_stopped", {
+          cancelledMissionIds: settled!.cancelledMissionIds,
+          waitingUserMissionIds: settled!.waitingUserMissionIds,
+        });
+        this.logger.write("info", "mission.stop_reconciled_without_active_turn", {
+          conversationId, ...settled,
+        });
+        return true;
+      }
       this.database.updateConversation(conversationId, { status: "stopping" });
       this.logger.write("info", "turn.model_capacity_cooldown_stop_requested", {
         conversationId, runId: pending.runId, missionId: pending.missionId,
@@ -976,8 +990,11 @@ export class ConversationManager {
         this.database.updateConversation(conversation.id, { status: "idle" });
         const paused = this.active?.missionId && this.missionRecovery?.repository.isMissionPaused(this.active.missionId);
         if (!paused) {
+          const settled = this.missionRecovery?.cancelConversationMissions(conversation.id);
           const message = this.database.appendMessage(conversation.id, "SYSTEM_STATUS", "Turn stopped by user.", {
-            role: "system", metadata: { code: "turn_stopped" },
+            role: "system", metadata: { code: "turn_stopped",
+              cancelledMissionIds: settled?.cancelledMissionIds ?? [],
+              waitingUserMissionIds: settled?.waitingUserMissionIds ?? [] },
           });
           this.publish(message);
         }
