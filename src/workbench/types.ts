@@ -117,7 +117,14 @@ export interface CodexJsonEvent {
     status?: string;
     [key: string]: unknown;
   };
-  error?: { message?: string } | string;
+  error?: {
+    message?: string;
+    code?: string;
+    type?: string;
+    codex_error_info?: string;
+    provider?: string;
+    [key: string]: unknown;
+  } | string;
   message?: string;
   [key: string]: unknown;
 }

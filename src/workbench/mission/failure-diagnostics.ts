@@ -17,12 +17,34 @@ export interface MissionErrorReport {
   timestamp: string;
   task_id: string;
   mission_id: string;
+  provider: string;
   component: string;
   error_type: MissionErrorType;
   error_message: string;
   model: string;
   retry_count: number;
   last_state: string;
+}
+
+export interface NormalizedModelProviderFailure {
+  provider: string;
+  model: string;
+  code: string;
+  message: string;
+}
+
+export class ModelProviderFailureError extends Error implements NormalizedModelProviderFailure {
+  readonly provider: string;
+  readonly model: string;
+  readonly code: string;
+
+  constructor(failure: NormalizedModelProviderFailure) {
+    super(failure.message);
+    this.name = "ModelProviderFailureError";
+    this.provider = failure.provider;
+    this.model = failure.model;
+    this.code = failure.code;
+  }
 }
 
 export interface FailureDetectorAgentResult {
@@ -64,18 +86,65 @@ const RECOVERY_POLICIES: Record<MissionErrorType, FailureRecoveryPolicy> = {
   UNKNOWN_ERROR: { action: "WAITING_USER", maxRetries: 0, saveCheckpoint: true },
 };
 
-function errorText(error: unknown): { code: string; message: string } {
-  const value = error as { code?: unknown; message?: unknown };
-  return {
-    code: typeof value?.code === "string" ? value.code : "",
-    message: typeof value?.message === "string" ? value.message : String(error ?? ""),
+const MESSAGE_KEYS = ["message", "error_message", "errorMessage", "detail"] as const;
+const CODE_KEYS = ["code", "error_type", "errorType", "failure_code", "failureCode", "codex_error_info", "type"] as const;
+const NESTED_KEYS = ["error", "cause", "details", "failure"] as const;
+
+/** Reduces heterogeneous Codex/Provider error shapes to one reliability boundary. */
+export function normalizeModelProviderFailure(error: unknown, fallback: {
+  provider?: string; model?: string; message?: string;
+} = {}): ModelProviderFailureError {
+  if (error instanceof ModelProviderFailureError) return error;
+  const messages: string[] = [];
+  const codes: string[] = [];
+  const providers: string[] = [];
+  const seen = new Set<object>();
+  const visit = (value: unknown, depth: number): void => {
+    if (typeof value === "string") {
+      if (value.trim()) {
+        messages.push(value.trim());
+        if (/^(?:external_model_capacity|server_overloaded|model[_ -]?capacity)$/i.test(value.trim())) {
+          codes.push(value.trim());
+        }
+      }
+      return;
+    }
+    if (!value || typeof value !== "object" || depth > 3 || seen.has(value)) return;
+    seen.add(value);
+    const record = value as Record<string, unknown>;
+    for (const key of MESSAGE_KEYS) {
+      if (typeof record[key] === "string" && record[key].trim()) messages.push(record[key].trim());
+    }
+    for (const key of CODE_KEYS) {
+      const candidate = record[key];
+      if (typeof candidate === "string" && candidate.trim() && candidate.toLowerCase() !== "error") {
+        codes.push(candidate.trim());
+      }
+    }
+    for (const key of ["provider", "model_provider", "modelProvider"] as const) {
+      if (typeof record[key] === "string" && record[key].trim()) providers.push(record[key].trim());
+    }
+    for (const key of NESTED_KEYS) visit(record[key], depth + 1);
   };
+  visit(error, 0);
+  const capacityMessage = messages.find(message => /selected model is at capacity/i.test(message));
+  const capacityCode = codes.find(code => /external_model_capacity|model[_ -]?capacity/i.test(code));
+  const overloadedCode = codes.find(code => /server_overloaded/i.test(code));
+  const message = capacityMessage ?? messages[0] ?? fallback.message ?? String(error ?? "Model Provider failed");
+  const code = capacityCode ?? (capacityMessage && overloadedCode ? "external_model_capacity" : undefined)
+    ?? codes[0] ?? (/selected model is at capacity/i.test(message) ? "external_model_capacity" : "model_provider_error");
+  return new ModelProviderFailureError({
+    provider: providers[0] ?? fallback.provider ?? "browser_chatgpt",
+    model: fallback.model ?? "unknown",
+    code,
+    message,
+  });
 }
 
 export function classifyMissionError(error: unknown): MissionErrorType {
-  const { code, message } = errorText(error);
+  const { code, message } = normalizeModelProviderFailure(error);
   const text = `${code} ${message}`;
-  if (/selected model is at capacity|model[_ -]?at[_ -]?capacity|capacity limit/i.test(text)) {
+  if (/selected model is at capacity|external_model_capacity|server_overloaded|model[_ -]?(?:at[_ -]?)?capacity|capacity limit/i.test(text)) {
     return "MODEL_CAPACITY_ERROR";
   }
   if (/chatgpt_auth_session_invalid|auth(?:entication)? (?:failed|expired)|login (?:is )?expired|sign in to ChatGPT|\b(?:401|unauthorized)\b/i.test(text)) {
@@ -170,11 +239,20 @@ function alternateModels(model: string): string[] {
   return ordered.filter(candidate => candidate !== model);
 }
 
-function capacityMessage(impact: string, alternatives: string[]): string {
+function capacityModelName(model: string): string {
+  const labels: Record<string, string> = {
+    light: "Instant", medium: "Medium", high: "High", "extra-high": "Extra High", pro: "Pro",
+  };
+  const effort = labels[model.split("/").at(-1) ?? ""] ?? model;
+  return `GPT-5.6 Sol ${effort}`;
+}
+
+function capacityMessage(model: string, impact: string, alternatives: string[]): string {
   const suggestion = alternatives.length > 0
     ? `可切换到 ${alternatives.join(" 或 ")}，或稍后重试当前模型。`
     : "请稍后重试当前模型。";
-  return ["任务已暂停", "", "原因：", "模型容量不足", "", "影响：", impact, "", "建议：", suggestion].join("\n");
+  return ["任务失败", "", "原因：", "当前模型容量不足", "", "模型：", capacityModelName(model), "", "影响：", impact,
+    "", "建议：", suggestion].join("\n");
 }
 
 /**
@@ -186,11 +264,14 @@ export class MissionFailureDiagnosticController {
     readonly clock: () => string = () => new Date().toISOString()) {}
 
   capture(input: { taskId: string; missionId: string; error: unknown; errorMessage: string;
-    model: string; lastState: string }): MissionFailureDiagnosticCapture {
+    model: string; provider?: string; lastState: string }): MissionFailureDiagnosticCapture {
     const repository = this.recovery.repository;
     const mission = this.recovery.ensureMissionLease(input.missionId);
     if (!mission) throw new Error(`Mission not found for failure report: ${input.missionId}`);
-    const errorType = classifyMissionError(input.error);
+    const normalized = normalizeModelProviderFailure(input.error, {
+      provider: input.provider, model: input.model, message: input.errorMessage,
+    });
+    const errorType = classifyMissionError(normalized);
     const retryCount = repository.listRecoveryEvents(input.missionId).filter(event => {
       if (event.eventType !== "ERROR_REPORT_GENERATED" || !event.plan || typeof event.plan !== "object") return false;
       const stored = (event.plan as Record<string, unknown>).ERROR_REPORT;
@@ -201,9 +282,10 @@ export class MissionFailureDiagnosticController {
       timestamp: this.clock(),
       task_id: input.taskId,
       mission_id: input.missionId,
+      provider: normalized.provider,
       component: componentFor(errorType),
       error_type: errorType,
-      error_message: input.errorMessage,
+      error_message: normalized.message,
       model: input.model,
       retry_count: retryCount,
       last_state: input.lastState,
@@ -227,7 +309,7 @@ export class MissionFailureDiagnosticController {
   }
 
   handleModelCapacity(input: { taskId: string; missionId: string; error: unknown; errorMessage: string;
-    model: string; lastState: string }): ModelCapacityHandlingResult {
+    model: string; provider?: string; lastState: string }): ModelCapacityHandlingResult {
     const repository = this.recovery.repository;
     this.recovery.failSafeInFlightOperations(input.missionId);
     const captured = this.capture(input);
@@ -247,7 +329,7 @@ export class MissionFailureDiagnosticController {
       repository.markAttemptFailure(attempt.id, "FAILED_RECOVERABLE", mission.fencingToken, {
         failureClass: "EXTERNAL_MODEL_CAPACITY",
         failureCode: "model_capacity_error",
-        failureSummary: input.errorMessage,
+        failureSummary: captured.ERROR_REPORT.error_message,
       });
     }
     const operations = repository.listOperations(mission.id);
@@ -273,10 +355,10 @@ export class MissionFailureDiagnosticController {
       alternateModels: alternateModels(input.model),
     }, { ...(step ? { stepId: step.id } : {}), ...(attempt ? { attemptId: attempt.id } : {}) });
     const impact = operations.length === 0
-      ? "未派发新的工具操作；本次故障处理没有修改用户文件。"
+      ? "未修改任何文件。"
       : "已完成操作和检查点均已保存；系统不会自动重复执行工具。";
     const alternatives = alternateModels(input.model);
     return { ...captured, checkpointSaved: true, alternateModels: alternatives,
-      userMessage: capacityMessage(impact, alternatives) };
+      userMessage: capacityMessage(input.model, impact, alternatives) };
   }
 }

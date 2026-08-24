@@ -55,6 +55,8 @@ describe("Mission Runtime Phase 4 process recovery", () => {
     expect(classifyMissionFailure(new Error("browser helper exited unexpectedly"))).toBe("BROWSER_WORKER_CRASH");
     expect(classifyMissionFailure(new Error("browser page crashed"))).toBe("BROWSER_PAGE_CRASH");
     expect(classifyMissionFailure(new Error("Selected model is at capacity"))).toBe("EXTERNAL_MODEL_CAPACITY");
+    expect(classifyMissionFailure({ code: "external_model_capacity", message: "provider request failed" }))
+      .toBe("EXTERNAL_MODEL_CAPACITY");
     expect(classifyMissionFailure(new Error("codex child exited 1"))).toBe("CODEX_CHILD_CRASH");
     expect(classifyMissionFailure(new Error("Codex ran out of room in the model's context window. Start a new thread.")))
       .toBe("CONTEXT_WINDOW_EXHAUSTED");

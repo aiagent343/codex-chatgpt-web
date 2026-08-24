@@ -10,6 +10,7 @@ import {
   classifyMissionError,
   failureDetectorAgent,
   MissionFailureDiagnosticController,
+  normalizeModelProviderFailure,
   recoveryPolicyForErrorType,
 } from "../src/workbench/mission/failure-diagnostics";
 import { MissionRepository } from "../src/workbench/mission/repository";
@@ -62,6 +63,10 @@ describe("Mission failure diagnostics", () => {
   test("classifier covers every documented error family deterministically", () => {
     expect(classifyMissionError(new Error("Selected model is at capacity. Please try a different model.")))
       .toBe("MODEL_CAPACITY_ERROR");
+    expect(classifyMissionError({ code: "external_model_capacity", message: "provider request failed" }))
+      .toBe("MODEL_CAPACITY_ERROR");
+    expect(classifyMissionError({ message: "provider request failed", error: "external_model_capacity" }))
+      .toBe("MODEL_CAPACITY_ERROR");
     expect(classifyMissionError(new Error("ChatGPT login expired; sign in to ChatGPT"))).toBe("MODEL_AUTH_ERROR");
     expect(classifyMissionError(new Error("stream disconnected: ERR_CONNECTION_CLOSED"))).toBe("NETWORK_ERROR");
     expect(classifyMissionError(new Error("page.goto timed out after 10000ms"))).toBe("TIMEOUT_ERROR");
@@ -71,10 +76,30 @@ describe("Mission failure diagnostics", () => {
     expect(classifyMissionError(new Error("unclassified failure"))).toBe("UNKNOWN_ERROR");
   });
 
+  test("normalizer preserves the real nested Provider capacity identity", () => {
+    const normalized = normalizeModelProviderFailure({
+      type: "error",
+      message: "stream disconnected before completion",
+      provider: "browser_chatgpt",
+      error: {
+        code: "external_model_capacity",
+        codex_error_info: "server_overloaded",
+        message: "Selected model is at capacity. Please try a different model.",
+      },
+    }, { model: "chatgpt-web/high" });
+    expect(normalized).toMatchObject({
+      provider: "browser_chatgpt",
+      model: "chatgpt-web/high",
+      code: "external_model_capacity",
+      message: "Selected model is at capacity. Please try a different model.",
+    });
+    expect(classifyMissionError(normalized)).toBe("MODEL_CAPACITY_ERROR");
+  });
+
   test("Failure Detector Agent is a deterministic interface with bounded policies", () => {
     const report = {
       timestamp: "2026-08-24T04:01:25.113Z", task_id: "task", mission_id: "mission",
-      component: "model", error_type: "MODEL_CAPACITY_ERROR" as const,
+      provider: "browser_chatgpt", component: "model", error_type: "MODEL_CAPACITY_ERROR" as const,
       error_message: "Selected model is at capacity", model: "chatgpt-web/high", retry_count: 0,
       last_state: "RUNNING",
     };
@@ -108,6 +133,7 @@ describe("Mission failure diagnostics", () => {
       timestamp: "2026-08-24T04:01:25.113Z",
       task_id: "task-capacity-1",
       mission_id: value.context.mission.id,
+      provider: "browser_chatgpt",
       component: "model",
       error_type: "MODEL_CAPACITY_ERROR",
       error_message: "Selected model is at capacity. Please try a different model.",
@@ -117,7 +143,9 @@ describe("Mission failure diagnostics", () => {
     });
     expect(result.checkpointSaved).toBe(true);
     expect(result.alternateModels).toEqual(["chatgpt-web/medium", "chatgpt-web/light"]);
-    expect(result.userMessage).toContain("模型容量不足");
+    expect(result.userMessage).toContain("任务失败\n\n原因：\n当前模型容量不足");
+    expect(result.userMessage).toContain("模型：\nGPT-5.6 Sol High");
+    expect(result.userMessage).toContain("影响：\n未修改任何文件。");
     expect(result.userMessage).not.toContain("Recovering Mission after a component failure");
     expect(value.repository.getMission(value.context.mission.id)?.status).toBe("WAITING_USER");
     expect(value.repository.listSteps(value.context.mission.id).at(-1)?.status).toBe("WAITING_USER");
@@ -151,9 +179,11 @@ describe("Mission failure diagnostics", () => {
       async runTurn(_options, emit) {
         turns += 1;
         await emit({ type: "thread.started", thread_id: "01a03b7d-8df0-7000-8000-000000000002" });
-        await emit({ type: "error", message: "Selected model is at capacity. Please try a different model." });
+        await emit({ type: "error", message: "stream disconnected before completion", provider: "browser_chatgpt",
+          error: { code: "external_model_capacity", codex_error_info: "server_overloaded",
+            message: "Selected model is at capacity. Please try a different model." } });
         return { exitCode: 1, threadId: "01a03b7d-8df0-7000-8000-000000000002",
-          stderr: "Selected model is at capacity. Please try a different model.", cancelled: false };
+          stderr: "external_model_capacity: provider request failed", cancelled: false };
       },
     };
     const autonomous = new AutonomousModeController(postTool, true);
@@ -174,14 +204,60 @@ describe("Mission failure diagnostics", () => {
     expect(events.some(event => event.eventType === "RECOVERY_PLAN_CREATED"
       || event.eventType === "COMPONENT_RESTART_STARTED")).toBe(false);
     expect(mission.recoveryCount).toBe(0);
-    expect(status?.content).toContain("原因：\n模型容量不足");
+    expect(events.filter(event => event.eventType === "MODEL_CAPACITY_WAITING_USER")).toHaveLength(1);
+    expect(status?.content).toContain("原因：\n当前模型容量不足");
+    expect(status?.content).toContain("模型：\nGPT-5.6 Sol High");
+    expect(status?.content).toContain("影响：\n未修改任何文件。");
     expect(status?.content).toContain("建议：");
     expect(status?.content).not.toContain("Recovering Mission after a component failure");
     expect(status?.metadata).toMatchObject({ retryLimit: 0, automaticRetryScheduled: false,
       checkpointSaved: true, duplicateToolExecutionAllowed: false,
-      ERROR_REPORT: { error_type: "MODEL_CAPACITY_ERROR", retry_count: 0, model: "chatgpt-web/high" } });
+      ERROR_REPORT: { provider: "browser_chatgpt", error_type: "MODEL_CAPACITY_ERROR", retry_count: 0,
+        model: "chatgpt-web/high" } });
     expect(database.getConversation(conversation.id)?.status).toBe("idle");
     expect(repository.listOperations(mission.id)).toHaveLength(0);
+    await closeDatabaseAfterWindowsLock(database);
+  });
+
+  test("a persisted legacy capacity recovery entry is normalized instead of resumed", async () => {
+    const root = mkdtempSync(join(tmpdir(), "zlp-capacity-legacy-plan-"));
+    roots.push(root);
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const repository = new MissionRepository(database);
+    const postTool = new PostToolRecoveryCoordinator(repository, { instanceId: "capacity-legacy-test" });
+    let turns = 0;
+    const runner: CodexRunner = {
+      cliVersion: "0.146.1",
+      async runTurn() {
+        turns += 1;
+        throw new Error("legacy capacity recovery must not start Codex");
+      },
+    };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(root, "workbench.log")),
+      undefined, postTool);
+    const conversation = manager.createConversation({ cwd: root, model: "chatgpt-web/high" });
+    const context = postTool.createTurnMission({ conversationId: conversation.id, title: "legacy capacity",
+      goal: "preserve user files", threadId: "01a03b7d-8df0-7000-8000-000000000003" });
+    postTool.markActiveAttemptFailure(context.mission.id, "EXTERNAL_MODEL_CAPACITY",
+      "external_model_capacity: Selected model is at capacity. Please try a different model.");
+    let mission = repository.getMission(context.mission.id)!;
+    repository.transitionStep(context.step.id, "RECOVERING", mission.fencingToken);
+    mission = repository.transitionMission(mission.id, "RECOVERING", mission.fencingToken);
+    repository.recordRecoveryEvent(mission.id, mission.fencingToken, "RECOVERY_PLAN_CREATED", {
+      failureDomain: "EXTERNAL_MODEL_CAPACITY", recommendedAction: "RESUME_SAFE",
+      summary: "Selected model is at capacity. Please try a different model.",
+    }, { stepId: context.step.id, attemptId: context.attempt.id });
+
+    expect(manager.resumePhase4Mission(mission.id, "EXTERNAL_MODEL_CAPACITY")).toBe(true);
+    expect(turns).toBe(0);
+    expect(repository.getMission(mission.id)?.status).toBe("WAITING_USER");
+    expect(repository.getMission(mission.id)?.recoveryCount).toBeLessThanOrEqual(1);
+    const events = repository.listRecoveryEvents(mission.id);
+    expect(events.filter(event => event.eventType === "ERROR_REPORT_GENERATED")).toHaveLength(1);
+    expect(events.filter(event => event.eventType === "MODEL_CAPACITY_WAITING_USER")).toHaveLength(1);
+    expect(events.filter(event => event.eventType === "RECOVERY_PLAN_CREATED")).toHaveLength(1);
+    expect(database.listMessages(conversation.id).some(message =>
+      message.content.includes("Recovering Mission after a component failure"))).toBe(false);
     await closeDatabaseAfterWindowsLock(database);
   });
 });

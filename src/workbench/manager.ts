@@ -20,7 +20,9 @@ import type { AutonomousContinuationInput } from "./autonomous/turn-pump";
 import type { AutonomousVerificationCoordinator } from "./autonomous/verification-coordinator";
 import { MissionRecoveryController } from "./autonomous/recovery-controller";
 import { ModelGenerationRecoveryController } from "./model-generation-recovery";
-import { MissionFailureDiagnosticController } from "./mission/failure-diagnostics";
+import {
+  classifyMissionError, MissionFailureDiagnosticController, normalizeModelProviderFailure,
+} from "./mission/failure-diagnostics";
 
 const MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
 const MAX_PROMPT_CHARS = 64 * 1024;
@@ -427,8 +429,69 @@ export class ConversationManager {
     });
   }
 
+  private handleModelCapacityFailure(conversation: ConversationRecord, runId: string,
+    missionId: string, error: unknown): boolean {
+    if (!this.failureDiagnostics || !this.missionRecovery) return false;
+    try {
+      if (this.active?.runId === runId) this.active = null;
+      const normalized = normalizeModelProviderFailure(error, {
+        provider: "browser_chatgpt", model: conversation.model,
+        message: "Selected model is at capacity. Please try a different model.",
+      });
+      const diagnostic = this.failureDiagnostics.handleModelCapacity({
+        taskId: runId,
+        missionId,
+        error: normalized,
+        errorMessage: normalized.message,
+        provider: normalized.provider,
+        model: conversation.model,
+        lastState: this.missionRecovery.repository.getMission(missionId)?.status ?? "UNKNOWN",
+      });
+      this.database.updateConversation(conversation.id, { status: "idle" });
+      this.publishStatus(conversation.id, diagnostic.userMessage, "model_capacity_waiting_user", {
+        missionId,
+        runId,
+        ERROR_REPORT: diagnostic.ERROR_REPORT,
+        detector: diagnostic.detector,
+        retryLimit: 0,
+        automaticRetryScheduled: false,
+        checkpointSaved: true,
+        alternateModels: diagnostic.alternateModels,
+        duplicateToolExecutionAllowed: false,
+      });
+      this.logger.write("warn", "mission.model_capacity_waiting_user", {
+        conversationId: conversation.id,
+        runId,
+        missionId,
+        providerErrorCode: normalized.code,
+        ERROR_REPORT: diagnostic.ERROR_REPORT,
+        detector: diagnostic.detector,
+        checkpointSaved: true,
+        automaticRetryScheduled: false,
+      });
+      return true;
+    } catch (diagnosticError) {
+      this.logger.write("error", "mission.model_capacity_diagnostic_failed", {
+        conversationId: conversation.id, runId, missionId,
+        message: diagnosticError instanceof Error ? diagnosticError.message : String(diagnosticError),
+      });
+      return false;
+    }
+  }
+
   resumePhase4Mission(missionId: string, recoveryReason: string): boolean {
     if (this.active || !this.missionRecovery) return false;
+    if (classifyMissionError({ code: recoveryReason }) === "MODEL_CAPACITY_ERROR") {
+      const mission = this.missionRecovery.repository.getMission(missionId);
+      const conversation = mission ? this.database.getConversation(mission.conversationId) : null;
+      if (!mission || !conversation) return false;
+      const lastAttempt = this.missionRecovery.repository.listAttempts(missionId).at(-1);
+      return this.handleModelCapacityFailure(conversation, randomUUID(), missionId, {
+        code: "external_model_capacity",
+        provider: "browser_chatgpt",
+        message: lastAttempt?.failureSummary ?? "Selected model is at capacity. Please try a different model.",
+      });
+    }
     const missionBeforeResume = this.missionRecovery.repository.getMission(missionId);
     const lastAttempt = this.missionRecovery.repository.listAttempts(missionId).at(-1);
     if (this.completion && this.missionRecovery.repository.latestCandidateFinal(missionId)
@@ -479,17 +542,33 @@ export class ConversationManager {
         const scheduled = await this.handleCompletionOutcome(conversation, runId, controller, outcome);
         if (!scheduled && this.active?.runId === runId) this.active = null;
       } catch (error) {
+        const normalizedFailure = normalizeModelProviderFailure(error, {
+          provider: "browser_chatgpt", model: conversation.model,
+        });
         this.logger.write("error", "mission.verification_restart_failed", { missionId,
-          message: error instanceof Error ? error.message : String(error) });
+          message: normalizedFailure.message });
         if (this.active?.runId === runId) this.active = null;
         if (this.missionRecovery?.repository.isMissionPaused(missionId)) return;
-        const failureDomain = classifyMissionFailure(error);
+        if (classifyMissionError(normalizedFailure) === "MODEL_CAPACITY_ERROR"
+          && this.handleModelCapacityFailure(conversation, runId, missionId, normalizedFailure)) return;
+        if (this.failureDiagnostics) {
+          try {
+            this.failureDiagnostics.capture({ taskId: runId, missionId, error: normalizedFailure,
+              errorMessage: normalizedFailure.message, model: conversation.model,
+              provider: normalizedFailure.provider,
+              lastState: this.missionRecovery?.repository.getMission(missionId)?.status ?? "UNKNOWN" });
+          } catch (diagnosticError) {
+            this.logger.write("error", "mission.verifier_error_report_failed", { missionId,
+              message: diagnosticError instanceof Error ? diagnosticError.message : String(diagnosticError) });
+          }
+        }
+        const failureDomain = classifyMissionFailure(normalizedFailure);
         if (this.processRecovery) {
           try {
             this.missionRecovery!.markActiveAttemptFailure(missionId, failureDomain,
-              error instanceof Error ? error.message : String(error));
+              normalizedFailure.message);
             const plan = this.processRecovery.planComponentFailure(missionId, failureDomain,
-              error instanceof Error ? error.message : String(error));
+              normalizedFailure.message);
             await this.processRecovery.execute(plan, {
               recreateBrowserPage: () => this.resumeVerification(missionId),
               recreateBrowserWorker: () => this.resumeVerification(missionId),
@@ -516,7 +595,7 @@ export class ConversationManager {
     artifact: PreparedArtifact | null,
   ): Promise<void> {
     let candidateFinal: { text: string; itemId: string | null } | null = null;
-    let terminalEventError: string | null = null;
+    let terminalEventError: Error | null = null;
     try {
       const result = await this.runner.runTurn({
         conversationId: conversation.id,
@@ -638,11 +717,10 @@ export class ConversationManager {
           return;
         }
         if (event.type === "error") {
-          terminalEventError = typeof event.message === "string"
-            ? event.message
-            : typeof event.error === "string"
-              ? event.error
-              : event.error?.message ?? "Codex CLI reported an error";
+          terminalEventError = normalizeModelProviderFailure(event, {
+            provider: "browser_chatgpt", model: conversation.model,
+            message: "Codex CLI reported a Model Provider error",
+          });
         }
         if (event.type === "workbench.invalid_jsonl") {
           throw new Error("Codex CLI emitted malformed JSONL");
@@ -671,7 +749,10 @@ export class ConversationManager {
           this.publish(message);
         }
       } else if (result.exitCode !== 0 || terminalEventError) {
-        throw new Error(terminalEventError || redactWorkbenchText(result.stderr || `Codex CLI exited with code ${result.exitCode}`));
+        throw terminalEventError ?? normalizeModelProviderFailure({
+          code: "codex_model_provider_failure",
+          message: redactWorkbenchText(result.stderr || `Codex CLI exited with code ${result.exitCode}`),
+        }, { provider: "browser_chatgpt", model: conversation.model });
       } else if (!candidateFinal) {
         throw new Error("Codex CLI completed without a final assistant message");
       } else {
@@ -718,7 +799,10 @@ export class ConversationManager {
         exitCode: result.exitCode,
       });
     } catch (error) {
-      const content = redactWorkbenchText(error instanceof Error ? error.message : String(error));
+      const normalizedFailure = normalizeModelProviderFailure(error, {
+        provider: "browser_chatgpt", model: conversation.model,
+      });
+      const content = redactWorkbenchText(normalizedFailure.message);
       const activeMissionId = this.active?.runId === runId ? this.active.missionId : undefined;
       if (activeMissionId && this.missionRecovery?.repository.isMissionPaused(activeMissionId)) {
         this.database.updateConversation(conversation.id, { status: "idle" });
@@ -728,51 +812,16 @@ export class ConversationManager {
         this.logger.write("info", "turn.suspended_at_mission_pause", { conversationId: conversation.id, runId, missionId: activeMissionId });
         return;
       }
-      const failureDomain = classifyMissionFailure(error);
-      if (failureDomain === "EXTERNAL_MODEL_CAPACITY" && activeMissionId && this.failureDiagnostics) {
-        try {
-          if (this.active?.runId === runId) this.active = null;
-          const diagnostic = this.failureDiagnostics.handleModelCapacity({
-            taskId: runId,
-            missionId: activeMissionId,
-            error,
-            errorMessage: content,
-            model: conversation.model,
-            lastState: this.missionRecovery?.repository.getMission(activeMissionId)?.status ?? "UNKNOWN",
-          });
-          this.database.updateConversation(conversation.id, { status: "idle" });
-          this.publishStatus(conversation.id, diagnostic.userMessage, "model_capacity_waiting_user", {
-            missionId: activeMissionId,
-            runId,
-            ERROR_REPORT: diagnostic.ERROR_REPORT,
-            detector: diagnostic.detector,
-            retryLimit: 0,
-            automaticRetryScheduled: false,
-            checkpointSaved: true,
-            alternateModels: diagnostic.alternateModels,
-            duplicateToolExecutionAllowed: false,
-          });
-          this.logger.write("warn", "mission.model_capacity_waiting_user", {
-            conversationId: conversation.id,
-            runId,
-            missionId: activeMissionId,
-            ERROR_REPORT: diagnostic.ERROR_REPORT,
-            detector: diagnostic.detector,
-            checkpointSaved: true,
-            automaticRetryScheduled: false,
-          });
-          return;
-        } catch (diagnosticError) {
-          this.logger.write("error", "mission.model_capacity_diagnostic_failed", {
-            conversationId: conversation.id, runId, missionId: activeMissionId,
-            message: diagnosticError instanceof Error ? diagnosticError.message : String(diagnosticError),
-          });
-        }
+      const failureDomain = classifyMissionFailure(normalizedFailure);
+      if (classifyMissionError(normalizedFailure) === "MODEL_CAPACITY_ERROR" && activeMissionId
+        && this.handleModelCapacityFailure(conversation, runId, activeMissionId, normalizedFailure)) {
+        return;
       }
       if (activeMissionId && this.failureDiagnostics) {
         try {
           const diagnostic = this.failureDiagnostics.capture({ taskId: runId, missionId: activeMissionId,
-            error, errorMessage: content, model: conversation.model,
+            error: normalizedFailure, errorMessage: content, model: conversation.model,
+            provider: normalizedFailure.provider,
             lastState: this.missionRecovery?.repository.getMission(activeMissionId)?.status ?? "UNKNOWN" });
           this.logger.write("warn", "mission.error_report_generated", {
             conversationId: conversation.id, runId, missionId: activeMissionId,
@@ -1145,7 +1194,7 @@ export class ConversationManager {
       const threadId = verification.context.attempt.codexThreadId ?? conversation.codexThreadId ?? undefined;
       const runVerifier = async (): Promise<CompletionGateOutcome> => {
         let verifierText: string | null = null;
-        let verifierError: string | null = null;
+        let verifierError: Error | null = null;
         const verifierRun = await this.runner.runTurn({ conversationId: conversation.id, prompt: verification.prompt,
           cwd: conversation.cwd, model: conversation.model, effort: conversation.effort,
           ...(threadId ? { threadId } : {}) }, event => {
@@ -1163,10 +1212,15 @@ export class ConversationManager {
           if (event.type === "item.completed" && event.item?.type === "agent_message" && typeof event.item.text === "string") {
             verifierText = event.item.text;
           }
-          if (event.type === "error") verifierError = typeof event.message === "string" ? event.message : "Verifier BrowserTurn failed";
+          if (event.type === "error") verifierError = normalizeModelProviderFailure(event, {
+            provider: "browser_chatgpt", model: conversation.model, message: "Verifier BrowserTurn failed",
+          });
         }, controller.signal);
         if (verifierRun.cancelled || verifierRun.exitCode !== 0 || verifierError || !verifierText) {
-          throw new Error(verifierError || verifierRun.stderr || "Verifier BrowserTurn completed without a decision");
+          throw verifierError ?? normalizeModelProviderFailure({ code: "codex_model_provider_failure",
+            message: verifierRun.stderr || "Verifier BrowserTurn completed without a decision" }, {
+            provider: "browser_chatgpt", model: conversation.model,
+          });
         }
         const decision = parseModelVerifierDecision(verifierText, verification.nonce);
         return this.completion!.finishModel(missionId, verification, decision);

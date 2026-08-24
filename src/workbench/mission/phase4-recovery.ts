@@ -93,7 +93,9 @@ export function classifyMissionFailure(error: unknown): MissionFailureDomain {
   if (/chatgpt_composer_not_ready|composer.*not ready|Temporary Chat surface is unavailable|COMPOSER_NOT_READY/i.test(text)) return "COMPOSER_NOT_READY";
   if (/chatgpt_transient_generation_error|Something went wrong/i.test(text)) return "GENERATION_TRANSIENT";
   if (/prompt.*integrity|composer did not preserve|PROMPT_INTEGRITY_FAILURE/i.test(text)) return "PROMPT_INTEGRITY_FAILURE";
-  if (/selected model is at capacity|capacity/i.test(text)) return "EXTERNAL_MODEL_CAPACITY";
+  if (/selected model is at capacity|external_model_capacity|server_overloaded|capacity/i.test(text)) {
+    return "EXTERNAL_MODEL_CAPACITY";
+  }
   if (/idle_timeout|confirmed.?stall|model.?stall/i.test(text)) return "MODEL_STALL";
   if (/browser helper exited|worker (?:exited|crashed)|browser.?worker/i.test(text)) return "BROWSER_WORKER_CRASH";
   if (/browser (?:process )?(?:disconnected|exited)|browser_process/i.test(text)) return "BROWSER_PROCESS_CRASH";
