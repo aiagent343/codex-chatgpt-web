@@ -425,9 +425,10 @@ test("launcher-backed model turns fail closed before Mission work when browser a
   const endpoint = `http://127.0.0.1:${server.port}`;
   try {
     expect(await (await fetch(`${endpoint}/healthz`)).json()).toMatchObject({
-      accepting_turns: false,
+      accepting_turns: true,
       provider_ready: true,
       browser_ready: false,
+      model_turns_ready: false,
       account_ready: false,
     });
     const response = await fetch(`${endpoint}/v1/responses`, {

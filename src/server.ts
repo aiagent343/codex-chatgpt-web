@@ -514,9 +514,10 @@ export function startServer(
           pid: process.pid,
           port: config.port,
           uptime: (Date.now() - startedAt) / 1_000,
-          accepting_turns: !draining && browserReadiness.ready !== false,
+          accepting_turns: !draining,
           provider_ready: !draining,
           browser_ready: browserReadiness.ready,
+          model_turns_ready: !draining && browserReadiness.ready !== false,
           account_ready: browserReadiness.ready === false ? false
             : browserReadiness.ready === true ? true : catalogAccountReady,
           catalog_ready: lastModelCatalogHttpStatus !== null
