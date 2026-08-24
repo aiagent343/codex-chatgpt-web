@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld("codexWebLauncher", {
   openSocial: (target) => ipcRenderer.invoke("launcher:open-social", target),
   completeOnboarding: (language) => ipcRenderer.invoke("launcher:complete-onboarding", language),
   openExternal: (url) => ipcRenderer.invoke("launcher:open-external", url),
+  openWorkbench: () => ipcRenderer.invoke("launcher:open-workbench"),
   setBrowserBounds: (bounds) => ipcRenderer.invoke("launcher:browser-bounds", bounds),
   setBrowserSurfaceActive: (active) => ipcRenderer.invoke("launcher:browser-surface-active", active),
   showBrowser: () => ipcRenderer.invoke("launcher:browser-show"),

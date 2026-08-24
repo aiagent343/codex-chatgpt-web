@@ -32,6 +32,7 @@ const {
   registerLoggedIpc,
 } = require("./logging.cjs");
 const { RuntimeHost } = require("./runtime.cjs");
+const { openTrustedWorkbench } = require("./local-launch-targets.cjs");
 const { ensurePackagedRuntime } = require("./runtime-install.cjs");
 const { RuntimeSupervisor } = require("./runtime-supervisor.cjs");
 const {
@@ -497,6 +498,16 @@ function registerIpc({ logger, stateStore, runtimeRootProvider }) {
     if (!ALLOWED_EXTERNAL_URLS.has(url)) throw new Error("External URL is not allowlisted");
     await openWebUrl(url);
     return true;
+  });
+
+  handle("launcher:open-workbench", async () => {
+    const runtime = await runtimeSupervisor.startIfConfigured();
+    if (runtime.status !== "ready") {
+      throw new Error(`Local runtime is ${runtime.status}${runtime.detail ? `: ${runtime.detail}` : ""}`);
+    }
+    const result = await openTrustedWorkbench({ openExternal: (url) => shell.openExternal(url) });
+    logger.info("workbench.opened_by_user", { url: result.url });
+    return result;
   });
 
   handle("launcher:browser-bounds", (_event, bounds) => {

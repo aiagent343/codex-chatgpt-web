@@ -852,27 +852,37 @@ function RouteSurface({
   snapshot: LauncherSnapshot;
 }) {
   const [launching, setLaunching] = useState(false);
+  const [openingWorkbench, setOpeningWorkbench] = useState(false);
+  const cliLaunchInFlight = useRef(false);
+  const workbenchOpenInFlight = useRef(false);
   const configured = snapshot.state.coreSetupComplete === true
     && snapshot.state.codexCatalogVerified === true;
   const modelsAvailable = configured && snapshot.state.bridgeEnabled;
   const launchCli = async () => {
-    setLaunching(true);
-    setError(null);
-    try {
-      await api!.launchCodexCli();
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught));
-    } finally {
-      setLaunching(false);
-    }
+    await runSingleFlight(cliLaunchInFlight, async () => {
+      setLaunching(true);
+      setError(null);
+      try {
+        await api!.launchCodexCli();
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : String(caught));
+      } finally {
+        setLaunching(false);
+      }
+    });
   };
   const openWorkbench = async () => {
-    setError(null);
-    try {
-      await api!.openExternal("http://127.0.0.1:17842");
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught));
-    }
+    await runSingleFlight(workbenchOpenInFlight, async () => {
+      setOpeningWorkbench(true);
+      setError(null);
+      try {
+        await api!.openWorkbench();
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : String(caught));
+      } finally {
+        setOpeningWorkbench(false);
+      }
+    });
   };
 
   return (
@@ -926,7 +936,9 @@ function RouteSurface({
       {modelsAvailable ? (
         <NoticeRow icon="check" tone="success">
           <span>{copy.workbenchReady}</span>
-          <SecondaryButton onClick={() => void openWorkbench()}>{copy.openWorkbench}</SecondaryButton>
+          <SecondaryButton disabled={openingWorkbench} onClick={() => void openWorkbench()}>
+            {openingWorkbench ? copy.running : copy.openWorkbench}
+          </SecondaryButton>
         </NoticeRow>
       ) : null}
       <NoticeRow icon={modelsAvailable ? "check" : "alert"} tone={modelsAvailable ? "success" : "warning"}>

@@ -123,6 +123,7 @@ export interface LauncherApi {
   openSocial(target: "github" | "x"): Promise<LauncherState>;
   completeOnboarding(language: Language): Promise<LauncherState>;
   openExternal(url: string): Promise<boolean>;
+  openWorkbench(): Promise<{ url: string }>;
   setBrowserBounds(bounds: { x: number; y: number; width: number; height: number }): Promise<boolean>;
   setBrowserSurfaceActive(active: boolean): Promise<BrowserState>;
   showBrowser(): Promise<BrowserState>;
