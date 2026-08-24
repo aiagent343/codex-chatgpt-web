@@ -711,6 +711,10 @@ code {
   background: color-mix(in srgb, var(--color-background-status-error) 62%, var(--color-background-elevated));
 }
 
+.manual-auth-banner.is-ready {
+  background: color-mix(in srgb, var(--color-background-status-success) 62%, var(--color-background-elevated));
+}
+
 .manual-auth-banner button {
   min-width: max-content;
   height: 28px;

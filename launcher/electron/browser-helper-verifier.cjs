@@ -35,14 +35,14 @@ function writeMessage(child, message) {
   });
 }
 
-async function stopChild(child) {
+async function stopChild(child, gracefulTimeoutMs = 5_000, terminateTimeoutMs = 2_000) {
   if (child.exitCode !== null || child.signalCode !== null) return;
   await writeMessage(child, { type: "shutdown" }).catch(() => {});
-  if (await waitForExit(child, 5_000)) return;
+  if (await waitForExit(child, gracefulTimeoutMs)) return;
   if (!child.kill("SIGTERM") && child.exitCode === null && child.signalCode === null) {
     throw new Error("Browser helper verification process refused termination");
   }
-  if (!await waitForExit(child, 2_000)) {
+  if (!await waitForExit(child, terminateTimeoutMs)) {
     throw new Error("Browser helper verification process did not exit after termination");
   }
 }
@@ -55,6 +55,8 @@ async function runBrowserHelperVerification({
   mode,
   timeoutMs = VERIFY_TIMEOUT_MS,
   signal,
+  cleanupGracefulTimeoutMs = 5_000,
+  cleanupTerminateTimeoutMs = 2_000,
 }) {
   if (signal?.aborted) {
     throw new Error("Browser helper manual-auth readiness was disconnected");
@@ -174,7 +176,7 @@ async function runBrowserHelperVerification({
     primaryError = error instanceof Error ? error : new Error(String(error));
   }
   try {
-    await stopChild(child);
+    await stopChild(child, cleanupGracefulTimeoutMs, cleanupTerminateTimeoutMs);
   } catch (cleanupError) {
     const cleanup = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
     if (primaryError) throw new Error(`${primaryError.message}; browser helper cleanup failed: ${cleanup}`);
@@ -193,7 +195,12 @@ async function verifyConnectorWithBrowserHelper(options) {
 }
 
 async function verifyManualAuthReadinessWithBrowserHelper(options) {
-  return await runBrowserHelperVerification({ ...options, mode: "manual-auth-readiness" });
+  return await runBrowserHelperVerification({
+    ...options,
+    mode: "manual-auth-readiness",
+    cleanupGracefulTimeoutMs: 500,
+    cleanupTerminateTimeoutMs: 500,
+  });
 }
 
 module.exports = { verifyConnectorWithBrowserHelper, verifyManualAuthReadinessWithBrowserHelper };

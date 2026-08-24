@@ -88,9 +88,18 @@ test("manual-auth safe mode requires explicit user confirmation before one readi
   assert.match(browserHostSource, /MANUAL_AUTH_REQUIRED/);
   assert.match(browserHostSource, /AUTH_CHALLENGE_REQUIRED/);
   assert.match(browserHostSource, /AUTOMATION_TRIGGERED_SECURITY_CHALLENGE/);
-  assert.match(browserHostSource, /MANUAL_AUTH_READINESS_TIMEOUT_MS = 15_000/);
+  assert.match(browserHostSource, /MANUAL_AUTH_READINESS_TIMEOUT_MS = 8_000/);
+  assert.match(electronMain, /AUTH_COMPLETE_REQUEST_RECEIVED/);
+  assert.match(electronMain, /confirmManualAuthentication\(PRODUCT_DISPLAY_NAME\)/);
+  assert.match(appSource, /runSingleFlight/);
+  assert.match(appSource, /copy\.authConfirming/);
+  assert.match(appSource, /copy\.authReady/);
+  assert.match(appSource, /copy\.authConfirmed/);
   assert.match(appSource, /copy\.authComplete/);
   assert.match(i18nSource, /登录已经完成/);
+  assert.match(i18nSource, /正在检查登录状态…/);
+  assert.match(i18nSource, /ChatGPT已登录，模型连接已就绪/);
+  assert.match(i18nSource, /登录已确认/);
   assert.match(i18nSource, /请在浏览器中手动登录并完成安全验证/);
 });
 

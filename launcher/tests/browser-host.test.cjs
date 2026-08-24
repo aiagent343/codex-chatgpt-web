@@ -13,6 +13,7 @@ const {
   BrowserHost,
   CHATGPT_VIEWPORT_CSS,
   isChatGptCloudflareChallengeResponse,
+  isChatGptSubscriptionMetadataUrl,
   isTemporaryChatUrl,
   initializationNavigationWasSuperseded,
 } = require("../electron/browser-host.cjs");
@@ -60,6 +61,72 @@ test("only an explicit Cloudflare challenge on a ChatGPT backend response trigge
     url: "https://example.com/backend-api/subscriptions",
     responseHeaders: { "cf-mitigated": ["challenge"] },
   }), false);
+});
+
+test("subscription metadata failures are classified as non-fatal during manual auth", () => {
+  assert.equal(isChatGptSubscriptionMetadataUrl("https://chatgpt.com/backend-api/subscriptions"), true);
+  assert.equal(isChatGptSubscriptionMetadataUrl("https://chatgpt.com/backend-api/checkout_pricing_config"), true);
+  assert.equal(isChatGptSubscriptionMetadataUrl("https://chatgpt.com/backend-api/accounts/check"), true);
+  assert.equal(isChatGptSubscriptionMetadataUrl("https://chatgpt.com/backend-api/conversation"), false);
+
+  const calls = [];
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    manualAuthSafeMode: true,
+    authReadinessAbortController: null,
+    view: {
+      webContents: {
+        id: 42,
+        isDestroyed: () => false,
+        getURL: () => "https://chatgpt.com/?temporary-chat=true",
+      },
+    },
+    logger: { warn: (event, detail) => calls.push([event, detail]) },
+  });
+
+  assert.equal(BrowserHost.prototype.handleChatGptBackendResponse.call(fixture, {
+    statusCode: 403,
+    url: "https://chatgpt.com/backend-api/subscriptions",
+    webContentsId: 42,
+    responseHeaders: { "cf-mitigated": ["challenge"] },
+  }), true);
+  assert.deepEqual(calls, [["browser.subscription_metadata_transient", {
+    classification: "SUBSCRIPTION_METADATA_TRANSIENT",
+    url: "https://chatgpt.com/backend-api/subscriptions",
+    statusCode: 403,
+    nonFatal: true,
+  }]]);
+});
+
+test("manual-auth backend challenge signals are deferred until the explicit readiness attach", () => {
+  const calls = [];
+  let state = { authState: "MANUAL_AUTH_REQUIRED", authenticated: false };
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    manualAuthSafeMode: true,
+    authReadinessAbortController: null,
+    state,
+    view: {
+      webContents: {
+        id: 42,
+        isDestroyed: () => false,
+        getURL: () => "https://chatgpt.com/?temporary-chat=true",
+      },
+    },
+    logger: { warn: (event, detail) => calls.push([event, detail]) },
+    setState(patch) {
+      state = { ...state, ...patch };
+      this.state = state;
+    },
+  });
+
+  assert.equal(BrowserHost.prototype.handleChatGptBackendResponse.call(fixture, {
+    statusCode: 403,
+    url: "https://chatgpt.com/backend-api/settings/is_adult",
+    webContentsId: 42,
+    responseHeaders: { "cf-mitigated": ["challenge"] },
+  }), true);
+  assert.equal(state.authState, "MANUAL_AUTH_REQUIRED");
+  assert.equal(calls[0][0], "browser.manual_auth_challenge_signal_deferred");
+  assert.equal(calls[0][1].retryCount, 0);
 });
 
 test("the idle home browser performs one bounded reload for a Cloudflare challenge burst", async () => {
@@ -229,6 +296,7 @@ test("manual-auth confirmation performs one bounded readiness attach and never s
     setState(patch) {
       state = { ...state, ...patch };
       this.state = state;
+      calls.push(["setState", patch]);
     },
     snapshot: () => state,
   });
@@ -238,11 +306,66 @@ test("manual-auth confirmation performs one bounded readiness attach and never s
 
   assert.equal(result.authState, "AUTH_READY");
   assert.equal(second.authState, "AUTH_READY");
-  assert.deepEqual(calls.filter(([name]) => name === "attach"), [["attach", 15_000]]);
+  assert.deepEqual(calls.filter(([name]) => name === "attach"), [["attach", 8_000]]);
+  assert.deepEqual(calls.filter(([name]) => name === "setState").map(([, patch]) => patch.authState), [
+    "AUTH_CONFIRMING",
+    "AUTH_READINESS_CHECK",
+    "AUTH_READY",
+  ]);
   assert.equal(calls.some(([name]) => /submit|message|mission/i.test(name)), false);
   const completed = calls.find(([, event]) => event === "browser.manual_auth_readiness_attach_completed");
   assert.equal(completed[2].messageSubmitted, false);
   assert.equal(completed[2].conversationCreated, false);
+});
+
+test("subscription metadata failure remains non-fatal after the bounded readiness attach", async () => {
+  const calls = [];
+  let state = { authenticated: false, authState: "MANUAL_AUTH_REQUIRED" };
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    manualAuthSafeMode: true,
+    state,
+    turnTabs: new Map(),
+    manualOperation: null,
+    authReadinessAbortController: null,
+    postAuthAttachCount: 0,
+    helper: { executable: "/runtime/electron", script: "/runtime/browser-helper.cjs" },
+    descriptorPath: "/runtime/launcher-browser.json",
+    logger: {
+      info: (event, detail) => calls.push(["info", event, detail]),
+      warn: (event, detail) => calls.push(["warn", event, detail]),
+    },
+    view: {
+      webContents: {
+        getURL: () => "https://chatgpt.com/?temporary-chat=true",
+        getTitle: () => "ChatGPT",
+        isLoading: () => false,
+      },
+    },
+    markOwnedSurface: async () => {},
+    writeDescriptor: () => {},
+    removeDescriptor: () => {},
+    verifyManualAuthReadinessWithBrowserHelper: async () => ({
+      authenticated: true,
+      composerReady: true,
+      modelSelectorReady: true,
+      subscriptionMetadataTransient: true,
+      url: "https://chatgpt.com/?temporary-chat=true",
+    }),
+    setState(patch) {
+      state = { ...state, ...patch };
+      this.state = state;
+    },
+    snapshot: () => state,
+  });
+
+  const result = await BrowserHost.prototype.confirmManualAuthentication.call(fixture, "智罗盘AI");
+
+  assert.equal(result.authState, "AUTH_READY");
+  assert.equal(result.authenticated, true);
+  const diagnostic = calls.find(([, event]) => event === "browser.subscription_metadata_transient");
+  assert.equal(diagnostic[2].classification, "SUBSCRIPTION_METADATA_TRANSIENT");
+  assert.equal(diagnostic[2].nonFatal, true);
+  assert.equal(fixture.postAuthAttachCount, 1);
 });
 
 function createContents() {

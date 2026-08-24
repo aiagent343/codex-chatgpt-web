@@ -483,7 +483,12 @@ function registerIpc({ logger, stateStore }) {
     return browser;
   });
   handle("launcher:browser-auth-complete", async () => {
-    const browser = await browserHost.confirmManualAuthentication(runtimeHost.mcpConnectorName());
+    logger.info("AUTH_COMPLETE_REQUEST_RECEIVED", {
+      transport: "electron-ipc",
+      channel: "launcher:browser-auth-complete",
+    });
+    const browser = await browserHost.confirmManualAuthentication(PRODUCT_DISPLAY_NAME);
+    send("launcher:browser-state", browser);
     if (browser.authenticated) {
       const state = stateStore.update({ sessionRefreshReminderAt: nextSessionRefreshReminderAt() });
       send("launcher:state-changed", state);

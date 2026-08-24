@@ -185,6 +185,7 @@ export interface ChatGptManualAuthReadiness {
   composerReady: true;
   modelSelectorReady: true;
   url: string;
+  subscriptionMetadataTransient?: true;
 }
 
 const chatGptTerminalErrorAlert = (scope: ChatGptTextScope): Locator => scope
@@ -2144,11 +2145,18 @@ export class ChatGptBrowserWorker {
     if (await modelControls.count() < 1) {
       throw new Error("ChatGPT manual-auth readiness did not expose a model selector");
     }
+    const subscriptionMetadataTransient = await chatGptSessionFailureAlert(page).isVisible().catch(() => false);
+    const finalUrl = page.url();
+    const finalText = await page.locator("body").innerText({ timeout: 2_000 }).catch(() => "");
+    if (CHATGPT_SECURITY_CHALLENGE_URL.test(finalUrl) || CHATGPT_SECURITY_CHALLENGE_TEXT.test(finalText)) {
+      throw new Error("AUTOMATION_TRIGGERED_SECURITY_CHALLENGE");
+    }
     return {
       authenticated: true,
       composerReady: true,
       modelSelectorReady: true,
-      url,
+      url: finalUrl,
+      ...(subscriptionMetadataTransient ? { subscriptionMetadataTransient: true as const } : {}),
     };
   }
 

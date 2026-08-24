@@ -30,7 +30,7 @@ export interface BrowserState {
   url: string;
   title: string;
   authenticated: boolean;
-  authState?: "LEGACY_AUTH" | "MANUAL_AUTH_REQUIRED" | "MANUAL_AUTH_IN_PROGRESS" | "AUTH_READINESS_CHECK" | "AUTH_READY" | "AUTH_CHALLENGE_REQUIRED";
+  authState?: "LEGACY_AUTH" | "MANUAL_AUTH_REQUIRED" | "MANUAL_AUTH_IN_PROGRESS" | "AUTH_CONFIRMING" | "AUTH_READINESS_CHECK" | "AUTH_READY" | "AUTH_CHALLENGE_REQUIRED";
   manualAuthSafeMode?: boolean;
   postAuthAttachCount?: number;
   challengeAt?: string;

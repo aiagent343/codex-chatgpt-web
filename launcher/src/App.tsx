@@ -10,6 +10,7 @@ import {
 } from "react";
 import { copyFor, type Copy } from "./i18n";
 import { Icon, type IconName } from "./icons";
+import { runSingleFlight } from "./auth-confirmation";
 import type {
   BrowserState,
   DoctorReport,
@@ -702,7 +703,9 @@ function BrowserSurface({
   const visible = browser?.visible === true;
   const navigationLocked = browser?.status === "running" || browser?.status === "testing";
   const [authBusy, setAuthBusy] = useState(false);
-  const manualAuthPending = browser?.manualAuthSafeMode === true && browser.authState !== "AUTH_READY";
+  const authRequestInFlight = useRef(false);
+  const manualAuthVisible = browser?.manualAuthSafeMode === true;
+  const authConfirming = authBusy || browser?.authState === "AUTH_CONFIRMING" || browser?.authState === "AUTH_READINESS_CHECK";
   const navigate = async (action: "back" | "forward" | "reload") => {
     try {
       await api!.navigateBrowser(action);
@@ -734,16 +737,17 @@ function BrowserSurface({
     }
   };
   const completeManualAuth = async () => {
-    if (authBusy) return;
-    setAuthBusy(true);
-    setError(null);
-    try {
-      await api!.completeManualAuth();
-    } catch (cause) {
-      setError(messageOf(cause));
-    } finally {
-      setAuthBusy(false);
-    }
+    await runSingleFlight(authRequestInFlight, async () => {
+      setAuthBusy(true);
+      setError(null);
+      try {
+        await api!.completeManualAuth();
+      } catch (cause) {
+        setError(messageOf(cause));
+      } finally {
+        setAuthBusy(false);
+      }
+    });
   };
 
   return (
@@ -804,11 +808,19 @@ function BrowserSurface({
         </button>
         {browser?.loading ? <i className="browser-loading-line" /> : null}
       </div>
-      {manualAuthPending ? (
-        <div className={`manual-auth-banner${browser?.authState === "AUTH_CHALLENGE_REQUIRED" ? " is-challenge" : ""}`}>
-          <span>{browser?.authState === "AUTH_CHALLENGE_REQUIRED" ? copy.authChallengeRequired : copy.manualAuthInstruction}</span>
-          <button disabled={authBusy || browser?.authState === "AUTH_READINESS_CHECK"} onClick={() => void completeManualAuth()} type="button">
-            {copy.authComplete}
+      {manualAuthVisible ? (
+        <div className={`manual-auth-banner${browser?.authState === "AUTH_CHALLENGE_REQUIRED" ? " is-challenge" : ""}${browser?.authState === "AUTH_READY" ? " is-ready" : ""}`}>
+          <span>{browser?.authState === "AUTH_READY"
+            ? copy.authReady
+            : browser?.authState === "AUTH_CHALLENGE_REQUIRED"
+              ? copy.authChallengeRequired
+              : authConfirming
+                ? copy.authConfirming
+                : browser?.status === "error" && browser.message
+                  ? browser.message
+                  : copy.manualAuthInstruction}</span>
+          <button disabled={authConfirming || browser?.authState === "AUTH_READY"} onClick={() => void completeManualAuth()} type="button">
+            {browser?.authState === "AUTH_READY" ? copy.authConfirmed : authConfirming ? copy.authConfirming : copy.authComplete}
           </button>
         </div>
       ) : null}
@@ -948,7 +960,10 @@ function SetupSurface({
   updateState: (state: LauncherState) => void;
 }) {
   const [localBusy, setLocalBusy] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
+  const authRequestInFlight = useRef(false);
   const busy = localBusy
+    || authBusy
     || operation?.status === "running"
     || browser?.status === "loading"
     || browser?.status === "testing"
@@ -970,10 +985,21 @@ function SetupSurface({
     await activateBrowser();
     await api!.openLogin();
   });
-  const completeManualAuth = () => run(async () => {
-    await activateBrowser();
-    await api!.completeManualAuth();
-  });
+  const completeManualAuth = () => {
+    void runSingleFlight(authRequestInFlight, async () => {
+      if (busy) return;
+      setAuthBusy(true);
+      setError(null);
+      try {
+        await activateBrowser();
+        await api!.completeManualAuth();
+      } catch (cause) {
+        setError(messageOf(cause));
+      } finally {
+        setAuthBusy(false);
+      }
+    });
+  };
   const smoke = () => run(async () => {
     await activateBrowser();
     await api!.smokeTest();
@@ -995,8 +1021,8 @@ function SetupSurface({
         <SetupRow
           action={browser?.authenticated
             ? copy.signedIn
-            : browser?.authState === "AUTH_READINESS_CHECK"
-              ? copy.checkingSignIn
+            : authBusy || browser?.authState === "AUTH_CONFIRMING" || browser?.authState === "AUTH_READINESS_CHECK"
+              ? copy.authConfirming
               : browser?.authState === "MANUAL_AUTH_IN_PROGRESS" || browser?.authState === "AUTH_CHALLENGE_REQUIRED"
                 ? copy.authComplete
                 : copy.signIn}
@@ -1005,7 +1031,7 @@ function SetupSurface({
           disabled={busy}
           index={1}
           onAction={browser?.authState === "MANUAL_AUTH_IN_PROGRESS" || browser?.authState === "AUTH_CHALLENGE_REQUIRED"
-            ? completeManualAuth
+            ? () => completeManualAuth()
             : openLogin}
           title={copy.stepAccount}
         />
