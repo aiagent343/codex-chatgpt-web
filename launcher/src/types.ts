@@ -1,5 +1,6 @@
 export type Language = "en" | "zh-CN";
 export type Surface = "routing" | "browser" | "setup" | "mcp" | "activity" | "settings";
+export type BrowserMode = "SYSTEM_CHROME" | "ELECTRON_EMBEDDED";
 
 export interface LauncherState {
   version: 1;
@@ -11,6 +12,7 @@ export interface LauncherState {
   bridgeEnabled: boolean;
   keepRunningOnClose: boolean;
   showBrowserDuringTurns: boolean;
+  browserMode: BrowserMode;
   sidebarOpen: boolean;
   sidebarWidth: number;
   browserSmokePassed?: boolean;
@@ -33,6 +35,16 @@ export interface BrowserState {
   authState?: "LEGACY_AUTH" | "MANUAL_AUTH_REQUIRED" | "MANUAL_AUTH_IN_PROGRESS" | "AUTH_CONFIRMING" | "AUTH_READINESS_CHECK" | "AUTH_READY" | "AUTH_CHALLENGE_REQUIRED";
   manualAuthSafeMode?: boolean;
   postAuthAttachCount?: number;
+  browserMode?: BrowserMode;
+  browserExecutable?: string | null;
+  browserProfilePath?: string;
+  remoteDebugAddress?: string | null;
+  browserWorkerStarts?: number;
+  cdpAttaches?: number;
+  backendReadinessProbes?: number;
+  automaticNavigationCount?: number;
+  automaticReloadCount?: number;
+  automaticRetryCount?: number;
   challengeAt?: string;
   challengeUrl?: string;
   visible: boolean;
@@ -98,6 +110,11 @@ export interface LauncherSnapshot {
   version: string;
   smokePassed: boolean;
   operation: OperationState | null;
+  buildIdentity: {
+    sourceCommit: string | null;
+    buildId: string | null;
+    bundleId: string | null;
+  };
 }
 
 export interface LauncherApi {
@@ -114,6 +131,9 @@ export interface LauncherApi {
   selectBrowserTab(tabId: string): Promise<BrowserState>;
   closeBrowserTab(tabId: string): Promise<BrowserState>;
   openLogin(): Promise<BrowserState>;
+  openModelBrowser(): Promise<BrowserState>;
+  focusModelBrowser(): Promise<BrowserState>;
+  setBrowserMode(mode: BrowserMode): Promise<LauncherState>;
   completeManualAuth(): Promise<BrowserState>;
   logoutChatGpt(): Promise<{ browser: BrowserState; state: LauncherState }>;
   dismissSessionReminder(): Promise<LauncherState>;

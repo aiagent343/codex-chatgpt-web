@@ -1,0 +1,547 @@
+const fs = require("node:fs");
+const net = require("node:net");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+const { randomBytes } = require("node:crypto");
+const { writePrivateFileAtomic } = require("./atomic-file.cjs");
+const {
+  verifyConnectorWithBrowserHelper,
+  verifyManualAuthReadinessWithBrowserHelper,
+} = require("./browser-helper-verifier.cjs");
+
+const SYSTEM_CHROME_MODE = "SYSTEM_CHROME";
+const ELECTRON_EMBEDDED_MODE = "ELECTRON_EMBEDDED";
+const SYSTEM_BROWSER_PARTITION = "system:zhiluopan-ai-model-browser";
+const CHATGPT_URL = "https://chatgpt.com/";
+const MANUAL_AUTH_READINESS_TIMEOUT_MS = 10_000;
+
+function candidateSystemBrowsers(platform = process.platform, env = process.env) {
+  if (platform === "win32") {
+    return [
+      { family: "chrome", executable: path.join(env.PROGRAMFILES || "", "Google", "Chrome", "Application", "chrome.exe") },
+      { family: "chrome", executable: path.join(env["PROGRAMFILES(X86)"] || "", "Google", "Chrome", "Application", "chrome.exe") },
+      { family: "chrome", executable: path.join(env.LOCALAPPDATA || "", "Google", "Chrome", "Application", "chrome.exe") },
+      { family: "edge", executable: path.join(env["PROGRAMFILES(X86)"] || "", "Microsoft", "Edge", "Application", "msedge.exe") },
+      { family: "edge", executable: path.join(env.PROGRAMFILES || "", "Microsoft", "Edge", "Application", "msedge.exe") },
+      { family: "edge", executable: path.join(env.LOCALAPPDATA || "", "Microsoft", "Edge", "Application", "msedge.exe") },
+    ];
+  }
+  if (platform === "darwin") {
+    return [
+      { family: "chrome", executable: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" },
+      { family: "edge", executable: "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge" },
+    ];
+  }
+  return [
+    { family: "chrome", executable: "/usr/bin/google-chrome-stable" },
+    { family: "chrome", executable: "/usr/bin/google-chrome" },
+    { family: "edge", executable: "/usr/bin/microsoft-edge-stable" },
+  ];
+}
+
+function findSystemBrowser(options = {}) {
+  const exists = options.existsSync || fs.existsSync;
+  const candidates = options.candidates || candidateSystemBrowsers(options.platform, options.env);
+  return candidates.find(candidate => candidate.executable && exists(candidate.executable)) || null;
+}
+
+function systemBrowserProfilePath(env = process.env, homeDirectory = null) {
+  const localRoot = env.LOCALAPPDATA || (homeDirectory ? path.join(homeDirectory, "AppData", "Local") : "");
+  if (!localRoot) throw new Error("LOCALAPPDATA is required for the dedicated system-browser profile");
+  return path.join(localRoot, "ZhiluopanAI", "ModelBrowserProfile");
+}
+
+async function reserveLoopbackPort(createServer = net.createServer) {
+  const server = createServer();
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+  const address = server.address();
+  const port = address && typeof address === "object" ? address.port : 0;
+  await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  if (!Number.isInteger(port) || port < 1) throw new Error("Could not reserve a loopback browser debugging port");
+  return port;
+}
+
+function systemBrowserArguments({ debugPort, profilePath, initialNavigation }) {
+  const args = [
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-background-mode",
+    "--remote-debugging-address=127.0.0.1",
+    `--remote-debugging-port=${debugPort}`,
+    `--user-data-dir=${profilePath}`,
+  ];
+  if (initialNavigation) args.push("--new-window", CHATGPT_URL);
+  return args;
+}
+
+class SystemBrowserProcess {
+  constructor({ logger, env = process.env, spawnProcess = spawn, findBrowser = findSystemBrowser } = {}) {
+    this.logger = logger;
+    this.env = env;
+    this.spawnProcess = spawnProcess;
+    this.browser = findBrowser({ env });
+    this.profilePath = systemBrowserProfilePath(env);
+    this.debugPort = 0;
+    this.child = null;
+    this.initialNavigationCount = 0;
+    this.focusRequestCount = 0;
+  }
+
+  snapshot() {
+    return {
+      mode: SYSTEM_CHROME_MODE,
+      executable: this.browser?.executable || null,
+      family: this.browser?.family || null,
+      profilePath: this.profilePath,
+      remoteDebugAddress: this.debugPort ? `127.0.0.1:${this.debugPort}` : null,
+      initialNavigationCount: this.initialNavigationCount,
+      focusRequestCount: this.focusRequestCount,
+      launched: Boolean(this.debugPort),
+    };
+  }
+
+  async open() {
+    if (!this.browser) throw new Error("Google Chrome Stable and Microsoft Edge were not found");
+    if (this.debugPort) return this.focus();
+    fs.mkdirSync(this.profilePath, { recursive: true, mode: 0o700 });
+    this.debugPort = await reserveLoopbackPort();
+    const args = systemBrowserArguments({
+      debugPort: this.debugPort,
+      profilePath: this.profilePath,
+      initialNavigation: true,
+    });
+    this.child = this.spawnProcess(this.browser.executable, args, {
+      detached: false,
+      env: this.env,
+      stdio: "ignore",
+      windowsHide: false,
+    });
+    this.child.once("error", error => {
+      this.logger?.error("system_browser.launch_failed", { message: error instanceof Error ? error.message : String(error) });
+    });
+    this.initialNavigationCount += 1;
+    this.logger?.info("system_browser.opened_by_user", {
+      family: this.browser.family,
+      executable: this.browser.executable,
+      profilePath: this.profilePath,
+      remoteDebugAddress: `127.0.0.1:${this.debugPort}`,
+      initialNavigationCount: this.initialNavigationCount,
+    });
+    return this.snapshot();
+  }
+
+  focus() {
+    if (!this.browser || !this.debugPort) throw new Error("Open the model browser before focusing it");
+    this.spawnProcess(this.browser.executable, systemBrowserArguments({
+      debugPort: this.debugPort,
+      profilePath: this.profilePath,
+      initialNavigation: false,
+    }), {
+      detached: false,
+      env: this.env,
+      stdio: "ignore",
+      windowsHide: false,
+    });
+    this.focusRequestCount += 1;
+    this.logger?.info("system_browser.focus_requested_by_user", {
+      focusRequestCount: this.focusRequestCount,
+      automaticNavigationCount: 0,
+    });
+    return this.snapshot();
+  }
+}
+
+class SystemBrowserHost {
+  constructor({
+    descriptorPath,
+    control,
+    helper,
+    logger,
+    lifecycle,
+    publishState,
+    manualAuthSafeMode = true,
+    browserProcess,
+  }) {
+    this.descriptorPath = descriptorPath;
+    this.control = control;
+    this.helper = helper;
+    this.logger = logger;
+    this.lifecycle = lifecycle || null;
+    this.publishState = publishState;
+    this.manualAuthSafeMode = manualAuthSafeMode === true;
+    this.browserProcess = browserProcess || new SystemBrowserProcess({ logger });
+    this.verifyConnectorWithBrowserHelper = verifyConnectorWithBrowserHelper;
+    this.verifyManualAuthReadinessWithBrowserHelper = verifyManualAuthReadinessWithBrowserHelper;
+    this.surfaceId = randomBytes(24).toString("base64url");
+    this.activeTurn = null;
+    this.manualOperation = null;
+    this.authReadinessAbortController = null;
+    this.postAuthAttachCount = 0;
+    this.state = {
+      status: "signed-out",
+      message: "Open the model browser and sign in manually",
+      url: CHATGPT_URL,
+      title: "System Chrome · ChatGPT",
+      authenticated: false,
+      authState: "MANUAL_AUTH_REQUIRED",
+      manualAuthSafeMode: true,
+      postAuthAttachCount: 0,
+      browserMode: SYSTEM_CHROME_MODE,
+      browserExecutable: this.browserProcess.browser?.executable || null,
+      browserProfilePath: this.browserProcess.profilePath,
+      remoteDebugAddress: null,
+      browserWorkerStarts: 0,
+      cdpAttaches: 0,
+      backendReadinessProbes: 0,
+      automaticNavigationCount: 0,
+      automaticReloadCount: 0,
+      automaticRetryCount: 0,
+      visible: false,
+      surfaceActive: false,
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+    };
+    this.removeDescriptor(true);
+    this.logger?.info("browser.manual_auth_safe_mode_initialized", {
+      browserMode: SYSTEM_CHROME_MODE,
+      browserWorkerStarts: 0,
+      cdpAttaches: 0,
+      backendReadinessProbes: 0,
+      automaticNavigations: 0,
+      automaticReloads: 0,
+      automaticRetries: 0,
+    });
+  }
+
+  get activeTraceId() {
+    return this.activeTurn?.traceId || null;
+  }
+
+  snapshot() {
+    const processState = this.browserProcess.snapshot();
+    return {
+      ...this.state,
+      browserExecutable: processState.executable,
+      browserProfilePath: processState.profilePath,
+      remoteDebugAddress: processState.remoteDebugAddress,
+      visible: processState.launched,
+      activeTraceId: this.activeTraceId,
+      tabs: [{
+        id: "home",
+        traceId: this.activeTraceId,
+        title: "System Chrome · ChatGPT",
+        status: this.activeTraceId ? "running" : this.state.authenticated ? "ready" : "signed-out",
+        loading: false,
+        active: true,
+        closable: false,
+      }],
+      activeTabId: "home",
+      maxTabs: 1,
+    };
+  }
+
+  setState(patch) {
+    this.state = { ...this.state, ...patch };
+    const snapshot = this.snapshot();
+    this.publishState?.(snapshot);
+    return snapshot;
+  }
+
+  setBounds() {}
+  setSurfaceActive() { return this.snapshot(); }
+  hide() { return this.snapshot(); }
+  selectTab() { return this.snapshot(); }
+  closeTab() { return this.snapshot(); }
+  navigate() { throw new Error("Automatic navigation is disabled for the system model browser"); }
+
+  async openLogin() {
+    const opened = await this.browserProcess.open();
+    return this.setState({
+      status: "signed-out",
+      message: "Complete sign-in and security checks in the model browser, then confirm login",
+      authenticated: false,
+      authState: "MANUAL_AUTH_IN_PROGRESS",
+      url: CHATGPT_URL,
+      visible: true,
+      remoteDebugAddress: opened.remoteDebugAddress,
+      automaticNavigationCount: 0,
+    });
+  }
+
+  async reveal() {
+    this.browserProcess.focus();
+    return this.snapshot();
+  }
+
+  show() {
+    return this.reveal();
+  }
+
+  async confirmManualAuthentication(appName) {
+    if (this.state.authState === "AUTH_READY" && this.state.authenticated) return this.snapshot();
+    if (!this.browserProcess.debugPort) throw new Error("Open the model browser before confirming login");
+    if (this.activeTraceId) throw new Error(`Cannot confirm login while turn ${this.activeTraceId} is active`);
+    if (this.authReadinessAbortController) throw new Error("System-browser login confirmation is already running");
+    if (typeof appName !== "string" || !appName.trim() || appName.length > 80) {
+      throw new Error("Manual-auth readiness connector name is invalid");
+    }
+    const controller = new AbortController();
+    this.authReadinessAbortController = controller;
+    this.manualOperation = "manual authentication readiness";
+    this.postAuthAttachCount += 1;
+    const attachCount = this.postAuthAttachCount;
+    this.setState({
+      status: "testing",
+      message: "Checking login status…",
+      authenticated: false,
+      authState: "AUTH_CONFIRMING",
+      postAuthAttachCount: attachCount,
+      browserWorkerStarts: attachCount,
+      cdpAttaches: attachCount,
+      backendReadinessProbes: attachCount,
+    });
+    this.writeDescriptor({ allowManualAuthProbe: true });
+    this.logger?.info("browser.manual_auth_readiness_attach_started", {
+      browserMode: SYSTEM_CHROME_MODE,
+      attachCount,
+      timeoutMs: MANUAL_AUTH_READINESS_TIMEOUT_MS,
+      messageSubmitted: false,
+      automaticNavigationCount: 0,
+    });
+    try {
+      const readiness = await this.verifyManualAuthReadinessWithBrowserHelper({
+        helper: this.helper,
+        descriptorPath: this.descriptorPath,
+        appName: appName.trim(),
+        logger: this.logger,
+        timeoutMs: MANUAL_AUTH_READINESS_TIMEOUT_MS,
+        signal: controller.signal,
+      });
+      if (readiness.subscriptionMetadataTransient === true) {
+        this.logger?.warn("browser.subscription_metadata_transient", {
+          classification: "SUBSCRIPTION_METADATA_TRANSIENT",
+          nonFatal: true,
+          browserMode: SYSTEM_CHROME_MODE,
+        });
+      }
+      const snapshot = this.setState({
+        status: "ready",
+        message: "ChatGPT is signed in and the model connection is ready",
+        authenticated: true,
+        authState: "AUTH_READY",
+        url: readiness.url,
+      });
+      this.writeDescriptor();
+      this.logger?.info("browser.manual_auth_readiness_attach_completed", {
+        browserMode: SYSTEM_CHROME_MODE,
+        attachCount,
+        composerReady: readiness.composerReady,
+        modelSelectorReady: readiness.modelSelectorReady,
+        messageSubmitted: false,
+        conversationCreated: false,
+      });
+      return snapshot;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.removeDescriptor(true);
+      if (/AUTOMATION_TRIGGERED_SECURITY_CHALLENGE|verify you are human|security check|cloudflare/i.test(message)) {
+        this.setState({
+          status: "signed-out",
+          message: "Complete the security check manually; no automatic retry will run",
+          authenticated: false,
+          authState: "MANUAL_AUTH_REQUIRED",
+          challengeAt: new Date().toISOString(),
+          automaticNavigationCount: 0,
+          automaticReloadCount: 0,
+          automaticRetryCount: 0,
+        });
+        this.logger?.warn("browser.manual_auth_challenge_detected", {
+          classification: "AUTOMATION_TRIGGERED_SECURITY_CHALLENGE",
+          browserMode: SYSTEM_CHROME_MODE,
+          attachCount,
+          retryCount: 0,
+          reloadCount: 0,
+          navigationCount: 0,
+        });
+      } else {
+        this.setState({
+          status: "error",
+          message,
+          authenticated: false,
+          authState: "MANUAL_AUTH_IN_PROGRESS",
+        });
+      }
+      throw error;
+    } finally {
+      this.authReadinessAbortController = null;
+      this.manualOperation = null;
+    }
+  }
+
+  refreshAuthentication() {
+    this.removeDescriptor(true);
+    return Promise.resolve(this.setState({
+      status: "signed-out",
+      message: "Open the model browser and sign in manually",
+      authenticated: false,
+      authState: "MANUAL_AUTH_REQUIRED",
+      browserWorkerStarts: 0,
+      cdpAttaches: 0,
+      backendReadinessProbes: 0,
+      automaticNavigationCount: 0,
+      automaticReloadCount: 0,
+      automaticRetryCount: 0,
+    }));
+  }
+
+  probeAuthentication() {
+    return Promise.resolve(this.snapshot());
+  }
+
+  logout() {
+    this.removeDescriptor(true);
+    return Promise.resolve(this.setState({
+      status: "signed-out",
+      message: "Sign out manually in the dedicated model browser if required",
+      authenticated: false,
+      authState: "MANUAL_AUTH_REQUIRED",
+    }));
+  }
+
+  async ensureTurnAdmissionReady() {
+    if (this.state.authState !== "AUTH_READY" || !this.state.authenticated) {
+      throw new Error("Manual ChatGPT authentication must be confirmed before starting a browser turn");
+    }
+    if (!this.writeDescriptor()) throw new Error("System Chrome browser descriptor is unavailable");
+    return { browser_ready: true, page_ready: true, auth_ready: true };
+  }
+
+  beginTurn(traceId, _reveal, helperPid) {
+    if (this.activeTurn) {
+      if (this.activeTurn.traceId === traceId && this.activeTurn.helperPid === helperPid) {
+        return { surfaceId: this.surfaceId, tabId: "home" };
+      }
+      throw new Error(`System Chrome already has active turn ${this.activeTurn.traceId}`);
+    }
+    this.activeTurn = { traceId, helperPid };
+    this.setState({ status: "running", message: "ChatGPT is processing a Codex turn" });
+    return { surfaceId: this.surfaceId, tabId: "home" };
+  }
+
+  async endTurn(traceId, helperPid, status, _hideAfterTurn, message) {
+    if (!this.activeTurn || this.activeTurn.traceId !== traceId || this.activeTurn.helperPid !== helperPid) {
+      throw new Error("System Chrome turn ownership does not match the active helper");
+    }
+    this.activeTurn = null;
+    this.setState({
+      status: status === "completed" ? "ready" : "error",
+      message: status === "completed" ? "No active task" : (message || `Browser turn ${status}`),
+    });
+  }
+
+  async recoverBrowserNode() {
+    await this.ensureTurnAdmissionReady();
+    return { browser_ready: true, page_ready: true, auth_ready: true };
+  }
+
+  async recoverBrowserSession(_traceId, _helperPid, _attempt, failureKind) {
+    await this.ensureTurnAdmissionReady();
+    return {
+      browser_ready: true,
+      page_ready: true,
+      auth_ready: true,
+      instance_reset: true,
+      session_healthy: true,
+      failure_kind: failureKind,
+    };
+  }
+
+  returnToIdle() { return Promise.resolve(this.snapshot()); }
+  waitForAuthenticated() {
+    return this.state.authenticated
+      ? Promise.resolve(this.snapshot())
+      : Promise.reject(new Error("System Chrome authentication has not been confirmed"));
+  }
+  smokeTest() { return Promise.reject(new Error("Run a real isolated Codex turn to verify the system model browser")); }
+
+  async verifyConnector(appName) {
+    await this.ensureTurnAdmissionReady();
+    return await this.verifyConnectorWithBrowserHelper({
+      helper: this.helper,
+      descriptorPath: this.descriptorPath,
+      appName,
+      logger: this.logger,
+    });
+  }
+
+  inspectSession(detectPro = false) {
+    if (!this.state.authenticated) throw new Error("System Chrome authentication has not been confirmed");
+    return Promise.resolve({
+      authenticated: true,
+      temporary: true,
+      url: this.state.url,
+      ...(detectPro ? { proAvailable: false } : {}),
+    });
+  }
+
+  removeDescriptor(force = false) {
+    try {
+      const current = JSON.parse(fs.readFileSync(this.descriptorPath, "utf8"));
+      if (force || current.pid === process.pid) fs.rmSync(this.descriptorPath, { force: true });
+    } catch {}
+  }
+
+  writeDescriptor({ allowManualAuthProbe = false } = {}) {
+    if (!this.browserProcess.debugPort) return false;
+    if (this.state.authState !== "AUTH_READY" && allowManualAuthProbe !== true) {
+      this.removeDescriptor(true);
+      return false;
+    }
+    const descriptor = {
+      version: 1,
+      kind: "codex-web-gpt-launcher",
+      pid: process.pid,
+      endpoint: `http://127.0.0.1:${this.browserProcess.debugPort}`,
+      control: this.control,
+      helper: this.helper,
+      partition: SYSTEM_BROWSER_PARTITION,
+      idleUrl: CHATGPT_URL,
+      surfaceId: this.surfaceId,
+      createdAt: new Date().toISOString(),
+      manualAuthSafeMode: true,
+      authState: this.state.authState,
+      readinessProbeOnly: allowManualAuthProbe === true,
+      browserMode: SYSTEM_CHROME_MODE,
+      browserExecutable: this.browserProcess.browser?.executable || null,
+      browserProfilePath: this.browserProcess.profilePath,
+    };
+    writePrivateFileAtomic(this.descriptorPath, `${JSON.stringify(descriptor, null, 2)}\n`);
+    return true;
+  }
+
+  destroy() {
+    this.authReadinessAbortController?.abort();
+    this.removeDescriptor(true);
+  }
+}
+
+module.exports = {
+  CHATGPT_URL,
+  ELECTRON_EMBEDDED_MODE,
+  SYSTEM_BROWSER_PARTITION,
+  SYSTEM_CHROME_MODE,
+  SystemBrowserHost,
+  SystemBrowserProcess,
+  candidateSystemBrowsers,
+  findSystemBrowser,
+  reserveLoopbackPort,
+  systemBrowserArguments,
+  systemBrowserProfilePath,
+};

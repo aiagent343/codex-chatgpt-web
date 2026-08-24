@@ -14,6 +14,7 @@ const DEFAULT_STATE = Object.freeze({
   bridgeEnabled: true,
   keepRunningOnClose: true,
   showBrowserDuringTurns: true,
+  browserMode: "SYSTEM_CHROME",
   browserSmokePassed: false,
   browserSmokeVersion: null,
   sidebarOpen: true,
@@ -51,6 +52,9 @@ function readState(filePath) {
     if (state.browserSmokeVersion !== null
       && (typeof state.browserSmokeVersion !== "string" || state.browserSmokeVersion.length > 128)) {
       state.browserSmokeVersion = DEFAULT_STATE.browserSmokeVersion;
+    }
+    if (state.browserMode !== "SYSTEM_CHROME" && state.browserMode !== "ELECTRON_EMBEDDED") {
+      state.browserMode = DEFAULT_STATE.browserMode;
     }
     if (!Number.isFinite(state.sidebarWidth)
       || state.sidebarWidth < SIDEBAR_MIN_WIDTH

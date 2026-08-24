@@ -548,6 +548,7 @@ function LauncherShell({
                 browserSlotRef={browserSlotRef}
                 copy={copy}
                 setError={setError}
+                snapshot={snapshot}
               />
             ) : null}
             {surface === "setup" ? (
@@ -666,12 +667,15 @@ function BrowserSurface({
   browserSlotRef,
   copy,
   setError,
+  snapshot,
 }: {
   browser: BrowserState | null;
   browserSlotRef: (node: HTMLDivElement | null) => void;
   copy: Copy;
   setError: (error: string | null) => void;
+  snapshot: LauncherSnapshot;
 }) {
+  const systemBrowser = browser?.browserMode === "SYSTEM_CHROME";
   const visible = browser?.visible === true;
   const navigationLocked = browser?.status === "running" || browser?.status === "testing";
   const [authBusy, setAuthBusy] = useState(false);
@@ -687,12 +691,25 @@ function BrowserSurface({
   };
   const toggle = async () => {
     try {
+      if (systemBrowser) {
+        if (browser?.visible) await api!.focusModelBrowser();
+        else await api!.openModelBrowser();
+        return;
+      }
       if (visible) await api!.hideBrowser();
       else if (browser?.manualAuthSafeMode && browser.authState === "MANUAL_AUTH_REQUIRED") await api!.openLogin();
       else await api!.showBrowser();
     } catch (cause) {
       setError(messageOf(cause));
     }
+  };
+  const openModelBrowser = async () => {
+    try { await api!.openModelBrowser(); }
+    catch (cause) { setError(messageOf(cause)); }
+  };
+  const focusModelBrowser = async () => {
+    try { await api!.focusModelBrowser(); }
+    catch (cause) { setError(messageOf(cause)); }
   };
   const selectTab = async (tabId: string) => {
     try {
@@ -757,6 +774,7 @@ function BrowserSurface({
       </div>
       <div className="browser-toolbar">
         <div className="browser-history">
+          {!systemBrowser ? <>
           <IconButton
             disabled={navigationLocked || !browser?.canGoBack}
             icon="back"
@@ -770,14 +788,20 @@ function BrowserSurface({
             onClick={() => void navigate("forward")}
           />
           <IconButton disabled={navigationLocked || !visible} icon="reload" label={copy.reload} onClick={() => void navigate("reload")} />
+          </> : null}
         </div>
         <div className="browser-address" title={browser?.url || copy.browserAddress}>
           <Icon name="globe" />
           <span>{formatBrowserAddress(browser?.url, copy)}</span>
         </div>
-        <button className="toolbar-text-button" onClick={() => void toggle()} type="button">
-          {visible ? copy.hideBrowser : copy.openChatgpt}
-        </button>
+        {systemBrowser ? <>
+          <button className="toolbar-text-button" onClick={() => void openModelBrowser()} type="button">{copy.openModelBrowser}</button>
+          <button className="toolbar-text-button" disabled={!browser?.visible} onClick={() => void focusModelBrowser()} type="button">{copy.focusModelBrowser}</button>
+        </> : (
+          <button className="toolbar-text-button" onClick={() => void toggle()} type="button">
+            {visible ? copy.hideBrowser : copy.openChatgpt}
+          </button>
+        )}
         {browser?.loading ? <i className="browser-loading-line" /> : null}
       </div>
       {manualAuthVisible ? (
@@ -797,14 +821,14 @@ function BrowserSurface({
         </div>
       ) : null}
       <div className="browser-viewport" ref={browserSlotRef}>
-        {!visible ? (
+        {systemBrowser || !visible ? (
           <div className="browser-empty">
             <BrandMark />
             <h1>{browser?.authenticated ? copy.noActiveTask : copy.stepAccount}</h1>
             <p>{browser?.authenticated ? copy.noActiveTaskBody : copy.stepAccountBody}</p>
-            <PrimaryButton onClick={() => void toggle()}>
-              {browser?.authenticated ? copy.openChatgpt : copy.signIn}
-            </PrimaryButton>
+            <p>{copy.browserMode}: {systemBrowser ? copy.systemChromeMode : copy.electronEmbeddedMode}</p>
+            <p>{copy.browserIdentity}: {snapshot.buildIdentity.sourceCommit?.slice(0, 12) ?? "dev"} · {snapshot.buildIdentity.buildId?.slice(0, 12) ?? "unbuilt"}</p>
+            <PrimaryButton onClick={() => void toggle()}>{systemBrowser ? copy.openModelBrowser : browser?.authenticated ? copy.openChatgpt : copy.signIn}</PrimaryButton>
           </div>
         ) : (
           <div className="browser-underlay" aria-hidden="true">
@@ -1446,6 +1470,24 @@ function SettingsSurface({
               .then(updateState)
               .catch((cause) => setError(messageOf(cause)))}
           />
+        </SettingRow>
+        <SettingRow body={snapshot.state.browserMode === "SYSTEM_CHROME" ? copy.systemChromeMode : copy.electronEmbeddedMode} label={copy.browserMode}>
+          <div aria-label={copy.browserMode} className="browser-mode-options" role="radiogroup">
+            {(["SYSTEM_CHROME", "ELECTRON_EMBEDDED"] as const).map((mode) => (
+              <button
+                aria-checked={snapshot.state.browserMode === mode}
+                className={snapshot.state.browserMode === mode ? "is-active" : ""}
+                key={mode}
+                onClick={() => void api!.setBrowserMode(mode)
+                  .then(updateState)
+                  .catch((cause) => setError(messageOf(cause)))}
+                role="radio"
+                type="button"
+              >
+                {mode === "SYSTEM_CHROME" ? copy.systemChromeMode : copy.electronEmbeddedMode}
+              </button>
+            ))}
+          </div>
         </SettingRow>
         <SettingRow body={copy.chooseLanguageHint} label={copy.language}>
           <LanguageMenu language={language} onChange={(next) => void updateLanguage(next)} />

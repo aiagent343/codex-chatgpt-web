@@ -5,6 +5,8 @@ import { expandUserPath } from "./config";
 import { processRunning } from "./process";
 
 export const LAUNCHER_BROWSER_HOST_KIND = "codex-web-gpt-launcher";
+export const LAUNCHER_BROWSER_MODES = ["ELECTRON_EMBEDDED", "SYSTEM_CHROME"] as const;
+export type LauncherBrowserMode = typeof LAUNCHER_BROWSER_MODES[number];
 
 export interface LauncherBrowserHostDescriptor {
   version: 1;
@@ -23,6 +25,10 @@ export interface LauncherBrowserHostDescriptor {
   idleUrl: string;
   surfaceId: string;
   createdAt: string;
+  browserMode: LauncherBrowserMode;
+  readinessProbeOnly?: boolean;
+  browserExecutable?: string;
+  browserProfilePath?: string;
 }
 
 export interface LauncherBrowserConnection {
@@ -76,10 +82,20 @@ function assertDescriptorShape(value: unknown): LauncherBrowserHostDescriptor {
   if (!helperScript || !existsSync(helperScript)) {
     throw new Error("Launcher browser descriptor helper script does not exist");
   }
-  if (descriptor.partition !== "persist:codex-web-gpt-chatgpt") {
+  const browserMode = descriptor.browserMode ?? "ELECTRON_EMBEDDED";
+  if (!LAUNCHER_BROWSER_MODES.includes(browserMode as LauncherBrowserMode)) {
+    throw new Error("Launcher browser descriptor has an invalid browser mode");
+  }
+  const expectedPartition = browserMode === "SYSTEM_CHROME"
+    ? "system:zhiluopan-ai-model-browser"
+    : "persist:codex-web-gpt-chatgpt";
+  if (descriptor.partition !== expectedPartition) {
     throw new Error("Launcher browser descriptor identifies an unexpected browser partition");
   }
-  if (descriptor.idleUrl !== "about:blank#codex-web-gpt-browser-host") {
+  const expectedIdleUrl = browserMode === "SYSTEM_CHROME"
+    ? "https://chatgpt.com/"
+    : "about:blank#codex-web-gpt-browser-host";
+  if (descriptor.idleUrl !== expectedIdleUrl) {
     throw new Error("Launcher browser descriptor identifies an unexpected idle surface");
   }
   if (typeof descriptor.surfaceId !== "string" || !/^[A-Za-z0-9_-]{32}$/.test(descriptor.surfaceId)) {
@@ -99,6 +115,10 @@ function assertDescriptorShape(value: unknown): LauncherBrowserHostDescriptor {
     idleUrl: descriptor.idleUrl,
     surfaceId: descriptor.surfaceId,
     createdAt: descriptor.createdAt,
+    browserMode,
+    readinessProbeOnly: descriptor.readinessProbeOnly === true,
+    ...(typeof descriptor.browserExecutable === "string" ? { browserExecutable: resolve(descriptor.browserExecutable) } : {}),
+    ...(typeof descriptor.browserProfilePath === "string" ? { browserProfilePath: resolve(descriptor.browserProfilePath) } : {}),
   };
 }
 
@@ -156,6 +176,23 @@ export async function selectLauncherPage(
       throw new DOMException("Launcher browser connection aborted", "AbortError");
     }
     const candidates = browser.contexts().flatMap(context => context.pages().map(page => ({ context, page })));
+    if (descriptor.browserMode === "SYSTEM_CHROME") {
+      const eligible = candidates.filter(candidate => {
+        try { return new URL(candidate.page.url()).origin === "https://chatgpt.com"; }
+        catch { return false; }
+      });
+      const temporary = eligible.filter(candidate => {
+        try { return new URL(candidate.page.url()).searchParams.get("temporary-chat") === "true"; }
+        catch { return false; }
+      });
+      const preferred = temporary.length > 0 ? temporary : eligible;
+      if (preferred.length === 1) return preferred[0];
+      if (preferred.length > 1) {
+        throw new Error(`System Chrome exposed ${preferred.length} eligible ChatGPT pages; close extras before confirming login`);
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+      continue;
+    }
     const inspected = await Promise.all(candidates.map(async candidate => ({
       ...candidate,
       surfaceId: await candidate.page.evaluate(

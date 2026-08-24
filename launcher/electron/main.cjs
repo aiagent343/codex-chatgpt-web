@@ -17,6 +17,11 @@ const {
   Tray,
 } = require("electron");
 const { BrowserHost } = require("./browser-host.cjs");
+const {
+  ELECTRON_EMBEDDED_MODE,
+  SYSTEM_CHROME_MODE,
+  SystemBrowserHost,
+} = require("./system-browser.cjs");
 const { BrowserControlServer } = require("./control-server.cjs");
 const { isolatedCodexPaths } = require("./codex-cli-launcher.cjs");
 const { getAutostart, setAutostart } = require("./autostart.cjs");
@@ -422,7 +427,40 @@ function smokePassedForCurrentVersion(state) {
   return state.browserSmokePassed === true && state.browserSmokeVersion === app.getVersion();
 }
 
-function registerIpc({ logger, stateStore }) {
+function runtimeBuildIdentity(runtimeRootProvider) {
+  try {
+    const root = runtimeRootProvider();
+    const manifest = root ? JSON.parse(fs.readFileSync(path.join(root, "manifest.json"), "utf8")) : null;
+    return {
+      sourceCommit: typeof manifest?.sourceCommit === "string" ? manifest.sourceCommit : null,
+      buildId: typeof manifest?.buildId === "string" ? manifest.buildId : null,
+      bundleId: typeof manifest?.bundleId === "string" ? manifest.bundleId : null,
+    };
+  } catch {
+    return { sourceCommit: null, buildId: null, bundleId: null };
+  }
+}
+
+function createConfiguredBrowserHost(mode, logger) {
+  const shared = {
+    descriptorPath: BROWSER_DESCRIPTOR_PATH,
+    control: browserControl.descriptor(),
+    helper: { executable: process.execPath, script: BROWSER_HELPER_PATH },
+    logger,
+    lifecycle,
+    publishState: (state) => send("launcher:browser-state", state),
+    manualAuthSafeMode: MANUAL_AUTH_SAFE_MODE,
+  };
+  if (mode === SYSTEM_CHROME_MODE) return new SystemBrowserHost(shared);
+  if (mode !== ELECTRON_EMBEDDED_MODE) throw new Error(`Unknown browser mode: ${mode}`);
+  return new BrowserHost({
+    ...shared,
+    window: mainWindow,
+    cdpPort,
+  });
+}
+
+function registerIpc({ logger, stateStore, runtimeRootProvider }) {
   const handle = (channel, handler) => registerLoggedIpc(ipcMain, logger, channel, handler);
   handle("launcher:snapshot", async () => ({
     state: stateStore.read(),
@@ -435,6 +473,7 @@ function registerIpc({ logger, stateStore }) {
     version: app.getVersion(),
     smokePassed: smokePassedThisSession || smokePassedForCurrentVersion(stateStore.read()),
     operation: lastOperation,
+    buildIdentity: runtimeBuildIdentity(runtimeRootProvider),
   }));
 
   handle("launcher:set-language", (_event, language) => stateStore.update({ language: validateLanguage(language) }));
@@ -477,6 +516,28 @@ function registerIpc({ logger, stateStore }) {
       send("launcher:state-changed", state);
     }
     return browser;
+  });
+  handle("launcher:browser-open-model", () => browserHost.openLogin());
+  handle("launcher:browser-focus-model", () => browserHost.reveal());
+  handle("launcher:browser-mode", async (_event, mode) => {
+    if (mode !== SYSTEM_CHROME_MODE && mode !== ELECTRON_EMBEDDED_MODE) {
+      throw new Error("Unknown browser mode");
+    }
+    if (browserHost?.activeTraceId) throw new Error("Browser mode cannot change during an active turn");
+    if (stateStore.read().browserMode === mode) return stateStore.read();
+    browserHost?.destroy();
+    const state = stateStore.update({
+      browserMode: mode,
+      browserSmokePassed: false,
+      browserSmokeVersion: null,
+      sessionRefreshReminderAt: nextSessionRefreshReminderAt(),
+    });
+    browserHost = createConfiguredBrowserHost(mode, logger);
+    await browserHost.refreshAuthentication();
+    send("launcher:browser-state", browserHost.snapshot());
+    send("launcher:state-changed", state);
+    logger.info("browser.mode_changed", { mode, userInitiated: true });
+    return state;
   });
   handle("launcher:browser-auth-complete", async () => {
     logger.info("AUTH_COMPLETE_REQUEST_RECEIVED", {
@@ -755,17 +816,7 @@ async function start() {
     getBrowserHost: () => browserHost,
     getPreferences: () => stateStore.read(),
   }).start();
-  browserHost = new BrowserHost({
-    window: mainWindow,
-    descriptorPath: BROWSER_DESCRIPTOR_PATH,
-    cdpPort,
-    control: browserControl.descriptor(),
-    helper: { executable: process.execPath, script: BROWSER_HELPER_PATH },
-    logger,
-    lifecycle,
-    publishState: (state) => send("launcher:browser-state", state),
-    manualAuthSafeMode: MANUAL_AUTH_SAFE_MODE,
-  });
+  browserHost = createConfiguredBrowserHost(stateStore.read().browserMode, logger);
   runtimeSupervisor = new RuntimeSupervisor({
     app,
     logger,
@@ -792,7 +843,7 @@ async function start() {
     publishOperation,
     supervisor: runtimeSupervisor,
   });
-  registerIpc({ logger, stateStore });
+  registerIpc({ logger, stateStore, runtimeRootProvider });
   const trayAvailable = createTray(logger);
   if (startHidden && !trayAvailable) mainWindow.once("ready-to-show", () => showMainWindow());
   const launcherSmokeTest = process.argv.includes("--launcher-smoke-test");

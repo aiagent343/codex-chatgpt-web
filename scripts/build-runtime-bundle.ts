@@ -117,10 +117,23 @@ for (const relativePath of [
   bundleId.update(readFileSync(join(output, relativePath)));
   bundleId.update("\0");
 }
+const bundleDigest = bundleId.digest("hex");
+const configuredCommit = process.env.CODEX_WEB_GPT_BUILD_COMMIT?.trim();
+const gitCommit = configuredCommit || Bun.spawnSync(["git", "rev-parse", "HEAD"], {
+  cwd: root,
+  stdout: "pipe",
+  stderr: "pipe",
+}).stdout.toString().trim();
+const sourceCommit = /^[a-f0-9]{40}$/.test(gitCommit) ? gitCommit : null;
+const buildId = createHash("sha256")
+  .update(`${VERSION}\0${sourceCommit ?? "source-unavailable"}\0${bundleDigest}`)
+  .digest("hex");
 writeFileSync(join(output, "manifest.json"), `${JSON.stringify({
   schemaVersion: 1,
   appVersion: VERSION,
-  bundleId: bundleId.digest("hex"),
+  sourceCommit,
+  buildId,
+  bundleId: bundleDigest,
   bunVersion: Bun.version,
   platform: process.platform,
   arch: process.arch,

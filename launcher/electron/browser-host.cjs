@@ -240,6 +240,7 @@ class BrowserHost {
       authState: this.manualAuthSafeMode ? "MANUAL_AUTH_REQUIRED" : "LEGACY_AUTH",
       manualAuthSafeMode: this.manualAuthSafeMode,
       postAuthAttachCount: 0,
+      browserMode: "ELECTRON_EMBEDDED",
       visible: false,
       surfaceActive: true,
       loading: false,
@@ -2195,6 +2196,7 @@ class BrowserHost {
       manualAuthSafeMode: this.manualAuthSafeMode,
       authState: this.state.authState,
       readinessProbeOnly: allowManualAuthProbe === true,
+      browserMode: "ELECTRON_EMBEDDED",
     };
     writePrivateFileAtomic(this.descriptorPath, `${JSON.stringify(descriptor, null, 2)}\n`);
     return true;

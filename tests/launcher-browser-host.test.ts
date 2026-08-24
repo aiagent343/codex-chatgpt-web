@@ -46,6 +46,27 @@ function descriptorFile(controlEndpoint = "http://127.0.0.1:39111"): string {
   return path;
 }
 
+function systemDescriptorFile(): string {
+  const root = mkdtempSync(join(tmpdir(), "codex-system-browser-descriptor-"));
+  roots.push(root);
+  const path = join(root, "launcher-browser.json");
+  writeFileSync(path, `${JSON.stringify({
+    version: 1,
+    kind: LAUNCHER_BROWSER_HOST_KIND,
+    pid: process.pid,
+    endpoint: "http://127.0.0.1:39110",
+    control: { endpoint: "http://127.0.0.1:39111", token: "launcher-control-token-0123456789abcdefghijklmnop" },
+    helper: { executable: process.execPath, script: import.meta.path },
+    partition: "system:zhiluopan-ai-model-browser",
+    idleUrl: "https://chatgpt.com/",
+    surfaceId: "launcher_surface_id_0123456789AB",
+    createdAt: new Date().toISOString(),
+    browserMode: "SYSTEM_CHROME",
+    readinessProbeOnly: true,
+  })}\n`, { mode: 0o600 });
+  return path;
+}
+
 test("launcher descriptor is owner-only, loopback-only, and process-bound", () => {
   const path = descriptorFile();
   expect(readLauncherBrowserHostDescriptor(path)).toMatchObject({
@@ -211,6 +232,23 @@ test("launcher page selection rejects duplicated ownership markers", async () =>
   expect(selectLauncherPage(browser, descriptor, 20)).rejects.toThrow(
     "2 surfaces with the same ownership id",
   );
+});
+
+test("system Chrome page selection uses the unique ChatGPT page without injecting an ownership marker", async () => {
+  const descriptor = readLauncherBrowserHostDescriptor(systemDescriptorFile());
+  const settingsPage = { url: () => "chrome://settings/" } as unknown as Page;
+  const chatGptPage = { url: () => "https://chatgpt.com/" } as unknown as Page;
+  const context = { pages: () => [settingsPage, chatGptPage] } as unknown as BrowserContext;
+  const browser = { contexts: () => [context] } as unknown as Browser;
+  expect(await selectLauncherPage(browser, descriptor, 20)).toEqual({ context, page: chatGptPage });
+});
+
+test("system Chrome page selection fails closed when multiple ChatGPT pages are eligible", async () => {
+  const descriptor = readLauncherBrowserHostDescriptor(systemDescriptorFile());
+  const page = (url: string) => ({ url: () => url }) as unknown as Page;
+  const context = { pages: () => [page("https://chatgpt.com/"), page("https://chatgpt.com/c/another")] } as unknown as BrowserContext;
+  const browser = { contexts: () => [context] } as unknown as Browser;
+  await expect(selectLauncherPage(browser, descriptor, 20)).rejects.toThrow("2 eligible ChatGPT pages");
 });
 
 test("launcher page selection stops immediately when acquisition is aborted", async () => {

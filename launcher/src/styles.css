@@ -1587,6 +1587,29 @@ code {
   padding: 12px 0;
 }
 
+.browser-mode-options {
+  display: flex;
+  padding: 2px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-background-control);
+}
+
+.browser-mode-options button {
+  min-height: 28px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: calc(var(--radius-sm) - 2px);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  font: inherit;
+}
+
+.browser-mode-options button.is-active {
+  background: var(--color-background-control-active);
+  color: var(--color-text-primary);
+}
+
 .language-menu {
   position: relative;
   z-index: 1;
