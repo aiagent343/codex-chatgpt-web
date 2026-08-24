@@ -25,7 +25,7 @@ const FAILURE_LADDER: Record<MissionFailureDomain, RecoveryLadderStep> = {
   COMPONENT_START_FAILURE: { level: 5, action: "SAFE_RESUME", component: "provider" },
   LEASE_EXPIRED: { level: 6, action: "SAFE_RESUME", component: "mission-owner" },
   STALE_OWNER: { level: 6, action: "WAITING_USER", component: "mission-owner" },
-  EXTERNAL_MODEL_CAPACITY: { level: 1, action: "SAFE_RESUME", component: "browser-page" },
+  EXTERNAL_MODEL_CAPACITY: { level: 1, action: "WAITING_USER", component: "browser-page" },
   MODEL_STALL: { level: 1, action: "SAFE_RESUME", component: "browser-page" },
   BROWSER_NAVIGATION_TIMEOUT: { level: 1, action: "RECREATE_BROWSER", component: "browser-page" },
   CHATGPT_NETWORK_UNREACHABLE: { level: 6, action: "TERMINAL", component: "provider" },

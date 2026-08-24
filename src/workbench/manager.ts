@@ -20,6 +20,7 @@ import type { AutonomousContinuationInput } from "./autonomous/turn-pump";
 import type { AutonomousVerificationCoordinator } from "./autonomous/verification-coordinator";
 import { MissionRecoveryController } from "./autonomous/recovery-controller";
 import { ModelGenerationRecoveryController } from "./model-generation-recovery";
+import { MissionFailureDiagnosticController } from "./mission/failure-diagnostics";
 
 const MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
 const MAX_PROMPT_CHARS = 64 * 1024;
@@ -83,6 +84,7 @@ export class ConversationManager {
   private readonly completion: MissionCompletionCoordinator | AutonomousVerificationCoordinator | null;
   private readonly missionRecoveryController: MissionRecoveryController | null;
   private readonly modelGenerationRecovery: ModelGenerationRecoveryController | null;
+  private readonly failureDiagnostics: MissionFailureDiagnosticController | null;
 
   constructor(
     readonly database: WorkbenchDatabase,
@@ -101,6 +103,7 @@ export class ConversationManager {
       ?? (missionRecovery ? new MissionRecoveryController(missionRecovery) : null);
     this.modelGenerationRecovery = modelGenerationRecovery
       ?? (missionRecovery ? new ModelGenerationRecoveryController(missionRecovery) : null);
+    this.failureDiagnostics = missionRecovery ? new MissionFailureDiagnosticController(missionRecovery) : null;
   }
 
   activeTurnCount(): number {
@@ -726,6 +729,62 @@ export class ConversationManager {
         return;
       }
       const failureDomain = classifyMissionFailure(error);
+      if (failureDomain === "EXTERNAL_MODEL_CAPACITY" && activeMissionId && this.failureDiagnostics) {
+        try {
+          if (this.active?.runId === runId) this.active = null;
+          const diagnostic = this.failureDiagnostics.handleModelCapacity({
+            taskId: runId,
+            missionId: activeMissionId,
+            error,
+            errorMessage: content,
+            model: conversation.model,
+            lastState: this.missionRecovery?.repository.getMission(activeMissionId)?.status ?? "UNKNOWN",
+          });
+          this.database.updateConversation(conversation.id, { status: "idle" });
+          this.publishStatus(conversation.id, diagnostic.userMessage, "model_capacity_waiting_user", {
+            missionId: activeMissionId,
+            runId,
+            ERROR_REPORT: diagnostic.ERROR_REPORT,
+            detector: diagnostic.detector,
+            retryLimit: 0,
+            automaticRetryScheduled: false,
+            checkpointSaved: true,
+            alternateModels: diagnostic.alternateModels,
+            duplicateToolExecutionAllowed: false,
+          });
+          this.logger.write("warn", "mission.model_capacity_waiting_user", {
+            conversationId: conversation.id,
+            runId,
+            missionId: activeMissionId,
+            ERROR_REPORT: diagnostic.ERROR_REPORT,
+            detector: diagnostic.detector,
+            checkpointSaved: true,
+            automaticRetryScheduled: false,
+          });
+          return;
+        } catch (diagnosticError) {
+          this.logger.write("error", "mission.model_capacity_diagnostic_failed", {
+            conversationId: conversation.id, runId, missionId: activeMissionId,
+            message: diagnosticError instanceof Error ? diagnosticError.message : String(diagnosticError),
+          });
+        }
+      }
+      if (activeMissionId && this.failureDiagnostics) {
+        try {
+          const diagnostic = this.failureDiagnostics.capture({ taskId: runId, missionId: activeMissionId,
+            error, errorMessage: content, model: conversation.model,
+            lastState: this.missionRecovery?.repository.getMission(activeMissionId)?.status ?? "UNKNOWN" });
+          this.logger.write("warn", "mission.error_report_generated", {
+            conversationId: conversation.id, runId, missionId: activeMissionId,
+            ERROR_REPORT: diagnostic.ERROR_REPORT, detector: diagnostic.detector, policy: diagnostic.policy,
+          });
+        } catch (diagnosticError) {
+          this.logger.write("error", "mission.error_report_failed", {
+            conversationId: conversation.id, runId, missionId: activeMissionId,
+            message: diagnosticError instanceof Error ? diagnosticError.message : String(diagnosticError),
+          });
+        }
+      }
       if (failureDomain === "GENERATION_TRANSIENT" && activeMissionId && this.modelGenerationRecovery) {
         try {
           const recovery = await this.modelGenerationRecovery.recover(activeMissionId, content);
