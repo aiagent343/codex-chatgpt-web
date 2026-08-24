@@ -27,7 +27,8 @@ test("launcher state persists onboarding, language, and autostart atomically", (
       bridgeEnabled: true,
       keepRunningOnClose: true,
       showBrowserDuringTurns: true,
-      browserMode: "SYSTEM_CHROME",
+      browserMode: "ELECTRON_EMBEDDED",
+      browserModePreferenceConfirmed: false,
       browserSmokePassed: false,
       browserSmokeVersion: null,
       sidebarOpen: true,
@@ -52,7 +53,8 @@ test("launcher state persists onboarding, language, and autostart atomically", (
       bridgeEnabled: true,
       keepRunningOnClose: false,
       showBrowserDuringTurns: true,
-      browserMode: "SYSTEM_CHROME",
+      browserMode: "ELECTRON_EMBEDDED",
+      browserModePreferenceConfirmed: false,
       browserSmokePassed: true,
       browserSmokeVersion: "0.2.0",
       sidebarOpen: true,
@@ -62,6 +64,26 @@ test("launcher state persists onboarding, language, and autostart atomically", (
     });
     if (process.platform !== "win32") assert.equal(fs.statSync(file).mode & 0o077, 0);
     assert.equal(fs.readdirSync(root).some(name => name.includes(".tmp-")), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("legacy implicit system Chrome state migrates to embedded while an explicit selection persists", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-web-gpt-browser-mode-state-"));
+  const file = path.join(root, "state.json");
+  try {
+    fs.writeFileSync(file, JSON.stringify({ version: 1, browserMode: "SYSTEM_CHROME" }));
+    assert.equal(createStateStore(file).read().browserMode, "ELECTRON_EMBEDDED");
+
+    fs.writeFileSync(file, JSON.stringify({
+      version: 1,
+      browserMode: "SYSTEM_CHROME",
+      browserModePreferenceConfirmed: true,
+    }));
+    const explicit = createStateStore(file).read();
+    assert.equal(explicit.browserMode, "SYSTEM_CHROME");
+    assert.equal(explicit.browserModePreferenceConfirmed, true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -104,7 +126,8 @@ test("persisted sidebar corruption is repaired without changing the rest of laun
       bridgeEnabled: true,
       keepRunningOnClose: true,
       showBrowserDuringTurns: true,
-      browserMode: "SYSTEM_CHROME",
+      browserMode: "ELECTRON_EMBEDDED",
+      browserModePreferenceConfirmed: false,
       browserSmokePassed: false,
       browserSmokeVersion: null,
       sidebarOpen: true,

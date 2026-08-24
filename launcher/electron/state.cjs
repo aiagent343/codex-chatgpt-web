@@ -14,7 +14,10 @@ const DEFAULT_STATE = Object.freeze({
   bridgeEnabled: true,
   keepRunningOnClose: true,
   showBrowserDuringTurns: true,
-  browserMode: "SYSTEM_CHROME",
+  // The embedded host owns its complete authentication + descriptor lifecycle. System Chrome
+  // remains available as an explicit opt-in, but must not silently become the model transport.
+  browserMode: "ELECTRON_EMBEDDED",
+  browserModePreferenceConfirmed: false,
   browserSmokePassed: false,
   browserSmokeVersion: null,
   sidebarOpen: true,
@@ -55,6 +58,12 @@ function readState(filePath) {
     }
     if (state.browserMode !== "SYSTEM_CHROME" && state.browserMode !== "ELECTRON_EMBEDDED") {
       state.browserMode = DEFAULT_STATE.browserMode;
+    }
+    if (state.browserModePreferenceConfirmed !== true) {
+      // Migrate installs that inherited SYSTEM_CHROME only because it used to be the default.
+      // A later explicit UI selection is preserved by browserModePreferenceConfirmed=true.
+      state.browserMode = DEFAULT_STATE.browserMode;
+      state.browserModePreferenceConfirmed = false;
     }
     if (!Number.isFinite(state.sidebarWidth)
       || state.sidebarWidth < SIDEBAR_MIN_WIDTH

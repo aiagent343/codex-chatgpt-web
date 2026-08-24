@@ -40,6 +40,15 @@ export interface WorkbenchServerOptions {
   defaultCwd?: string;
   homeDirectory?: string;
   autonomousEngineerMode?: boolean;
+  turnAdmissionCheck?: () => {
+    ready: boolean;
+    code?: string;
+    message?: string;
+  } | Promise<{
+    ready: boolean;
+    code?: string;
+    message?: string;
+  }>;
 }
 
 export interface WorkbenchServerHandle {
@@ -351,6 +360,14 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
         const turnConversationId = requestConversationId(url.pathname, "turns");
         if (turnConversationId && req.method === "POST") {
           const body = await readJsonBody(req);
+          const admission = await options.turnAdmissionCheck?.();
+          if (admission && !admission.ready) {
+            throw new WorkbenchError(
+              admission.message ?? "Browser ChatGPT is not ready.",
+              409,
+              admission.code ?? "chatgpt_browser_not_ready",
+            );
+          }
           const result = await manager.submitTurn(turnConversationId, typeof body.prompt === "string" ? body.prompt : "");
           return json({ runId: result.runId, userMessage: publicMessage(result.userMessage) }, 202);
         }

@@ -484,7 +484,17 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                     });
                   }
                   if (!transient && !preToolStall) {
-                    relayState.fatal(error instanceof Error ? error.name : "unknown_error");
+                    const reason = error instanceof ChatGptWebAdapterError
+                      ? error.code
+                      : error instanceof Error ? error.name : "unknown_error";
+                    relayState.fatal(reason);
+                    console.warn(`[chatgpt-web] native relay rejected before dispatch ${JSON.stringify({
+                      traceId,
+                      browserTurnId,
+                      reason,
+                      status: error instanceof ChatGptWebAdapterError ? error.status : undefined,
+                      retryable: error instanceof ChatGptWebAdapterError ? error.retryable : undefined,
+                    })}`);
                     throw error;
                   }
                   if (preToolStall) relayState.stall(error.code);

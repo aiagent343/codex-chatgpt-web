@@ -38,6 +38,12 @@ export interface LauncherBrowserConnection {
   page: Page;
 }
 
+export interface LauncherBrowserHostReadiness {
+  ready: boolean;
+  reason: "READY" | "DESCRIPTOR_UNAVAILABLE" | "AUTH_CONFIRMATION_REQUIRED";
+  browserMode?: LauncherBrowserMode;
+}
+
 function assertLoopbackEndpoint(value: unknown, label: string): string {
   if (typeof value !== "string" || !value.trim()) throw new Error(`${label} is missing`);
   let parsed: URL;
@@ -144,6 +150,27 @@ export function readLauncherBrowserHostDescriptor(configuredPath: string): Launc
     throw new Error(`Launcher browser host process is not running (pid ${descriptor.pid})`);
   }
   return descriptor;
+}
+
+/**
+ * A side-effect-free admission check for model turns. Descriptor publication is the launcher's
+ * durable authority that manual authentication completed; a readiness-only descriptor must never
+ * admit a real model request.
+ */
+export function launcherBrowserHostReadiness(configuredPath: string): LauncherBrowserHostReadiness {
+  try {
+    const descriptor = readLauncherBrowserHostDescriptor(configuredPath);
+    if (descriptor.readinessProbeOnly === true) {
+      return {
+        ready: false,
+        reason: "AUTH_CONFIRMATION_REQUIRED",
+        browserMode: descriptor.browserMode,
+      };
+    }
+    return { ready: true, reason: "READY", browserMode: descriptor.browserMode };
+  } catch {
+    return { ready: false, reason: "DESCRIPTOR_UNAVAILABLE" };
+  }
 }
 
 async function assertCdpReady(descriptor: LauncherBrowserHostDescriptor, timeoutMs: number): Promise<void> {

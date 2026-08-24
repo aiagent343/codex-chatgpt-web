@@ -9,6 +9,7 @@ import {
   LAUNCHER_CAPABILITY_INSPECTION_TIMEOUT_MS,
   LAUNCHER_BROWSER_HOST_KIND,
   inspectLauncherBrowserHost,
+  launcherBrowserHostReadiness,
   notifyLauncherTurn,
   readLauncherBrowserHostDescriptor,
   selectLauncherPage,
@@ -79,6 +80,21 @@ test("launcher descriptor is owner-only, loopback-only, and process-bound", () =
     chmodSync(path, 0o644);
     expect(() => readLauncherBrowserHostDescriptor(path)).toThrow("unsafe permissions");
   }
+});
+
+test("launcher model-turn readiness requires a live non-probe descriptor", () => {
+  expect(launcherBrowserHostReadiness(descriptorFile())).toMatchObject({
+    ready: true,
+    reason: "READY",
+    browserMode: "ELECTRON_EMBEDDED",
+  });
+  expect(launcherBrowserHostReadiness(systemDescriptorFile())).toMatchObject({
+    ready: false,
+    reason: "AUTH_CONFIRMATION_REQUIRED",
+    browserMode: "SYSTEM_CHROME",
+  });
+  expect(launcherBrowserHostReadiness(join(tmpdir(), `missing-launcher-${crypto.randomUUID()}.json`)))
+    .toEqual({ ready: false, reason: "DESCRIPTOR_UNAVAILABLE" });
 });
 
 test("launcher turn control sends authenticated lifecycle events", async () => {

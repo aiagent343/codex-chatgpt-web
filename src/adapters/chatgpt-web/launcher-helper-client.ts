@@ -222,7 +222,25 @@ export class LauncherBrowserHelperClient {
       && this.ready) {
       return this.ready;
     }
-    const descriptor = readLauncherBrowserHostDescriptor(this.config.browserHostDescriptorPath!);
+    let descriptor: ReturnType<typeof readLauncherBrowserHostDescriptor>;
+    try {
+      descriptor = readLauncherBrowserHostDescriptor(this.config.browserHostDescriptorPath!);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/launcher browser host is unavailable|descriptor is missing/i.test(message)) {
+        throw new ChatGptWebAdapterError(
+          "Browser ChatGPT is not ready. Complete model-browser authentication before starting a task.",
+          {
+            status: 409,
+            errorType: "invalid_request_error",
+            code: "chatgpt_browser_not_ready",
+            retryable: false,
+            metadata: { phase: "browser_admission" },
+          },
+        );
+      }
+      throw error;
+    }
     const child = spawn(descriptor.helper.executable, [descriptor.helper.script], {
       env: {
         ...process.env,

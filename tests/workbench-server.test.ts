@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { WorkbenchDatabase } from "../src/workbench/database";
 import { WorkbenchLogger } from "../src/workbench/logging";
 import { ConversationManager } from "../src/workbench/manager";
-import { launchWorkbench, type WorkbenchServerHandle } from "../src/workbench/server";
+import { launchWorkbench, type WorkbenchServerHandle, type WorkbenchServerOptions } from "../src/workbench/server";
 import { MissionRepository } from "../src/workbench/mission/repository";
 import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
 import type { CodexRunner } from "../src/workbench/types";
@@ -18,7 +18,7 @@ afterEach(async () => {
   for (const path of paths.splice(0)) rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
-async function startHarness() {
+async function startHarness(turnAdmissionCheck?: WorkbenchServerOptions["turnAdmissionCheck"]) {
   const root = mkdtempSync(join(tmpdir(), "cww-http-"));
   paths.push(root);
   const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
@@ -43,6 +43,7 @@ async function startHarness() {
     manager,
     logger,
     assetDir: join(import.meta.dir, "..", "src", "workbench", "web"),
+    ...(turnAdmissionCheck ? { turnAdmissionCheck } : {}),
   });
   handles.push(handle);
   const rootResponse = await fetch(handle.url);
@@ -57,6 +58,34 @@ function authenticatedHeaders(cookie: string, extra: Record<string, string> = {}
 }
 
 describe("Workbench HTTP server", () => {
+  test("does not create a user turn or Mission while Browser ChatGPT is not admitted", async () => {
+    const { handle, database, cookie, csrf, root } = await startHarness(() => ({
+      ready: false,
+      code: "chatgpt_browser_not_ready",
+      message: "Browser ChatGPT is not ready. Complete authentication first.",
+    }));
+    const mutation = authenticatedHeaders(cookie, {
+      origin: handle.url,
+      "x-workbench-csrf": csrf,
+      "content-type": "application/json",
+    });
+    const created = await (await fetch(`${handle.url}/api/conversations`, {
+      method: "POST",
+      headers: mutation,
+      body: JSON.stringify({ cwd: root, model: "chatgpt-web/medium" }),
+    })).json();
+    const response = await fetch(`${handle.url}/api/conversations/${created.conversation.id}/turns`, {
+      method: "POST",
+      headers: mutation,
+      body: JSON.stringify({ prompt: "This must not start" }),
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: { code: "chatgpt_browser_not_ready" } });
+    expect(database.listMessages(created.conversation.id)).toHaveLength(0);
+    expect(new MissionRepository(database).listMissionsForConversation(created.conversation.id)).toHaveLength(0);
+    expect(handle.manager.activeTurnCount()).toBe(0);
+  });
+
   test("Known Folder failure is a structured 503 and never leaks an active turn", async () => {
     const root = mkdtempSync(join(tmpdir(), "cww-known-folder-http-")); paths.push(root);
     const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));

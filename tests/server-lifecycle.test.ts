@@ -413,6 +413,45 @@ test("health proves that Codex received a successful augmented model catalog", a
   }
 });
 
+test("launcher-backed model turns fail closed before Mission work when browser authentication is not ready", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cww-browser-admission-"));
+  const config = {
+    ...defaultConfig("browser-only"),
+    port: 0,
+    browserHost: "launcher" as const,
+    browserHostDescriptorPath: join(root, "missing-launcher-browser.json"),
+  };
+  const server = startServer(config);
+  const endpoint = `http://127.0.0.1:${server.port}`;
+  try {
+    expect(await (await fetch(`${endpoint}/healthz`)).json()).toMatchObject({
+      accepting_turns: false,
+      provider_ready: true,
+      browser_ready: false,
+      account_ready: false,
+    });
+    const response = await fetch(`${endpoint}/v1/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "chatgpt-web/medium",
+        stream: false,
+        input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] }],
+      }),
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      error: {
+        type: "invalid_request_error",
+        code: "chatgpt_browser_not_ready",
+      },
+    });
+  } finally {
+    await server.stop(true);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("health distinguishes an expired native account from local Provider readiness", async () => {
   const config = { ...defaultConfig("browser-only"), port: 0 };
   const server = startServer(config, {

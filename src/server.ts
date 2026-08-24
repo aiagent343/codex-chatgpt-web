@@ -35,6 +35,7 @@ import { namespacedToolName, type AdapterEvent, type CodexParsedRequest } from "
 import type { CodexProviderConfig } from "./types";
 import type { ProviderAdapter } from "./adapters/base";
 import { VERSION } from "./version";
+import { launcherBrowserHostReadiness } from "./launcher-browser-host";
 
 export class HttpTurnCounter {
   private active = 0;
@@ -139,6 +140,35 @@ export class HttpTurnCounter {
 
 type ChatGptWebAdapterFactory = (provider: CodexProviderConfig) => ProviderAdapter;
 
+export interface BrowserModelReadiness {
+  ready: boolean | null;
+  code: "ready" | "chatgpt_browser_not_ready" | "not_launcher_managed";
+  message?: string;
+}
+
+export function browserModelReadiness(config: AppConfig): BrowserModelReadiness {
+  if (config.browserHost !== "launcher") {
+    return { ready: null, code: "not_launcher_managed" };
+  }
+  const readiness = launcherBrowserHostReadiness(config.browserHostDescriptorPath!);
+  if (readiness.ready) return { ready: true, code: "ready" };
+  return {
+    ready: false,
+    code: "chatgpt_browser_not_ready",
+    message: "Browser ChatGPT is not ready. Open the model browser, sign in if needed, then click 登录已经完成 before starting a task.",
+  };
+}
+
+function browserModelNotReadyResponse(readiness: BrowserModelReadiness): Response {
+  return Response.json({
+    error: {
+      message: readiness.message ?? "Browser ChatGPT is not ready.",
+      type: "invalid_request_error",
+      code: "chatgpt_browser_not_ready",
+    },
+  }, { status: 409 });
+}
+
 export function routeChatGptWebRequest(parsed: CodexParsedRequest, config: AppConfig): ChatGptWebModelRoute {
   const route = requireChatGptWebModelRoute(parsed.modelId, config.proAvailable);
   parsed.modelId = route.backendModelId;
@@ -239,6 +269,8 @@ export async function responseRequest(
   } catch (error) {
     return formatErrorResponse(400, "invalid_request_error", error instanceof Error ? error.message : String(error));
   }
+  const browserReadiness = browserModelReadiness(config);
+  if (browserReadiness.ready === false) return browserModelNotReadyResponse(browserReadiness);
   if (typeof requestedPreviousResponseId === "string" && expanded === raw) {
     return formatErrorResponse(
       409,
@@ -466,6 +498,14 @@ export function startServer(
     fetch(req) {
       const url = new URL(req.url);
       if (req.method === "GET" && url.pathname === "/healthz") {
+        const browserReadiness = browserModelReadiness(config);
+        const catalogAccountReady = lastModelCatalogHttpStatus === null
+          ? null
+          : lastModelCatalogHttpStatus === 401 || lastModelCatalogHttpStatus === 403
+            ? false
+            : lastModelCatalogHttpStatus >= 200 && lastModelCatalogHttpStatus < 300
+              ? true
+              : null;
         return Response.json({
           status: "ok",
           service: "codex-chatgpt-web",
@@ -474,16 +514,11 @@ export function startServer(
           pid: process.pid,
           port: config.port,
           uptime: (Date.now() - startedAt) / 1_000,
-          accepting_turns: !draining,
+          accepting_turns: !draining && browserReadiness.ready !== false,
           provider_ready: !draining,
-          browser_ready: null,
-          account_ready: lastModelCatalogHttpStatus === null
-            ? null
-            : lastModelCatalogHttpStatus === 401 || lastModelCatalogHttpStatus === 403
-              ? false
-              : lastModelCatalogHttpStatus >= 200 && lastModelCatalogHttpStatus < 300
-                ? true
-                : null,
+          browser_ready: browserReadiness.ready,
+          account_ready: browserReadiness.ready === false ? false
+            : browserReadiness.ready === true ? true : catalogAccountReady,
           catalog_ready: lastModelCatalogHttpStatus !== null
             && lastModelCatalogHttpStatus >= 200
             && lastModelCatalogHttpStatus < 300,

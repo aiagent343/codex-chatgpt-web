@@ -143,7 +143,7 @@ test("a security challenge disconnects without navigation, reload, or retry", as
   }
 });
 
-test("system Chrome is default while embedded Electron remains an explicit rollback mode", () => {
+test("system Chrome remains an explicit supported mode beside embedded Electron", () => {
   assert.equal(SYSTEM_CHROME_MODE, "SYSTEM_CHROME");
   assert.equal(ELECTRON_EMBEDDED_MODE, "ELECTRON_EMBEDDED");
 });

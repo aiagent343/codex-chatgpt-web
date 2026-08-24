@@ -535,10 +535,13 @@ function registerIpc({ logger, stateStore, runtimeRootProvider }) {
       throw new Error("Unknown browser mode");
     }
     if (browserHost?.activeTraceId) throw new Error("Browser mode cannot change during an active turn");
-    if (stateStore.read().browserMode === mode) return stateStore.read();
+    if (stateStore.read().browserMode === mode && stateStore.read().browserModePreferenceConfirmed === true) {
+      return stateStore.read();
+    }
     browserHost?.destroy();
     const state = stateStore.update({
       browserMode: mode,
+      browserModePreferenceConfirmed: true,
       browserSmokePassed: false,
       browserSmokeVersion: null,
       sessionRefreshReminderAt: nextSessionRefreshReminderAt(),

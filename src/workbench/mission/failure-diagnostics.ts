@@ -148,7 +148,7 @@ export function classifyMissionError(error: unknown): MissionErrorType {
   if (/selected model is at capacity|external_model_capacity|server_overloaded|model[_ -]?(?:at[_ -]?)?capacity|capacity limit/i.test(text)) {
     return "MODEL_CAPACITY_ERROR";
   }
-  if (/chatgpt_auth_session_invalid|auth(?:entication)? (?:failed|expired)|login (?:is )?expired|sign in to ChatGPT|\b(?:401|unauthorized)\b/i.test(text)) {
+  if (/chatgpt_browser_not_ready|manual auth(?:entication)? (?:required|not confirmed)|browser ChatGPT is not ready|chatgpt_auth_session_invalid|auth(?:entication)? (?:failed|expired)|login (?:is )?expired|sign in to ChatGPT|\b(?:401|unauthorized)\b/i.test(text)) {
     return "MODEL_AUTH_ERROR";
   }
   if (/access (?:is )?denied|permission denied|UnauthorizedAccessException|\bEACCES\b|\bEPERM\b|AccessDenied/i.test(text)) {

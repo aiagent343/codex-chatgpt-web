@@ -68,6 +68,10 @@ describe("Mission failure diagnostics", () => {
     expect(classifyMissionError({ message: "provider request failed", error: "external_model_capacity" }))
       .toBe("MODEL_CAPACITY_ERROR");
     expect(classifyMissionError(new Error("ChatGPT login expired; sign in to ChatGPT"))).toBe("MODEL_AUTH_ERROR");
+    expect(classifyMissionError({
+      code: "chatgpt_browser_not_ready",
+      message: "Browser ChatGPT is not ready.",
+    })).toBe("MODEL_AUTH_ERROR");
     expect(classifyMissionError(new Error("stream disconnected: ERR_CONNECTION_CLOSED"))).toBe("NETWORK_ERROR");
     expect(classifyMissionError(new Error("page.goto timed out after 10000ms"))).toBe("TIMEOUT_ERROR");
     expect(classifyMissionError(new Error("command exited with code 1"))).toBe("TOOL_EXECUTION_ERROR");

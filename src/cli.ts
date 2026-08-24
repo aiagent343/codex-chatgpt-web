@@ -17,7 +17,7 @@ import {
 import { formatDoctorReport, runDoctor } from "./doctor";
 import { runChatGptMcpMain } from "./adapters/chatgpt-web/mcp-main";
 import { runCommand } from "./process";
-import { startServer } from "./server";
+import { browserModelReadiness, startServer } from "./server";
 import { assertServiceIdle, cancelBrowserTurns, getServiceStatus, installService, restartService, startService, stopService, uninstallService } from "./service";
 import { existingFullSetupCredentials, setup, type SetupOptions } from "./setup";
 import { applySystemProxyEnvironment } from "./system-proxy";
@@ -382,7 +382,16 @@ async function main(): Promise<void> {
     const server = startServer(config, { onShutdown: () => workbench?.stop() });
     try {
       const workbenchPort = workbenchPortFromEnvironment();
-      workbench = launchWorkbench({ ...(workbenchPort !== undefined ? { port: workbenchPort } : {}) });
+      workbench = launchWorkbench({
+        ...(workbenchPort !== undefined ? { port: workbenchPort } : {}),
+        turnAdmissionCheck: () => {
+          const readiness = browserModelReadiness(config);
+          return {
+            ready: readiness.ready !== false,
+            ...(readiness.ready === false ? { code: readiness.code, message: readiness.message } : {}),
+          };
+        },
+      });
     } catch (error) {
       await server.stop(true);
       throw error;
