@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { CHATGPT_WEB_MODEL_ID, resolveChatGptWebModelMode } from "../src/adapters/chatgpt-web/model";
+import { CHATGPT_WEB_FALLBACK_MODEL_ID, CHATGPT_WEB_MODEL_ID,
+  resolveChatGptWebModelMode } from "../src/adapters/chatgpt-web/model";
 
 test("the browser adapter maps fixed routed efforts to the visible ChatGPT modes", () => {
   const capabilities = { localToolsEnabled: true, proAvailable: true };
@@ -23,6 +24,18 @@ test("the browser adapter maps fixed routed efforts to the visible ChatGPT modes
   expect(resolveChatGptWebModelMode(CHATGPT_WEB_MODEL_ID, "max", capabilities)).toMatchObject({
     uiEffortIndex: 4,
     localTools: false,
+  });
+});
+
+test("the distinct GPT-5.5 backend retains the Codex harness and medium effort contract", () => {
+  expect(resolveChatGptWebModelMode(CHATGPT_WEB_FALLBACK_MODEL_ID, "medium", {
+    localToolsEnabled: true,
+    proAvailable: false,
+  })).toMatchObject({
+    modelId: "gpt-5.5",
+    effort: "medium",
+    displayLabel: "Medium",
+    localTools: true,
   });
 });
 

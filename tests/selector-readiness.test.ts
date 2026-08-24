@@ -7,9 +7,11 @@ import {
   type ChatGptSemanticSelectorState,
 } from "../src/adapters/chatgpt-web/selector-readiness";
 import {
+  CHATGPT_WEB_FALLBACK_MODEL_ID,
   CHATGPT_WEB_MODEL_ID,
   chatGptEffortLabelsMatch,
   chatGptModelLabelsMatch,
+  detectChatGptModelFromSignals,
   detectChatGptEffortFromSignals,
 } from "../src/adapters/chatgpt-web/model";
 
@@ -154,6 +156,14 @@ test("GPT-5.6 Sol semantic model readback is exact and never silently changes mo
   expect(chatGptModelLabelsMatch(CHATGPT_WEB_MODEL_ID, ["GPT 5.6 Sol"])).toBeTrue();
   expect(chatGptModelLabelsMatch(CHATGPT_WEB_MODEL_ID, ["GPT-5.5 Sol"])).toBeFalse();
   expect(chatGptModelLabelsMatch("gpt-5.5-sol", ["GPT-5.6 Sol"])).toBeFalse();
+});
+
+test("GPT-5.5 semantic model readback is exact and distinguishable from GPT-5.6 Sol", () => {
+  expect(chatGptModelLabelsMatch(CHATGPT_WEB_FALLBACK_MODEL_ID, ["GPT-5.5"])).toBeTrue();
+  expect(chatGptModelLabelsMatch(CHATGPT_WEB_FALLBACK_MODEL_ID, ["GPT-5.6 Sol"])).toBeFalse();
+  expect(detectChatGptModelFromSignals(["模型 GPT-5.5"])).toBe(CHATGPT_WEB_FALLBACK_MODEL_ID);
+  expect(detectChatGptModelFromSignals(["模型 GPT-5.6 Sol"])).toBe(CHATGPT_WEB_MODEL_ID);
+  expect(detectChatGptModelFromSignals(["GPT-5.5", "GPT-5.6 Sol"])).toBeNull();
 });
 
 test("High semantic effort readback is exact and never silently downgrades", () => {

@@ -1,5 +1,6 @@
 export const CHATGPT_WEB_MODEL_PREFIX = "chatgpt-web/";
 export const CHATGPT_WEB_BACKEND_MODEL = "gpt-5.6-sol";
+export const CHATGPT_WEB_FALLBACK_BACKEND_MODEL = "gpt-5.5";
 
 export type ChatGptWebCodexEffort = "low" | "medium" | "high" | "xhigh" | "ultra";
 export type ChatGptWebAdapterEffort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -46,8 +47,8 @@ export interface ChatGptWebModelRoute {
 /**
  * The selected Codex model is the authoritative ChatGPT browser mode. Codex's signed desktop UI
  * always renders an Effort row, so every routed model advertises exactly one immutable protocol
- * effort. Pro uses Codex's `ultra` protocol value but binds explicitly to ChatGPT Pro (`max`) at
- * the adapter boundary.
+ * effort. The five advertised routes include GPT-5.5 as the only distinct fallback capacity pool;
+ * the former Pro route remains readable only for existing conversations.
  */
 export const CHATGPT_WEB_MODEL_ROUTES: readonly ChatGptWebModelRoute[] = [
   {
@@ -78,6 +79,15 @@ export const CHATGPT_WEB_MODEL_ROUTES: readonly ChatGptWebModelRoute[] = [
     requiresPro: false,
   },
   {
+    slug: "chatgpt-web/gpt-5.5",
+    backendModelId: CHATGPT_WEB_FALLBACK_BACKEND_MODEL,
+    displayName: "ChatGPT Web — GPT-5.5",
+    description: "GPT-5.5 through the native Codex harness; a distinct Browser ChatGPT capacity pool.",
+    codexEffort: "medium",
+    adapterEffort: "medium",
+    requiresPro: false,
+  },
+  {
     slug: "chatgpt-web/extra-high",
     backendModelId: CHATGPT_WEB_BACKEND_MODEL,
     displayName: "ChatGPT Web — Extra High",
@@ -86,18 +96,23 @@ export const CHATGPT_WEB_MODEL_ROUTES: readonly ChatGptWebModelRoute[] = [
     adapterEffort: "xhigh",
     requiresPro: true,
   },
-  {
-    slug: "chatgpt-web/pro",
-    backendModelId: CHATGPT_WEB_BACKEND_MODEL,
-    displayName: "ChatGPT Web — Pro",
-    description: "Account-gated ChatGPT Pro through the native Codex harness. Local tool calls are unavailable in this mode.",
-    codexEffort: "ultra",
-    adapterEffort: "max",
-    requiresPro: true,
-  },
 ];
 
-const routesBySlug = new Map(CHATGPT_WEB_MODEL_ROUTES.map(route => [route.slug, route]));
+/** Keep the former Pro slug readable for existing conversations without advertising a sixth Codex
+ * spawn override. It cannot use local computer tools and is not a reliability fallback. */
+const LEGACY_CHATGPT_WEB_MODEL_ROUTES: readonly ChatGptWebModelRoute[] = [{
+  slug: "chatgpt-web/pro",
+  backendModelId: CHATGPT_WEB_BACKEND_MODEL,
+  displayName: "ChatGPT Web — Pro",
+  description: "Legacy account-gated ChatGPT Pro route without local computer tools.",
+  codexEffort: "ultra",
+  adapterEffort: "max",
+  requiresPro: true,
+}];
+
+const routesBySlug = new Map(
+  [...CHATGPT_WEB_MODEL_ROUTES, ...LEGACY_CHATGPT_WEB_MODEL_ROUTES].map(route => [route.slug, route]),
+);
 
 export function codexEffortForChatGptWebModel(modelId: string): ChatGptWebCodexEffort {
   const route = routesBySlug.get(modelId);

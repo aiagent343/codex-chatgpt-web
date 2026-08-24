@@ -45,21 +45,22 @@ const immediateCapacityRetry = (_delayMs: number, callback: () => void): (() => 
 };
 
 describe("Model Router capacity recovery", () => {
-  test("does not misrepresent effort variants of one backend model as distinct fallbacks", () => {
+  test("skips same-backend effort variants and selects the real GPT-5.5 fallback", () => {
     expect(MODEL_FALLBACK_POLICY).toEqual([
       "chatgpt-web/pro", "chatgpt-web/extra-high", "chatgpt-web/high",
-      "chatgpt-web/medium", "chatgpt-web/light",
+      "chatgpt-web/medium", "chatgpt-web/light", "chatgpt-web/gpt-5.5",
     ]);
     expect(MODEL_FALLBACK_MAX_ATTEMPTS).toBe(3);
     expect(MODEL_CAPACITY_RETRY_DELAYS_MS).toEqual([60_000, 300_000, 900_000]);
-    expect(nextCapacityFallbackModel("chatgpt-web/pro")).toBeNull();
-    expect(nextCapacityFallbackModel("chatgpt-web/high")).toBeNull();
-    expect(nextCapacityFallbackModel("chatgpt-web/medium")).toBeNull();
-    expect(nextCapacityFallbackModel("chatgpt-web/light")).toBeNull();
+    expect(nextCapacityFallbackModel("chatgpt-web/pro")).toBe("chatgpt-web/gpt-5.5");
+    expect(nextCapacityFallbackModel("chatgpt-web/high")).toBe("chatgpt-web/gpt-5.5");
+    expect(nextCapacityFallbackModel("chatgpt-web/medium")).toBe("chatgpt-web/gpt-5.5");
+    expect(nextCapacityFallbackModel("chatgpt-web/light")).toBe("chatgpt-web/gpt-5.5");
+    expect(nextCapacityFallbackModel("chatgpt-web/gpt-5.5")).toBeNull();
     expect(nextCapacityFallbackModel("gpt-5.5")).toBeNull();
   });
 
-  test("bounded cooldown preserves one user task and the same Codex thread through completion", async () => {
+  test("real backend fallback preserves one user task and the same Codex thread through completion", async () => {
     const root = mkdtempSync(join(tmpdir(), "zlp-model-router-success-"));
     roots.push(root);
     const sentinel = join(root, "user-file.txt");
@@ -92,7 +93,7 @@ describe("Model Router capacity recovery", () => {
       }
       if (calls.length === 2) {
         await emit({ type: "item.completed", item: { id: "final", type: "agent_message",
-          text: "The preserved read-only task completed after the capacity cooldown." } });
+          text: "The preserved read-only task completed after the GPT-5.5 fallback." } });
       } else {
         const nonce = /<ZLP_VERIFY nonce="([a-f0-9]{32})">/.exec(options.prompt)?.[1];
         if (!nonce) throw new Error("verifier nonce missing");
@@ -115,30 +116,29 @@ describe("Model Router capacity recovery", () => {
     const messages = database.listMessages(conversation.id);
     expect(calls).toHaveLength(3);
     expect(calls[0]?.model).toBe("chatgpt-web/high");
-    expect(calls[1]).toMatchObject({ model: "chatgpt-web/high", effort: "high", threadId });
-    expect(calls[1]?.prompt).toContain("model_capacity_retry_checkpoint");
-    expect(calls[2]).toMatchObject({ model: "chatgpt-web/high", threadId });
+    expect(calls[1]).toMatchObject({ model: "chatgpt-web/gpt-5.5", effort: "medium", threadId });
+    expect(calls[1]?.prompt).toContain("model_fallback_checkpoint");
+    expect(calls[2]).toMatchObject({ model: "chatgpt-web/gpt-5.5", threadId });
     expect(messages.filter(message => message.eventType === "USER")).toHaveLength(1);
     expect(mission.goal).toBe(task);
-    expect(database.getConversation(conversation.id)).toMatchObject({ model: "chatgpt-web/high", effort: "high" });
-    expect(events.filter(event => event.eventType === "MODEL_CAPACITY_COOLDOWN_CHECKPOINT_SAVED")).toHaveLength(1);
-    expect(events.filter(event => event.eventType === "MODEL_CAPACITY_COOLDOWN_STARTED")).toHaveLength(1);
-    expect(events.filter(event => event.eventType === "MODEL_FALLBACK_STARTED")).toHaveLength(0);
+    expect(database.getConversation(conversation.id)).toMatchObject({ model: "chatgpt-web/gpt-5.5", effort: "medium" });
+    expect(events.filter(event => event.eventType === "MODEL_CAPACITY_COOLDOWN_CHECKPOINT_SAVED")).toHaveLength(0);
+    expect(events.filter(event => event.eventType === "MODEL_CAPACITY_COOLDOWN_STARTED")).toHaveLength(0);
+    expect(events.filter(event => event.eventType === "MODEL_FALLBACK_STARTED")).toHaveLength(1);
     expect(events.some(event => event.eventType === "RECOVERY_PLAN_CREATED")).toBe(false);
     expect(repository.listAttempts(mission.id).filter(attempt => attempt.codexThreadId)
       .every(attempt => attempt.codexThreadId === threadId)).toBe(true);
     const operations = repository.listOperations(mission.id);
     expect(operations).toHaveLength(1);
     expect(operations[0]).toMatchObject({ toolName: "shell_command", status: "COMPLETED" });
-    expect(capacityRetryCompletedIds(events)).toEqual([operations[0]!.id]);
+    expect(fallbackCompletedIds(events)).toEqual([operations[0]!.id]);
     expect(readFileSync(sentinel, "utf8")).toBe("unchanged");
-    const status = messages.find(message => message.metadata.code === "model_capacity_cooldown");
-    expect(status?.content).toContain("模型容量不足，任务已保存");
-    expect(status?.content).toContain("没有把同一模型的推理强度当作备用模型");
-    expect(status?.content).not.toContain("正在切换备用模型");
-    expect(status?.metadata).toMatchObject({ retryAttempt: 1, maxRetryAttempts: 3,
-      retryAfterMs: 60_000, checkpointSaved: true, sameCodexThread: true,
-      trueModelFallbackAvailable: false, duplicateToolExecutionAllowed: false });
+    const status = messages.find(message => message.metadata.code === "model_capacity_fallback");
+    expect(status?.content).toContain("正在切换备用模型");
+    expect(status?.content).toContain("ChatGPT Web — GPT-5.5");
+    expect(status?.metadata).toMatchObject({ currentModel: "chatgpt-web/high",
+      nextModel: "chatgpt-web/gpt-5.5", fallbackAttempt: 1, maxFallbackAttempts: 3,
+      checkpointSaved: true, sameCodexThread: true, duplicateToolExecutionAllowed: false });
     await closeDatabase(database);
   });
 
@@ -160,7 +160,7 @@ describe("Model Router capacity recovery", () => {
     } };
     const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(root, "workbench.log")),
       undefined, postTool, undefined, undefined, undefined, immediateCapacityRetry);
-    const conversation = manager.createConversation({ cwd: root, model: "chatgpt-web/pro" });
+    const conversation = manager.createConversation({ cwd: root, model: "chatgpt-web/gpt-5.5" });
     await manager.submitTurn(conversation.id, "Preserve this task while model routes are unavailable");
     await waitFor(() => repository.latestMissionForConversation(conversation.id)?.status === "WAITING_USER", "WAITING_USER");
     await waitFor(() => manager.activeTurnCount() === 0, "turn cleanup");
@@ -168,7 +168,8 @@ describe("Model Router capacity recovery", () => {
     const mission = repository.latestMissionForConversation(conversation.id)!;
     const events = repository.listRecoveryEvents(mission.id);
     const messages = database.listMessages(conversation.id);
-    expect(models).toEqual(["chatgpt-web/pro", "chatgpt-web/pro", "chatgpt-web/pro", "chatgpt-web/pro"]);
+    expect(models).toEqual(["chatgpt-web/gpt-5.5", "chatgpt-web/gpt-5.5",
+      "chatgpt-web/gpt-5.5", "chatgpt-web/gpt-5.5"]);
     expect(events.filter(event => event.eventType === "MODEL_FALLBACK_STARTED")).toHaveLength(0);
     expect(events.filter(event => event.eventType === "MODEL_CAPACITY_COOLDOWN_STARTED")).toHaveLength(3);
     expect(events.filter(event => event.eventType === "MODEL_CAPACITY_COOLDOWN_CHECKPOINT_SAVED")).toHaveLength(3);
@@ -183,8 +184,8 @@ describe("Model Router capacity recovery", () => {
   });
 });
 
-function capacityRetryCompletedIds(events: ReturnType<MissionRepository["listRecoveryEvents"]>): string[] {
-  const event = events.find(value => value.eventType === "MODEL_CAPACITY_COOLDOWN_CHECKPOINT_SAVED");
+function fallbackCompletedIds(events: ReturnType<MissionRepository["listRecoveryEvents"]>): string[] {
+  const event = events.find(value => value.eventType === "MODEL_FALLBACK_CHECKPOINT_SAVED");
   const plan = event?.plan as { completedOperationIds?: unknown } | undefined;
   return Array.isArray(plan?.completedOperationIds)
     ? plan.completedOperationIds.filter((value): value is string => typeof value === "string") : [];

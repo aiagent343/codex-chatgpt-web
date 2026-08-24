@@ -1,4 +1,6 @@
 export const CHATGPT_WEB_MODEL_ID = "gpt-5.6-sol";
+export const CHATGPT_WEB_FALLBACK_MODEL_ID = "gpt-5.5";
+export const CHATGPT_WEB_MODEL_IDS = [CHATGPT_WEB_MODEL_ID, CHATGPT_WEB_FALLBACK_MODEL_ID] as const;
 
 export interface ChatGptWebCapabilities {
   localToolsEnabled: boolean;
@@ -12,6 +14,11 @@ export interface ChatGptWebModelMode {
   uiEffortIndex: 0 | 1 | 2 | 3 | 4;
   localTools: boolean;
 }
+
+const CHATGPT_MODEL_LABEL_PATTERNS: Readonly<Record<string, RegExp>> = {
+  [CHATGPT_WEB_MODEL_ID]: /(?:^|\s)gpt[- ]?5\.6\s+sol(?:\s|$)/i,
+  [CHATGPT_WEB_FALLBACK_MODEL_ID]: /(?:^|\s)gpt[- ]?5\.5(?:\s|$)/i,
+};
 
 const CHATGPT_EFFORT_SEMANTIC_LABELS: Record<ChatGptWebModelMode["effort"], readonly string[]> = {
   low: ["instant", "fast", "极速", "快速"],
@@ -34,20 +41,28 @@ function normalizeEffortSemanticLabel(value: string): string {
   return value.normalize("NFKC").trim().toLocaleLowerCase("en-US").replace(/\s+/g, " ");
 }
 
-/** The web adapter exposes one product model; its semantic picker must read that model back. */
+/** Match the semantic browser model exactly; an effort label can never satisfy model identity. */
 export function chatGptModelLabelsMatch(
   modelId: string,
   candidates: readonly (string | null | undefined)[],
 ): boolean {
-  if (modelId !== CHATGPT_WEB_MODEL_ID) return false;
+  const pattern = CHATGPT_MODEL_LABEL_PATTERNS[modelId];
+  if (!pattern) return false;
   return candidates.some(candidate => {
     if (typeof candidate !== "string") return false;
     const normalized = candidate.normalize("NFKC").toLocaleLowerCase("en-US")
       .replace(/[\u2010-\u2015_]+/g, "-")
       .replace(/\s+/g, " ")
       .trim();
-    return /(?:^|\s)gpt[- ]?5\.6\s+sol(?:\s|$)/i.test(normalized);
+    return pattern.test(normalized);
   });
+}
+
+export function detectChatGptModelFromSignals(
+  candidates: readonly (string | null | undefined)[],
+): string | null {
+  const matches = CHATGPT_WEB_MODEL_IDS.filter(modelId => chatGptModelLabelsMatch(modelId, candidates));
+  return matches.length === 1 ? matches[0]! : null;
 }
 
 /**
@@ -136,7 +151,7 @@ export function resolveChatGptWebModelMode(
   reasoning: string | undefined,
   capabilities: ChatGptWebCapabilities,
 ): ChatGptWebModelMode {
-  if (modelId !== CHATGPT_WEB_MODEL_ID) {
+  if (!CHATGPT_WEB_MODEL_IDS.includes(modelId as typeof CHATGPT_WEB_MODEL_IDS[number])) {
     throw new Error(`ChatGPT web model is not supported: ${modelId}`);
   }
   const effort = reasoning ?? "high";

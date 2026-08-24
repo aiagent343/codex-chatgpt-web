@@ -244,6 +244,8 @@ function alternateModels(model: string): string[] {
 }
 
 function capacityModelName(model: string): string {
+  const route = CHATGPT_WEB_MODEL_ROUTES.find(candidate => candidate.slug === model);
+  if (route?.backendModelId === "gpt-5.5") return "GPT-5.5";
   const labels: Record<string, string> = {
     light: "Instant", medium: "Medium", high: "High", "extra-high": "Extra High", pro: "Pro",
   };

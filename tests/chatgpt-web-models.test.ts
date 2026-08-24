@@ -3,6 +3,7 @@ import {
   availableChatGptWebModelRoutes,
   backendModelIdForChatGptWebRoute,
   CHATGPT_WEB_BACKEND_MODEL,
+  CHATGPT_WEB_FALLBACK_BACKEND_MODEL,
   CHATGPT_WEB_MODEL_ROUTES,
   requireChatGptWebModelRoute,
   resolveChatGptWebContextLimits,
@@ -28,13 +29,14 @@ describe("fixed ChatGPT Web model routes", () => {
       ["chatgpt-web/light", "low", "low"],
       ["chatgpt-web/medium", "medium", "medium"],
       ["chatgpt-web/high", "high", "high"],
+      ["chatgpt-web/gpt-5.5", "medium", "medium"],
       ["chatgpt-web/extra-high", "xhigh", "xhigh"],
-      ["chatgpt-web/pro", "ultra", "max"],
     ]);
     expect(CHATGPT_WEB_MODEL_ROUTES[0]?.displayName).toBe("ChatGPT Web — Instant");
     expect(new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.backendModelId)))
-      .toEqual(new Set([CHATGPT_WEB_BACKEND_MODEL]));
+      .toEqual(new Set([CHATGPT_WEB_BACKEND_MODEL, CHATGPT_WEB_FALLBACK_BACKEND_MODEL]));
     expect(backendModelIdForChatGptWebRoute("chatgpt-web/high")).toBe(CHATGPT_WEB_BACKEND_MODEL);
+    expect(backendModelIdForChatGptWebRoute("chatgpt-web/gpt-5.5")).toBe(CHATGPT_WEB_FALLBACK_BACKEND_MODEL);
   });
 
   test("exposes only Plus-eligible routes without the Pro account capability", () => {
@@ -42,6 +44,7 @@ describe("fixed ChatGPT Web model routes", () => {
       "chatgpt-web/light",
       "chatgpt-web/medium",
       "chatgpt-web/high",
+      "chatgpt-web/gpt-5.5",
     ]);
     expect(availableChatGptWebModelRoutes(true)).toEqual(CHATGPT_WEB_MODEL_ROUTES);
     expect(() => requireChatGptWebModelRoute("chatgpt-web/extra-high", false))
@@ -80,6 +83,15 @@ describe("fixed ChatGPT Web model routes", () => {
     expect(request.modelId).toBe(CHATGPT_WEB_BACKEND_MODEL);
     expect(request.options.reasoning).toBe("high");
     expect(request._rawBody).toEqual(rawSnapshot);
+  });
+
+  test("binds the distinct GPT-5.5 fallback model rather than relabelling GPT-5.6 effort", () => {
+    const request = parsed("chatgpt-web/gpt-5.5", "high");
+    const route = routeChatGptWebRequest(request, defaultConfig("browser-only"));
+
+    expect(route.backendModelId).toBe(CHATGPT_WEB_FALLBACK_BACKEND_MODEL);
+    expect(request.modelId).toBe(CHATGPT_WEB_FALLBACK_BACKEND_MODEL);
+    expect(request.options.reasoning).toBe("medium");
   });
 
   test("binds the Pro model to the browser Pro effort and fails closed for unknown routes", () => {

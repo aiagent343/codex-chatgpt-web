@@ -118,6 +118,7 @@ describe("native /models augmentation", () => {
       { contextWindow: 150_000, autoCompactTokenLimit: 135_000 },
       { contextWindow: 150_000, autoCompactTokenLimit: 135_000 },
       { contextWindow: 185_000, autoCompactTokenLimit: 166_500 },
+      { contextWindow: 150_000, autoCompactTokenLimit: 135_000 },
     ]);
   });
 
@@ -176,7 +177,7 @@ describe("native /models augmentation", () => {
     const result = augmentNativeModelCatalog(native, defaultConfig("full"));
     const web = (result.models as Array<Record<string, unknown>>)
       .filter(model => String(model.slug).startsWith("chatgpt-web/"));
-    expect(web.length).toBe(3);
+    expect(web.length).toBe(4);
     expect(web.every(model => model.shell_type === "shell_command")).toBe(true);
     expect(web.every(model => model.tool_mode === "code_mode_only")).toBe(true);
   });

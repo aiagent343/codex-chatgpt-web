@@ -10,6 +10,7 @@ import {
   chatGptModelLabelsMatch,
   chatGptEffortLabelsMatch,
   classifyChatGptComposerControl,
+  detectChatGptModelFromSignals,
   resolveChatGptWebModelMode,
   type ChatGptWebCapabilities,
   type ChatGptWebModelMode,
@@ -475,6 +476,10 @@ const CHATGPT_BROWSER_NODE_AVAILABILITY_CODES = new Set([
   "chatgpt_composer_not_ready",
   "chatgpt_prompt_integrity_failure",
   "chatgpt_model_selector_timeout",
+  "chatgpt_model_advanced_view_unavailable",
+  "chatgpt_model_control_ambiguous",
+  "chatgpt_model_control_identity_failed",
+  "chatgpt_model_choice_ambiguous",
   "chatgpt_effort_selector_timeout",
 ]);
 
@@ -1700,6 +1705,117 @@ export class ChatGptBrowserWorker {
         { status: 502, errorType: "server_error", code: "chatgpt_effort_control_identity_failed", retryable: true },
       );
     }
+
+    const intelligenceMenu = page.getByTestId("composer-intelligence-picker-content")
+      .filter({ visible: true }).last();
+    const activeAdvancedView = () => intelligenceMenu
+      .locator('[data-testid="composer-model-picker-slider-advanced-view"][data-active="true"]')
+      .filter({ visible: true }).last();
+    const openIntelligenceMenu = async (): Promise<void> => {
+      if (await currentEffort!.getAttribute("aria-expanded").catch(() => null) !== "true") {
+        await currentEffort!.click();
+        await settleChatGptUi();
+      }
+      await intelligenceMenu.waitFor({ state: "visible", timeout: CHATGPT_SELECTOR_READY_TIMEOUT_MS });
+    };
+    const openAdvancedView = async (): Promise<Locator> => {
+      await openIntelligenceMenu();
+      let advanced = activeAdvancedView();
+      if (await advanced.isVisible().catch(() => false)) return advanced;
+      const simple = intelligenceMenu
+        .locator('[data-testid="composer-model-picker-slider-simple-view"][data-active="true"]')
+        .filter({ visible: true }).last();
+      const toggle = simple.locator('[role="menuitem"][aria-expanded]').filter({ visible: true });
+      if (await toggle.count() !== 1) {
+        throw new ChatGptWebAdapterError(
+          `ChatGPT model selector did not expose one advanced-view toggle (count=${await toggle.count()})`,
+          { status: 502, errorType: "server_error", code: "chatgpt_model_advanced_view_unavailable", retryable: true },
+        );
+      }
+      await toggle.first().click();
+      advanced = await selectorSupervisor.waitFor("model", async () => {
+        const candidate = activeAdvancedView();
+        const visible = await candidate.isVisible().catch(() => false);
+        return { ...(visible ? { value: candidate } : {}), progressToken: `advanced:${visible}` };
+      }, "APPLYING_MODEL");
+      return advanced;
+    };
+    const closeIntelligenceMenus = async (): Promise<void> => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (await currentEffort!.getAttribute("aria-expanded").catch(() => null) !== "true") return;
+        await page.keyboard.press("Escape").catch(() => {});
+        await settleChatGptUi();
+      }
+    };
+
+    const advancedView = await openAdvancedView();
+    const modelEntries = advancedView.locator('[role="menuitem"][aria-haspopup="menu"]')
+      .filter({ visible: true });
+    let modelEntry: Locator | undefined;
+    let currentBackendModel: string | null = null;
+    const rejectedModelEntries: string[][] = [];
+    for (let index = 0; index < await modelEntries.count(); index += 1) {
+      const candidate = modelEntries.nth(index);
+      const signals = (await readSignals(candidate)).filter((value): value is string => Boolean(value));
+      const detected = detectChatGptModelFromSignals(signals);
+      if (detected) {
+        if (modelEntry) {
+          throw new ChatGptWebAdapterError(
+            "ChatGPT exposed multiple semantically identified model submenu entries",
+            { status: 502, errorType: "server_error", code: "chatgpt_model_control_ambiguous", retryable: true },
+          );
+        }
+        modelEntry = candidate;
+        currentBackendModel = detected;
+      } else {
+        rejectedModelEntries.push(signals.slice(0, 5));
+      }
+    }
+    if (!modelEntry || !currentBackendModel) {
+      throw new ChatGptWebAdapterError(
+        `ChatGPT did not expose a semantic model submenu entry (rejected=${JSON.stringify(rejectedModelEntries)})`,
+        { status: 502, errorType: "server_error", code: "chatgpt_model_control_identity_failed", retryable: true },
+      );
+    }
+
+    if (currentBackendModel !== mode.modelId) {
+      if (await modelEntry.getAttribute("aria-expanded").catch(() => null) !== "true") {
+        await modelEntry.hover();
+        await settleChatGptUi();
+      }
+      if (await modelEntry.getAttribute("aria-expanded").catch(() => null) !== "true") {
+        await modelEntry.press("ArrowRight");
+      }
+      const modelChoices = await selectorSupervisor.waitFor("model", async () => {
+        const choices = page.locator('[role="menu"][data-state="open"] [role="menuitemradio"]')
+          .filter({ visible: true });
+        const labels = await choices.allInnerTexts().catch(() => [] as string[]);
+        return {
+          ...(labels.some(label => chatGptModelLabelsMatch(mode.modelId, [label])) ? { value: choices } : {}),
+          progressToken: JSON.stringify({ requested: mode.modelId, labels }),
+        };
+      }, "APPLYING_MODEL").catch(error => {
+        throw new ChatGptWebAdapterError(
+          `ChatGPT account did not expose requested model ${mode.modelId}: ${error instanceof Error ? error.message : String(error)}`,
+          { status: 400, errorType: "invalid_request_error", code: "chatgpt_model_unavailable", retryable: false },
+        );
+      });
+      const matchingChoices: Locator[] = [];
+      for (let index = 0; index < await modelChoices.count(); index += 1) {
+        const choice = modelChoices.nth(index);
+        if (chatGptModelLabelsMatch(mode.modelId, await readSignals(choice))) matchingChoices.push(choice);
+      }
+      if (matchingChoices.length !== 1) {
+        throw new ChatGptWebAdapterError(
+          `ChatGPT model submenu exposed ${matchingChoices.length} matches for ${mode.modelId}`,
+          { status: 502, errorType: "server_error", code: "chatgpt_model_choice_ambiguous", retryable: true },
+        );
+      }
+      await matchingChoices[0]!.click();
+      await settleChatGptUi();
+      await captureDiagnostic?.("backend-model-selected");
+    }
+    await closeIntelligenceMenus();
 
     const readControlSignals = async (): Promise<(string | null)[]> => readSignals(currentEffort!);
 

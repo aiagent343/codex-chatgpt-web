@@ -17,7 +17,6 @@ import { httpStatusFromTerminalError } from "./lib/errors";
 import { augmentNativeModelCatalog } from "./model-catalog";
 import { readCodexModelContextOverride, type CodexModelContextOverride } from "./codex-integration";
 import {
-  CHATGPT_WEB_BACKEND_MODEL,
   isChatGptWebModelSlug,
   requireChatGptWebModelRoute,
   type ChatGptWebModelRoute,
@@ -142,7 +141,7 @@ type ChatGptWebAdapterFactory = (provider: CodexProviderConfig) => ProviderAdapt
 
 export function routeChatGptWebRequest(parsed: CodexParsedRequest, config: AppConfig): ChatGptWebModelRoute {
   const route = requireChatGptWebModelRoute(parsed.modelId, config.proAvailable);
-  parsed.modelId = CHATGPT_WEB_BACKEND_MODEL;
+  parsed.modelId = route.backendModelId;
   parsed.options.reasoning = route.adapterEffort;
   return route;
 }

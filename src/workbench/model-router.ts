@@ -15,6 +15,7 @@ export const MODEL_FALLBACK_POLICY = [
   "chatgpt-web/high",
   "chatgpt-web/medium",
   "chatgpt-web/light",
+  "chatgpt-web/gpt-5.5",
 ] as const;
 
 const ENABLED_MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));

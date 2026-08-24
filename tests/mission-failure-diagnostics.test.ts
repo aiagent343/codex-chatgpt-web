@@ -142,11 +142,11 @@ describe("Mission failure diagnostics", () => {
       last_state: "RUNNING",
     });
     expect(result.checkpointSaved).toBe(true);
-    expect(result.alternateModels).toEqual([]);
+    expect(result.alternateModels).toEqual(["chatgpt-web/gpt-5.5"]);
     expect(result.userMessage).toContain("任务失败\n\n原因：\n当前模型容量不足");
     expect(result.userMessage).toContain("模型：\nGPT-5.6 Sol High");
     expect(result.userMessage).toContain("影响：\n未修改任何文件。");
-    expect(result.userMessage).toContain("建议：\n请稍后重试当前模型。");
+    expect(result.userMessage).toContain("建议：\n可切换到 chatgpt-web/gpt-5.5");
     expect(result.userMessage).not.toContain("Recovering Mission after a component failure");
     expect(value.repository.getMission(value.context.mission.id)?.status).toBe("WAITING_USER");
     expect(value.repository.listSteps(value.context.mission.id).at(-1)?.status).toBe("WAITING_USER");
@@ -204,23 +204,26 @@ describe("Mission failure diagnostics", () => {
     const events = repository.listRecoveryEvents(mission.id);
     const messages = database.listMessages(conversation.id);
     const status = messages.findLast(message => message.metadata.code === "model_capacity_waiting_user");
-    expect(turns).toBe(4);
-    expect(events.filter(event => event.eventType === "ERROR_REPORT_GENERATED")).toHaveLength(4);
+    expect(turns).toBe(5);
+    expect(events.filter(event => event.eventType === "ERROR_REPORT_GENERATED")).toHaveLength(5);
     expect(events.filter(event => event.eventType === "MODEL_CAPACITY_COOLDOWN_STARTED")).toHaveLength(3);
-    expect(events.filter(event => event.eventType === "MODEL_FALLBACK_STARTED")).toHaveLength(0);
+    expect(events.filter(event => event.eventType === "MODEL_FALLBACK_STARTED")).toHaveLength(1);
     expect(events.some(event => event.eventType === "RECOVERY_PLAN_CREATED"
       || event.eventType === "COMPONENT_RESTART_STARTED")).toBe(false);
     expect(mission.recoveryCount).toBe(0);
     expect(events.filter(event => event.eventType === "MODEL_CAPACITY_WAITING_USER")).toHaveLength(1);
     expect(status?.content).toContain("原因：\n当前模型容量不足");
-    expect(status?.content).toContain("模型：\nGPT-5.6 Sol Instant");
+    expect(status?.content).toContain("模型：\nGPT-5.5");
     expect(status?.content).toContain("影响：\n未修改任何文件。");
     expect(status?.content).toContain("建议：");
     expect(status?.content).not.toContain("Recovering Mission after a component failure");
     expect(status?.metadata).toMatchObject({ retryLimit: 0, automaticRetryScheduled: false,
       checkpointSaved: true, duplicateToolExecutionAllowed: false,
-      ERROR_REPORT: { provider: "browser_chatgpt", error_type: "MODEL_CAPACITY_ERROR", retry_count: 3,
-        model: "chatgpt-web/light" } });
+      ERROR_REPORT: { provider: "browser_chatgpt", error_type: "MODEL_CAPACITY_ERROR", retry_count: 4,
+        model: "chatgpt-web/gpt-5.5" } });
+    expect(database.listMessages(conversation.id).some(message =>
+      message.metadata.code === "model_capacity_fallback"
+      && message.content.includes("ChatGPT Web — GPT-5.5"))).toBe(true);
     expect(database.getConversation(conversation.id)?.status).toBe("idle");
     expect(repository.listOperations(mission.id)).toHaveLength(0);
     await closeDatabaseAfterWindowsLock(database);
@@ -246,7 +249,7 @@ describe("Mission failure diagnostics", () => {
         scheduledDelay = delayMs;
         return () => {};
       });
-    const conversation = manager.createConversation({ cwd: root, model: "chatgpt-web/light" });
+    const conversation = manager.createConversation({ cwd: root, model: "chatgpt-web/gpt-5.5" });
     const context = postTool.createTurnMission({ conversationId: conversation.id, title: "legacy capacity",
       goal: "preserve user files", threadId: "01a03b7d-8df0-7000-8000-000000000003" });
     postTool.markActiveAttemptFailure(context.mission.id, "EXTERNAL_MODEL_CAPACITY",
