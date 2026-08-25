@@ -398,6 +398,31 @@ export function compileNativeRelayCapabilityCorrectionPrompt(
   return { ...compiled, text: `${compiled.text}\n${instruction}` };
 }
 
+/**
+ * Enforce only the bounded structural repair boundary. Codex still chooses the next tool, command,
+ * file content, and technical solution from the unchanged native thread context.
+ */
+export function compileNativeRelayPatchStrategyCorrectionPrompt(
+  parsed: CodexParsedRequest,
+  capabilities: ChatGptWebCapabilities,
+  nativeRelayNonce: string,
+  retryAttempt: number,
+): CompiledChatGptWebPrompt {
+  if (!Number.isInteger(retryAttempt) || retryAttempt < 1) {
+    throw new Error("Native relay patch strategy correction attempt must be a positive integer");
+  }
+  const compiled = compileChatGptWebPrompt(parsed, capabilities, undefined, true, nativeRelayNonce);
+  const instruction = [
+    "<native_relay_patch_strategy_correction>",
+    `Protocol correction attempt ${retryAttempt}. Two authoritative apply_patch Tool Results in this native Codex turn already report patch-format rejection.`,
+    "Do not call apply_patch again in this repair sequence. This is a bounded structural tool-use policy, not a technical solution from the Provider.",
+    "Use the unchanged Codex context and Tool Results to choose a genuinely different next action. Codex owns every path, command, file content, and repair decision.",
+    `Use only the new nonce ${nativeRelayNonce} and return exactly one complete framed envelope.`,
+    "</native_relay_patch_strategy_correction>",
+  ].join("\n");
+  return { ...compiled, text: `${compiled.text}\n${instruction}` };
+}
+
 export function compilePostToolContinuationRecoveryPrompt(
   parsed: CodexParsedRequest,
   capabilities: ChatGptWebCapabilities,

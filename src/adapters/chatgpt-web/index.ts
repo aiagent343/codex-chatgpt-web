@@ -21,13 +21,14 @@ import {
   parseNativeToolRelayFrame,
   parseNativeToolRelayFrameTolerant,
 } from "./native-relay-frame";
-import { countNativeToolOutputs, NativeRelayStateMachine, type NativeRelayStateEvent } from "./native-relay-state";
+import { countNativeToolOutputs, nativePatchFormatFailureCallIds, NativeRelayStateMachine,
+  type NativeRelayStateEvent } from "./native-relay-state";
 import { nativeRelayFinalDeniesActiveToolCapability, type NativeToolDecision } from "./native-tool-decision";
 import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity } from "./environment";
 import { resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
 import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt,
   compileNativeRelayCapabilityCorrectionPrompt, compileNativeRelayRegenerationPrompt,
-  compilePostToolContinuationRecoveryPrompt } from "./prompt";
+  compileNativeRelayPatchStrategyCorrectionPrompt, compilePostToolContinuationRecoveryPrompt } from "./prompt";
 import { TurnBroker, type BrokerToolRequest, type BrokerToolResult } from "./turn-broker";
 import { ChatGptBrowserProgressFeed, ChatGptNativeRelayRuns, ChatGptTextFeed, ChatGptTraceFeed, chatGptCompactionSourceExecutionKey, chatGptNativeRelayExecutionKey, chatGptTurnExecutionKey, chatGptTurnSessions, type ChatGptBrowserOutcome, type ChatGptTraceEvent, type ChatGptTurnRuntime, type ChatGptTurnSession } from "./turn-execution";
 import { estimateChatGptWebUsage } from "./usage";
@@ -388,7 +389,7 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
               completedToolOutputs,
             }, logNativeRelayState);
             const maxAttempts = NATIVE_TOOL_RELAY_MAX_REGENERATIONS + 1;
-            let correctionReason: "active_tool_capability_denied" | undefined;
+            let correctionReason: "active_tool_capability_denied" | "patch_format_retry_exhausted" | undefined;
             for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
               const retryAttempt = attempt - 1;
               const baseBrowserTurnId = retryAttempt === 0
@@ -399,6 +400,10 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                 ? compileChatGptWebPrompt(parsed, turnCapabilities, undefined, true, relayNonce)
                 : correctionReason === "active_tool_capability_denied"
                   ? compileNativeRelayCapabilityCorrectionPrompt(
+                    parsed, turnCapabilities, relayNonce, retryAttempt,
+                  )
+                : correctionReason === "patch_format_retry_exhausted"
+                  ? compileNativeRelayPatchStrategyCorrectionPrompt(
                     parsed, turnCapabilities, relayNonce, retryAttempt,
                   )
                 : compileNativeRelayRegenerationPrompt(parsed, turnCapabilities, relayNonce, retryAttempt);
@@ -648,6 +653,59 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                 );
                 if (decision.type === "tool_calls") {
                   validateBatchTools(parsed, decision.requests);
+                  const patchFailureCallIds = nativePatchFormatFailureCallIds(parsed._rawBody, identity.turnId);
+                  const requestsPatch = decision.requests.some(request => request.wireName.toLowerCase() === "apply_patch");
+                  if (requestsPatch && patchFailureCallIds.length >= 2) {
+                    const completedPatchFailures = missionContext && missionRecovery
+                      ? missionRecovery.repository.listOperations(missionContext.mission.id).filter(operation => {
+                        const expected = operation.expectedEffect && typeof operation.expectedEffect === "object"
+                          ? operation.expectedEffect as Record<string, unknown> : undefined;
+                        return operation.status === "COMPLETED" && operation.toolName.toLowerCase() === "apply_patch"
+                          && typeof expected?.relayCallId === "string"
+                          && patchFailureCallIds.includes(expected.relayCallId);
+                      })
+                      : [];
+                    logNativeResponsesDiagnostic("patch_strategy_boundary", {
+                      traceId, browserTurnId, attempt, retryAttempt,
+                      patchFormatFailureCount: patchFailureCallIds.length,
+                      completedOperationCount: completedPatchFailures.length,
+                      physicalDispatch: false,
+                    });
+                    if (missionContext && completedPatchFailures.length >= 2) {
+                      const operationIds = completedPatchFailures.map(operation => operation.id);
+                      const handoff = encodeCodexAgentLoopHandoff({
+                        schemaVersion: 1,
+                        kind: "COMPLETED_OPERATION_RECONCILIATION",
+                        missionId: missionContext.mission.id,
+                        operationIds,
+                        traceId,
+                      });
+                      console.warn(`[chatgpt-web] native relay patch strategy boundary ${JSON.stringify({
+                        traceId, browserTurnId, missionId: missionContext.mission.id,
+                        patchFormatFailureCount: patchFailureCallIds.length,
+                        completedOperationCount: operationIds.length,
+                        physicalDispatch: false,
+                      })}`);
+                      relayState.decision("final");
+                      return { decision: { type: "final", content: handoff }, state: relayState };
+                    }
+                    if (attempt < maxAttempts) {
+                      correctionReason = "patch_format_retry_exhausted";
+                      relayState.abandoned("patch_format_retry_exhausted");
+                      continue;
+                    }
+                    throw new ChatGptWebAdapterError(
+                      `ChatGPT native relay repeated apply_patch after two authoritative patch-format failures (trace=${traceId})`,
+                      {
+                        status: 422,
+                        errorType: "invalid_request_error",
+                        code: "native_tool_relay_patch_retry_exhausted",
+                        retryable: false,
+                        metadata: { traceId, browserTurnId, attempts: attempt,
+                          patchFormatFailureCount: patchFailureCallIds.length, toolDispatched: false },
+                      },
+                    );
+                  }
                   const durableBatch = missionRecovery?.prepareToolBatch(parsed, decision.requests, browserTurnId);
                   if (durableBatch?.replayedTerminal.length && missionRecovery) {
                     const operationIds = durableBatch.replayedTerminal.map(operation => operation.id);

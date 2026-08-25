@@ -133,3 +133,54 @@ export function countNativeToolOutputs(body: unknown, currentTurnId?: string): n
   for (const item of input.slice(currentUserIndex + 1)) visit(item);
   return count;
 }
+
+function currentTurnInputItems(body: unknown, currentTurnId?: string): unknown[] {
+  const root = body && typeof body === "object" && !Array.isArray(body)
+    ? body as Record<string, unknown>
+    : undefined;
+  const input = Array.isArray(root?.input) ? root.input : [];
+  let currentUserIndex = -1;
+  let latestUserIndex = -1;
+  for (let index = 0; index < input.length; index += 1) {
+    const item = input[index];
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    if (record.type !== "message" || record.role !== "user") continue;
+    latestUserIndex = index;
+    const passthrough = record.internal_chat_message_metadata_passthrough;
+    const turnId = passthrough && typeof passthrough === "object" && !Array.isArray(passthrough)
+      ? (passthrough as Record<string, unknown>).turn_id
+      : undefined;
+    if (currentTurnId ? turnId === currentTurnId : true) currentUserIndex = index;
+  }
+  if (currentUserIndex < 0) currentUserIndex = latestUserIndex;
+  return input.slice(currentUserIndex + 1);
+}
+
+/**
+ * Returns authoritative apply_patch outputs rejected by the patch grammar in the current native
+ * Codex turn. This is structural protocol evidence only; it does not inspect source code or choose
+ * a repair. The call ids let Mission Runtime yield at a safe completed-operation boundary before a
+ * third physical patch attempt can be dispatched.
+ */
+export function nativePatchFormatFailureCallIds(body: unknown, currentTurnId?: string): string[] {
+  const toolNames = new Map<string, string>();
+  const failures: string[] = [];
+  for (const item of currentTurnInputItems(body, currentTurnId)) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    const callId = typeof record.call_id === "string" ? record.call_id : "";
+    if (!callId) continue;
+    if (record.type === "function_call" || record.type === "custom_tool_call") {
+      if (typeof record.name === "string") toolNames.set(callId, record.name);
+      continue;
+    }
+    if (record.type !== "function_call_output" && record.type !== "custom_tool_call_output") continue;
+    if (toolNames.get(callId)?.toLowerCase() !== "apply_patch") continue;
+    const output = typeof record.output === "string" ? record.output : JSON.stringify(record.output ?? null);
+    if (/(apply_patch verification failed|invalid hunk|invalid patch|patch failed|must be \*\*\* end patch)/i.test(output)) {
+      failures.push(callId);
+    }
+  }
+  return [...new Set(failures)];
+}

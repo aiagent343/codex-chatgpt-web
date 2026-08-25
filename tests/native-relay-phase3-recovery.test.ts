@@ -209,6 +209,58 @@ describe("Phase 3 native relay post-tool recovery", () => {
     database.close();
   });
 
+  test("third patch-format attempt yields to same-thread repair without physical dispatch", async () => {
+    const { database, repository, context } = harness();
+    let browserTurns = 0;
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+      browserTurns += 1;
+      const prepared = await turn.prepare();
+      const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V2_BEGIN:([a-f0-9]{32})\]\]\]/.exec(prepared.text)?.[1];
+      if (!nonce) throw new Error("nonce missing");
+      return encodeNativeToolRelayFrame({ decision: "tool_call", calls: [{
+        name: "apply_patch", arguments: {
+          input: `*** Begin Patch\n*** Update File: sample.py\n@@\n-bad-${browserTurns}\n+good-${browserTurns}\n*** End Patch`,
+        },
+      }] }, nonce);
+    };
+    const withPatchTool = (input: unknown[]): CodexParsedRequest => {
+      const parsed = request(input);
+      parsed.context.tools = [{ name: "apply_patch", description: "Patch files", parameters: {}, freeform: true }];
+      return parsed;
+    };
+
+    const first = await run(withPatchTool([user]));
+    const firstCall = first.find(event => event.type === "tool_call_start") as Extract<AdapterEvent, { type: "tool_call_start" }>;
+    expect(firstCall.name).toBe("apply_patch");
+    const failureOne = "apply_patch verification failed: invalid hunk at line 4";
+    const secondRequestItems = [user,
+      { type: "custom_tool_call", call_id: firstCall.id, name: "apply_patch", input: "patch-one" },
+      { type: "custom_tool_call_output", call_id: firstCall.id, output: failureOne }];
+    const second = await run(withPatchTool(secondRequestItems));
+    const secondCall = second.find(event => event.type === "tool_call_start") as Extract<AdapterEvent, { type: "tool_call_start" }>;
+    expect(secondCall.name).toBe("apply_patch");
+    const failureTwo = "apply_patch verification failed: invalid patch: The first line must be *** Begin Patch";
+    const third = await run(withPatchTool([...secondRequestItems,
+      { type: "custom_tool_call", call_id: secondCall.id, name: "apply_patch", input: "patch-two" },
+      { type: "custom_tool_call_output", call_id: secondCall.id, output: failureTwo }]));
+
+    expect(third.filter(event => event.type === "tool_call_start")).toHaveLength(0);
+    const handoffText = third.find(event => event.type === "text_delta") as Extract<AdapterEvent, { type: "text_delta" }>;
+    const handoff = parseCodexAgentLoopHandoff(handoffText.text);
+    expect(handoff).toMatchObject({ missionId: context.mission.id,
+      kind: "COMPLETED_OPERATION_RECONCILIATION" });
+    expect(handoff?.operationIds).toHaveLength(2);
+    expect(browserTurns).toBe(3);
+    const operations = repository.listOperations(context.mission.id);
+    expect(operations).toHaveLength(2);
+    expect(operations.every(operation => operation.toolName === "apply_patch"
+      && operation.status === "COMPLETED")).toBe(true);
+    const dispatches = database.sqlite.query(`SELECT COUNT(*) AS count FROM mission_checkpoints
+      WHERE mission_id=? AND event_type='TOOL_DISPATCHED'`).get(context.mission.id) as { count: number };
+    expect(dispatches.count).toBe(2);
+    database.close();
+  });
+
   test("ordinary failed Tool Results stay in native Codex history while the Runtime handoff stays structural", async () => {
     const { database, repository, coordinator, context } = harness();
     const parentCommand = "Get-ChildItem -Force -LiteralPath 'C:\\test\\Parent'";
