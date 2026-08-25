@@ -22,6 +22,7 @@ interface RunMessage {
     reasoning?: string;
     capabilities: ChatGptWebCapabilities;
     responseTextMode?: BrowserTurn["responseTextMode"];
+    forceTransportTier?: BrowserTurn["forceTransportTier"];
     prepared: CompiledChatGptWebPrompt;
   };
 }
@@ -110,6 +111,12 @@ async function run(message: RunMessage): Promise<void> {
   ) {
     throw new Error("Browser helper response text mode is invalid");
   }
+  if (
+    message.turn.forceTransportTier !== undefined
+    && !["direct", "attachment", "zip"].includes(message.turn.forceTransportTier)
+  ) {
+    throw new Error("Browser helper transport tier is invalid");
+  }
   const provider: CodexProviderConfig = {
     adapter: "chatgpt-web",
     baseUrl: "https://chatgpt.com",
@@ -129,6 +136,7 @@ async function run(message: RunMessage): Promise<void> {
     reasoning: message.turn.reasoning,
     capabilities: message.turn.capabilities,
     responseTextMode: message.turn.responseTextMode,
+    forceTransportTier: message.turn.forceTransportTier,
     prepare: async () => ({ ...message.turn.prepared, release: () => {} }),
     abortSignal: abortController.signal,
     onHeartbeat: () => writeProtocol({ type: "event", id: message.id, event: "heartbeat" }),

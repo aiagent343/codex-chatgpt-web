@@ -2,11 +2,14 @@ import { createHash } from "node:crypto";
 import { strToU8, zipSync } from "fflate";
 
 /**
- * Live launcher-composer probes on 2026-08-16 preserved one bounded insert through 200k
- * characters, while the second insert mutated the tail at 220k and above. Keep a margin below
- * that observed boundary and still verify every direct payload after insertion.
+ * Composer readback probes only prove that the DOM preserved the text; they do not prove that
+ * ChatGPT's conversation endpoint will accept the message. A real authenticated turn on
+ * 2026-08-25 accepted 109,949 chars / 112,855 UTF-8 bytes and rejected 145,957 chars /
+ * 154,577 bytes with ChatGPT's own "message too long" response. Keep a conservative direct tier
+ * below that observed server boundary and use the lossless attachment tier above it.
  */
-export const CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_CHARS = 180_000;
+export const CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_CHARS = 100_000;
+export const CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_UTF8_BYTES = 120_000;
 
 /** The ordinary-file tier stays well below ChatGPT's documented/UI-enforced 20 MB file bound. */
 export const CHATGPT_LOSSLESS_PLAIN_FILE_MAX_BYTES = 5_000_000;
@@ -151,6 +154,7 @@ export function createLosslessTransportPlan(
   const manifest = createLosslessAttachmentManifest(requestText, requestId);
   const selected = options.forceTier ?? (
     requestText.length <= CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_CHARS
+      && manifest.byteLength <= CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_UTF8_BYTES
       ? "direct"
       : manifest.byteLength <= CHATGPT_LOSSLESS_PLAIN_FILE_MAX_BYTES ? "attachment" : "zip"
   );

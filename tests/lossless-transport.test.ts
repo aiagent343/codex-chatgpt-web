@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { strFromU8, unzipSync } from "fflate";
 import {
   CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_CHARS,
+  CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_UTF8_BYTES,
   comparePromptIntegrity,
   createLosslessTransportPlan,
   losslessTransportFallbackTier,
@@ -24,6 +25,17 @@ test("LOSSLESS_DIRECT_SMALL_PAYLOAD preserves the exact source string", () => {
   expect(plan.composerText).toBe(specialText);
   expect(plan.files).toEqual([]);
   expect(plan.manifest).toMatchObject(promptIntegrity(specialText));
+});
+
+test("direct transport stays below both observed server-side char and UTF-8 byte bounds", () => {
+  const charBound = "a".repeat(CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_CHARS);
+  expect(createLosslessTransportPlan(charBound, "char-bound").tier).toBe("direct");
+  expect(createLosslessTransportPlan(`${charBound}a`, "char-over").tier).toBe("attachment");
+
+  const multibyte = "中".repeat(Math.floor(CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_UTF8_BYTES / 3) + 1);
+  expect(multibyte.length).toBeLessThan(CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_CHARS);
+  expect(Buffer.byteLength(multibyte, "utf8")).toBeGreaterThan(CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_UTF8_BYTES);
+  expect(createLosslessTransportPlan(multibyte, "byte-over").tier).toBe("attachment");
 });
 
 test("LARGE_PAYLOAD_SHA_VERIFIED uses exact UTF-8 request and manifest attachments", () => {

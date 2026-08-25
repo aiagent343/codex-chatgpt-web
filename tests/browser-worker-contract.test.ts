@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import type { Page } from "playwright-core";
 import { ChatGptWebAdapterError } from "../src/adapters/chatgpt-web/adapter-error";
-import { CHATGPT_BROWSER_NODE_FAILOVER_LIMIT, CHATGPT_BROWSER_SESSION_RECOVERY_LIMIT, CHATGPT_EMPTY_RESPONSE_ERROR, CHATGPT_PROMPT_INSERT_CHUNK_CHARS, ChatGptBrowserTurnReadiness, ChatGptBrowserWorker, ChatGptTurnActivityTracker, ChatGptTurnDomHealthTracker, ChatGptVisibleTraceTracker, MAX_CHATGPT_BROWSER_TABS, assertChatGptWebInputWithinContextWindow, browserDiagnosticCheckpoint, chatGptSubmissionEvidence, classifyChatGptBrowserSessionFailure, isChatGptAdvancedViewToggleSignals, isChatGptBrowserTransportFailureMessage, isRetryableChatGptBrowserNodeAvailabilityError, isRetryableChatGptEmptyResponse, isChatGptTraceControl, redactChatGptUiDiagnostic, resolveBrowserConfig, resolveChatGptToolConfirmation, runChatGptBrowserTurnWithEmptyResponseRetry, runChatGptBrowserTurnWithNodeFailoverRetry, runChatGptBrowserTurnWithSessionRecovery, selectChatGptBrowserRecoveryStrategy, throwIfChatGptRateLimitDialog, throwIfChatGptSessionFailureAlert, throwIfChatGptTerminalErrorAlert } from "../src/adapters/chatgpt-web/browser-worker";
+import { CHATGPT_BROWSER_NODE_FAILOVER_LIMIT, CHATGPT_BROWSER_SESSION_RECOVERY_LIMIT, CHATGPT_EMPTY_RESPONSE_ERROR, CHATGPT_PROMPT_INSERT_CHUNK_CHARS, ChatGptBrowserTurnReadiness, ChatGptBrowserWorker, ChatGptTurnActivityTracker, ChatGptTurnDomHealthTracker, ChatGptVisibleTraceTracker, MAX_CHATGPT_BROWSER_TABS, assertChatGptWebInputWithinContextWindow, browserDiagnosticCheckpoint, chatGptSubmissionEvidence, classifyChatGptBrowserSessionFailure, isChatGptAdvancedViewToggleSignals, isChatGptBrowserTransportFailureMessage, isRetryableChatGptBrowserNodeAvailabilityError, isRetryableChatGptEmptyResponse, isChatGptTraceControl, redactChatGptUiDiagnostic, resolveBrowserConfig, resolveChatGptToolConfirmation, runChatGptBrowserTurnWithEmptyResponseRetry, runChatGptBrowserTurnWithLosslessTransportFallback, runChatGptBrowserTurnWithNodeFailoverRetry, runChatGptBrowserTurnWithSessionRecovery, selectChatGptBrowserRecoveryStrategy, throwIfChatGptPromptTooLongAlert, throwIfChatGptRateLimitDialog, throwIfChatGptSessionFailureAlert, throwIfChatGptTerminalErrorAlert } from "../src/adapters/chatgpt-web/browser-worker";
 import { defaultChromeExecutable } from "../src/config";
 
 test("Codex context uses the owned CDP composer transport, never the operating-system clipboard", () => {
@@ -608,6 +608,72 @@ test("the known terminal ChatGPT error alert returns a structured retryable fail
     retryable: true,
   });
   expect(fixture.pressed).toEqual([]);
+});
+
+test("ChatGPT's response-scoped message-too-long rejection selects bounded attachment fallback", async () => {
+  const fixture = dialogPage("你提交的消息过长，请编辑后重新发送。");
+  await expect(throwIfChatGptPromptTooLongAlert(fixture.page, {
+    traceId: "trace-too-long",
+    tier: "direct",
+    sourceCharLength: 147_115,
+    sourceUtf8ByteLength: 155_735,
+  })).rejects.toMatchObject({
+    name: "ChatGptWebAdapterError",
+    status: 413,
+    code: "chatgpt_direct_transport_capacity",
+    retryable: true,
+    metadata: { transportTier: "direct", sourceCharLength: 147_115 },
+  });
+
+  const turn: { traceId: string; forceTransportTier?: "direct" | "attachment" | "zip" } = {
+    traceId: "trace-too-long",
+  };
+  const attempts: Array<{ traceId: string; forceTransportTier?: string }> = [];
+  const result = await runChatGptBrowserTurnWithLosslessTransportFallback(
+    turn,
+    async attempt => {
+      attempts.push({ traceId: attempt.traceId, forceTransportTier: attempt.forceTransportTier });
+      if (!attempt.forceTransportTier) {
+        throw new ChatGptWebAdapterError("direct rejected", {
+          status: 413,
+          errorType: "invalid_request_error",
+          code: "chatgpt_direct_transport_capacity",
+          retryable: true,
+        });
+      }
+      return "ATTACHMENT_OK";
+    },
+  );
+  expect(result).toBe("ATTACHMENT_OK");
+  expect(attempts).toEqual([
+    { traceId: "trace-too-long", forceTransportTier: undefined },
+    { traceId: "trace-too-long-att-r1", forceTransportTier: "attachment" },
+  ]);
+});
+
+test("lossless transport capacity fallback is bounded to one retry", async () => {
+  const turn: { traceId: string; forceTransportTier?: "direct" | "attachment" | "zip" } = {
+    traceId: "trace-too-long-bounded",
+  };
+  let attempts = 0;
+  await expect(runChatGptBrowserTurnWithLosslessTransportFallback(
+    turn,
+    async attempt => {
+      attempts += 1;
+      throw new ChatGptWebAdapterError("still too long", {
+        status: 413,
+        errorType: "invalid_request_error",
+        code: attempt.forceTransportTier
+          ? "chatgpt_lossless_transport_capacity_exhausted"
+          : "chatgpt_direct_transport_capacity",
+        retryable: !attempt.forceTransportTier,
+      });
+    },
+  )).rejects.toMatchObject({
+    code: "chatgpt_lossless_transport_capacity_exhausted",
+    retryable: false,
+  });
+  expect(attempts).toBe(2);
 });
 
 test("a failed subscription fetch is retryable and does not falsely invalidate ChatGPT login", async () => {

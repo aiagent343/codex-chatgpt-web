@@ -18,11 +18,13 @@ import {
 import { CHATGPT_MAX_INPUT_IMAGES, type CompiledChatGptWebPrompt, type ChatGptWebPromptImage } from "./prompt";
 import {
   CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_CHARS,
+  CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_UTF8_BYTES,
   comparePromptIntegrity,
   createLosslessTransportPlan,
   losslessTransportFallbackTier,
   promptIntegrity,
   type ChatGptLosslessTransportPlan,
+  type ChatGptLosslessTransportTier,
   type ChatGptPromptFilePayload,
   type ChatGptPromptIntegrityMismatch,
 } from "./lossless-transport";
@@ -219,6 +221,42 @@ export async function throwIfChatGptTerminalErrorAlert(scope: ChatGptTextScope):
   );
 }
 
+const CHATGPT_PROMPT_TOO_LONG_TEXT = /(?:你提交的消息过长(?:，请编辑后重新发送)?|(?:the )?(?:message|prompt)(?: you submitted)? is too long|maximum message length)/i;
+
+/** ChatGPT can preserve a composer payload exactly and still reject it at the conversation API. */
+export async function throwIfChatGptPromptTooLongAlert(
+  scope: ChatGptTextScope,
+  input: {
+    traceId: string;
+    tier: ChatGptLosslessTransportTier;
+    sourceCharLength: number;
+    sourceUtf8ByteLength: number;
+  },
+): Promise<void> {
+  const alert = scope.getByText(CHATGPT_PROMPT_TOO_LONG_TEXT).last();
+  if (!await alert.isVisible().catch(() => false)) return;
+  const direct = input.tier === "direct";
+  throw new ChatGptWebAdapterError(
+    direct
+      ? "ChatGPT rejected the direct composer request as too long; retry once with the lossless attachment transport"
+      : `ChatGPT rejected the ${input.tier} lossless request as too long`,
+    {
+      status: 413,
+      errorType: "invalid_request_error",
+      code: direct ? "chatgpt_direct_transport_capacity" : "chatgpt_lossless_transport_capacity_exhausted",
+      retryable: direct,
+      metadata: {
+        traceId: input.traceId,
+        browserTurnId: input.traceId,
+        phase: "post-submit",
+        transportTier: input.tier,
+        sourceCharLength: input.sourceCharLength,
+        sourceUtf8ByteLength: input.sourceUtf8ByteLength,
+      },
+    },
+  );
+}
+
 export async function resolveChatGptToolConfirmation(
   page: Page,
   appName: string,
@@ -316,6 +354,8 @@ export interface BrowserTurn {
    * Normal ChatGPT prose keeps the existing Markdown serialization path.
    */
   responseTextMode?: "markdown" | "visible-text";
+  /** Internal bounded retry override; never changes the public Responses contract. */
+  forceTransportTier?: ChatGptLosslessTransportTier;
   prepare: () => Promise<CompiledChatGptWebPrompt & { release: () => void }>;
   abortSignal?: AbortSignal;
   onHeartbeat?: () => void;
@@ -644,6 +684,31 @@ export async function runChatGptBrowserTurnWithEmptyResponseRetry<T extends {
       }
       onRetry?.(attempt + 1);
     }
+  }
+}
+
+export async function runChatGptBrowserTurnWithLosslessTransportFallback<T extends {
+  traceId: string;
+  abortSignal?: AbortSignal;
+  forceTransportTier?: ChatGptLosslessTransportTier;
+}>(
+  turn: T,
+  runAttempt: (attemptTurn: T) => Promise<string>,
+  onFallback?: (error: ChatGptWebAdapterError) => void,
+): Promise<string> {
+  try {
+    return await runAttempt(turn);
+  } catch (error) {
+    if (turn.abortSignal?.aborted
+      || turn.forceTransportTier !== undefined
+      || !(error instanceof ChatGptWebAdapterError)
+      || error.code !== "chatgpt_direct_transport_capacity") throw error;
+    onFallback?.(error);
+    return runAttempt({
+      ...turn,
+      traceId: `${turn.traceId}-att-r1`,
+      forceTransportTier: "attachment",
+    });
   }
 }
 
@@ -1393,12 +1458,19 @@ export class ChatGptBrowserWorker {
         if (isLauncherBrowserHelper) {
           return runChatGptBrowserTurnWithNodeFailoverRetry(
             attemptTurn,
-            nodeAttemptTurn => runChatGptBrowserTurnWithEmptyResponseRetry(
+            nodeAttemptTurn => runChatGptBrowserTurnWithLosslessTransportFallback(
               nodeAttemptTurn,
-              emptyAttemptTurn => this.runExclusive(emptyAttemptTurn),
-              attempt => console.warn(
-                `[chatgpt-web] browser turn ${nodeAttemptTurn.traceId} produced an empty response;`
-                + ` retrying in a fresh Temporary Chat attempt=${attempt}/${CHATGPT_EMPTY_RESPONSE_RETRY_LIMIT}`,
+              transportAttemptTurn => runChatGptBrowserTurnWithEmptyResponseRetry(
+                transportAttemptTurn,
+                emptyAttemptTurn => this.runExclusive(emptyAttemptTurn),
+                attempt => console.warn(
+                  `[chatgpt-web] browser turn ${transportAttemptTurn.traceId} produced an empty response;`
+                  + ` retrying in a fresh Temporary Chat attempt=${attempt}/${CHATGPT_EMPTY_RESPONSE_RETRY_LIMIT}`,
+                ),
+              ),
+              error => console.warn(
+                `[chatgpt-web] browser turn ${nodeAttemptTurn.traceId} direct request rejected as too long;`
+                + ` retrying once with lossless attachment transport code=${error.code}`,
               ),
             ),
             async (attempt, error) => {
@@ -1418,7 +1490,14 @@ export class ChatGptBrowserWorker {
         }
         return runChatGptBrowserTurnWithNodeFailoverRetry(
           attemptTurn,
-          nodeAttemptTurn => this.runExclusive(nodeAttemptTurn),
+          nodeAttemptTurn => runChatGptBrowserTurnWithLosslessTransportFallback(
+            nodeAttemptTurn,
+            transportAttemptTurn => this.runExclusive(transportAttemptTurn),
+            error => console.warn(
+              `[chatgpt-web] browser turn ${nodeAttemptTurn.traceId} direct request rejected as too long;`
+              + ` retrying once with lossless attachment transport code=${error.code}`,
+            ),
+          ),
           (attempt, error) => console.warn(
             `[chatgpt-web] browser turn ${attemptTurn.traceId} node failover`
             + ` attempt=${attempt}/${CHATGPT_BROWSER_NODE_FAILOVER_LIMIT}`
@@ -2770,7 +2849,11 @@ export class ChatGptBrowserWorker {
       diagnosticPage = page;
       readiness.transition("browser_ready");
       await diagnostics.capture(page, "browser-page-acquired");
-      let transportPlan = createLosslessTransportPlan(prepared.text, turn.traceId);
+      let transportPlan = createLosslessTransportPlan(
+        prepared.text,
+        turn.traceId,
+        turn.forceTransportTier ? { forceTier: turn.forceTransportTier } : {},
+      );
       if (
         transportPlan.tier === "attachment"
         && transportPlan.files.length + prepared.images.length > CHATGPT_MAX_INPUT_IMAGES
@@ -2781,6 +2864,7 @@ export class ChatGptBrowserWorker {
       diagnostics.record("lossless-transport-plan", {
         tier: transportPlan.tier,
         preferredDirectMaxChars: CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_CHARS,
+        preferredDirectMaxUtf8Bytes: CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_UTF8_BYTES,
         sourceCharLength: sourceIntegrity.charLength,
         sourceUtf8ByteLength: sourceIntegrity.byteLength,
         sourceSha256: sourceIntegrity.sha256,
@@ -2991,6 +3075,12 @@ export class ChatGptBrowserWorker {
         }
 
         await throwIfChatGptSessionFailureAlert(page);
+        await throwIfChatGptPromptTooLongAlert(responseTurn, {
+          traceId: turn.traceId,
+          tier: transportPlan.tier,
+          sourceCharLength: sourceIntegrity.charLength,
+          sourceUtf8ByteLength: sourceIntegrity.byteLength,
+        });
         await throwIfChatGptTerminalErrorAlert(responseTurn);
 
         if (mode.localTools && await resolveChatGptToolConfirmation(
