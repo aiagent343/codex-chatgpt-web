@@ -20,7 +20,7 @@ import { KnownFolderResolutionError, resolveWindowsKnownFolderAsync } from "./kn
 import { parseCodexAgentLoopHandoff } from "./mission/agent-loop-handoff";
 import { AutonomousModeController } from "./autonomous/controller";
 import type { AutonomousTurnDecision } from "./autonomous/controller";
-import type { AutonomousContinuationInput } from "./autonomous/turn-pump";
+import { AutonomousTurnPump, type AutonomousContinuationInput } from "./autonomous/turn-pump";
 import type { AutonomousVerificationCoordinator } from "./autonomous/verification-coordinator";
 import { MissionRecoveryController } from "./autonomous/recovery-controller";
 import { ModelGenerationRecoveryController } from "./model-generation-recovery";
@@ -156,6 +156,7 @@ export class ConversationManager {
   private readonly modelGenerationRecovery: ModelGenerationRecoveryController | null;
   private readonly failureDiagnostics: MissionFailureDiagnosticController | null;
   private readonly modelRouter: ModelRouter | null;
+  private readonly missionTurnPump: AutonomousTurnPump | null;
   private readonly pendingCapacityRetries = new Map<string, PendingCapacityRetry>();
 
   constructor(
@@ -179,6 +180,8 @@ export class ConversationManager {
     this.failureDiagnostics = missionRecovery ? new MissionFailureDiagnosticController(missionRecovery) : null;
     this.modelRouter = missionRecovery && this.failureDiagnostics
       ? new ModelRouter(missionRecovery, this.failureDiagnostics) : null;
+    this.missionTurnPump = autonomousMode?.turnPump
+      ?? (missionRecovery ? new AutonomousTurnPump(missionRecovery) : null);
   }
 
   activeTurnCount(): number {
@@ -1330,6 +1333,15 @@ export class ConversationManager {
     const activeMissionId = this.active?.runId === runId ? this.active.missionId : undefined;
     if (!activeMissionId || !this.missionRecovery || handoff.missionId !== activeMissionId) {
       throw new Error("Codex agent-loop handoff does not match the active Mission");
+    }
+    const structuralDecision = this.missionTurnPump?.decideAfterHandoff(activeMissionId, handoff);
+    if (structuralDecision?.action === "REPAIR_WAITING_USER") {
+      this.handleAutonomousRepairWaitingUser(conversation, runId, activeMissionId, structuralDecision);
+      return;
+    }
+    if (structuralDecision?.action === "HANDOFF") {
+      this.handlePreparedCodexAgentLoopHandoff(conversation, runId, activeMissionId, structuralDecision);
+      return;
     }
     const outcome = this.missionRecovery.prepareCodexAgentLoopTurn(activeMissionId, handoff.operationIds);
     this.handlePreparedCodexAgentLoopHandoff(conversation, runId, activeMissionId,

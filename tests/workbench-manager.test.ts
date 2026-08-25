@@ -10,6 +10,7 @@ import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-
 import { MissionRepository } from "../src/workbench/mission/repository";
 import { MissionJournalFlusher } from "../src/workbench/mission/journal";
 import { MissionRecoveryCoordinator } from "../src/workbench/mission/recovery";
+import { AutonomousModeController } from "../src/workbench/autonomous/controller";
 import type { CodexJsonEvent, CodexRunResult, CodexRunner, RunTurnOptions } from "../src/workbench/types";
 
 type Script = (options: RunTurnOptions, emit: (event: CodexJsonEvent) => Promise<void>, signal: AbortSignal) => Promise<CodexRunResult>;
@@ -217,6 +218,83 @@ describe("ConversationManager", () => {
       .toHaveLength(1);
     expect(database.listMessages(conversation.id).some(message => message.metadata.code === "mission_waiting_user"))
       .toBe(false);
+    database.close();
+  });
+
+  test("default mode applies bounded repair escalation before a same-thread handoff", async () => {
+    const path = mkdtempSync(join(tmpdir(), "cww-manager-default-repair-escalation-"));
+    temporaryDirectories.push(path);
+    const database = new WorkbenchDatabase(join(path, "workbench.sqlite"));
+    const repository = new MissionRepository(database);
+    const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "manager-default-repair-escalation" });
+    const autonomousMode = new AutonomousModeController(recovery, false);
+    const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b0908ae";
+    const prompts: string[] = [];
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn(options, emit) {
+      prompts.push(options.prompt);
+      await emit({ type: "thread.started", thread_id: threadId });
+      if (prompts.length === 1) {
+        const mission = repository.database.sqlite.query("SELECT id FROM missions").get() as { id: string };
+        const missionRecord = repository.getMission(mission.id)!;
+        const attempt = repository.listAttempts(mission.id).at(-1)!;
+        const operationIds: string[] = [];
+        for (const ordinal of [1, 2]) {
+          let operation = repository.prepareOperation({ missionId: mission.id,
+            stepId: missionRecord.currentStepId!, attemptId: attempt.id,
+            operationKey: `default-malformed-patch-${ordinal}`, toolName: "apply_patch",
+            safetyClass: "VERIFIABLE_SIDE_EFFECT",
+            operationInput: { input: `*** Begin Patch\n*** Update File: calculator.py\n@@ malformed-${ordinal}` } },
+          missionRecord.fencingToken);
+          operation = repository.transitionOperation(operation.id, "DISPATCHING", missionRecord.fencingToken);
+          operation = repository.transitionOperation(operation.id, "DISPATCHED", missionRecord.fencingToken);
+          operation = repository.transitionOperation(operation.id, "COMPLETED", missionRecord.fencingToken, {
+            output: { type: "custom_tool_call_output",
+              output: "apply_patch verification failed: invalid hunk; not a valid hunk header" },
+          });
+          operationIds.push(operation.id);
+        }
+        await emit({ type: "item.completed", item: { id: "handoff", type: "agent_message",
+          text: encodeCodexAgentLoopHandoff({ schemaVersion: 1, kind: "COMPLETED_OPERATION_RECONCILIATION",
+            missionId: mission.id, operationIds, traceId: "default-repair-escalation" }) } });
+      } else if (prompts.length === 2) {
+        expect(options.threadId).toBe(threadId);
+        expect(options.prompt).toContain("apply_patch is prohibited");
+        expect(options.prompt).toContain("use Get-Content");
+        expect(options.prompt).toContain("whole-file rewrite or a Python file-editing script");
+        await emit({ type: "item.completed", item: { id: "final", type: "agent_message",
+          text: "The repair converged using a different structural strategy." } });
+      } else {
+        expect(options.threadId).toBe(threadId);
+        const nonce = /<ZLP_VERIFY nonce="([a-f0-9]{32})">/.exec(options.prompt)?.[1];
+        if (!nonce) throw new Error("verifier nonce missing");
+        await emit({ type: "item.completed", item: { id: "verified", type: "agent_message",
+          text: `<ZLP_VERIFY nonce="${nonce}"><RESULT>PASS</RESULT><REASON_CODE>verified</REASON_CODE>`
+            + `<GAPS>NONE</GAPS></ZLP_VERIFY nonce="${nonce}">` } });
+      }
+      await emit({ type: "turn.completed" });
+      return { exitCode: 0, threadId, stderr: "", cancelled: false };
+    } };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(path, "workbench.log")),
+      undefined, recovery, undefined, autonomousMode);
+    expect(manager.autonomousEngineerModeEnabled()).toBe(false);
+    const conversation = manager.createConversation({ cwd: path, model: "chatgpt-web/medium" });
+
+    await manager.submitTurn(conversation.id, "Repair a file and verify the result.");
+    await waitFor(() => manager.activeTurnCount() === 0, 4_000);
+
+    expect(prompts).toHaveLength(3);
+    const mission = repository.latestMissionForConversation(conversation.id)!;
+    expect(mission.status).toBe("COMPLETED");
+    expect(repository.listCheckpoints(mission.id).some(checkpoint => {
+      const state = checkpoint.state as Record<string, unknown>;
+      return state.missionEvent === "AUTONOMOUS_REPAIR_ESCALATED"
+        && state.repairLevel === 2
+        && Array.isArray(state.prohibitedToolNames)
+        && state.prohibitedToolNames.includes("apply_patch");
+    })).toBe(true);
+    expect(repository.listOperations(mission.id)).toHaveLength(2);
+    expect(repository.listOperations(mission.id).every(operation => operation.status === "COMPLETED")).toBe(true);
+    expect(new Set(repository.listOperations(mission.id).map(operation => operation.operationKey)).size).toBe(2);
     database.close();
   });
 

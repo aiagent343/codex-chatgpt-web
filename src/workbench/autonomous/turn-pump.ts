@@ -64,6 +64,15 @@ export class AutonomousTurnPump {
       }
       return { action: "CANDIDATE_FINAL" };
     }
+    return this.decideAfterHandoff(missionId, handoff);
+  }
+
+  /**
+   * Applies structural liveness and bounded repair policy to an already parsed native Codex
+   * handoff. This reliability boundary is valid even when the optional Autonomous Engineer
+   * feature flag is disabled: no plan or code semantics are generated here.
+   */
+  decideAfterHandoff(missionId: string, handoff: CodexAgentLoopHandoff): AutonomousTurnPumpDecision {
     if (handoff.missionId !== missionId) {
       throw new Error("Autonomous Codex handoff does not match the active Mission");
     }
