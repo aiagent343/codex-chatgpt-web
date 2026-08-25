@@ -115,7 +115,7 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     expect(() => item.repository.transitionMission(mission.id, "COMPLETED", mission.fencingToken)).toThrow("verifier PASS");
   });
 
-  test("uncorrected nonzero tool exit is a recoverable gap but later success resolves it", () => {
+  test("completed nonzero tool output is durably resolved and remains semantic Agent evidence", () => {
     const item = fixture("run a command");
     const mission = item.repository.getMission(item.context.mission.id)!;
     const contract = item.repository.getAcceptanceContract(mission.id)!;
@@ -129,7 +129,9 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     item.repository.transitionOperation(failed.id, "COMPLETED", mission.fencingToken, {
       output: { type: "function_call_output", output: "Exit code: 1\nOutput:\nCommandNotFoundException" },
     });
-    expect(item.verifier.verifyDeterministic(mission.id, item.root).status).toBe("FAIL_RECOVERABLE");
+    const failedResult = item.verifier.verifyDeterministic(mission.id, item.root);
+    expect(failedResult.status).toBe("PASS");
+    expect(failedResult.requirements[0]?.evidenceRefs).toContain(`operation:${failed.id}`);
     const corrected = item.repository.prepareOperation({ missionId: mission.id, stepId: item.context.step.id,
       attemptId: item.context.attempt.id, operationKey: "corrected", toolName: "shell_command", safetyClass: "READ_ONLY",
       operationInput: { command: "Get-Date" } }, mission.fencingToken);
@@ -137,6 +139,31 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     item.repository.transitionOperation(corrected.id, "DISPATCHED", mission.fencingToken);
     item.repository.transitionOperation(corrected.id, "COMPLETED", mission.fencingToken, { output: { exitCode: 0, output: "date" } });
     expect(item.verifier.verifyDeterministic(mission.id, item.root).status).toBe("PASS");
+  });
+
+  test("completed tool failure reaches semantic verification instead of operation gap repair", () => {
+    const item = fixture("diagnose and fix the project");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = item.repository.getAcceptanceContract(mission.id)!;
+    contract.requirements = [
+      requirement("REQ_OP", "OPERATION_RESOLUTION"),
+      { ...requirement("REQ_SEMANTIC", "SEMANTIC_COMPLETENESS"), verificationMode: "MODEL_ASSISTED" },
+    ];
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    const failed = item.repository.prepareOperation({ missionId: mission.id, stepId: item.context.step.id,
+      attemptId: item.context.attempt.id, operationKey: "failed-semantic-input", toolName: "shell_command",
+      safetyClass: "READ_ONLY", operationInput: { command: "Get-Dat" } }, mission.fencingToken);
+    item.repository.transitionOperation(failed.id, "DISPATCHING", mission.fencingToken);
+    item.repository.transitionOperation(failed.id, "DISPATCHED", mission.fencingToken);
+    item.repository.transitionOperation(failed.id, "COMPLETED", mission.fencingToken, {
+      output: { type: "function_call_output", output: "Exit code: 1\nOutput:\nCommandNotFoundException" },
+    });
+    const outcome = item.completion.begin(mission.id, "I cannot complete the requested fix.", item.root);
+    expect(outcome.action).toBe("MODEL_VERIFY");
+    if (outcome.action === "MODEL_VERIFY") {
+      expect(outcome.deterministic.gaps).toEqual([]);
+      expect(outcome.prompt).toContain("CommandNotFoundException");
+    }
   });
 
   test("OPERATION_RESOLUTION reconciles legacy tool_search from current SQLite state", () => {

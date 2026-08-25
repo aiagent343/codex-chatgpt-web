@@ -387,6 +387,11 @@ describe("ConversationManager", () => {
         await emit({ type: "item.completed", item: { id: "final", type: "agent_message",
           text: "The long task continued after new evidence and is now complete." } });
       } else if (call === 12) {
+        const nonce = /<ZLP_VERIFY nonce="([a-f0-9]{32})">/.exec(options.prompt)?.[1];
+        if (!nonce) throw new Error("verifier nonce missing");
+        await emit({ type: "item.completed", item: { id: "verification-failed", type: "agent_message",
+          text: `<ZLP_VERIFY nonce="${nonce}"><RESULT>FAIL_RECOVERABLE</RESULT><REASON_CODE>last_tool_failed</REASON_CODE><GAPS>The final read-only command failed and the claimed result is incomplete.</GAPS></ZLP_VERIFY nonce="${nonce}">` } });
+      } else if (call === 13) {
         await emitOperation(4, 0);
         await emit({ type: "item.completed", item: { id: "repaired-final", type: "agent_message",
           text: "The verifier gap was repaired in the same thread and all operations are resolved." } });
@@ -407,7 +412,7 @@ describe("ConversationManager", () => {
 
     const mission = repository.latestMissionForConversation(conversation.id)!;
     const messages = database.listMessages(conversation.id);
-    expect(prompts).toHaveLength(13);
+    expect(prompts).toHaveLength(14);
     expect(mission.status).toBe("COMPLETED");
     expect(repository.listAttempts(mission.id).filter(attempt => attempt.component === "codex-agent-loop-handoff"))
       .toHaveLength(10);

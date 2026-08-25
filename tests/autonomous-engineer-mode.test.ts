@@ -36,6 +36,32 @@ function missionCompletion(manager: ConversationManager, conversationId: string,
   });
 }
 
+async function waitForManagerQuiescence(
+  manager: ConversationManager,
+  database: WorkbenchDatabase,
+  timeout = 4_000,
+): Promise<void> {
+  const deadline = Date.now() + timeout;
+  let stableSamples = 0;
+  while (Date.now() < deadline) {
+    const states = database.sqlite.query(
+      "SELECT state_json FROM mission_checkpoints WHERE event_type='MODEL_CONTINUATION'",
+    ).all() as Array<{ state_json: string }>;
+    const events = states.map(row => (JSON.parse(row.state_json) as { missionEvent?: string }).missionEvent);
+    const queued = events.filter(event => event === "AUTONOMOUS_TURN_QUEUED").length;
+    const settled = events.filter(event => event === "AUTONOMOUS_TURN_DISPATCH_COMPLETED"
+      || event === "AUTONOMOUS_TURN_DISPATCH_FAILED").length;
+    if (manager.activeTurnCount() === 0 && queued === settled) {
+      stableSamples += 1;
+      if (stableSamples >= 5) return;
+    } else {
+      stableSamples = 0;
+    }
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  throw new Error("Timed out waiting for Autonomous Engineer Mode to become durably quiescent");
+}
+
 describe("Autonomous Engineer Mode", () => {
   test("feature flag is disabled by default and requires an explicit true value", () => {
     expect(autonomousEngineerModeEnabled({})).toBe(false);
@@ -131,9 +157,7 @@ describe("Autonomous Engineer Mode", () => {
     const completed = missionCompletion(manager, conversation.id);
     await manager.submitTurn(conversation.id, goal);
     await completed;
-    for (let attempt = 0; attempt < 100 && manager.activeTurnCount() > 0; attempt += 1) {
-      await new Promise(resolve => setTimeout(resolve, 5));
-    }
+    await waitForManagerQuiescence(manager, database);
     expect(manager.activeTurnCount()).toBe(0);
 
     const mission = repository.latestMissionForConversation(conversation.id)!;
@@ -210,6 +234,12 @@ describe("Autonomous Engineer Mode", () => {
             text: "项目已经创建，但测试当前未通过。" } });
         } else if (prompts.length === 4) {
           expect(options.threadId).toBe(threadId);
+          const nonce = /<ZLP_VERIFY nonce="([a-f0-9]{32})">/.exec(options.prompt)?.[1];
+          if (!nonce) throw new Error("verifier nonce missing");
+          await emit({ type: "item.completed", item: { id: "verification-failed", type: "agent_message",
+            text: `<ZLP_VERIFY nonce="${nonce}"><RESULT>FAIL_RECOVERABLE</RESULT><REASON_CODE>tests_failed</REASON_CODE><GAPS>The test suite is still failing and must be repaired.</GAPS></ZLP_VERIFY nonce="${nonce}">` } });
+        } else if (prompts.length === 5) {
+          expect(options.threadId).toBe(threadId);
           expect(options.prompt).toContain("verification found unmet requirements");
           await emitTool("test-repaired", "phase-c-test-repaired", "bun test --rerun", "2 pass, 0 fail", 0,
             "READ_ONLY");
@@ -233,6 +263,7 @@ describe("Autonomous Engineer Mode", () => {
     const completed = missionCompletion(manager, conversation.id);
     await manager.submitTurn(conversation.id, goal);
     await completed;
+    await waitForManagerQuiescence(manager, database);
 
     const mission = repository.latestMissionForConversation(conversation.id)!;
     const messages = database.listMessages(conversation.id);
@@ -247,7 +278,7 @@ describe("Autonomous Engineer Mode", () => {
 
     expect(mission.status).toBe("COMPLETED");
     expect(mission.goal).toBe(goal);
-    expect(prompts).toHaveLength(5);
+    expect(prompts).toHaveLength(6);
     expect(messages.filter(message => message.eventType === "USER")).toHaveLength(1);
     expect(messages.filter(message => message.eventType === "TOOL_OUTPUT")).toHaveLength(3);
     expect(repository.listAttempts(mission.id).filter(value => value.component === "verify-gap-repair")).toHaveLength(1);
@@ -319,6 +350,12 @@ describe("Autonomous Engineer Mode", () => {
             text: "计算器项目文件已创建，测试已执行。" } });
         } else if (prompts.length === 2) {
           expect(options.threadId).toBe(threadId);
+          const nonce = /<ZLP_VERIFY nonce="([a-f0-9]{32})">/.exec(options.prompt)?.[1];
+          if (!nonce) throw new Error("verifier nonce missing");
+          await emit({ type: "item.completed", item: { id: "verification-failed", type: "agent_message",
+            text: `<ZLP_VERIFY nonce="${nonce}"><RESULT>FAIL_RECOVERABLE</RESULT><REASON_CODE>calculator_tests_failed</REASON_CODE><GAPS>The calculator tests fail because subtract is missing.</GAPS></ZLP_VERIFY nonce="${nonce}">` } });
+        } else if (prompts.length === 3) {
+          expect(options.threadId).toBe(threadId);
           expect(options.prompt).toContain("verification found unmet requirements");
           await emitTool("repair-code", "repair calculator.py", "subtract implemented", 0, "VERIFIABLE_SIDE_EFFECT", () =>
             writeFileSync(join(root, "calculator.py"),
@@ -344,6 +381,7 @@ describe("Autonomous Engineer Mode", () => {
     const completed = missionCompletion(manager, conversation.id);
     await manager.submitTurn(conversation.id, goal);
     await completed;
+    await waitForManagerQuiescence(manager, database);
 
     const mission = repository.latestMissionForConversation(conversation.id)!;
     const checkpoints = repository.listCheckpoints(mission.id).map(value => value.state as Record<string, unknown>);
@@ -355,7 +393,7 @@ describe("Autonomous Engineer Mode", () => {
 
     expect(messages.filter(value => value.eventType === "USER")).toHaveLength(1);
     expect(mission.status).toBe("COMPLETED");
-    expect(prompts).toHaveLength(3);
+    expect(prompts).toHaveLength(4);
     expect(attempts.every(value => !value.codexThreadId || value.codexThreadId === threadId)).toBe(true);
     expect(projected.planSource).toBe("CODEX");
     expect(projected.runtimeGeneratedPlan).toBe(false);
@@ -461,6 +499,7 @@ describe("Autonomous Engineer Mode", () => {
     const completed = missionCompletion(manager, conversation.id);
     await manager.submitTurn(conversation.id, "Complete one recoverable autonomous task");
     await completed;
+    await waitForManagerQuiescence(manager, database);
 
     const mission = repository.latestMissionForConversation(conversation.id)!;
     const ledger = autonomous.missionRecovery.ledger.list(mission.id);

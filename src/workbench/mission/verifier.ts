@@ -150,23 +150,11 @@ export class MissionVerifier {
         else current = resultFor(requirement, "PASS", "No unknown non-idempotent operation exists");
       } else if (requirement.type === "OPERATION_RESOLUTION") {
         const unresolved = operations.filter(operation => !isOperationTerminal(operation.status));
-        const completedByTime = operations.filter(operation => operation.status === "COMPLETED")
-          .sort((left, right) => (left.completedAt ?? left.updatedAt).localeCompare(right.completedAt ?? right.updatedAt));
-        const lastSuccessfulIndex = completedByTime.findLastIndex(operation => {
-          const exitCode = operationExitCode(operation.output);
-          return exitCode === null || exitCode === 0;
-        });
-        const failedWithoutLaterSuccess = completedByTime.filter((operation, index) => {
-          const exitCode = operationExitCode(operation.output);
-          return exitCode !== null && exitCode !== 0 && index > lastSuccessfulIndex;
-        });
-        if (unresolved.length || failedWithoutLaterSuccess.length) {
-          const evidenceIds = [...unresolved, ...failedWithoutLaterSuccess].map(value => `operation:${value.id}`);
-          current = resultFor(requirement, "FAIL",
-            `${unresolved.length} unresolved and ${failedWithoutLaterSuccess.length} uncorrected failed operation(s)`, evidenceIds);
+        if (unresolved.length) {
+          const evidenceIds = unresolved.map(value => `operation:${value.id}`);
+          current = resultFor(requirement, "FAIL", `${unresolved.length} unresolved operation(s)`, evidenceIds);
           gaps.push(gap(gaps.length + 1, requirement, "all dispatched operations COMPLETED or safely CANCELLED",
-            [...unresolved.map(value => `${value.toolName}:${value.status}`),
-              ...failedWithoutLaterSuccess.map(value => `${value.toolName}:exit=${operationExitCode(value.output)}`)].join(", ")));
+            unresolved.map(value => `${value.toolName}:${value.status}`).join(", ")));
         } else current = resultFor(requirement, "PASS", `${operations.length} durable operation(s) resolved`, operations.map(value => `operation:${value.id}`));
       } else if (requirement.type === "DIRECTORY_EXISTS") {
         const path = String(requirement.expected?.path ?? "");

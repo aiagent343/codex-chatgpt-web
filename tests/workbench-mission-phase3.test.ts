@@ -352,6 +352,9 @@ describe("Mission Runtime Phase 3 durable operations", () => {
     expect(classifyOperationSafety(request("[System.IO.File]::WriteAllText('x.txt','value')"))).toBe("VERIFIABLE_SIDE_EFFECT");
     const wrappedReadOnly = String.raw`"C:\Users\PC\.cache\codex\pwsh.exe" -NoProfile -Command "Write-Output 'scan'; Get-ChildItem -LiteralPath 'F:\project' | Select-Object -First 5; Get-Content -LiteralPath 'F:\project\config.json'"`;
     expect(classifyOperationSafety(request(wrappedReadOnly))).toBe("READ_ONLY");
+    expect(classifyOperationSafety(request("$root='F:\\\\work'; $file=Join-Path $root 'main.py'; "
+      + "$origin=Split-Path -Parent $file; Get-ChildItem -LiteralPath $origin | ForEach-Object { Write-Output $_.FullName }")))
+      .toBe("READ_ONLY");
     const wrappedMutation = String.raw`"C:\Users\PC\.cache\codex\pwsh.exe" -NoProfile -Command "Get-Content x.txt; Remove-Item x.txt"`;
     expect(classifyOperationSafety(request(wrappedMutation))).toBe("VERIFIABLE_SIDE_EFFECT");
     const wrappedUnknown = String.raw`"C:\Users\PC\.cache\codex\pwsh.exe" -NoProfile -Command "Get-Content x.txt; Invoke-Expression $value"`;
