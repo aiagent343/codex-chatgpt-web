@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { existingAbsoluteDirectory, resolveNewConversationCwd } from "../src/workbench/cwd";
+import { existingAbsoluteDirectory, explicitWorkspaceDirectory, resolveNewConversationCwd } from "../src/workbench/cwd";
 import { WorkbenchDatabase } from "../src/workbench/database";
 import { launchWorkbench, type WorkbenchServerHandle } from "../src/workbench/server";
 
@@ -165,8 +165,18 @@ describe("Workbench stale CWD recovery", () => {
   test("front-end separates selected conversation CWD from a new-conversation candidate", () => {
     const source = readFileSync(join(import.meta.dir, "..", "src", "workbench", "web", "app.js"), "utf8");
     expect(source).toContain("state.cwdExplicitlyEdited ? byId(\"cwd\").value.trim() : undefined");
-    expect(source).toContain("rememberCwd: state.cwdExplicitlyEdited");
+    expect(source).toContain("rememberCwd: false");
     expect(source).toContain("if (state.cwdExplicitlyEdited)");
     expect(source).toContain("原工作目录已不存在");
+  });
+
+  test("an initial goal resolves one explicit existing Windows workspace without guessing among multiple paths", () => {
+    const root = temporaryRoot();
+    const workspace = join(root, "MT5 AI 项目");
+    const other = join(root, "另一个项目");
+    mkdirSync(workspace); mkdirSync(other);
+    expect(explicitWorkspaceDirectory(`请修复 ${workspace}，完成后运行测试。`)).toBe(resolve(workspace));
+    expect(explicitWorkspaceDirectory(`compare ${workspace} and ${other}`)).toBeNull();
+    expect(explicitWorkspaceDirectory("只分析当前目录，不包含绝对路径")).toBeNull();
   });
 });

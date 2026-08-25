@@ -649,6 +649,34 @@ export class MissionRepository {
     return operationFromRow(this.database.sqlite.query("SELECT * FROM mission_operations WHERE id=?").get(id));
   }
 
+  bindOperationExecution(id: string, expectedFencingToken: number, fields: {
+    codexItemId: string; command?: string;
+  }): MissionOperationRecord {
+    const current = this.getOperation(id);
+    if (!current) throw new MissionRuntimeError("Mission operation not found", "not_found");
+    if (isOperationTerminal(current.status)) return current;
+    const previous = current.observedEffect && typeof current.observedEffect === "object"
+      && !Array.isArray(current.observedEffect) ? current.observedEffect as Record<string, unknown> : {};
+    if (typeof previous.codexItemId === "string" && previous.codexItemId !== fields.codexItemId) {
+      throw new MissionRuntimeError("Operation is already bound to another Codex execution item", "operation_identity_conflict");
+    }
+    const observedEffect = { ...previous, codexItemId: fields.codexItemId,
+      ...(fields.command ? { codexExecutionCommand: fields.command } : {}) };
+    if (previous.codexItemId === fields.codexItemId
+      && (fields.command === undefined || previous.codexExecutionCommand === fields.command)) return current;
+    const timestamp = now();
+    this.database.sqlite.transaction(() => {
+      this.assertFence(current.missionId, expectedFencingToken);
+      this.database.sqlite.query(`UPDATE mission_operations SET observed_effect_json=?,updated_at=?,version=version+1
+        WHERE id=?`).run(json(observedEffect), timestamp, id);
+      this.insertCheckpoint({ missionId: current.missionId, stepId: current.stepId, attemptId: current.attemptId,
+        operationId: current.id, eventType: "MISSION_STATE_CHANGE",
+        state: { missionEvent: "TOOL_EXECUTION_CORRELATED", operationId: current.id,
+          codexItemId: fields.codexItemId } }, expectedFencingToken, timestamp);
+    })();
+    return this.getOperation(id)!;
+  }
+
   reopenSafeOperation(id: string, expectedFencingToken: number): MissionOperationRecord {
     const current = this.getOperation(id);
     if (!current) throw new MissionRuntimeError("Mission operation not found", "not_found");

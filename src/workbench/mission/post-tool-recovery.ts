@@ -256,29 +256,40 @@ export class PostToolRecoveryCoordinator {
     if (mission) this.repository.bindAttemptRuntime(attemptId, mission.fencingToken, { codexThreadId: threadId });
   }
 
-  markToolStarted(missionId: string, command: string): MissionOperationRecord | null {
+  markToolStarted(missionId: string, command: string, codexItemId?: string): MissionOperationRecord | null {
     const mission = this.ensureLease(missionId);
     if (!mission) return null;
-    const operation = this.findCommandOperation(missionId, command);
+    let operation = this.findCommandOperation(missionId, command, codexItemId);
     if (!operation || isOperationTerminal(operation.status)) return operation;
     if (operation.status === "PREPARED") {
-      return this.repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
+      operation = this.repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
     }
     if (operation.status === "DISPATCHING") {
-      return this.repository.transitionOperation(operation.id, "DISPATCHED", mission.fencingToken);
+      operation = this.repository.transitionOperation(operation.id, "DISPATCHED", mission.fencingToken);
     }
+    if (codexItemId) operation = this.repository.bindOperationExecution(operation.id, mission.fencingToken,
+      { codexItemId, command });
     return operation;
   }
 
-  completeTool(missionId: string, command: string, output: unknown, observedEffect?: unknown): MissionOperationRecord | null {
+  completeTool(missionId: string, command: string, output: unknown, observedEffect?: unknown,
+    codexItemId?: string): MissionOperationRecord | null {
     const mission = this.ensureLease(missionId);
     if (!mission) return null;
-    let operation = this.findCommandOperation(missionId, command);
+    let operation = this.findCommandOperation(missionId, command, codexItemId);
     if (!operation || isOperationTerminal(operation.status)) return operation;
     if (operation.status === "PREPARED") operation = this.repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
     if (operation.status === "DISPATCHING") operation = this.repository.transitionOperation(operation.id, "DISPATCHED", mission.fencingToken);
     if (operation.status !== "DISPATCHED") return operation;
-    return this.repository.transitionOperation(operation.id, "COMPLETED", mission.fencingToken, { output, observedEffect });
+    if (codexItemId) operation = this.repository.bindOperationExecution(operation.id, mission.fencingToken,
+      { codexItemId, command });
+    const previous = operation.observedEffect && typeof operation.observedEffect === "object"
+      && !Array.isArray(operation.observedEffect) ? operation.observedEffect as Record<string, unknown> : {};
+    const supplied = observedEffect && typeof observedEffect === "object" && !Array.isArray(observedEffect)
+      ? observedEffect as Record<string, unknown> : {};
+    return this.repository.transitionOperation(operation.id, "COMPLETED", mission.fencingToken, {
+      output, observedEffect: { ...previous, ...supplied, ...(codexItemId ? { codexItemId } : {}) },
+    });
   }
 
   markActiveAttemptFailure(missionId: string, failureClass: import("./types").MissionFailureDomain,
@@ -1054,12 +1065,32 @@ export class PostToolRecoveryCoordinator {
     try { return this.repository.acquireMissionLease(missionId, this.instanceId, this.leaseMs, at); } catch { return null; }
   }
 
-  private findCommandOperation(missionId: string, command: string): MissionOperationRecord | null {
+  private findCommandOperation(missionId: string, command: string, codexItemId?: string): MissionOperationRecord | null {
+    const operations = [...this.repository.listOperations(missionId)].reverse();
+    if (codexItemId) {
+      const bound = operations.find(operation => operation.observedEffect && typeof operation.observedEffect === "object"
+        && !Array.isArray(operation.observedEffect)
+        && (operation.observedEffect as Record<string, unknown>).codexItemId === codexItemId);
+      if (bound) return bound;
+    }
     const exactHash = sha256({ command });
-    return [...this.repository.listOperations(missionId)].reverse().find(operation =>
+    const nonterminal = operations.filter(operation => !isOperationTerminal(operation.status));
+    const exact = nonterminal.find(operation =>
       operation.canonicalInputHash === exactHash
       || (operation.input && typeof operation.input === "object"
-        && (operation.input as Record<string, unknown>).command === command)) ?? null;
+        && (operation.input as Record<string, unknown>).command === command));
+    if (exact) return exact;
+    const embedded = nonterminal.filter(operation => {
+      if (!operation.input || typeof operation.input !== "object") return false;
+      const semanticCommand = (operation.input as Record<string, unknown>).command;
+      return typeof semanticCommand === "string" && semanticCommand.length > 0 && command.includes(semanticCommand);
+    });
+    if (embedded.length === 1) return embedded[0]!;
+    const shellCandidates = nonterminal.filter(operation => operation.toolName === "shell_command");
+    // Codex CLI command_execution currently reports the outer pwsh launcher command,
+    // while the Provider ledger stores the inner semantic command.  A unique in-flight
+    // shell operation is safe to correlate; ambiguous parallel batches fail closed.
+    return shellCandidates.length === 1 ? shellCandidates[0]! : null;
   }
 }
 

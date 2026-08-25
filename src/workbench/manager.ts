@@ -11,7 +11,7 @@ import { ArtifactService, type PreparedArtifact } from "./artifacts";
 import type { PostToolRecoveryCoordinator } from "./mission/post-tool-recovery";
 import type { MissionRecoveryCoordinator } from "./mission/recovery";
 import { classifyMissionFailure } from "./mission/phase4-recovery";
-import { existingAbsoluteDirectory } from "./cwd";
+import { existingAbsoluteDirectory, explicitWorkspaceDirectory } from "./cwd";
 import { MissionCompletionCoordinator, type CompletionGateOutcome } from "./mission/completion";
 import { parseModelVerifierDecision, type VerificationGap } from "./mission/acceptance";
 import { missionPublicState, missionResumePhase } from "./mission/control";
@@ -401,6 +401,16 @@ export class ConversationManager {
       throw new WorkbenchError(`Prompt must contain 1 to ${MAX_PROMPT_CHARS} characters`, 400, "invalid_prompt");
     }
     if (conversation.archived) throw new WorkbenchError("Unarchive this conversation before continuing", 409, "archived");
+
+    const firstUserTurn = !this.database.listMessages(conversationId).some(message => message.eventType === "USER");
+    const promptWorkspace = firstUserTurn ? explicitWorkspaceDirectory(prompt) : null;
+    if (promptWorkspace && promptWorkspace.toLowerCase() !== conversation.cwd.toLowerCase()) {
+      const previousCwd = conversation.cwd;
+      conversation = this.database.updateConversation(conversationId, { cwd: promptWorkspace })!;
+      this.logger.write("info", "conversation.cwd_resolved_from_initial_goal", {
+        conversationId, previousCwd, cwd: promptWorkspace,
+      });
+    }
 
     const authoritativeEffort = effortForModel(conversation.model);
     if (conversation.effort !== authoritativeEffort) {
@@ -908,7 +918,7 @@ export class ConversationManager {
           const command = typeof event.item.command === "string" ? event.item.command : "[command unavailable]";
           if (event.type === "item.started") {
             if (this.active?.runId === runId && this.active.missionId) {
-              this.missionRecovery?.markToolStarted(this.active.missionId, command);
+              this.missionRecovery?.markToolStarted(this.active.missionId, command, itemId);
             }
             const call = this.database.startToolCall({
               conversationId: conversation.id,
@@ -925,7 +935,7 @@ export class ConversationManager {
                 output: rawOutput,
                 status: typeof event.item.status === "string" ? event.item.status : "completed",
                 exitCode: typeof event.item.exit_code === "number" ? event.item.exit_code : null,
-              });
+              }, undefined, itemId);
               if (completedOperation) {
                 this.missionRecoveryController?.recordToolResult(this.active.missionId, completedOperation);
               }

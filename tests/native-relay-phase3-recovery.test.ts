@@ -167,6 +167,45 @@ describe("Phase 3 native relay post-tool recovery", () => {
     database.close();
   });
 
+  test("Codex command execution completion closes the durable operation across a compaction boundary", () => {
+    const { database, repository, coordinator, context } = harness();
+    const semanticCommand = "Get-ChildItem 'F:\\project' | Where-Object { $_.Extension -eq '.py' }";
+    const tool = { callId: "call-before-compaction", wireName: "shell_command", freeform: false,
+      arguments: { command: semanticCommand } };
+    const batch = coordinator.prepareToolBatch(request([user]), [tool], "browser-before-compaction")!;
+    coordinator.markBatchDispatched(batch);
+    const codexItemId = "run-compaction:item_7";
+    const launcherCommand = `\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -Command \"${semanticCommand}\"`;
+
+    const started = coordinator.markToolStarted(context.mission.id, launcherCommand, codexItemId);
+    expect(started?.status).toBe("DISPATCHED");
+    expect((started?.observedEffect as Record<string, unknown>).codexItemId).toBe(codexItemId);
+
+    // No Provider function_call_output pass occurs here: native compaction can move
+    // directly to the next model request after Codex has already emitted this event.
+    const completed = coordinator.completeTool(context.mission.id, launcherCommand, {
+      output: "ParserError", status: "failed", exitCode: 124,
+    }, undefined, codexItemId);
+    expect(completed?.status).toBe("COMPLETED");
+    expect(completed?.output).toMatchObject({ status: "failed", exitCode: 124 });
+    expect(repository.listOperations(context.mission.id).filter(value => value.status === "DISPATCHED")).toHaveLength(0);
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM mission_checkpoints WHERE mission_id=? AND event_type='TOOL_COMPLETED'")
+      .get(context.mission.id)).toMatchObject({ count: 1 });
+  });
+
+  test("outer command correlation fails closed for ambiguous parallel operations", () => {
+    const { repository, coordinator, context } = harness();
+    const parsed = request([user]);
+    const batch = coordinator.prepareToolBatch(parsed, [
+      { callId: "call-a", wireName: "shell_command", freeform: false, arguments: { command: "Get-Date" } },
+      { callId: "call-b", wireName: "shell_command", freeform: false, arguments: { command: "Get-Location" } },
+    ], "parallel-browser-turn")!;
+    coordinator.markBatchDispatched(batch);
+    expect(coordinator.markToolStarted(context.mission.id,
+      "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -Command \"unknown wrapper\"", "run:item-x")).toBeNull();
+    expect(repository.listOperations(context.mission.id).every(value => value.observedEffect == null)).toBe(true);
+  });
+
   test("completed operation duplicate returns a deterministic Codex handoff without a second dispatch", async () => {
     const { database, repository, context } = harness();
     let browserTurns = 0;

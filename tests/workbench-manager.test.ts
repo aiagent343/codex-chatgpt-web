@@ -78,6 +78,25 @@ describe("ConversationManager", () => {
     database.close();
   });
 
+  test("first user goal with one explicit existing workspace overrides a stale conversation CWD", async () => {
+    const stale = mkdtempSync(join(tmpdir(), "cww-stale-selected-"));
+    const target = mkdtempSync(join(tmpdir(), "cww-explicit-target-"));
+    temporaryDirectories.push(stale, target);
+    const runner = new ScriptedRunner([async (options, emit) => {
+      expect(options.cwd).toBe(target);
+      await emit({ type: "thread.started", thread_id: "thread-explicit-cwd" });
+      await emit({ type: "item.completed", item: { id: "answer", type: "agent_message", text: "done" } });
+      await emit({ type: "turn.completed" });
+      return { exitCode: 0, threadId: "thread-explicit-cwd", stderr: "", cancelled: false };
+    }]);
+    const { database, manager } = harness(runner);
+    const conversation = manager.createConversation({ cwd: stale });
+    await manager.submitTurn(conversation.id, `检查 ${target}，只读完成。`);
+    await waitFor(() => manager.activeTurnCount() === 0);
+    expect(database.getConversation(conversation.id)?.cwd).toBe(target);
+    database.close();
+  });
+
   test("resumes the true Codex thread and preserves a continuity marker", async () => {
     const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b09082e";
     const marker = "JDCLOUD_CONTINUITY_82731";

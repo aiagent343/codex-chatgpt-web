@@ -403,7 +403,7 @@ async function createConversation() {
   const cwd = state.cwdExplicitlyEdited ? byId("cwd").value.trim() : undefined;
   const payload = await api("/api/conversations", {
     method: "POST",
-    body: JSON.stringify({ cwd, rememberCwd: state.cwdExplicitlyEdited,
+    body: JSON.stringify({ cwd, rememberCwd: false,
       model: byId("model").value || "chatgpt-web/medium", effort: byId("effort").value || "medium" }),
   });
   state.archived = false;
