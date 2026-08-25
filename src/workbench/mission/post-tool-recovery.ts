@@ -631,6 +631,14 @@ export class PostToolRecoveryCoordinator {
     const operations: MissionOperationRecord[] = [];
     const replayedCompleted: MissionOperationRecord[] = [];
     const replayedTerminal: MissionOperationRecord[] = [];
+    // Completion-verifier turns are a read-only judgement protocol, not part of
+    // the business Agent loop. If the model violates that protocol and emits a
+    // tool decision, the manager aborts the child turn and performs a bounded
+    // verifier-protocol retry. Never admit that rejected decision into the
+    // durable business-operation ledger or OPERATION_RESOLUTION completion gate.
+    if (context.attempt.component.startsWith("mission-verifier")) {
+      return { context, operations, replayedCompleted, replayedTerminal };
+    }
     const preparedInputs: Array<{ request: BrokerToolRequest; input: Record<string, unknown>;
       canonicalInputHash: string; operationKey: string }> = [];
     for (const request of requests) {

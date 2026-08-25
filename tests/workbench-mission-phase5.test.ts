@@ -52,7 +52,7 @@ function requirement(id: string, type: string, expected?: Record<string, unknown
     verificationMode: "DETERMINISTIC" as const, evidenceRefs: [], status: "PENDING" as const };
 }
 
-function repairRequest(command: string, callId = randomUUID()): BrokerToolRequest {
+function repairRequest(command: string, callId: string = randomUUID()): BrokerToolRequest {
   return { callId, wireName: "shell_command", freeform: false, arguments: { command } };
 }
 
@@ -164,6 +164,26 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
       expect(outcome.deterministic.gaps).toEqual([]);
       expect(outcome.prompt).toContain("CommandNotFoundException");
     }
+  });
+
+  test("completion-verifier tool decisions never enter the business operation ledger", () => {
+    const item = fixture("diagnose the project and report completion");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = item.repository.getAcceptanceContract(mission.id)!;
+    contract.requirements = [
+      { ...requirement("REQ_SEMANTIC", "SEMANTIC_COMPLETENESS"), verificationMode: "MODEL_ASSISTED" },
+    ];
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    const pending = item.completion.begin(mission.id, "The diagnosis is complete.", item.root);
+    expect(pending.action).toBe("MODEL_VERIFY");
+
+    const batch = item.recovery.prepareToolBatch(parsedForThread(), [
+      repairRequest("Get-ChildItem -Recurse", "verifier-tool-call"),
+    ], "verifier-browser-turn");
+    expect(batch).not.toBeNull();
+    expect(batch?.context.attempt.component).toBe("mission-verifier");
+    expect(batch?.operations).toEqual([]);
+    expect(item.repository.listOperations(mission.id)).toEqual([]);
   });
 
   test("model-assisted verification gaps retain their semantic type in durable repair diagnostics", () => {

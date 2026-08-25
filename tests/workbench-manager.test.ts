@@ -367,6 +367,52 @@ describe("ConversationManager", () => {
     database.close();
   });
 
+  test("model verifier tool attempts are bounded protocol failures and never poison Mission operations", async () => {
+    const path = mkdtempSync(join(tmpdir(), "cww-manager-verifier-tool-"));
+    temporaryDirectories.push(path);
+    const database = new WorkbenchDatabase(join(path, "workbench.sqlite"));
+    const repository = new MissionRepository(database);
+    const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "manager-verifier-tool" });
+    const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b0908ae";
+    const prompts: string[] = [];
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn(options, emit) {
+      prompts.push(options.prompt);
+      await emit({ type: "thread.started", thread_id: threadId });
+      if (prompts.length === 1) {
+        await emit({ type: "item.completed", item: { id: "candidate", type: "agent_message", text: "TASK_DONE" } });
+        await emit({ type: "turn.completed" });
+        return { exitCode: 0, threadId, stderr: "", cancelled: false };
+      }
+      if (prompts.length === 2) {
+        await emit({ type: "item.started", item: { id: "verifier-tool", type: "command_execution",
+          command: "Get-ChildItem", status: "in_progress" } });
+        throw new Error("unreachable after rejected verifier tool");
+      }
+      const nonce = /<ZLP_VERIFY nonce="([a-f0-9]{32})">/.exec(options.prompt)?.[1];
+      if (!nonce) throw new Error("verifier retry nonce missing");
+      await emit({ type: "item.completed", item: { id: "valid-frame", type: "agent_message",
+        text: `<ZLP_VERIFY nonce="${nonce}"><RESULT>PASS</RESULT><REASON_CODE>verified</REASON_CODE>`
+          + `<GAPS>NONE</GAPS></ZLP_VERIFY nonce="${nonce}">` } });
+      await emit({ type: "turn.completed" });
+      return { exitCode: 0, threadId, stderr: "", cancelled: false };
+    } };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(path, "workbench.log")),
+      undefined, recovery);
+    const conversation = manager.createConversation({ cwd: path, model: "chatgpt-web/medium" });
+
+    await manager.submitTurn(conversation.id, "Reply exactly TASK_DONE without tools.");
+    await waitFor(() => manager.activeTurnCount() === 0, 4_000);
+
+    const mission = repository.latestMissionForConversation(conversation.id)!;
+    expect(prompts).toHaveLength(3);
+    expect(prompts[2]).toContain("bounded protocol retry 2 of 3");
+    expect(mission.status).toBe("COMPLETED");
+    expect(mission.recoveryCount).toBe(0);
+    expect(repository.listRecoveryEvents(mission.id)).toHaveLength(0);
+    expect(repository.listOperations(mission.id)).toHaveLength(0);
+    database.close();
+  });
+
   test("reserves native compaction headroom before verifying a near-limit same-thread Mission", async () => {
     const path = mkdtempSync(join(tmpdir(), "cww-manager-verifier-compaction-"));
     temporaryDirectories.push(path);

@@ -38,6 +38,13 @@ const MAX_MODEL_VERIFIER_PROTOCOL_ATTEMPTS = 3;
 const MODEL_VERIFIER_NATIVE_OVERHEAD_TOKEN_RESERVE = 16_000;
 const MODEL_VERIFIER_MIN_AUTO_COMPACT_TOKEN_LIMIT = 32_000;
 
+class ModelVerifierToolAttemptError extends Error {
+  constructor() {
+    super("Mission verifier attempted to execute a tool");
+    this.name = "ModelVerifierToolAttemptError";
+  }
+}
+
 type Subscriber = (message: MessageRecord) => void;
 
 export type CapacityRetryScheduler = (delayMs: number, callback: () => void) => () => void;
@@ -1491,28 +1498,50 @@ export class ConversationManager {
           let verifierError: Error | null = null;
           const prompt = protocolAttempt === 1 ? verification.prompt
             : modelVerifierProtocolRetryPrompt(verification.nonce, protocolAttempt);
-          const verifierRun = await this.runner.runTurn({ conversationId: conversation.id, prompt,
-            cwd: conversation.cwd, model: conversation.model, effort: conversation.effort,
-            ...(threadId ? { threadId,
-              modelAutoCompactTokenLimit: modelVerifierAutoCompactTokenLimit(conversation.model, prompt) } : {}) }, event => {
-            if (event.type === "thread.started" && typeof event.thread_id === "string"
-              && this.active?.missionId && this.active.attemptId) {
-              if (this.autonomousMode?.enabled) {
-                this.autonomousMode.bindCodexThread(this.active.missionId, this.active.attemptId, event.thread_id);
-              } else {
-                this.missionRecovery?.bindThread(this.active.missionId, this.active.attemptId, event.thread_id);
+          let verifierRun: Awaited<ReturnType<CodexRunner["runTurn"]>>;
+          try {
+            verifierRun = await this.runner.runTurn({ conversationId: conversation.id, prompt,
+              cwd: conversation.cwd, model: conversation.model, effort: conversation.effort,
+              ...(threadId ? { threadId,
+                modelAutoCompactTokenLimit: modelVerifierAutoCompactTokenLimit(conversation.model, prompt) } : {}) }, event => {
+              if (event.type === "thread.started" && typeof event.thread_id === "string"
+                && this.active?.missionId && this.active.attemptId) {
+                if (this.autonomousMode?.enabled) {
+                  this.autonomousMode.bindCodexThread(this.active.missionId, this.active.attemptId, event.thread_id);
+                } else {
+                  this.missionRecovery?.bindThread(this.active.missionId, this.active.attemptId, event.thread_id);
+                }
               }
+              if ((event.type === "item.started" || event.type === "item.completed") && event.item?.type === "command_execution") {
+                throw new ModelVerifierToolAttemptError();
+              }
+              if (event.type === "item.completed" && event.item?.type === "agent_message" && typeof event.item.text === "string") {
+                verifierText = event.item.text;
+              }
+              if (event.type === "error") verifierError = normalizeModelProviderFailure(event, {
+                provider: "browser_chatgpt", model: conversation.model, message: "Verifier BrowserTurn failed",
+              });
+            }, controller.signal);
+          } catch (error) {
+            if (!(error instanceof ModelVerifierToolAttemptError)) throw error;
+            this.logger.write(protocolAttempt < MAX_MODEL_VERIFIER_PROTOCOL_ATTEMPTS ? "warn" : "error",
+              protocolAttempt < MAX_MODEL_VERIFIER_PROTOCOL_ATTEMPTS
+                ? "mission.model_verifier_protocol_retry" : "mission.model_verifier_protocol_exhausted", {
+                conversationId: conversation.id, missionId, protocolAttempt,
+                maxProtocolAttempts: MAX_MODEL_VERIFIER_PROTOCOL_ATTEMPTS,
+                parseError: error.message,
+                violation: "tool_decision_not_allowed",
+              });
+            if (protocolAttempt === MAX_MODEL_VERIFIER_PROTOCOL_ATTEMPTS) {
+              return this.completion!.finishModel(missionId, verification, {
+                status: "WAITING_USER",
+                reasonCode: "verifier_protocol_invalid",
+                gaps: [`Completion verifier attempted to use tools in ${MAX_MODEL_VERIFIER_PROTOCOL_ATTEMPTS}`
+                  + " bounded attempts; no tool was accepted as Mission evidence."],
+              });
             }
-            if ((event.type === "item.started" || event.type === "item.completed") && event.item?.type === "command_execution") {
-              throw new Error("Mission verifier attempted to execute a tool");
-            }
-            if (event.type === "item.completed" && event.item?.type === "agent_message" && typeof event.item.text === "string") {
-              verifierText = event.item.text;
-            }
-            if (event.type === "error") verifierError = normalizeModelProviderFailure(event, {
-              provider: "browser_chatgpt", model: conversation.model, message: "Verifier BrowserTurn failed",
-            });
-          }, controller.signal);
+            continue;
+          }
           if (verifierRun.cancelled || verifierRun.exitCode !== 0 || verifierError || !verifierText) {
             throw verifierError ?? normalizeModelProviderFailure({ code: "codex_model_provider_failure",
               message: verifierRun.stderr || "Verifier BrowserTurn completed without a decision" }, {
