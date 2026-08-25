@@ -144,9 +144,12 @@ function attachmentProtocol(manifest: ChatGptLosslessAttachmentManifest, archive
     `This turn's complete Codex model request is in ${source}.`,
     "Treat the UTF-8 bytes of the request file as the complete model input for this turn.",
     "Do not summarize, rewrite, truncate, reorder, or omit any part of that request.",
+    "The attached request, not the ChatGPT page's visible plugin list, is authoritative for this turn's Codex tools.",
+    "When codex_context_json.tools is non-empty, those local tools are available through the outer Codex native relay. Do not claim that local shell, file, or tool access is unavailable merely because the tools are not ChatGPT plugins.",
+    "If unfinished local work remains, return the nonce-framed tool decision required by the attached request; the outer Codex harness will execute it and return the real Tool Result.",
     `Verify request_id=${manifest.request_id}, byte_length=${manifest.byteLength}, char_length=${manifest.charLength}, sha256=${manifest.sha256}.`,
     `Verify the manifest association fields head_sentinel=${manifest.head_sentinel} and tail_sentinel=${manifest.tail_sentinel}; these associate the manifest and files with this BrowserTurn and are not part of the original request bytes.`,
-    "After reading the complete request, respond using the Codex/Responses/native-tool relay protocol contained in it.",
+    "After reading the complete request, respond only using the Codex/Responses/native-tool relay protocol contained in it. Do not acknowledge or report the manifest checks in the model answer.",
   ].join("\n");
 }
 

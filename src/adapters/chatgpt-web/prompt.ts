@@ -257,6 +257,7 @@ export function compileChatGptWebPrompt(
     : relayEnabled
     ? [
       "Local Codex tools are executed by the outer Codex harness through the native Responses function_call protocol. They are NOT attached as ChatGPT plugins or MCP connectors.",
+      "A non-empty codex_context_json.tools list means those tools ARE available in this exact response through the outer relay. Never claim that the current environment lacks local shell, file, command, or tool access merely because the ChatGPT page does not show them as plugins.",
       "The complete list of tools available in this exact Codex round is in codex_context_json.tools. Never invent, rename, or call a tool that is not listed there.",
       "If the task needs fresh local inspection, a command, a file mutation, image inspection, user interaction, or another listed Codex tool, return the nonce-framed semantic decision below instead of claiming the action happened.",
       "This internal relay is NOT JSON. Never JSON-escape a STRING or FINAL body. The Provider, not you, serializes the extracted semantic values into Codex Responses JSON.",
@@ -368,6 +369,33 @@ export function compileNativeRelayRegenerationPrompt(
     ...compiled,
     text: `${compiled.text}\n${instruction}`,
   };
+}
+
+/**
+ * Regenerate a syntactically valid FINAL that contradicted the active relay capability contract.
+ * This is protocol correction only: the Provider neither chooses a tool nor supplies a technical
+ * strategy. The model still makes the semantic tool/final decision from the complete Codex input.
+ */
+export function compileNativeRelayCapabilityCorrectionPrompt(
+  parsed: CodexParsedRequest,
+  capabilities: ChatGptWebCapabilities,
+  nativeRelayNonce: string,
+  retryAttempt: number,
+): CompiledChatGptWebPrompt {
+  if (!Number.isInteger(retryAttempt) || retryAttempt < 1) {
+    throw new Error("Native relay capability correction attempt must be a positive integer");
+  }
+  const compiled = compileChatGptWebPrompt(parsed, capabilities, undefined, true, nativeRelayNonce);
+  const instruction = [
+    "<native_relay_capability_correction>",
+    `Protocol correction attempt ${retryAttempt}. The preceding FINAL contradicted the active Codex relay by claiming that local tools or local execution were unavailable.`,
+    "codex_context_json.tools is non-empty and every listed tool is callable now through the outer Codex harness, even though it is not installed as a ChatGPT plugin.",
+    "Re-evaluate the same complete Codex task context. If unfinished work requires a listed tool, return a nonce-framed TOOL_CALL decision. Return FINAL only when the task is actually complete from authoritative evidence or when a real Tool Result establishes a specific blocker.",
+    "Do not repeat the capability-denial claim, do not mention the transport manifest, and do not choose a command or strategy merely because of this correction.",
+    `Use only the new nonce ${nativeRelayNonce} and return exactly one complete framed envelope.`,
+    "</native_relay_capability_correction>",
+  ].join("\n");
+  return { ...compiled, text: `${compiled.text}\n${instruction}` };
 }
 
 export function compilePostToolContinuationRecoveryPrompt(

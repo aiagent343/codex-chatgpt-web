@@ -22,11 +22,12 @@ import {
   parseNativeToolRelayFrameTolerant,
 } from "./native-relay-frame";
 import { countNativeToolOutputs, NativeRelayStateMachine, type NativeRelayStateEvent } from "./native-relay-state";
-import type { NativeToolDecision } from "./native-tool-decision";
+import { nativeRelayFinalDeniesActiveToolCapability, type NativeToolDecision } from "./native-tool-decision";
 import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity } from "./environment";
 import { resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
 import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt,
-  compileNativeRelayRegenerationPrompt, compilePostToolContinuationRecoveryPrompt } from "./prompt";
+  compileNativeRelayCapabilityCorrectionPrompt, compileNativeRelayRegenerationPrompt,
+  compilePostToolContinuationRecoveryPrompt } from "./prompt";
 import { TurnBroker, type BrokerToolRequest, type BrokerToolResult } from "./turn-broker";
 import { ChatGptBrowserProgressFeed, ChatGptNativeRelayRuns, ChatGptTextFeed, ChatGptTraceFeed, chatGptCompactionSourceExecutionKey, chatGptNativeRelayExecutionKey, chatGptTurnExecutionKey, chatGptTurnSessions, type ChatGptBrowserOutcome, type ChatGptTraceEvent, type ChatGptTurnRuntime, type ChatGptTurnSession } from "./turn-execution";
 import { estimateChatGptWebUsage } from "./usage";
@@ -387,6 +388,7 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
               completedToolOutputs,
             }, logNativeRelayState);
             const maxAttempts = NATIVE_TOOL_RELAY_MAX_REGENERATIONS + 1;
+            let correctionReason: "active_tool_capability_denied" | undefined;
             for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
               const retryAttempt = attempt - 1;
               const baseBrowserTurnId = retryAttempt === 0
@@ -395,6 +397,10 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
               const relayNonce = createNativeRelayNonce();
               const compiledPrompt = retryAttempt === 0
                 ? compileChatGptWebPrompt(parsed, turnCapabilities, undefined, true, relayNonce)
+                : correctionReason === "active_tool_capability_denied"
+                  ? compileNativeRelayCapabilityCorrectionPrompt(
+                    parsed, turnCapabilities, relayNonce, retryAttempt,
+                  )
                 : compileNativeRelayRegenerationPrompt(parsed, turnCapabilities, relayNonce, retryAttempt);
               let rawAnswer: string | undefined;
               let browserTurnId = baseBrowserTurnId;
@@ -592,6 +598,40 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                   console.info(`[chatgpt-web] native relay tolerant recovery ${JSON.stringify(toleranceDiagnostic)}`);
                   decision = recovered.decision;
                 }
+                if (decision.type === "final"
+                  && (parsed.context.tools?.length ?? 0) > 0
+                  && nativeRelayFinalDeniesActiveToolCapability(decision.content)) {
+                  const contradiction = {
+                    traceId,
+                    browserTurnId,
+                    attempt,
+                    retryAttempt,
+                    generationComplete: true,
+                    toolCount: parsed.context.tools?.length ?? 0,
+                    finalChars: decision.content.length,
+                    finalSha256: createHash("sha256").update(decision.content).digest("hex"),
+                    reason: "active_tool_capability_denied",
+                  };
+                  logNativeResponsesDiagnostic("capability_contradiction", contradiction);
+                  console.warn(`[chatgpt-web] native relay capability contradiction ${JSON.stringify(contradiction)}`);
+                  if (attempt < maxAttempts) {
+                    correctionReason = "active_tool_capability_denied";
+                    relayState.abandoned("active_tool_capability_denied");
+                    continue;
+                  }
+                  throw new ChatGptWebAdapterError(
+                    `ChatGPT native relay repeatedly denied an active Codex tool capability after ${attempt} completed attempts`
+                    + ` (trace=${traceId})`,
+                    {
+                      status: 502,
+                      errorType: "server_error",
+                      code: "native_tool_relay_capability_contradiction",
+                      retryable: false,
+                      metadata: { traceId, browserTurnId, attempts: attempt,
+                        toolCount: parsed.context.tools?.length ?? 0 },
+                    },
+                  );
+                }
                 if (recoveryEnvelope) missionRecovery?.finishRecovery(recoveryEnvelope, true);
                 logNativeResponsesDiagnostic(
                   "decision",
@@ -650,7 +690,8 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                   },
                 );
                 if (!(error instanceof NativeToolRelayFrameError)) {
-                  relayState.fatal(error instanceof Error ? error.name : "native_relay_parse_error");
+                  relayState.fatal(error instanceof ChatGptWebAdapterError
+                    ? error.code : error instanceof Error ? error.name : "native_relay_parse_error");
                   throw error;
                 }
 

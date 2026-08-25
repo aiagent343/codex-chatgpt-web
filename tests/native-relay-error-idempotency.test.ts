@@ -4,6 +4,7 @@ import { ChatGptBrowserWorker, type BrowserTurn } from "../src/adapters/chatgpt-
 import { chatGptNativeRelayRuns, createChatGptWebAdapter } from "../src/adapters/chatgpt-web/index";
 import { CHATGPT_WEB_MODEL_ID } from "../src/adapters/chatgpt-web/model";
 import { encodeNativeToolRelayFrame, type NativeRelayFrameSemantic } from "../src/adapters/chatgpt-web/native-relay-frame";
+import { nativeRelayFinalDeniesActiveToolCapability } from "../src/adapters/chatgpt-web/native-tool-decision";
 import { parseRequest } from "../src/responses/parser";
 import type { AdapterEvent, CodexParsedRequest, CodexProviderConfig } from "../src/types";
 
@@ -820,6 +821,50 @@ test("completed malformed Native relay regenerates the entire decision and then 
     chatGptNativeRelayRuns.clear();
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
   }
+});
+
+test("blanket local-tool capability denial is corrected once and reaches a real tool decision", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-capability-correction-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  const prompts: string[] = [];
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    const prepared = await turn.prepare();
+    prompts.push(prepared.text);
+    prepared.release();
+    if (prompts.length === 1) {
+      return frameForPrompt(prepared.text, { decision: "final",
+        content: "当前回复环境没有可继续执行的本地 shell 或文件访问工具，因此无法继续。" });
+    }
+    return frameForPrompt(prepared.text, { decision: "tool_call",
+      calls: [{ name: "exec_command", arguments: { command: "Get-Date" } }] });
+  };
+  const adapter = createChatGptWebAdapter(provider);
+  const events: AdapterEvent[] = [];
+  try {
+    await adapter.runTurn!(nativeRelayRequest(), { headers: new Headers() }, event => events.push(event));
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("native_relay_capability_correction");
+    expect(prompts[1]).toContain("every listed tool is callable now through the outer Codex harness");
+    expect(events.find(event => event.type === "tool_call_start")).toMatchObject({ name: "exec_command" });
+    expect(events.some(event => event.type === "text_delta")).toBe(false);
+  } finally {
+    chatGptNativeRelayRuns.clear();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+test("capability denial detector ignores a specific authoritative Tool Result blocker", () => {
+  expect(nativeRelayFinalDeniesActiveToolCapability(
+    "The shell tool ran, but Get-Content returned AccessDenied for C:\\protected.txt.",
+  )).toBe(false);
+  expect(nativeRelayFinalDeniesActiveToolCapability(
+    "当前环境未提供 Codex 上下文中声明的本地 shell/文件访问工具。",
+  )).toBe(true);
 });
 
 test("a uniquely recoverable completed relay frame dispatches one tool without regeneration", async () => {

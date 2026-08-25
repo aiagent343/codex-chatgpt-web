@@ -166,6 +166,29 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     }
   });
 
+  test("model-assisted verification gaps retain their semantic type in durable repair diagnostics", () => {
+    const item = fixture("diagnose and repair the project");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = item.repository.getAcceptanceContract(mission.id)!;
+    contract.requirements = [
+      { ...requirement("REQ_SEMANTIC", "SEMANTIC_COMPLETENESS"), verificationMode: "MODEL_ASSISTED" },
+    ];
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    const pending = item.completion.begin(mission.id, "I could not finish because local tools are unavailable.", item.root);
+    expect(pending.action).toBe("MODEL_VERIFY");
+    if (pending.action !== "MODEL_VERIFY") return;
+    const repair = item.completion.finishModel(mission.id, pending, {
+      status: "FAIL_RECOVERABLE", reasonCode: "repair_incomplete", gaps: ["Actual code repair is incomplete"],
+    });
+    expect(repair.action).toBe("REPAIR");
+    if (repair.action === "REPAIR") {
+      expect(repair.result.gaps[0]).toMatchObject({
+        requirementId: "REQ_SEMANTIC", requirementType: "SEMANTIC_COMPLETENESS",
+        actual: "Actual code repair is incomplete",
+      });
+    }
+  });
+
   test("OPERATION_RESOLUTION reconciles legacy tool_search from current SQLite state", () => {
     const item = fixture("load a capability then finish");
     const mission = item.repository.getMission(item.context.mission.id)!;

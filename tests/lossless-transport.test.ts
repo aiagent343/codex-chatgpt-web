@@ -46,6 +46,8 @@ test("LARGE_PAYLOAD_SHA_VERIFIED automatically uses one ZIP and preserves exact 
   expect(plan.composerText.length).toBeLessThan(2_000);
   expect(plan.composerText).toContain("Do not summarize, rewrite, truncate, reorder, or omit");
   expect(plan.composerText).toContain("are not part of the original request bytes");
+  expect(plan.composerText).toContain("those local tools are available through the outer Codex native relay");
+  expect(plan.composerText).toContain("Do not acknowledge or report the manifest checks");
 
   expect(plan.files).toHaveLength(1);
   const archive = unzipSync(new Uint8Array(plan.files[0]!.buffer));

@@ -309,6 +309,7 @@ export class MissionVerifier {
     const prior = this.repository.listVerificationResults(missionId).length;
     const modelGaps = (modelDecision?.gaps ?? []).map((description, index) => ({
       gapId: `GAP_MODEL_${prior + 1}_${index + 1}`, requirementId: deterministic.modelAssistedPending[index]?.requirementId ?? "REQ_MODEL_ASSISTED",
+      requirementType: deterministic.modelAssistedPending[index]?.type ?? "SEMANTIC_COMPLETENESS",
       expected: "semantic requirement satisfied", actual: description,
       repairInstruction: `Resolve only this semantic verification gap: ${description}`,
     }));

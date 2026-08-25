@@ -57,7 +57,7 @@ describe("fixed ChatGPT Web model routes", () => {
     for (const effort of ["low", "medium"] as const) {
       expect(resolveChatGptWebContextLimits(effort)).toEqual({
         contextWindow: 150_000,
-        autoCompactTokenLimit: 135_000,
+        autoCompactTokenLimit: 85_000,
       });
     }
     expect(resolveChatGptWebContextLimits("high")).toEqual({

@@ -6,6 +6,13 @@ export type ChatGptWebCodexEffort = "low" | "medium" | "high" | "xhigh" | "ultra
 export type ChatGptWebAdapterEffort = "low" | "medium" | "high" | "xhigh" | "max";
 
 export const CHATGPT_WEB_INSTANT_MEDIUM_CONTEXT_WINDOW = 150_000;
+/**
+ * A real Medium Mission on 2026-08-25 produced valid tool decisions through an estimated 83,815
+ * input tokens, then incorrectly denied the still-active Codex tools at 96,439 tokens. Keep the
+ * advertised hard window intact for lossless transport, but ask native Codex compaction to run
+ * before that observed semantic-degradation interval.
+ */
+export const CHATGPT_WEB_INSTANT_MEDIUM_AUTO_COMPACT_TOKEN_LIMIT = 85_000;
 export const CHATGPT_WEB_HIGH_CONTEXT_WINDOW = 185_000;
 export const CHATGPT_WEB_EXTRA_HIGH_CONTEXT_WINDOW = 256_000;
 export const CHATGPT_WEB_PRO_CONTEXT_WINDOW = 272_000;
@@ -28,8 +35,11 @@ export function resolveChatGptWebContextLimits(
         : CHATGPT_WEB_INSTANT_MEDIUM_CONTEXT_WINDOW;
   return {
     contextWindow,
-    // Leave ten percent for Codex to submit and receive the compact checkpoint before the hard cap.
-    autoCompactTokenLimit: Math.floor(contextWindow * 0.9),
+    // Instant/Medium have an empirically lower reliable agent-loop boundary than the hard input
+    // window. Other modes retain ten percent for the native compact checkpoint response.
+    autoCompactTokenLimit: effort === "low" || effort === "medium"
+      ? CHATGPT_WEB_INSTANT_MEDIUM_AUTO_COMPACT_TOKEN_LIMIT
+      : Math.floor(contextWindow * 0.9),
   };
 }
 

@@ -115,10 +115,10 @@ describe("native /models augmentation", () => {
       contextWindow: model.context_window,
       autoCompactTokenLimit: model.auto_compact_token_limit,
     }))).toEqual([
-      { contextWindow: 150_000, autoCompactTokenLimit: 135_000 },
-      { contextWindow: 150_000, autoCompactTokenLimit: 135_000 },
+      { contextWindow: 150_000, autoCompactTokenLimit: 85_000 },
+      { contextWindow: 150_000, autoCompactTokenLimit: 85_000 },
       { contextWindow: 185_000, autoCompactTokenLimit: 166_500 },
-      { contextWindow: 150_000, autoCompactTokenLimit: 135_000 },
+      { contextWindow: 150_000, autoCompactTokenLimit: 85_000 },
     ]);
   });
 

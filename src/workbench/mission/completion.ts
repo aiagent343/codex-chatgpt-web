@@ -87,7 +87,13 @@ export class MissionCompletionCoordinator {
       return { action: "REPAIR", result, prompt: repair.prompt, context: repair.context };
     }
     if (result.status === "FAIL_RECOVERABLE") {
-      result = { ...result, status: "FAIL_TERMINAL", reasonCode: "deterministic_verification_repair_budget_exhausted",
+      const modelAssistedGap = result.gaps.some(gap => gap.requirementType === "SEMANTIC_COMPLETENESS")
+        || result.requirements.some(requirement => requirement.verificationMode === "MODEL_ASSISTED"
+          && requirement.status !== "PASS");
+      result = { ...result, status: "FAIL_TERMINAL",
+        reasonCode: modelAssistedGap
+          ? "model_assisted_verification_repair_budget_exhausted"
+          : "deterministic_verification_repair_budget_exhausted",
         recommendedNextAction: "TERMINAL" };
       this.recovery.verificationFailedTerminal(missionId, result);
       return { action: "TERMINAL", result };

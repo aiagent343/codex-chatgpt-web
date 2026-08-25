@@ -20,6 +20,22 @@ export type NativeToolDecision =
   | { type: "final"; content: string }
   | { type: "tool_calls"; requests: NativeToolRelayRequest[] };
 
+/**
+ * A native-relay FINAL cannot truthfully claim that the current response has no local tools: the
+ * branch is entered only when Codex supplied a non-empty tool schema and the outer harness is
+ * waiting to execute the semantic decision. Match only blanket current-environment denials, not a
+ * specific Tool Result such as access denied or an unavailable executable.
+ */
+export function nativeRelayFinalDeniesActiveToolCapability(content: string): boolean {
+  const normalized = content.replace(/\s+/g, " ").trim();
+  const chineseCurrentEnvironmentDenial = /(?:当前|本轮|本会话|当前回复)(?:的)?(?:环境|会话|响应)[^。；\n]{0,120}(?:没有|未提供|不具备|无法|不能|缺少)[^。；\n]{0,120}(?:本地(?:执行)?环境|本地(?:文件|工具|命令|shell)|shell|文件访问工具|工具访问|访问权限)/i;
+  const chineseMissingLocalRuntime = /(?:没有|缺少|未提供)[^。；\n]{0,80}(?:可执行的|实际的|能够直接访问并修改的)?(?:本地执行环境|本地工具环境|文件访问工具)/i;
+  const englishCurrentEnvironmentDenial = /(?:current|this)\s+(?:response\s+)?(?:environment|session|turn)[^.\n]{0,140}(?:has no|does not (?:have|provide)|lacks|cannot|can't|is unable to)[^.\n]{0,140}(?:local (?:shell|file|tool|command|execution|computer)|shell access|file access|tool access)/i;
+  return chineseCurrentEnvironmentDenial.test(normalized)
+    || chineseMissingLocalRuntime.test(normalized)
+    || englishCurrentEnvironmentDenial.test(normalized);
+}
+
 export class NativeToolRelayInvalidJsonError extends Error {
   readonly parsePosition?: number;
 

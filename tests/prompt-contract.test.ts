@@ -306,6 +306,8 @@ test("native tool prompt preserves arguments without prescribing a technical str
   );
 
   expect(compiled.text).toContain("Preserve every tool argument exactly");
+  expect(compiled.text).toContain("those tools ARE available in this exact response through the outer relay");
+  expect(compiled.text).toContain("Never claim that the current environment lacks local shell");
   expect(compiled.text).not.toContain("Windows PowerShell 5.1");
   expect(compiled.text).not.toContain("Convert.ToHexString");
   expect(compiled.text).not.toContain("BitConverter");
