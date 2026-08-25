@@ -131,6 +131,10 @@ describe("Autonomous Engineer Mode", () => {
     const completed = missionCompletion(manager, conversation.id);
     await manager.submitTurn(conversation.id, goal);
     await completed;
+    for (let attempt = 0; attempt < 100 && manager.activeTurnCount() > 0; attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    expect(manager.activeTurnCount()).toBe(0);
 
     const mission = repository.latestMissionForConversation(conversation.id)!;
     const messages = database.listMessages(conversation.id);

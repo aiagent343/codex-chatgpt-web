@@ -30,37 +30,38 @@ test("LOSSLESS_DIRECT_SMALL_PAYLOAD preserves the exact source string", () => {
 test("direct transport stays below both observed server-side char and UTF-8 byte bounds", () => {
   const charBound = "a".repeat(CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_CHARS);
   expect(createLosslessTransportPlan(charBound, "char-bound").tier).toBe("direct");
-  expect(createLosslessTransportPlan(`${charBound}a`, "char-over").tier).toBe("attachment");
+  expect(createLosslessTransportPlan(`${charBound}a`, "char-over").tier).toBe("zip");
 
   const multibyte = "中".repeat(Math.floor(CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_UTF8_BYTES / 3) + 1);
   expect(multibyte.length).toBeLessThan(CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_CHARS);
   expect(Buffer.byteLength(multibyte, "utf8")).toBeGreaterThan(CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_UTF8_BYTES);
-  expect(createLosslessTransportPlan(multibyte, "byte-over").tier).toBe("attachment");
+  expect(createLosslessTransportPlan(multibyte, "byte-over").tier).toBe("zip");
 });
 
-test("LARGE_PAYLOAD_SHA_VERIFIED uses exact UTF-8 request and manifest attachments", () => {
+test("LARGE_PAYLOAD_SHA_VERIFIED automatically uses one ZIP and preserves exact UTF-8 bytes", () => {
   const source = `${specialText}\n${"大\\\"{[]}\r\n".repeat(24_000)}`;
   expect(source.length).toBeGreaterThan(CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_CHARS);
   const plan = createLosslessTransportPlan(source, "req-large-附件");
-  expect(plan.tier).toBe("attachment");
+  expect(plan.tier).toBe("zip");
   expect(plan.composerText.length).toBeLessThan(2_000);
   expect(plan.composerText).toContain("Do not summarize, rewrite, truncate, reorder, or omit");
   expect(plan.composerText).toContain("are not part of the original request bytes");
 
-  const requestFile = plan.files.find(file => file.kind === "context-request");
-  const manifestFile = plan.files.find(file => file.kind === "context-manifest");
-  expect(requestFile?.buffer.toString("utf8")).toBe(source);
-  expect(requestFile?.buffer.length).toBe(Buffer.byteLength(source, "utf8"));
-  expect(JSON.parse(manifestFile!.buffer.toString("utf8"))).toEqual(plan.manifest);
-  expect(promptIntegrity(requestFile!.buffer.toString("utf8"))).toEqual(promptIntegrity(source));
+  expect(plan.files).toHaveLength(1);
+  const archive = unzipSync(new Uint8Array(plan.files[0]!.buffer));
+  const requestText = strFromU8(archive[plan.manifest.request_filename]!);
+  expect(requestText).toBe(source);
+  expect(Buffer.byteLength(requestText, "utf8")).toBe(Buffer.byteLength(source, "utf8"));
+  expect(JSON.parse(strFromU8(archive[plan.manifest.manifest_filename]!))).toEqual(plan.manifest);
+  expect(promptIntegrity(requestText)).toEqual(promptIntegrity(source));
 });
 
 test("LARGE_PAYLOAD_NO_SEMANTIC_SUMMARY keeps full source bytes outside the fixed protocol", () => {
   const source = `HEAD\n${"原始上下文-不可摘要\\\n".repeat(20_000)}TAIL`;
   const plan = createLosslessTransportPlan(source, "no-summary");
-  expect(plan.tier).toBe("attachment");
-  expect(plan.files.find(file => file.kind === "context-request")?.buffer.equals(Buffer.from(source, "utf8")))
-    .toBeTrue();
+  expect(plan.tier).toBe("zip");
+  const archive = unzipSync(new Uint8Array(plan.files[0]!.buffer));
+  expect(strFromU8(archive[plan.manifest.request_filename]!)).toBe(source);
   expect(plan.composerText).not.toContain("原始上下文-不可摘要");
   expect(plan.composerText).toContain("Do not summarize, rewrite, truncate, reorder, or omit");
 });
@@ -82,6 +83,15 @@ test("TRANSPORT_FALLBACK_AUTOMATIC is bounded direct to attachment to ZIP", () =
   expect(losslessTransportFallbackTier("attachment", "context-attachment-rejected")).toBe("zip");
   expect(losslessTransportFallbackTier("zip", "context-attachment-rejected")).toBeUndefined();
   expect(losslessTransportFallbackTier("direct", "context-attachment-rejected")).toBeUndefined();
+});
+
+test("explicit ordinary attachment compatibility path remains lossless", () => {
+  const source = `${specialText}\n${"兼容附件\\\n".repeat(20_000)}`;
+  const plan = createLosslessTransportPlan(source, "explicit-attachment", { forceTier: "attachment" });
+  expect(plan.tier).toBe("attachment");
+  expect(plan.files.find(file => file.kind === "context-request")?.buffer.toString("utf8")).toBe(source);
+  expect(JSON.parse(plan.files.find(file => file.kind === "context-manifest")!.buffer.toString("utf8")))
+    .toEqual(plan.manifest);
 });
 
 test("ZIP tier preserves original request and manifest bytes", () => {

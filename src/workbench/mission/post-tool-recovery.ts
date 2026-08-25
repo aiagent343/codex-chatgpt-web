@@ -153,7 +153,18 @@ export function classifyOperationSafety(request: BrokerToolRequest): OperationSa
   if (/\b(set-content|out-file|add-content|new-item|copy-item|move-item|remove-item|writealltext|writeallbytes|write-text|git\s+commit|pptx|artifact)\b/i.test(command)) {
     return "VERIFIABLE_SIDE_EFFECT";
   }
-  if (/^(get-|select-|where-|format-|measure-|compare-|test-|resolve-|convertfrom-|convertto-|out-string\b)/i.test(command)
+  const commandFlag = /\s-(?:command|c)\s+/i.exec(command);
+  const shellPayload = commandFlag && /(?:^|[\\/])(pwsh|powershell)(?:\.exe)?["']?\s/i.test(command.slice(0, commandFlag.index + 1))
+    ? command.slice(commandFlag.index + commandFlag[0].length).trim()
+    : command;
+  const powershellCommands = [...shellPayload.matchAll(/\b([A-Za-z]+-[A-Za-z][A-Za-z0-9-]*)\b/g)]
+    .map(match => match[1]!.toLowerCase());
+  const readOnlyPowerShell = powershellCommands.length > 0 && powershellCommands.every(token => (
+    /^(get|select|where|format|measure|compare|test|resolve|convertfrom|convertto)-/.test(token)
+    || /^(out-string|write-output|write-host|write-information|write-verbose|write-debug|foreach-object|sort-object|group-object)$/.test(token)
+  ));
+  if (readOnlyPowerShell
+    || /^(get-|select-|where-|format-|measure-|compare-|test-|resolve-|convertfrom-|convertto-|out-string\b)/i.test(command)
     || /^(rg|git\s+(status|log|show|diff|rev-parse|branch\s+--show-current)|dir\b|ls\b|pwd\b|whoami\b|date\b)/i.test(command)) {
     return "READ_ONLY";
   }

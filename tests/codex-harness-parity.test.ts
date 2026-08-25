@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { strFromU8, unzipSync } from "fflate";
 import { encodeCodexAgentLoopHandoff, parseCodexAgentLoopHandoff }
   from "../src/workbench/mission/agent-loop-handoff";
 import { compileChatGptWebPrompt } from "../src/adapters/chatgpt-web/prompt";
@@ -63,9 +64,9 @@ describe("Codex harness parity contracts", () => {
   test("BROWSER_CHATGPT_IS_MODEL_ONLY and CODEX_IS_ONLY_SEMANTIC_AGENT across large transport", () => {
     const completeCodexRequest = `CODEX_REQUEST_HEAD\n${"任务上下文\\\"\r\n".repeat(30_000)}CODEX_REQUEST_TAIL`;
     const plan = createLosslessTransportPlan(completeCodexRequest, "parity-large-request");
-    expect(plan.tier).toBe("attachment");
-    expect(plan.files.find(file => file.kind === "context-request")?.buffer.toString("utf8"))
-      .toBe(completeCodexRequest);
+    expect(plan.tier).toBe("zip");
+    const archive = unzipSync(new Uint8Array(plan.files[0]!.buffer));
+    expect(strFromU8(archive[plan.manifest.request_filename]!)).toBe(completeCodexRequest);
     expect(plan.composerText).toContain("complete Codex model request");
     expect(plan.composerText).not.toMatch(/choose|strategy|command|path|PowerShell|stderr/i);
 

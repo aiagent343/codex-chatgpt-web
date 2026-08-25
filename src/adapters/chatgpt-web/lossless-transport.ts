@@ -6,12 +6,16 @@ import { strToU8, zipSync } from "fflate";
  * ChatGPT's conversation endpoint will accept the message. A real authenticated turn on
  * 2026-08-25 accepted 109,949 chars / 112,855 UTF-8 bytes and rejected 145,957 chars /
  * 154,577 bytes with ChatGPT's own "message too long" response. Keep a conservative direct tier
- * below that observed server boundary and use the lossless attachment tier above it.
+ * below that observed server boundary and use a lossless file tier above it. Repeated authenticated
+ * production turns on 2026-08-25 showed that the two-file TXT + manifest upload can wait for the
+ * full attachment timeout while the equivalent single ZIP upload succeeds. Automatic large turns
+ * therefore use one ZIP; the ordinary attachment tier remains available as an explicit/fallback
+ * compatibility path.
  */
 export const CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_CHARS = 100_000;
 export const CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_UTF8_BYTES = 120_000;
 
-/** The ordinary-file tier stays well below ChatGPT's documented/UI-enforced 20 MB file bound. */
+/** Explicit ordinary-file requests stay well below ChatGPT's documented/UI-enforced 20 MB file bound. */
 export const CHATGPT_LOSSLESS_PLAIN_FILE_MAX_BYTES = 5_000_000;
 
 export type ChatGptLosslessTransportTier = "direct" | "attachment" | "zip";
@@ -156,7 +160,7 @@ export function createLosslessTransportPlan(
     requestText.length <= CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_CHARS
       && manifest.byteLength <= CHATGPT_DIRECT_COMPOSER_PREFERRED_MAX_UTF8_BYTES
       ? "direct"
-      : manifest.byteLength <= CHATGPT_LOSSLESS_PLAIN_FILE_MAX_BYTES ? "attachment" : "zip"
+      : "zip"
   );
   if (selected === "direct") {
     return { tier: "direct", composerText: requestText, files: [], manifest };
