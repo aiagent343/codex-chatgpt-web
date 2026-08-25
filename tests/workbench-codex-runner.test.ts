@@ -27,7 +27,7 @@ describe("Workbench Codex runner contract", () => {
     ]);
   });
 
-  test("applies a per-run native auto-compaction limit only for checkpoint resumes", () => {
+  test("applies a per-run native auto-compaction limit when a bounded continuity caller requests it", () => {
     const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b09082e";
     const normal = buildCodexArguments({ ...base, threadId });
     const checkpoint = buildCodexArguments({ ...base, threadId, modelAutoCompactTokenLimit: 32_000 });

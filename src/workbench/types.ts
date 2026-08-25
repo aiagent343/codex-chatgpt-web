@@ -137,7 +137,7 @@ export interface RunTurnOptions {
   effort: string;
   threadId?: string;
   artifactNonce?: string;
-  /** Per-run native Codex compaction threshold used only by durable checkpoint resumes. */
+  /** Per-run native Codex compaction threshold for bounded same-thread continuity turns. */
   modelAutoCompactTokenLimit?: number;
 }
 

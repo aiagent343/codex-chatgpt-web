@@ -2,7 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { deterministicTitle, WorkbenchDatabase } from "./database";
 import { redactWorkbenchText, WorkbenchLogger } from "./logging";
 import type { CodexJsonEvent, CodexRunner, ConversationRecord, MessageRecord } from "./types";
-import { CHATGPT_WEB_MODEL_ROUTES, codexEffortForChatGptWebModel } from "../chatgpt-web-models";
+import {
+  CHATGPT_WEB_MODEL_ROUTES,
+  codexEffortForChatGptWebModel,
+  resolveChatGptWebContextLimits,
+} from "../chatgpt-web-models";
 import { ArtifactService, type PreparedArtifact } from "./artifacts";
 import type { PostToolRecoveryCoordinator } from "./mission/post-tool-recovery";
 import type { MissionRecoveryCoordinator } from "./mission/recovery";
@@ -31,6 +35,8 @@ const MAX_TITLE_CHARS = 120;
 const MAX_PATH_CHARS = 2_048;
 const MAX_EVENT_CONTENT_CHARS = 2 * 1024 * 1024;
 const MAX_MODEL_VERIFIER_PROTOCOL_ATTEMPTS = 3;
+const MODEL_VERIFIER_NATIVE_OVERHEAD_TOKEN_RESERVE = 16_000;
+const MODEL_VERIFIER_MIN_AUTO_COMPACT_TOKEN_LIMIT = 32_000;
 
 type Subscriber = (message: MessageRecord) => void;
 
@@ -76,6 +82,21 @@ function requireModel(model: string): string {
 
 function effortForModel(model: string): string {
   return codexEffortForChatGptWebModel(model);
+}
+
+/**
+ * Reserve enough native Codex context for the complete verifier request before resuming a long
+ * thread. UTF-8 byte length is a conservative upper bound for the request's token count. This does
+ * not truncate or summarize Workbench data; it only asks Codex to run its native compaction first
+ * when the preceding turn is already too close to the model's hard context boundary.
+ */
+export function modelVerifierAutoCompactTokenLimit(model: string, prompt: string): number {
+  const route = CHATGPT_WEB_MODEL_ROUTES.find(candidate => candidate.slug === model);
+  if (!route) throw new Error(`ChatGPT web model is not enabled: ${model}`);
+  const { autoCompactTokenLimit } = resolveChatGptWebContextLimits(route.adapterEffort);
+  const verifierRequestTokenUpperBound = Buffer.byteLength(prompt, "utf8");
+  return Math.max(MODEL_VERIFIER_MIN_AUTO_COMPACT_TOKEN_LIMIT,
+    autoCompactTokenLimit - verifierRequestTokenUpperBound - MODEL_VERIFIER_NATIVE_OVERHEAD_TOKEN_RESERVE);
 }
 
 function boundedContent(value: string): string {
@@ -1450,7 +1471,8 @@ export class ConversationManager {
             : modelVerifierProtocolRetryPrompt(verification.nonce, protocolAttempt);
           const verifierRun = await this.runner.runTurn({ conversationId: conversation.id, prompt,
             cwd: conversation.cwd, model: conversation.model, effort: conversation.effort,
-            ...(threadId ? { threadId } : {}) }, event => {
+            ...(threadId ? { threadId,
+              modelAutoCompactTokenLimit: modelVerifierAutoCompactTokenLimit(conversation.model, prompt) } : {}) }, event => {
             if (event.type === "thread.started" && typeof event.thread_id === "string"
               && this.active?.missionId && this.active.attemptId) {
               if (this.autonomousMode?.enabled) {

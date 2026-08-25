@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { WorkbenchDatabase } from "../src/workbench/database";
 import { WorkbenchLogger } from "../src/workbench/logging";
-import { ConversationManager } from "../src/workbench/manager";
+import { ConversationManager, modelVerifierAutoCompactTokenLimit } from "../src/workbench/manager";
 import { encodeCodexAgentLoopHandoff } from "../src/workbench/mission/agent-loop-handoff";
 import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
 import { MissionRepository } from "../src/workbench/mission/repository";
@@ -267,6 +267,46 @@ describe("ConversationManager", () => {
     expect(repository.listOperations(mission.id)).toHaveLength(0);
     expect(repository.listAttempts(mission.id).every(attempt => !attempt.codexThreadId || attempt.codexThreadId === threadId))
       .toBe(true);
+    database.close();
+  });
+
+  test("reserves native compaction headroom before verifying a near-limit same-thread Mission", async () => {
+    const path = mkdtempSync(join(tmpdir(), "cww-manager-verifier-compaction-"));
+    temporaryDirectories.push(path);
+    const database = new WorkbenchDatabase(join(path, "workbench.sqlite"));
+    const repository = new MissionRepository(database);
+    const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "manager-verifier-compaction" });
+    const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b0908ad";
+    const longGoal = `Analyze this inert payload and report the tail marker without tools.\n${"x".repeat(54_000)}\nTAIL_OK`;
+    const runner = new ScriptedRunner([
+      completed(threadId, "TAIL_OK"),
+      async (options, emit) => {
+        expect(options.threadId).toBe(threadId);
+        expect(options.prompt).toContain("You are the independent completion verifier");
+        expect(Buffer.byteLength(options.prompt, "utf8")).toBeGreaterThan(100_000);
+        expect(options.modelAutoCompactTokenLimit)
+          .toBe(modelVerifierAutoCompactTokenLimit("chatgpt-web/high", options.prompt));
+        expect(options.modelAutoCompactTokenLimit).toBeGreaterThanOrEqual(32_000);
+        expect(options.modelAutoCompactTokenLimit).toBeLessThan(100_000);
+        const nonce = /<ZLP_VERIFY nonce="([a-f0-9]{32})">/.exec(options.prompt)?.[1];
+        if (!nonce) throw new Error("verifier nonce missing");
+        await emit({ type: "thread.started", thread_id: threadId });
+        await emit({ type: "item.completed", item: { id: "verified", type: "agent_message",
+          text: `<ZLP_VERIFY nonce="${nonce}"><RESULT>PASS</RESULT><REASON_CODE>verified</REASON_CODE>`
+            + `<GAPS>NONE</GAPS></ZLP_VERIFY nonce="${nonce}">` } });
+        await emit({ type: "turn.completed" });
+        return { exitCode: 0, threadId, stderr: "", cancelled: false };
+      },
+    ]);
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(path, "workbench.log")),
+      undefined, recovery);
+    const conversation = manager.createConversation({ cwd: path, model: "chatgpt-web/high" });
+
+    await manager.submitTurn(conversation.id, longGoal);
+    await waitFor(() => manager.activeTurnCount() === 0, 4_000);
+
+    expect(runner.calls[0]?.modelAutoCompactTokenLimit).toBeUndefined();
+    expect(repository.latestMissionForConversation(conversation.id)?.status).toBe("COMPLETED");
     database.close();
   });
 
