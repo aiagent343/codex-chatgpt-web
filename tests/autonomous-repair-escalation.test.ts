@@ -5,8 +5,9 @@ import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-
 import { MissionRepository } from "../src/workbench/mission/repository";
 import { AutonomousTurnPump } from "../src/workbench/autonomous/turn-pump";
 import { AUTONOMOUS_PATCH_FORMAT_REPAIR_POLICY } from "../src/workbench/autonomous/repair-escalation";
-import { classifyRepairDiagnostic, classifyRepairFailure, repairOperationStrategy,
-  repairOperationTargetKeys, isSuccessfulRepairVerification } from "../src/workbench/autonomous/repair-evidence-analyzer";
+import { RepairEvidenceAnalyzer, classifyRepairDiagnostic, classifyRepairFailure, repairOperationStrategy,
+  repairOperationTargetKeys, isSuccessfulRepairVerification,
+  sameRepairDiagnostic } from "../src/workbench/autonomous/repair-evidence-analyzer";
 import type { OperationSafetyClass } from "../src/workbench/mission/types";
 
 function harness() {
@@ -367,6 +368,57 @@ describe("Autonomous repair strategy escalation", () => {
       expect(repairOperationTargetKeys(operation)).toEqual(["calculator.py", "test_calculator.py"]);
       expect(classifyRepairFailure(operation)).toMatchObject({ diagnosticClass: "INDENTATION_ERROR",
         strategy: "TEST_EXECUTION" });
+    } finally { value.database.close(); }
+  });
+
+  test("correlates repeated PowerShell automatic-variable parser failures despite noisy target changes", () => {
+    const value = harness();
+    try {
+      const first = completeOperation(value, 1, { toolName: "shell_command", safetyClass: "READ_ONLY",
+        operationInput: { command: "Get-Content C:\\alpha\\first.py | ForEach-Object { $.Length }" },
+        output: { exitCode: 1, output: [
+          "At line:1 char:65",
+          "+ Get-Content C:\\alpha\\first.py | ForEach-Object { $.Length }",
+          "+                                                                 ~",
+          "ParserError: Unexpected token '$.Length' in expression or statement.",
+          "FullyQualifiedErrorId : UnexpectedToken",
+        ].join("\n") } });
+      const second = completeOperation(value, 2, { toolName: "shell_command", safetyClass: "READ_ONLY",
+        operationInput: { command: "Get-Content C:\\beta\\second.json | ForEach-Object { $.Exception.Message }" },
+        output: { exitCode: 1, output: [
+          "At line:1 char:72",
+          "+ Get-Content C:\\beta\\second.json | ForEach-Object { $.Exception.Message }",
+          "+                                                                        ~",
+          "ParserError: You must provide a value expression following the '+' operator.",
+          "FullyQualifiedErrorId : ExpectedValueExpression",
+        ].join("\n") } });
+      const firstFailure = classifyRepairFailure(first)!;
+      const secondFailure = classifyRepairFailure(second)!;
+      expect(firstFailure.targetKeys).toContain("first.py");
+      expect(secondFailure.targetKeys).toContain("second.json");
+      expect(firstFailure.targetKeys.some(target => secondFailure.targetKeys.includes(target))).toBe(false);
+      expect(firstFailure.diagnosticFingerprint).toBe("POWERSHELL_MEMBER_ACCESS_WITHOUT_AUTOMATIC_VARIABLE");
+      expect(secondFailure.diagnosticFingerprint).toBe(firstFailure.diagnosticFingerprint);
+      expect(firstFailure.signature).toBe(secondFailure.signature);
+      expect(sameRepairDiagnostic(firstFailure, secondFailure)).toBe(true);
+      expect(new RepairEvidenceAnalyzer().analyze([first, second], secondFailure).sameFailureCount).toBe(2);
+    } finally { value.database.close(); }
+  });
+
+  test("does not collapse unrelated syntax failures on different targets", () => {
+    const value = harness();
+    try {
+      const first = completeOperation(value, 1, { toolName: "shell_command", safetyClass: "READ_ONLY",
+        operationInput: { command: "python C:\\alpha\\first.py" },
+        output: { exitCode: 1, output: "C:\\alpha\\first.py: SyntaxError: '(' was never closed" } });
+      const second = completeOperation(value, 2, { toolName: "shell_command", safetyClass: "READ_ONLY",
+        operationInput: { command: "node C:\\beta\\second.js" },
+        output: { exitCode: 1, output: "C:\\beta\\second.js: SyntaxError: Unexpected token '}'" } });
+      const firstFailure = classifyRepairFailure(first)!;
+      const secondFailure = classifyRepairFailure(second)!;
+      expect(firstFailure.diagnosticFingerprint).toBe("SYNTAX_ERROR");
+      expect(secondFailure.diagnosticFingerprint).toBe("SYNTAX_ERROR");
+      expect(sameRepairDiagnostic(firstFailure, secondFailure)).toBe(false);
     } finally { value.database.close(); }
   });
 });

@@ -21,6 +21,7 @@ export interface RepairFailureEvidence {
   operation: MissionOperationRecord;
   errorClass: "PATCH_FORMAT_REJECTED" | "TOOL_NONZERO_EXIT" | "TOOL_REPORTED_FAILURE";
   diagnosticClass: RepairDiagnosticClass;
+  diagnosticFingerprint: string;
   strategy: RepairStrategy;
   targetKeys: string[];
   signature: string;
@@ -134,6 +135,23 @@ export function classifyRepairDiagnostic(text: string): RepairDiagnosticClass {
   return "TOOL_EXECUTION_ERROR";
 }
 
+/**
+ * Identifies a narrow structural failure mechanism from authoritative tool
+ * output. This is deliberately not a repair suggestion: Codex still decides
+ * the command, path, and technical solution. The fingerprint only prevents
+ * incidental file-like tokens in an error transcript from splitting one
+ * repeated failure into unrelated repair sequences.
+ */
+export function repairDiagnosticFingerprint(text: string,
+  diagnosticClass = classifyRepairDiagnostic(text)): string {
+  const powershellParserEvidence = /(parsererror|fullyqualifiederrorid|positionmessage|at line:\d+|unexpected token|value expression)/i
+    .test(text);
+  if (powershellParserEvidence && /\$\.[a-z_][a-z0-9_]*/i.test(text)) {
+    return "POWERSHELL_MEMBER_ACCESS_WITHOUT_AUTOMATIC_VARIABLE";
+  }
+  return diagnosticClass;
+}
+
 export function classifyRepairFailure(operation: MissionOperationRecord): RepairFailureEvidence | null {
   const text = repairOperationText(operation);
   let errorClass: RepairFailureEvidence["errorClass"] | null = null;
@@ -147,10 +165,13 @@ export function classifyRepairFailure(operation: MissionOperationRecord): Repair
   }
   if (!errorClass) return null;
   const diagnosticClass = classifyRepairDiagnostic(text);
+  const diagnosticFingerprint = repairDiagnosticFingerprint(text, diagnosticClass);
   const strategy = repairOperationStrategy(operation);
   const targetKeys = repairOperationTargetKeys(operation);
-  const targetSignature = targetKeys.join(",") || "<unresolved-target>";
-  return { operation, errorClass, diagnosticClass, strategy, targetKeys,
+  const targetSignature = diagnosticFingerprint === "POWERSHELL_MEMBER_ACCESS_WITHOUT_AUTOMATIC_VARIABLE"
+    ? `<structural:${diagnosticFingerprint.toLowerCase()}>`
+    : targetKeys.join(",") || "<unresolved-target>";
+  return { operation, errorClass, diagnosticClass, diagnosticFingerprint, strategy, targetKeys,
     signature: `${targetSignature}:${diagnosticClass}:${strategy}` };
 }
 
@@ -161,7 +182,10 @@ function sharesTarget(left: RepairFailureEvidence, right: RepairFailureEvidence)
 }
 
 export function sameRepairDiagnostic(left: RepairFailureEvidence, right: RepairFailureEvidence): boolean {
-  return left.diagnosticClass === right.diagnosticClass && sharesTarget(left, right);
+  if (left.diagnosticClass !== right.diagnosticClass
+    || left.diagnosticFingerprint !== right.diagnosticFingerprint) return false;
+  if (left.diagnosticFingerprint === "POWERSHELL_MEMBER_ACCESS_WITHOUT_AUTOMATIC_VARIABLE") return true;
+  return sharesTarget(left, right);
 }
 
 function isReadEvidence(operation: MissionOperationRecord, targetKeys: readonly string[]): boolean {
