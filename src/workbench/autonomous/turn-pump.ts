@@ -76,6 +76,11 @@ export class AutonomousTurnPump {
     if (handoff.missionId !== missionId) {
       throw new Error("Autonomous Codex handoff does not match the active Mission");
     }
+    if (handoff.kind === "STRUCTURAL_LIVENESS_YIELD") {
+      return { action: "HANDOFF", handoff, repairEscalation: null,
+        outcome: this.recovery.prepareCodexAgentLoopTurn(
+          missionId, handoff.operationIds, new Date(), handoff.kind) };
+    }
     const repairEscalation = this.repairEscalation.assess(missionId, handoff.operationIds);
     if (repairEscalation.action === "WAITING_USER") {
       this.repairEscalation.waitForUser(missionId, repairEscalation);

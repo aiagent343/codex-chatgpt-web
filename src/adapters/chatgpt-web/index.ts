@@ -388,6 +388,35 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
               continuation: completedToolOutputs > 0,
               completedToolOutputs,
             }, logNativeRelayState);
+            if (missionContext && persistedToolOutputs?.operationBudget.shouldYield) {
+              const operationIds = persistedToolOutputs.operationBudget.completedOperationIds;
+              const handoff = encodeCodexAgentLoopHandoff({
+                schemaVersion: 1,
+                kind: "STRUCTURAL_LIVENESS_YIELD",
+                missionId: missionContext.mission.id,
+                operationIds,
+                traceId,
+              });
+              logNativeResponsesDiagnostic("codex_agent_loop_operation_budget_yield", {
+                traceId,
+                missionId: missionContext.mission.id,
+                completedOperationCount: persistedToolOutputs.operationBudget.completedOperationCount,
+                operationIds: operationIds.join(","),
+                lastHandoffSequence: persistedToolOutputs.operationBudget.lastHandoffSequence,
+                browserTurnCreated: false,
+                physicalRedispatch: false,
+              });
+              console.warn(`[chatgpt-web] native relay operation budget yield ${JSON.stringify({
+                traceId,
+                missionId: missionContext.mission.id,
+                completedOperationCount: persistedToolOutputs.operationBudget.completedOperationCount,
+                operationIds,
+                browserTurnCreated: false,
+                physicalRedispatch: false,
+              })}`);
+              relayState.decision("final");
+              return { decision: { type: "final", content: handoff }, state: relayState };
+            }
             const maxAttempts = NATIVE_TOOL_RELAY_MAX_REGENERATIONS + 1;
             let correctionReason: "active_tool_capability_denied" | "patch_format_retry_exhausted" | undefined;
             for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {

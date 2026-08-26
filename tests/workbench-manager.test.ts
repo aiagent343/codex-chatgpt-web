@@ -487,7 +487,7 @@ describe("ConversationManager", () => {
     database.close();
   });
 
-  test("real progress after seven handoffs resets the streak and the Mission completes without user follow-up", async () => {
+  test("new operations do not reset milestone liveness and the Mission can still complete without user follow-up", async () => {
     const path = mkdtempSync(join(tmpdir(), "cww-manager-progress-aware-"));
     temporaryDirectories.push(path);
     const database = new WorkbenchDatabase(join(path, "workbench.sqlite"));
@@ -564,7 +564,7 @@ describe("ConversationManager", () => {
       .toHaveLength(1);
     const handoffs = messages.filter(message => message.metadata.code === "mission_agent_loop_handoff");
     expect(handoffs).toHaveLength(10);
-    expect(handoffs.filter(message => message.metadata.progressReset === true).length).toBeGreaterThanOrEqual(3);
+    expect(handoffs.filter(message => message.metadata.progressReset === true)).toHaveLength(1);
     expect(messages.some(message => message.metadata.code === "mission_agent_loop_terminal")).toBe(false);
     expect(messages.filter(message => message.eventType === "USER")).toHaveLength(1);
     expect(messages.filter(message => message.eventType === "ASSISTANT")).toHaveLength(1);

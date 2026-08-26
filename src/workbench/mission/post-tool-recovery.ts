@@ -7,7 +7,9 @@ import { isOperationTerminal, MissionRuntimeError, type MissionAttemptRecord, ty
   type MissionStepRecord, type OperationSafetyClass } from "./types";
 import { createAcceptanceContract, type AcceptanceTarget, type VerificationResult } from "./acceptance";
 import type { KnownFolderResolver } from "../known-folders";
-import { deriveAgentLoopProgress, type AgentLoopProgressSnapshot } from "./agent-loop-progress";
+import { deriveAgentLoopOperationBudget, deriveAgentLoopProgress, type AgentLoopOperationBudgetSnapshot,
+  type AgentLoopProgressSnapshot } from "./agent-loop-progress";
+import type { CodexAgentLoopHandoff } from "./agent-loop-handoff";
 
 const MAX_RECOVERY_OUTPUT_CHARS = 2 * 1024 * 1024;
 const MAX_COMPONENT_RECOVERY_OPERATIONS = 3;
@@ -65,6 +67,8 @@ export interface PreparedBatch {
 export interface PersistToolOutputsResult {
   context: MissionContext;
   pausedAtSafeCheckpoint: boolean;
+  newlyCompletedOperationIds: string[];
+  operationBudget: AgentLoopOperationBudgetSnapshot;
 }
 
 export type CodexAgentLoopTurnOutcome =
@@ -691,7 +695,8 @@ export class PostToolRecoveryCoordinator {
     return { context, operations, replayedCompleted, replayedTerminal };
   }
 
-  prepareCodexAgentLoopTurn(missionId: string, operationIds: string[], at = new Date()): CodexAgentLoopTurnOutcome {
+  prepareCodexAgentLoopTurn(missionId: string, operationIds: string[], at = new Date(),
+    triggerKind: CodexAgentLoopHandoff["kind"] = "COMPLETED_OPERATION_RECONCILIATION"): CodexAgentLoopTurnOutcome {
     let mission = this.ensureLease(missionId);
     if (!mission || !mission.currentStepId) {
       throw new MissionRuntimeError("Mission unavailable for Codex agent-loop handoff", "mission_unavailable");
@@ -724,8 +729,7 @@ export class PostToolRecoveryCoordinator {
       || candidate.component === "verify-gap-repair").length + 1;
     if (progress.terminalNoProgress) {
       const summary = `Codex produced ${progress.noProgressHandoffStreak} consecutive completed-operation`
-        + ` reconciliations without a new Tool Call, Tool Result, final candidate, state transition,`
-        + ` filesystem event, or verifier result.`;
+        + ` reconciliations without a durable plan, step, filesystem, verifier, final, or state milestone.`;
       this.repository.checkpoint({ missionId: mission.id, stepId: step.id, attemptId: previousAttempt.id,
         eventType: "MODEL_CONTINUATION", state: { missionEvent: "CODEX_AGENT_LOOP_NO_PROGRESS_TERMINAL",
           turnOrdinal, operationIds: terminalOperations.map(operation => operation.id),
@@ -764,7 +768,9 @@ export class PostToolRecoveryCoordinator {
     let activeAttempt = this.repository.transitionAttempt(attempt.id, "ACTIVE", mission.fencingToken);
     activeAttempt = this.repository.bindAttemptRuntime(activeAttempt.id, mission.fencingToken,
       { codexThreadId: previousAttempt.codexThreadId });
-    const envelope = { schemaVersion: 3, kind: "STRUCTURAL_DUPLICATE_RECONCILIATION",
+    const envelope = { schemaVersion: 3,
+      kind: triggerKind === "STRUCTURAL_LIVENESS_YIELD"
+        ? "STRUCTURAL_OPERATION_BUDGET_YIELD" : "STRUCTURAL_DUPLICATE_RECONCILIATION",
       missionId: mission.id, stepId: step.id, attemptId: activeAttempt.id,
       codexThreadId: previousAttempt.codexThreadId, turnOrdinal,
       continuationMode: progress.mode,
@@ -783,6 +789,7 @@ export class PostToolRecoveryCoordinator {
     this.repository.checkpoint({ missionId: mission.id, stepId: step.id, attemptId: activeAttempt.id,
       eventType: "MODEL_CONTINUATION", state: { missionEvent: "CODEX_AGENT_LOOP_HANDOFF_STARTED",
         turnOrdinal, previousAttemptId: previousAttempt.id, operationIds: terminalOperations.map(operation => operation.id),
+        triggerKind,
         operationOutputHashes: terminalOperations.map(operation => operation.outputHash),
         continuationMode: progress.mode, noProgressHandoffStreak: progress.noProgressHandoffStreak,
         handoffOrdinal: progress.totalHandoffs + 1,
@@ -796,7 +803,13 @@ export class PostToolRecoveryCoordinator {
         step: this.repository.listSteps(mission.id).find(candidate => candidate.id === step.id)!, attempt: activeAttempt },
       turnOrdinal,
       progress,
-      prompt: [
+      prompt: triggerKind === "STRUCTURAL_LIVENESS_YIELD" ? [
+        "Resume the existing Codex thread after a bounded structural liveness turn boundary.",
+        "The completed operation identities below were physically executed exactly once; their Tool Items and Tool Results remain authoritative in the native Codex thread history.",
+        "Before issuing another tool, reassess the goal and durable evidence already present in that native history. Continue with a structurally advancing next action, a final answer, or an explicit blocker.",
+        "The Runtime has not interpreted any Tool Result or selected a command, path, tool, technical strategy, or answer.",
+        `<codex_agent_loop_handoff>${JSON.stringify(envelope)}</codex_agent_loop_handoff>`,
+      ].join("\n") : [
         "Resume the existing Codex thread after a structural duplicate-operation guard.",
         "The operation identities below were already terminal and were not physically dispatched again.",
         "Their Tool Items and Tool Results remain authoritative in the native Codex thread history.",
@@ -833,11 +846,13 @@ export class PostToolRecoveryCoordinator {
     let context = this.resolve(parsed, true);
     if (!context) return null;
     if (this.repository.getMissionControl(context.mission.id)?.paused) {
-      return { context, pausedAtSafeCheckpoint: true };
+      return { context, pausedAtSafeCheckpoint: true, newlyCompletedOperationIds: [],
+        operationBudget: deriveAgentLoopOperationBudget(this.repository.listCheckpoints(context.mission.id), []) };
     }
     const leased = this.ensureLease(context.mission.id);
     if (!leased) return null;
     context = { ...context, mission: leased };
+    const newlyCompletedOperationIds: string[] = [];
     for (const item of rawInputItems(parsed)) {
       if (item.type !== "function_call_output" && item.type !== "custom_tool_call_output") continue;
       const callId = typeof item.call_id === "string" ? item.call_id : "";
@@ -851,6 +866,7 @@ export class PostToolRecoveryCoordinator {
       if (dispatched.status === "DISPATCHING") this.repository.transitionOperation(operation.id, "DISPATCHED", context.mission.fencingToken);
       const output = { callId, type: item.type, output: item.output ?? null, status: item.status ?? null };
       this.repository.transitionOperation(operation.id, "COMPLETED", context.mission.fencingToken, { output });
+      newlyCompletedOperationIds.push(operation.id);
     }
     const control = this.repository.getMissionControl(context.mission.id);
     let pausedAtSafeCheckpoint = Boolean(control?.paused);
@@ -860,7 +876,10 @@ export class PostToolRecoveryCoordinator {
       this.repository.commitPause(context.mission.id, context.mission.fencingToken);
       pausedAtSafeCheckpoint = true;
     }
-    return { context, pausedAtSafeCheckpoint };
+    return { context, pausedAtSafeCheckpoint, newlyCompletedOperationIds,
+      operationBudget: deriveAgentLoopOperationBudget(
+        this.repository.listCheckpoints(context.mission.id), newlyCompletedOperationIds),
+    };
   }
 
   hasCompletedSideEffect(missionId: string): boolean {

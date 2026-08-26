@@ -1360,7 +1360,8 @@ export class ConversationManager {
       this.handlePreparedCodexAgentLoopHandoff(conversation, runId, activeMissionId, structuralDecision);
       return;
     }
-    const outcome = this.missionRecovery.prepareCodexAgentLoopTurn(activeMissionId, handoff.operationIds);
+    const outcome = this.missionRecovery.prepareCodexAgentLoopTurn(
+      activeMissionId, handoff.operationIds, new Date(), handoff.kind);
     this.handlePreparedCodexAgentLoopHandoff(conversation, runId, activeMissionId,
       { action: "HANDOFF", handoff, outcome, repairEscalation: null });
   }
@@ -1422,7 +1423,7 @@ export class ConversationManager {
     if (outcome.action === "NO_PROGRESS_TERMINAL") {
       this.database.updateConversation(conversation.id, { status: "error" });
       this.publishStatus(conversation.id,
-        "Codex produced no new Tool Item, Tool Result, final candidate, or verifier advancement after bounded structural continuations.",
+        "Codex produced tool activity but no durable plan, step, filesystem, verifier, final, or state milestone after bounded structural continuations.",
         "mission_agent_loop_no_progress_terminal", { missionId: activeMissionId, runId,
           turnOrdinal: outcome.turnOrdinal, operationCount: outcome.operationIds.length,
           handoffOrdinal: outcome.progress.totalHandoffs + 1,

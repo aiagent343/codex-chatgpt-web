@@ -4,10 +4,9 @@ export const CODEX_AGENT_LOOP_STRUCTURAL_LIVENESS_STREAK = 3;
 export const CODEX_AGENT_LOOP_STRUCTURAL_LIVENESS_MIN_AGE_MS = 2 * 60_000;
 export const CODEX_AGENT_LOOP_NO_PROGRESS_TERMINAL_STREAK = 8;
 export const CODEX_AGENT_LOOP_NO_PROGRESS_TERMINAL_MIN_AGE_MS = 10 * 60_000;
+export const CODEX_AGENT_LOOP_MAX_COMPLETED_OPERATIONS_PER_TURN = 8;
 
 export type AgentLoopProgressKind =
-  | "NEW_TOOL_CALL"
-  | "NEW_TOOL_RESULT"
   | "NEW_MODEL_ITEM"
   | "NEW_STEP"
   | "NEW_FILESYSTEM_STATE"
@@ -40,6 +39,13 @@ export interface AgentLoopProgressSnapshot {
   progressEventsSincePreviousHandoff: AgentLoopProgressEvent[];
 }
 
+export interface AgentLoopOperationBudgetSnapshot {
+  shouldYield: boolean;
+  completedOperationCount: number;
+  completedOperationIds: string[];
+  lastHandoffSequence: number;
+}
+
 function state(checkpoint: MissionCheckpointRecord): Record<string, unknown> {
   return checkpoint.state && typeof checkpoint.state === "object" && !Array.isArray(checkpoint.state)
     ? checkpoint.state as Record<string, unknown> : {};
@@ -57,8 +63,6 @@ function numeric(value: unknown): number {
 /** Convert durable runtime events into structural progress only. */
 function structuralProgressKind(checkpoint: MissionCheckpointRecord): AgentLoopProgressKind | null {
   switch (checkpoint.eventType) {
-    case "TOOL_DISPATCHED": return "NEW_TOOL_CALL";
-    case "TOOL_COMPLETED": return "NEW_TOOL_RESULT";
     case "FILE_CHANGED": return "NEW_FILESYSTEM_STATE";
     case "PLAN_CREATED": return "NEW_MODEL_ITEM";
     case "STEP_STARTED": return "NEW_STEP";
@@ -67,7 +71,6 @@ function structuralProgressKind(checkpoint: MissionCheckpointRecord): AgentLoopP
     case "VERIFY_RESULT": return "NEW_VERIFIER_RESULT";
     case "MODEL_CONTINUATION": {
       const missionEvent = state(checkpoint).missionEvent;
-      if (missionEvent === "TOOL_DISPATCH_STARTED") return "NEW_TOOL_CALL";
       if (missionEvent === "MODEL_FINAL_CANDIDATE") return "FINAL_CANDIDATE";
       if (missionEvent === "VERIFY_GAP_REPAIR_STARTED") return "NEW_VERIFIER_RESULT";
       return null;
@@ -78,8 +81,34 @@ function structuralProgressKind(checkpoint: MissionCheckpointRecord): AgentLoopP
 }
 
 /**
- * Derive liveness only from durable Mission structure. Tool names, commands, paths, stdout,
- * stderr, exit codes, and model hypotheses are deliberately never inspected here.
+ * Bound one physical Codex turn by durable completed-operation count. This is deliberately
+ * semantic-free: it never inspects tool names, commands, outputs, paths, or exit status.
+ * A newly committed Tool Result may trigger a same-thread turn boundary, but replaying an
+ * already committed request cannot trigger another boundary.
+ */
+export function deriveAgentLoopOperationBudget(checkpoints: readonly MissionCheckpointRecord[],
+  newlyCompletedOperationIds: readonly string[]): AgentLoopOperationBudgetSnapshot {
+  const ordered = [...checkpoints].sort((a, b) => a.sequence - b.sequence);
+  const lastHandoffSequence = ordered.findLast(isHandoff)?.sequence ?? 0;
+  const completedOperationIds = [...new Set(ordered
+    .filter(checkpoint => checkpoint.sequence > lastHandoffSequence
+      && checkpoint.eventType === "TOOL_COMPLETED" && Boolean(checkpoint.operationId))
+    .map(checkpoint => checkpoint.operationId as string))];
+  const newlyCompleted = new Set(newlyCompletedOperationIds);
+  return {
+    shouldYield: completedOperationIds.length >= CODEX_AGENT_LOOP_MAX_COMPLETED_OPERATIONS_PER_TURN
+      && completedOperationIds.some(operationId => newlyCompleted.has(operationId)),
+    completedOperationCount: completedOperationIds.length,
+    completedOperationIds: completedOperationIds.slice(-64),
+    lastHandoffSequence,
+  };
+}
+
+/**
+ * Derive milestone liveness only from durable Mission structure. Tool activity is intentionally
+ * not equivalent to milestone progress: otherwise an unbounded stream of different commands can
+ * indefinitely hide the absence of plan, step, filesystem, verifier, or final advancement. Tool
+ * names, commands, paths, stdout, stderr, exit codes, and model hypotheses are never inspected.
  */
 export function deriveAgentLoopProgress(checkpoints: readonly MissionCheckpointRecord[],
   _attempts: readonly MissionAttemptRecord[], at = new Date(),

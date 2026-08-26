@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { WorkbenchDatabase } from "../src/workbench/database";
 import { PostToolRecoveryCoordinator, type CodexAgentLoopTurnOutcome } from "../src/workbench/mission/post-tool-recovery";
 import { MissionRepository } from "../src/workbench/mission/repository";
+import { CODEX_AGENT_LOOP_MAX_COMPLETED_OPERATIONS_PER_TURN, deriveAgentLoopOperationBudget }
+  from "../src/workbench/mission/agent-loop-progress";
 
 function harness() {
   const database = new WorkbenchDatabase(":memory:");
@@ -39,7 +41,7 @@ function envelope(prompt: string): any {
 }
 
 describe("structural Codex agent-loop liveness", () => {
-  test("every new Tool Result is structural progress without interpreting stderr or paths", () => {
+  test("canonical operation changes alone do not reset milestone progress", () => {
     const value = harness();
     try {
       const first = completeOperation(value, 1, "Exit code: 1\r\nPathNotFound: C:\\missing");
@@ -47,13 +49,40 @@ describe("structural Codex agent-loop liveness", () => {
       expect(afterFirst.progress).toMatchObject({ progressReset: true, noProgressHandoffStreak: 0,
         mode: "NORMAL_CONTINUATION_TURN" });
       expect(afterFirst.progress.progressEventsSincePreviousHandoff.map(event => event.kind))
-        .toEqual(expect.arrayContaining(["NEW_TOOL_CALL", "NEW_TOOL_RESULT"]));
+        .toEqual(expect.arrayContaining(["NEW_MODEL_ITEM", "NEW_STEP"]));
       const second = completeOperation(value, 2, "Exit code: 1\r\nSame path missing under another command");
       expect(second.canonicalInputHash).not.toBe(first.canonicalInputHash);
       const afterSecond = continued(value.coordinator.prepareCodexAgentLoopTurn(value.context.mission.id, [second.id]));
-      expect(afterSecond.progress).toMatchObject({ progressReset: true, noProgressHandoffStreak: 0,
+      expect(afterSecond.progress).toMatchObject({ progressReset: false, noProgressHandoffStreak: 1,
         mode: "NORMAL_CONTINUATION_TURN" });
+      expect(afterSecond.progress.progressEventsSincePreviousHandoff).toHaveLength(0);
       expect(value.repository.listRecoveryEvents(value.context.mission.id)).toHaveLength(0);
+    } finally { value.database.close(); }
+  });
+
+  test("one Codex turn yields after a bounded number of distinct completed operations", () => {
+    const value = harness();
+    try {
+      const completed = Array.from({ length: CODEX_AGENT_LOOP_MAX_COMPLETED_OPERATIONS_PER_TURN }, (_, index) =>
+        completeOperation(value, index + 1, `Exit code: ${index % 2}\r\nresult-${index + 1}`));
+      const checkpoints = value.repository.listCheckpoints(value.context.mission.id);
+      const before = deriveAgentLoopOperationBudget(checkpoints.slice(0, -1), [completed.at(-2)!.id]);
+      expect(before).toMatchObject({ shouldYield: false,
+        completedOperationCount: CODEX_AGENT_LOOP_MAX_COMPLETED_OPERATIONS_PER_TURN - 1 });
+      const boundary = deriveAgentLoopOperationBudget(checkpoints, [completed.at(-1)!.id]);
+      expect(boundary).toMatchObject({ shouldYield: true,
+        completedOperationCount: CODEX_AGENT_LOOP_MAX_COMPLETED_OPERATIONS_PER_TURN });
+      expect(boundary.completedOperationIds).toEqual(completed.map(operation => operation.id));
+
+      const outcome = continued(value.coordinator.prepareCodexAgentLoopTurn(value.context.mission.id,
+        boundary.completedOperationIds, new Date(), "STRUCTURAL_LIVENESS_YIELD"));
+      expect(envelope(outcome.prompt)).toMatchObject({ kind: "STRUCTURAL_OPERATION_BUDGET_YIELD" });
+      expect(outcome.prompt).toContain("bounded structural liveness turn boundary");
+      expect(outcome.prompt).not.toContain("result-8");
+
+      const next = completeOperation(value, 9, "Exit code: 0\r\nnew-turn");
+      expect(deriveAgentLoopOperationBudget(value.repository.listCheckpoints(value.context.mission.id), [next.id]))
+        .toMatchObject({ shouldYield: false, completedOperationCount: 1 });
     } finally { value.database.close(); }
   });
 
@@ -86,7 +115,7 @@ describe("structural Codex agent-loop liveness", () => {
           new Date(base + (index + 1) * 90_000))));
       expect(outcomes.map(item => item.progress.noProgressHandoffStreak)).toEqual([0, 1, 2, 3, 4]);
       expect(outcomes[3]!.progress.mode).toBe("STRUCTURAL_LIVENESS_CONTINUATION_TURN");
-      expect(outcomes[3]!.progress.lastMeaningfulProgressAt).toBe(completedAt);
+      expect(outcomes[3]!.progress.lastMeaningfulProgressAt).toBe(outcomes[0]!.progress.lastMeaningfulProgressAt);
     } finally { value.database.close(); }
   });
 

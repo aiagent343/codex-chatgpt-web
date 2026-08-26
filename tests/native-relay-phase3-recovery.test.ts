@@ -91,6 +91,40 @@ function transient(kind: "stall" | "capacity" | "temporary" | "transport"): Chat
 }
 
 describe("Phase 3 native relay post-tool recovery", () => {
+  test("bounded operation-only activity yields to the same Codex thread before another BrowserTurn", async () => {
+    const { repository, coordinator, context } = harness();
+    let browserTurns = 0;
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async () => {
+      browserTurns += 1;
+      throw new Error("BrowserTurn must not be created at the structural operation budget boundary");
+    };
+    for (let index = 1; index <= 7; index += 1) {
+      const callId = `operation-budget-${index}`;
+      const batch = coordinator.prepareToolBatch(request([user]), [{ callId, wireName: "shell_command",
+        freeform: false, arguments: { command: `Get-Content fixture-${index}.txt` } }], `browser-${index}`)!;
+      coordinator.markBatchDispatched(batch);
+      const persisted = coordinator.persistToolOutputs(request([user,
+        { type: "function_call_output", call_id: callId, output: `result-${index}` }]))!;
+      expect(persisted.operationBudget.shouldYield).toBe(false);
+    }
+    const finalCallId = "operation-budget-8";
+    const finalBatch = coordinator.prepareToolBatch(request([user]), [{ callId: finalCallId,
+      wireName: "shell_command", freeform: false,
+      arguments: { command: "Get-Content fixture-8.txt" } }], "browser-8")!;
+    coordinator.markBatchDispatched(finalBatch);
+
+    const events = await run(request([user,
+      { type: "function_call_output", call_id: finalCallId, output: "result-8" }]));
+    const handoffText = events.find(event => event.type === "text_delta");
+    expect(handoffText?.type === "text_delta" ? parseCodexAgentLoopHandoff(handoffText.text) : null)
+      .toMatchObject({ kind: "STRUCTURAL_LIVENESS_YIELD", missionId: context.mission.id });
+    expect(browserTurns).toBe(0);
+    expect(repository.listOperations(context.mission.id)).toHaveLength(8);
+    expect(repository.listOperations(context.mission.id).every(operation => operation.status === "COMPLETED")).toBe(true);
+    expect(repository.listCheckpoints(context.mission.id)
+      .filter(checkpoint => checkpoint.eventType === "TOOL_DISPATCHED")).toHaveLength(8);
+  });
+
   test("acceptance fault injection is explicitly gated and fires once per Mission", () => {
     const previous = process.env[PHASE3_POST_TOOL_FAULT_ENV];
     try {
