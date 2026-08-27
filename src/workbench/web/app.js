@@ -423,14 +423,26 @@ async function ensureConversation() {
   return state.current;
 }
 
+async function persistPendingCwdBeforeTurn(conversation) {
+  if (!state.cwdExplicitlyEdited) return conversation;
+  const payload = await api(`/api/conversations/${conversation.id}`, {
+    method: "PATCH",
+    body: JSON.stringify({ cwd: byId("cwd").value.trim(), rememberCwd: true }),
+  });
+  state.current = payload.conversation;
+  state.cwdExplicitlyEdited = false;
+  return payload.conversation;
+}
+
 async function sendTurn(promptOverride) {
   const input = byId("prompt");
   const prompt = (promptOverride ?? input.value).trim();
   if (!prompt) return;
-  const conversation = await ensureConversation();
-  input.value = "";
-  resizeComposer();
   try {
+    let conversation = await ensureConversation();
+    conversation = await persistPendingCwdBeforeTurn(conversation);
+    input.value = "";
+    resizeComposer();
     const payload = await api(`/api/conversations/${conversation.id}/turns`, { method: "POST", body: JSON.stringify({ prompt }) });
     if (!state.messages.some((message) => message.id === payload.userMessage.id)) state.messages.push(payload.userMessage);
     state.current.status = "running";

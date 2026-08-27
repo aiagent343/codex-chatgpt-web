@@ -170,6 +170,16 @@ describe("Workbench stale CWD recovery", () => {
     expect(source).toContain("原工作目录已不存在");
   });
 
+  test("sending a turn persists an explicitly edited CWD before dispatch", () => {
+    const source = readFileSync(join(import.meta.dir, "..", "src", "workbench", "web", "app.js"), "utf8");
+    const persist = source.indexOf("conversation = await persistPendingCwdBeforeTurn(conversation)");
+    const dispatch = source.indexOf("api(`/api/conversations/${conversation.id}/turns`");
+    expect(source).toContain("async function persistPendingCwdBeforeTurn(conversation)");
+    expect(source).toContain('body: JSON.stringify({ cwd: byId("cwd").value.trim(), rememberCwd: true })');
+    expect(persist).toBeGreaterThan(-1);
+    expect(dispatch).toBeGreaterThan(persist);
+  });
+
   test("an initial goal resolves one explicit existing Windows workspace without guessing among multiple paths", () => {
     const root = temporaryRoot();
     const workspace = join(root, "MT5 AI 项目");
