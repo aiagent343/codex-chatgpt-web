@@ -36,12 +36,20 @@ function loopbackPortAccepting(port, createConnection = net.createConnection) {
   });
 }
 
-async function waitForLoopbackCdp(port, timeoutMs = SYSTEM_BROWSER_READY_TIMEOUT_MS) {
-  const deadline = Date.now() + timeoutMs;
-  do {
-    if (await loopbackPortAccepting(port)) return true;
-    await new Promise(resolve => setTimeout(resolve, 100));
-  } while (Date.now() < deadline);
+async function waitForLoopbackCdp(port, timeoutMs = SYSTEM_BROWSER_READY_TIMEOUT_MS, options = {}) {
+  const probe = options.probe || loopbackPortAccepting;
+  const now = options.now || Date.now;
+  const wait = options.wait || (delayMs => new Promise(resolve => setTimeout(resolve, delayMs)));
+  const deadline = now() + timeoutMs;
+  while (true) {
+    // The Electron main thread can be occupied by a bounded synchronous startup check while
+    // Chrome finishes opening. Always probe once after the timer resumes, even if that resume
+    // happened beyond the nominal deadline, so an already-ready CDP endpoint is not rejected.
+    if (await probe(port)) return true;
+    const remainingMs = deadline - now();
+    if (remainingMs <= 0) break;
+    await wait(Math.min(100, remainingMs));
+  }
   throw new Error(`System Chrome CDP endpoint did not become ready within ${timeoutMs}ms`);
 }
 
@@ -698,6 +706,7 @@ module.exports = {
   SystemBrowserProcess,
   candidateSystemBrowsers,
   findSystemBrowser,
+  waitForLoopbackCdp,
   reserveLoopbackPort,
   systemBrowserArguments,
   systemBrowserProfilePath,

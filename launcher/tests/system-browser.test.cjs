@@ -12,6 +12,7 @@ const {
   reserveLoopbackPort,
   systemBrowserArguments,
   systemBrowserProfilePath,
+  waitForLoopbackCdp,
 } = require("../electron/system-browser.cjs");
 
 test("system browser discovery prefers Chrome Stable and explicitly falls back to Edge", () => {
@@ -47,6 +48,22 @@ test("system browser arguments are visible, loopback-only, persistent, and navig
 test("system browser obtains a dynamic port bound only to loopback", async () => {
   const port = await reserveLoopbackPort();
   assert.ok(Number.isInteger(port) && port > 0);
+});
+
+test("system browser accepts CDP that became ready while the Electron main thread was occupied", async () => {
+  let clock = 0;
+  let probes = 0;
+  const result = await waitForLoopbackCdp(43123, 100, {
+    now: () => clock,
+    wait: async () => { clock = 1_000; },
+    probe: async () => {
+      probes += 1;
+      return probes === 2;
+    },
+  });
+
+  assert.equal(result, true);
+  assert.equal(probes, 2);
 });
 
 function fixture() {
