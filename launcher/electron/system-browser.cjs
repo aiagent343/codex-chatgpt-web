@@ -4,6 +4,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { randomBytes } = require("node:crypto");
 const { writePrivateFileAtomic } = require("./atomic-file.cjs");
+const { processRunning } = require("./process-tree.cjs");
 const {
   verifyConnectorWithBrowserHelper,
   verifyManualAuthReadinessWithBrowserHelper,
@@ -14,6 +15,35 @@ const ELECTRON_EMBEDDED_MODE = "ELECTRON_EMBEDDED";
 const SYSTEM_BROWSER_PARTITION = "system:zhiluopan-ai-model-browser";
 const CHATGPT_URL = "https://chatgpt.com/";
 const MANUAL_AUTH_READINESS_TIMEOUT_MS = 10_000;
+const SYSTEM_BROWSER_READY_TIMEOUT_MS = 12_000;
+const SYSTEM_BROWSER_SESSION_FILE = ".zhiluopan-system-browser.json";
+const AUTH_CHALLENGE_PATTERN = /AUTOMATION_TRIGGERED_SECURITY_CHALLENGE|verify you are human|security check|cloudflare/i;
+const AUTH_SESSION_EXPIRED_PATTERN = /authentication is required|signed out|sign in|login (?:is )?expired|login-button|signup-button/i;
+
+function loopbackPortAccepting(port, createConnection = net.createConnection) {
+  return new Promise(resolve => {
+    const socket = createConnection({ host: "127.0.0.1", port });
+    let settled = false;
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(value);
+    };
+    socket.setTimeout(500, () => finish(false));
+    socket.once("connect", () => finish(true));
+    socket.once("error", () => finish(false));
+  });
+}
+
+async function waitForLoopbackCdp(port, timeoutMs = SYSTEM_BROWSER_READY_TIMEOUT_MS) {
+  const deadline = Date.now() + timeoutMs;
+  do {
+    if (await loopbackPortAccepting(port)) return true;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  } while (Date.now() < deadline);
+  throw new Error(`System Chrome CDP endpoint did not become ready within ${timeoutMs}ms`);
+}
 
 function candidateSystemBrowsers(platform = process.platform, env = process.env) {
   if (platform === "win32") {
@@ -81,12 +111,20 @@ function systemBrowserArguments({ debugPort, profilePath, initialNavigation }) {
 }
 
 class SystemBrowserProcess {
-  constructor({ logger, env = process.env, spawnProcess = spawn, findBrowser = findSystemBrowser } = {}) {
+  constructor({
+    logger,
+    env = process.env,
+    spawnProcess = spawn,
+    findBrowser = findSystemBrowser,
+    waitForReady = waitForLoopbackCdp,
+  } = {}) {
     this.logger = logger;
     this.env = env;
     this.spawnProcess = spawnProcess;
     this.browser = findBrowser({ env });
     this.profilePath = systemBrowserProfilePath(env);
+    this.sessionPath = path.join(this.profilePath, SYSTEM_BROWSER_SESSION_FILE);
+    this.waitForReady = waitForReady;
     this.debugPort = 0;
     this.child = null;
     this.initialNavigationCount = 0;
@@ -106,9 +144,56 @@ class SystemBrowserProcess {
     };
   }
 
-  async open() {
+  readPersistedSession() {
+    try {
+      const value = JSON.parse(fs.readFileSync(this.sessionPath, "utf8"));
+      if (value?.version !== 1
+        || !Number.isInteger(value.pid)
+        || value.pid < 1
+        || !Number.isInteger(value.debugPort)
+        || value.debugPort < 1
+        || value.profilePath !== this.profilePath
+        || value.executable !== this.browser?.executable) return null;
+      return value;
+    } catch {
+      return null;
+    }
+  }
+
+  persistSession(pid) {
+    if (!Number.isInteger(pid) || pid < 1) return;
+    writePrivateFileAtomic(this.sessionPath, `${JSON.stringify({
+      version: 1,
+      pid,
+      debugPort: this.debugPort,
+      executable: this.browser?.executable || null,
+      profilePath: this.profilePath,
+      recordedAt: new Date().toISOString(),
+    }, null, 2)}\n`);
+  }
+
+  async restorePersistedSession() {
+    const saved = this.readPersistedSession();
+    if (!saved || !processRunning(saved.pid)) return false;
+    try {
+      await this.waitForReady(saved.debugPort, 1_500);
+    } catch {
+      return false;
+    }
+    this.debugPort = saved.debugPort;
+    this.logger?.info("system_browser.session_reattached", {
+      pid: saved.pid,
+      profilePath: this.profilePath,
+      remoteDebugAddress: `127.0.0.1:${this.debugPort}`,
+      automaticNavigationCount: 0,
+    });
+    return true;
+  }
+
+  async open({ focusExisting = true } = {}) {
     if (!this.browser) throw new Error("Google Chrome Stable and Microsoft Edge were not found");
-    if (this.debugPort) return this.focus();
+    if (!this.debugPort) await this.restorePersistedSession();
+    if (this.debugPort) return focusExisting ? this.focus() : this.snapshot();
     fs.mkdirSync(this.profilePath, { recursive: true, mode: 0o700 });
     this.debugPort = await reserveLoopbackPort();
     const args = systemBrowserArguments({
@@ -125,6 +210,8 @@ class SystemBrowserProcess {
     this.child.once("error", error => {
       this.logger?.error("system_browser.launch_failed", { message: error instanceof Error ? error.message : String(error) });
     });
+    await this.waitForReady(this.debugPort, SYSTEM_BROWSER_READY_TIMEOUT_MS);
+    this.persistSession(this.child.pid);
     this.initialNavigationCount += 1;
     this.logger?.info("system_browser.opened_by_user", {
       family: this.browser.family,
@@ -182,6 +269,8 @@ class SystemBrowserHost {
     this.activeTurn = null;
     this.manualOperation = null;
     this.authReadinessAbortController = null;
+    this.authConfirmationOperation = null;
+    this.startupAuthOperation = null;
     this.postAuthAttachCount = 0;
     this.state = {
       status: "signed-out",
@@ -263,6 +352,15 @@ class SystemBrowserHost {
 
   async openLogin() {
     const opened = await this.browserProcess.open();
+    if (this.state.authState === "AUTH_READY" && this.state.authenticated) {
+      return this.setState({
+        status: "ready",
+        message: "ChatGPT is signed in and the model connection is ready",
+        url: CHATGPT_URL,
+        visible: true,
+        remoteDebugAddress: opened.remoteDebugAddress,
+      });
+    }
     return this.setState({
       status: "signed-out",
       message: "Complete sign-in and security checks in the model browser, then confirm login",
@@ -286,6 +384,16 @@ class SystemBrowserHost {
 
   async confirmManualAuthentication(appName) {
     if (this.state.authState === "AUTH_READY" && this.state.authenticated) return this.snapshot();
+    if (this.authConfirmationOperation) return await this.authConfirmationOperation;
+    const operation = this.runAuthenticationReadiness(appName);
+    const tracked = operation.finally(() => {
+      if (this.authConfirmationOperation === tracked) this.authConfirmationOperation = null;
+    });
+    this.authConfirmationOperation = tracked;
+    return await tracked;
+  }
+
+  async runAuthenticationReadiness(appName) {
     if (!this.browserProcess.debugPort) throw new Error("Open the model browser before confirming login");
     if (this.activeTraceId) throw new Error(`Cannot confirm login while turn ${this.activeTraceId} is active`);
     if (this.authReadinessAbortController) throw new Error("System-browser login confirmation is already running");
@@ -351,12 +459,12 @@ class SystemBrowserHost {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.removeDescriptor(true);
-      if (/AUTOMATION_TRIGGERED_SECURITY_CHALLENGE|verify you are human|security check|cloudflare/i.test(message)) {
+      if (AUTH_CHALLENGE_PATTERN.test(message)) {
         this.setState({
           status: "signed-out",
           message: "Complete the security check manually; no automatic retry will run",
           authenticated: false,
-          authState: "MANUAL_AUTH_REQUIRED",
+          authState: "AUTH_CHALLENGE_REQUIRED",
           challengeAt: new Date().toISOString(),
           automaticNavigationCount: 0,
           automaticReloadCount: 0,
@@ -370,12 +478,27 @@ class SystemBrowserHost {
           reloadCount: 0,
           navigationCount: 0,
         });
+      } else if (AUTH_SESSION_EXPIRED_PATTERN.test(message)) {
+        this.setState({
+          status: "signed-out",
+          message: "The saved ChatGPT login has expired; sign in manually, then confirm login",
+          authenticated: false,
+          authState: "MANUAL_AUTH_REQUIRED",
+          automaticRetryCount: 0,
+        });
+        this.logger?.info("browser.saved_session_expired", {
+          classification: "AUTH_SESSION_EXPIRED",
+          browserMode: SYSTEM_CHROME_MODE,
+          attachCount,
+          retryCount: 0,
+        });
       } else {
         this.setState({
           status: "error",
-          message,
+          message: `Automatic saved-session check did not complete: ${message}`,
           authenticated: false,
           authState: "MANUAL_AUTH_IN_PROGRESS",
+          automaticRetryCount: 0,
         });
       }
       throw error;
@@ -385,20 +508,54 @@ class SystemBrowserHost {
     }
   }
 
-  refreshAuthentication() {
-    this.removeDescriptor(true);
-    return Promise.resolve(this.setState({
-      status: "signed-out",
-      message: "Open the model browser and sign in manually",
-      authenticated: false,
-      authState: "MANUAL_AUTH_REQUIRED",
-      browserWorkerStarts: 0,
-      cdpAttaches: 0,
-      backendReadinessProbes: 0,
-      automaticNavigationCount: 0,
-      automaticReloadCount: 0,
-      automaticRetryCount: 0,
-    }));
+  async refreshAuthentication(appName = "智罗盘AI") {
+    if (this.state.authState === "AUTH_READY" && this.state.authenticated) return this.snapshot();
+    if (this.startupAuthOperation) return await this.startupAuthOperation;
+    const operation = (async () => {
+      this.removeDescriptor(true);
+      try {
+        const opened = await this.browserProcess.open({ focusExisting: false });
+        this.setState({
+          status: "testing",
+          message: "Checking the saved ChatGPT login…",
+          authenticated: false,
+          authState: "AUTH_CONFIRMING",
+          remoteDebugAddress: opened.remoteDebugAddress,
+          visible: true,
+          automaticNavigationCount: opened.initialNavigationCount,
+          automaticReloadCount: 0,
+          automaticRetryCount: 0,
+        });
+        this.logger?.info("browser.saved_session_check_started", {
+          browserMode: SYSTEM_CHROME_MODE,
+          profilePath: this.browserProcess.profilePath,
+          remoteDebugAddress: opened.remoteDebugAddress,
+          automaticNavigationCount: opened.initialNavigationCount,
+          retryCount: 0,
+        });
+        const state = await this.confirmManualAuthentication(appName);
+        this.logger?.info("browser.saved_session_reused", {
+          browserMode: SYSTEM_CHROME_MODE,
+          authState: state.authState,
+          attachCount: this.postAuthAttachCount,
+          retryCount: 0,
+        });
+        return state;
+      } catch (error) {
+        this.logger?.warn("browser.saved_session_check_stopped", {
+          browserMode: SYSTEM_CHROME_MODE,
+          authState: this.state.authState,
+          message: error instanceof Error ? error.message : String(error),
+          retryCount: 0,
+        });
+        return this.snapshot();
+      }
+    })();
+    const tracked = operation.finally(() => {
+      if (this.startupAuthOperation === tracked) this.startupAuthOperation = null;
+    });
+    this.startupAuthOperation = tracked;
+    return await tracked;
   }
 
   probeAuthentication() {
@@ -544,4 +701,5 @@ module.exports = {
   reserveLoopbackPort,
   systemBrowserArguments,
   systemBrowserProfilePath,
+  waitForLoopbackCdp,
 };

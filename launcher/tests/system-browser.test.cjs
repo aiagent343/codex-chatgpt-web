@@ -125,6 +125,76 @@ test("one auth confirmation performs one readiness attach and accepts subscripti
   }
 });
 
+test("startup opens the persistent model browser and reuses a valid saved ChatGPT session", async () => {
+  const item = fixture();
+  try {
+    let opens = 0;
+    let attaches = 0;
+    item.host.browserProcess.open = async options => {
+      opens += 1;
+      assert.deepEqual(options, { focusExisting: false });
+      return item.host.browserProcess.snapshot();
+    };
+    item.host.verifyManualAuthReadinessWithBrowserHelper = async () => {
+      attaches += 1;
+      return {
+        authenticated: true,
+        composerReady: true,
+        modelSelectorReady: true,
+        url: "https://chatgpt.com/",
+      };
+    };
+
+    const state = await item.host.refreshAuthentication("智罗盘AI");
+
+    assert.equal(opens, 1);
+    assert.equal(attaches, 1);
+    assert.equal(state.authState, "AUTH_READY");
+    assert.equal(state.authenticated, true);
+    assert.equal(state.automaticRetryCount, 0);
+  } finally {
+    fs.rmSync(item.root, { recursive: true, force: true });
+  }
+});
+
+test("opening an already authenticated model browser preserves AUTH_READY", async () => {
+  const item = fixture();
+  try {
+    item.host.state = {
+      ...item.host.state,
+      status: "ready",
+      authenticated: true,
+      authState: "AUTH_READY",
+    };
+
+    const state = await item.host.openLogin();
+
+    assert.equal(state.authState, "AUTH_READY");
+    assert.equal(state.authenticated, true);
+    assert.equal(state.status, "ready");
+  } finally {
+    fs.rmSync(item.root, { recursive: true, force: true });
+  }
+});
+
+test("startup detects an expired saved session and requires manual login without retry", async () => {
+  const item = fixture();
+  try {
+    item.host.verifyManualAuthReadinessWithBrowserHelper = async () => {
+      throw new Error("ChatGPT authentication is required: the Temporary Chat page is signed out");
+    };
+
+    const state = await item.host.refreshAuthentication("智罗盘AI");
+
+    assert.equal(state.authState, "MANUAL_AUTH_REQUIRED");
+    assert.equal(state.authenticated, false);
+    assert.equal(state.postAuthAttachCount, 1);
+    assert.equal(state.automaticRetryCount, 0);
+  } finally {
+    fs.rmSync(item.root, { recursive: true, force: true });
+  }
+});
+
 test("a security challenge disconnects without navigation, reload, or retry", async () => {
   const item = fixture();
   try {
@@ -133,7 +203,7 @@ test("a security challenge disconnects without navigation, reload, or retry", as
     };
     await assert.rejects(item.host.confirmManualAuthentication("智罗盘AI"), /SECURITY_CHALLENGE/);
     const state = item.host.snapshot();
-    assert.equal(state.authState, "MANUAL_AUTH_REQUIRED");
+    assert.equal(state.authState, "AUTH_CHALLENGE_REQUIRED");
     assert.equal(state.automaticNavigationCount, 0);
     assert.equal(state.automaticReloadCount, 0);
     assert.equal(state.automaticRetryCount, 0);
@@ -154,6 +224,7 @@ test("a user open launches visible Chrome once and a focus request performs no n
   const processHost = new SystemBrowserProcess({
     env: { LOCALAPPDATA: "C:\\Private" },
     findBrowser: () => ({ family: "chrome", executable: "C:\\Chrome\\chrome.exe" }),
+    waitForReady: async () => true,
     spawnProcess: (executable, args, options) => {
       calls.push({ executable, args, options });
       return child;
@@ -167,4 +238,37 @@ test("a user open launches visible Chrome once and a focus request performs no n
   assert.equal(calls[1].args.includes("--new-window"), false);
   assert.equal(calls[0].options.windowsHide, false);
   assert.equal(processHost.snapshot().initialNavigationCount, 1);
+});
+
+test("launcher restart reattaches the persisted dedicated Chrome session without navigation", async (context) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zlp-system-browser-session-"));
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const executable = "C:\\Chrome\\chrome.exe";
+  const profilePath = systemBrowserProfilePath({ LOCALAPPDATA: root });
+  fs.mkdirSync(profilePath, { recursive: true });
+  fs.writeFileSync(path.join(profilePath, ".zhiluopan-system-browser.json"), JSON.stringify({
+    version: 1,
+    pid: process.pid,
+    debugPort: 43123,
+    executable,
+    profilePath,
+  }));
+  let spawned = false;
+  const readyPorts = [];
+  const processHost = new SystemBrowserProcess({
+    env: { LOCALAPPDATA: root },
+    findBrowser: () => ({ family: "chrome", executable }),
+    spawnProcess: () => {
+      spawned = true;
+      throw new Error("persisted browser must be reused");
+    },
+    waitForReady: async port => { readyPorts.push(port); },
+  });
+
+  const state = await processHost.open({ focusExisting: false });
+
+  assert.equal(spawned, false);
+  assert.deepEqual(readyPorts, [43123]);
+  assert.equal(state.remoteDebugAddress, "127.0.0.1:43123");
+  assert.equal(state.initialNavigationCount, 0);
 });

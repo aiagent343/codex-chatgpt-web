@@ -13,6 +13,12 @@ test("Codex context uses the owned CDP composer transport, never the operating-s
   expect(workerSource).not.toMatch(/\bclipboard\b|pbcopy|pbpaste/i);
 });
 
+test("saved-session readiness waits for delayed model-selector hydration within one bounded attach", () => {
+  const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
+  expect(workerSource).toContain('modelControl.waitFor({ state: "visible", timeout: 10_000 })');
+  expect(workerSource).toContain("ChatGPT manual-auth readiness did not expose a model selector");
+});
+
 test("completed prompts activate the scoped semantic send control", () => {
   const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
   expect(workerSource).toContain('.getByTestId("send-button")');

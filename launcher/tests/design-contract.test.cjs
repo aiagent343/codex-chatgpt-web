@@ -8,6 +8,7 @@ const appSource = fs.readFileSync(path.join(launcherRoot, "src", "App.tsx"), "ut
 const styles = fs.readFileSync(path.join(launcherRoot, "src", "styles.css"), "utf8");
 const electronMain = fs.readFileSync(path.join(launcherRoot, "electron", "main.cjs"), "utf8");
 const browserHostSource = fs.readFileSync(path.join(launcherRoot, "electron", "browser-host.cjs"), "utf8");
+const systemBrowserSource = fs.readFileSync(path.join(launcherRoot, "electron", "system-browser.cjs"), "utf8");
 const preloadSource = fs.readFileSync(path.join(launcherRoot, "electron", "preload.cjs"), "utf8");
 const i18nSource = fs.readFileSync(path.join(launcherRoot, "src", "i18n.ts"), "utf8");
 const launcherIndex = fs.readFileSync(path.join(launcherRoot, "index.html"), "utf8");
@@ -82,7 +83,7 @@ test("embedded ChatGPT is measured after its animated surface mounts", () => {
   assert.match(appSource, /ref=\{browserSlotRef\}/);
 });
 
-test("manual-auth safe mode requires explicit user confirmation before one readiness attach", () => {
+test("manual-auth safe mode automatically reuses a saved session and preserves manual fallback", () => {
   assert.match(electronMain, /const MANUAL_AUTH_SAFE_MODE = true/);
   assert.match(electronMain, /launcher:browser-auth-complete/);
   assert.match(browserHostSource, /MANUAL_AUTH_REQUIRED/);
@@ -91,6 +92,11 @@ test("manual-auth safe mode requires explicit user confirmation before one readi
   assert.match(browserHostSource, /MANUAL_AUTH_READINESS_TIMEOUT_MS = 8_000/);
   assert.match(electronMain, /AUTH_COMPLETE_REQUEST_RECEIVED/);
   assert.match(electronMain, /confirmManualAuthentication\(PRODUCT_DISPLAY_NAME\)/);
+  assert.match(electronMain, /refreshAuthentication\(PRODUCT_DISPLAY_NAME\)/);
+  assert.match(systemBrowserSource, /browser\.saved_session_check_started/);
+  assert.match(systemBrowserSource, /browser\.saved_session_reused/);
+  assert.match(systemBrowserSource, /AUTH_SESSION_EXPIRED/);
+  assert.match(systemBrowserSource, /focusExisting: false/);
   assert.match(appSource, /runSingleFlight/);
   assert.match(appSource, /copy\.authConfirming/);
   assert.match(appSource, /copy\.authReady/);
@@ -295,7 +301,7 @@ test("MCP verification has one primary action and exposes live progress", () => 
 });
 
 test("launcher initializes manual-auth safe mode before presenting setup", () => {
-  assert.match(electronMain, /browserHost\.refreshAuthentication\(\)/);
+  assert.match(electronMain, /browserHost\.refreshAuthentication\(PRODUCT_DISPLAY_NAME\)/);
   assert.match(appSource, /browser\?\.authState === "AUTH_READINESS_CHECK"/);
   assert.match(appSource, /browser\?\.authState === "MANUAL_AUTH_IN_PROGRESS"/);
   assert.match(i18nSource, /checkingSignIn: "Checking saved session"/);

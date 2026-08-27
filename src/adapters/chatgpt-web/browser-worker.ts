@@ -2426,10 +2426,12 @@ export class ChatGptBrowserWorker {
     if (!url.startsWith("https://chatgpt.com/")) {
       throw new Error(`ChatGPT manual-auth readiness is on an unexpected page (${url})`);
     }
-    await this.activeComposer(page, 10_000);
     await assertAuthenticatedChatGptWebPage(page);
-    const modelControls = page.locator(CHATGPT_EFFORT_CONTROL_SELECTOR).filter({ visible: true });
-    if (await modelControls.count() < 1) {
+    await this.activeComposer(page, 10_000);
+    const modelControl = page.locator(CHATGPT_EFFORT_CONTROL_SELECTOR).filter({ visible: true }).first();
+    try {
+      await modelControl.waitFor({ state: "visible", timeout: 10_000 });
+    } catch {
       throw new Error("ChatGPT manual-auth readiness did not expose a model selector");
     }
     const subscriptionMetadataTransient = await chatGptSessionFailureAlert(page).isVisible().catch(() => false);

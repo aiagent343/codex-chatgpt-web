@@ -547,7 +547,7 @@ function registerIpc({ logger, stateStore, runtimeRootProvider }) {
       sessionRefreshReminderAt: nextSessionRefreshReminderAt(),
     });
     browserHost = createConfiguredBrowserHost(mode, logger);
-    await browserHost.refreshAuthentication();
+    await browserHost.refreshAuthentication(PRODUCT_DISPLAY_NAME);
     send("launcher:browser-state", browserHost.snapshot());
     send("launcher:state-changed", state);
     logger.info("browser.mode_changed", { mode, userInitiated: true });
@@ -862,7 +862,7 @@ async function start() {
   if (startHidden && !trayAvailable) mainWindow.once("ready-to-show", () => showMainWindow());
   const launcherSmokeTest = process.argv.includes("--launcher-smoke-test");
   if (!launcherSmokeTest) {
-    void browserHost.refreshAuthentication().catch((error) => {
+    void browserHost.refreshAuthentication(PRODUCT_DISPLAY_NAME).catch((error) => {
       logger.warn("browser.session_refresh_failed", {
         message: error instanceof Error ? error.message : String(error),
       });
