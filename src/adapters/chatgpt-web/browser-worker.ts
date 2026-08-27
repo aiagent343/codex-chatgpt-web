@@ -2426,8 +2426,11 @@ export class ChatGptBrowserWorker {
     if (!url.startsWith("https://chatgpt.com/")) {
       throw new Error(`ChatGPT manual-auth readiness is on an unexpected page (${url})`);
     }
-    await assertAuthenticatedChatGptWebPage(page);
     await this.activeComposer(page, 10_000);
+    // A restored ChatGPT page can finish CDP attachment before its composer hydrates. Wait for
+    // that bounded positive readiness signal before deciding the saved session is signed out;
+    // explicit login controls remain authoritative negative evidence in the assertion below.
+    await assertAuthenticatedChatGptWebPage(page);
     const modelControl = page.locator(CHATGPT_EFFORT_CONTROL_SELECTOR).filter({ visible: true }).first();
     try {
       await modelControl.waitFor({ state: "visible", timeout: 10_000 });
