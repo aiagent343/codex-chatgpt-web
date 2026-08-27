@@ -9,6 +9,7 @@ import { MissionCheckpointResumeController, MISSION_CHECKPOINT_AUTO_COMPACT_TOKE
 import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
 import { MissionRepository } from "../src/workbench/mission/repository";
 import type { MissionContext } from "../src/workbench/mission/post-tool-recovery";
+import { AutonomousModeController } from "../src/workbench/autonomous/controller";
 
 const temporaryDirectories: string[] = [];
 const THREAD_ID = "01a02df0-fa81-7471-b88d-7a366758fac5";
@@ -133,6 +134,33 @@ describe("Mission Checkpoint Resume", () => {
       expect(first.prompt.length).toBeLessThan(50_000);
       expect(value.repository.listOperations(value.context.mission.id)
         .map(operation => [operation.id, operation.status, operation.operationKey])).toEqual(before);
+    } finally {
+      await closeDatabase(value.database);
+    }
+  });
+
+  test("checkpoint capture and same-thread recovery remain active when full Autonomous Engineer Mode is disabled", async () => {
+    const value = fixture();
+    try {
+      completeOperation(value.repository, value.context, { key: "scan", toolName: "shell_command",
+        operationInput: { command: "Get-Location" }, output: { stdout: value.root, exitCode: 0 } });
+      completeOperation(value.repository, value.context, { key: "checkpoint", toolName: "update_plan",
+        operationInput: { explanation: declaration("PROJECT_SCAN_COMPLETE", 1),
+          plan: [{ step: "scan", status: "completed" }] }, output: { accepted: true } });
+      const controller = new AutonomousModeController(value.recovery, false);
+
+      expect(controller.onCodexTurnCompleted(value.context.mission.id, "scan complete"))
+        .toEqual({ action: "CANDIDATE_FINAL" });
+      expect(controller.checkpointResume.latest(value.context.mission.id)).toMatchObject({
+        currentPhase: "PROJECT_SCAN_COMPLETE", codexThreadId: THREAD_ID,
+      });
+      expect(controller.checkpointAutoCompactTokenLimit(value.context.mission.id))
+        .toBe(MISSION_CHECKPOINT_AUTO_COMPACT_TOKEN_LIMIT);
+      expect(controller.prepareCheckpointModelRecovery(value.context.mission.id, "retry")?.prompt)
+        .toContain("PROJECT_SCAN_COMPLETE");
+      controller.recordVerificationCheckpoint(value.context.mission.id);
+      expect(controller.checkpointResume.latest(value.context.mission.id)?.currentPhase)
+        .toBe("VERIFICATION_COMPLETE");
     } finally {
       await closeDatabase(value.database);
     }

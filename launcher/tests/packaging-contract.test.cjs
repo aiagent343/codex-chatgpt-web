@@ -51,6 +51,8 @@ test("release installers resolve checksummed native launcher assets", () => {
   assert.match(packager, /installedElectronVersion !== electronPackage\.version/);
   assert.match(packager, /target === "--mac" && !env\.CSC_LINK && !env\.CSC_NAME/);
   assert.match(packager, /--config\.mac\.identity=-/);
+  assert.match(packager, /maxRetries:\s*10/);
+  assert.match(packager, /retryDelay:\s*200/);
   assert.doesNotMatch(packager, /electron-builder\.cmd/);
   assert.match(shellInstaller, /shell_quote\(\)/);
   assert.match(shellInstaller, /exec %s "\$@"/);

@@ -81,5 +81,8 @@ try {
     fs.copyFileSync(path.join(staging, artifact.name), path.join(artifactsDirectory, publicName));
   }
 } finally {
-  fs.rmSync(staging, { recursive: true, force: true });
+  // Windows virus scanners and signing helpers can briefly retain handles after
+  // electron-builder exits. Keep cleanup bounded, but do not fail an otherwise
+  // valid package for a transient EBUSY/EPERM race.
+  fs.rmSync(staging, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 }

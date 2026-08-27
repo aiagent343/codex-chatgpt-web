@@ -1049,17 +1049,17 @@ export class ConversationManager {
       } else {
         const acceptedCandidate = candidateFinal as { text: string; itemId: string | null };
         const activeMissionId = this.active?.runId === runId ? this.active.missionId : undefined;
-        if (activeMissionId && this.autonomousMode?.enabled) {
+        if (activeMissionId && this.autonomousMode) {
           const decision = this.autonomousMode.onCodexTurnCompleted(activeMissionId, acceptedCandidate.text);
-          if (decision.action === "PLAN") {
+          if (this.autonomousMode.enabled && decision.action === "PLAN") {
             this.handleCodexPlanProjection(conversation, runId, activeMissionId, decision);
             return;
           }
-          if (decision.action === "REPAIR_WAITING_USER") {
+          if (this.autonomousMode.enabled && decision.action === "REPAIR_WAITING_USER") {
             this.handleAutonomousRepairWaitingUser(conversation, runId, activeMissionId, decision);
             return;
           }
-          if (decision.action === "HANDOFF") {
+          if (this.autonomousMode.enabled && decision.action === "HANDOFF") {
             this.handlePreparedCodexAgentLoopHandoff(conversation, runId, activeMissionId, decision);
             return;
           }

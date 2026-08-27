@@ -317,6 +317,65 @@ describe("ConversationManager", () => {
     database.close();
   });
 
+  test("default mode persists native Mission checkpoints before completion verification", async () => {
+    const path = mkdtempSync(join(tmpdir(), "cww-manager-default-checkpoint-"));
+    temporaryDirectories.push(path);
+    const database = new WorkbenchDatabase(join(path, "workbench.sqlite"));
+    const repository = new MissionRepository(database);
+    const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "manager-default-checkpoint" });
+    const autonomousMode = new AutonomousModeController(recovery, false);
+    const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b0908af";
+    let calls = 0;
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn(options, emit) {
+      calls += 1;
+      await emit({ type: "thread.started", thread_id: threadId });
+      if (calls === 1) {
+        const missionRow = repository.database.sqlite.query("SELECT id FROM missions").get() as { id: string };
+        const mission = repository.getMission(missionRow.id)!;
+        const attempt = repository.listAttempts(mission.id).at(-1)!;
+        let operation = repository.prepareOperation({ missionId: mission.id, stepId: mission.currentStepId!,
+          attemptId: attempt.id, operationKey: "default-native-checkpoint", toolName: "update_plan",
+          safetyClass: "READ_ONLY", operationInput: {
+            explanation: 'ZLP_MISSION_CHECKPOINT_V1 {"phase":"PROJECT_SCAN_COMPLETE",'
+              + '"completed_actions":["Confirmed workspace"],"next_action":"Return final",'
+              + '"important_files":["README.txt"]}',
+            plan: [{ step: "scan", status: "completed" }],
+          } }, mission.fencingToken);
+        operation = repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
+        operation = repository.transitionOperation(operation.id, "DISPATCHED", mission.fencingToken);
+        repository.transitionOperation(operation.id, "COMPLETED", mission.fencingToken, { output: "Plan updated" });
+        await emit({ type: "item.completed", item: { id: "final", type: "agent_message",
+          text: "The durable workspace scan is complete." } });
+      } else {
+        expect(options.threadId).toBe(threadId);
+        expect(options.prompt).toContain("ZLP_MISSION_CHECKPOINT_V1");
+        const nonce = /<ZLP_VERIFY nonce="([a-f0-9]{32})">/.exec(options.prompt)?.[1];
+        if (!nonce) throw new Error("verifier nonce missing");
+        await emit({ type: "item.completed", item: { id: "verified", type: "agent_message",
+          text: `<ZLP_VERIFY nonce="${nonce}"><RESULT>PASS</RESULT><REASON_CODE>verified</REASON_CODE>`
+            + `<GAPS>NONE</GAPS></ZLP_VERIFY nonce="${nonce}">` } });
+      }
+      await emit({ type: "turn.completed" });
+      return { exitCode: 0, threadId, stderr: "", cancelled: false };
+    } };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(path, "workbench.log")),
+      undefined, recovery, undefined, autonomousMode);
+    expect(manager.autonomousEngineerModeEnabled()).toBe(false);
+    const conversation = manager.createConversation({ cwd: path, model: "chatgpt-web/medium" });
+
+    await manager.submitTurn(conversation.id, "Scan the workspace using a native checkpoint and finish.");
+    await waitFor(() => manager.activeTurnCount() === 0, 4_000);
+
+    const mission = repository.latestMissionForConversation(conversation.id)!;
+    expect(mission.status).toBe("COMPLETED");
+    expect(calls).toBe(2);
+    expect(repository.listCheckpoints(mission.id).flatMap(checkpoint => {
+      const state = checkpoint.state as Record<string, unknown>;
+      return state.missionEvent === "MISSION_STAGE_CHECKPOINT_RECORDED" ? [state.currentPhase] : [];
+    })).toEqual(["PROJECT_SCAN_COMPLETE", "VERIFICATION_COMPLETE"]);
+    database.close();
+  });
+
   test("model verifier protocol retries are bounded, strict, and do not enter component recovery", async () => {
     const path = mkdtempSync(join(tmpdir(), "cww-manager-verifier-protocol-"));
     temporaryDirectories.push(path);

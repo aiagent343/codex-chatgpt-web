@@ -162,7 +162,37 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     expect(outcome.action).toBe("MODEL_VERIFY");
     if (outcome.action === "MODEL_VERIFY") {
       expect(outcome.deterministic.gaps).toEqual([]);
+      expect(outcome.prompt).toContain('input={\\"command\\":\\"Get-Dat\\"}');
       expect(outcome.prompt).toContain("CommandNotFoundException");
+    }
+  });
+
+  test("model verifier receives exact durable update_plan input instead of output-only evidence", () => {
+    const item = fixture("follow an explicit native plan and report completion");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = item.repository.getAcceptanceContract(mission.id)!;
+    contract.requirements = [
+      { ...requirement("REQ_SEMANTIC", "SEMANTIC_COMPLETENESS"), verificationMode: "MODEL_ASSISTED" },
+    ];
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    const explanation = 'ZLP_MISSION_CHECKPOINT_V1 {"phase":"PROJECT_SCAN_COMPLETE",'
+      + '"completed_actions":["Confirmed workspace"],"next_action":"Read README",'
+      + '"important_files":["README.txt"]}';
+    let operation = item.repository.prepareOperation({ missionId: mission.id, stepId: item.context.step.id,
+      attemptId: item.context.attempt.id, operationKey: "durable-native-plan", toolName: "update_plan",
+      safetyClass: "READ_ONLY", operationInput: { explanation,
+        plan: [{ step: "scan", status: "completed" }, { step: "read", status: "in_progress" }] } },
+    mission.fencingToken);
+    operation = item.repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
+    operation = item.repository.transitionOperation(operation.id, "DISPATCHED", mission.fencingToken);
+    item.repository.transitionOperation(operation.id, "COMPLETED", mission.fencingToken, { output: "Plan updated" });
+
+    const outcome = item.completion.begin(mission.id, "Workspace scan is complete.", item.root);
+    expect(outcome.action).toBe("MODEL_VERIFY");
+    if (outcome.action === "MODEL_VERIFY") {
+      expect(outcome.prompt).toContain("ZLP_MISSION_CHECKPOINT_V1");
+      expect(outcome.prompt).toContain('\\"step\\":\\"scan\\"');
+      expect(outcome.prompt).toContain('\\"status\\":\\"in_progress\\"');
     }
   });
 

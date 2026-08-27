@@ -18,7 +18,7 @@ export const MISSION_VERIFIER_CLOSURE_TYPES = new Set([
 
 function sha256(value: string | Uint8Array): string { return createHash("sha256").update(value).digest("hex"); }
 function bounded(value: unknown, limit = 1_000): string {
-  const text = typeof value === "string" ? value : JSON.stringify(value);
+  const text = typeof value === "string" ? value : JSON.stringify(value) ?? String(value);
   return text.length <= limit ? text : `${text.slice(0, limit)}…`;
 }
 
@@ -127,7 +127,8 @@ export class MissionVerifier {
     const artifacts = this.listArtifacts(mission.conversationId);
     const evidence: VerificationEvidence[] = operations.map(operation => ({
       evidenceId: `operation:${operation.id}`, kind: "TOOL_OPERATION", sourceId: operation.id,
-      summary: `${operation.toolName} ${operation.status}; safety=${operation.safetyClass}; output=${bounded(operation.output)}`,
+      summary: `${operation.toolName} ${operation.status}; safety=${operation.safetyClass}; `
+        + `input=${bounded(operation.input)}; output=${bounded(operation.output)}`,
       ...(operation.outputHash ? { sha256: operation.outputHash } : {}),
     }));
     const requirements: VerificationRequirementResult[] = [];

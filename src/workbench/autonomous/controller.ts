@@ -88,8 +88,8 @@ export class AutonomousModeController {
   }
 
   onCodexTurnCompleted(missionId: string, assistantText: string): AutonomousTurnDecision {
-    if (!this.enabled) return { action: "CANDIDATE_FINAL" };
     this.checkpointResume.captureCodexMilestones(missionId);
+    if (!this.enabled) return { action: "CANDIDATE_FINAL" };
     this.planProjection.projectNativePlan(missionId);
     if (this.planProjection.pending(missionId)) {
       const projection = this.planProjection.project(missionId, assistantText);
@@ -104,15 +104,14 @@ export class AutonomousModeController {
   }
 
   checkpointAutoCompactTokenLimit(missionId: string): number | undefined {
-    return this.enabled ? this.checkpointResume.autoCompactTokenLimit(missionId) : undefined;
+    return this.checkpointResume.autoCompactTokenLimit(missionId);
   }
 
   prepareCheckpointModelRecovery(missionId: string, recoveryPrompt: string): MissionCheckpointResumePlan | null {
-    return this.enabled ? this.checkpointResume.prepareModelRecovery(missionId, recoveryPrompt) : null;
+    return this.checkpointResume.prepareModelRecovery(missionId, recoveryPrompt);
   }
 
   recordVerificationCheckpoint(missionId: string): void {
-    if (!this.enabled) return;
     this.checkpointResume.recordVerificationComplete(missionId);
   }
 
