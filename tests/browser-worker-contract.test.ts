@@ -531,6 +531,8 @@ test("effort selection verifies semantic identity and adaptively confirms slider
 test("advanced model view follows the current semantic sibling menu item without fixed DOM nesting", () => {
   expect(isChatGptAdvancedViewToggleSignals(["高级", "显示高级选项"])).toBeTrue();
   expect(isChatGptAdvancedViewToggleSignals(["Advanced", "Show advanced options"])).toBeTrue();
+  expect(isChatGptAdvancedViewToggleSignals(["中", "Select model"])).toBeTrue();
+  expect(isChatGptAdvancedViewToggleSignals(["高", "选择模型"])).toBeTrue();
   expect(isChatGptAdvancedViewToggleSignals(["GPT-5.6 Sol", null])).toBeFalse();
   expect(isChatGptAdvancedViewToggleSignals(["推理强度 高", null])).toBeFalse();
 

@@ -110,7 +110,10 @@ const settleChatGptUi = (): Promise<void> => (
  * picker as a sibling menu item, rather than nesting it below the active simple-view container.
  * Keep the decision semantic: the surrounding locator already requires a visible expandable menu
  * item, while these signals identify only the advanced-options action across the supported UI
- * languages. The provider still fails closed if no unique action can be identified.
+ * languages. ChatGPT's current compact picker labels the same expandable action "Select model"
+ * while rendering the active effort (for example, "中") as its visible text, so accept that exact
+ * semantic model-action label as well. The provider still fails closed if no unique action can be
+ * identified.
  */
 export function isChatGptAdvancedViewToggleSignals(signals: Array<string | null | undefined>): boolean {
   return signals.some(signal => {
@@ -118,6 +121,8 @@ export function isChatGptAdvancedViewToggleSignals(signals: Array<string | null 
     if (!normalized) return false;
     return /^(?:show|display|open|expand)(?: the)? advanced(?: options?)?$/.test(normalized)
       || /^(?:显示|打开|展开)高级(?:选项)?$/.test(normalized)
+      || normalized === "select model"
+      || normalized === "选择模型"
       || normalized === "advanced"
       || normalized === "高级";
   });
