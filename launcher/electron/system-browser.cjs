@@ -1,4 +1,5 @@
 const fs = require("node:fs");
+const http = require("node:http");
 const net = require("node:net");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
@@ -118,6 +119,67 @@ function systemBrowserArguments({ debugPort, profilePath, initialNavigation }) {
   return args;
 }
 
+function requestLoopbackCdp(port, pathname, { method = "GET", expectJson = true } = {}) {
+  return new Promise((resolve, reject) => {
+    const request = http.request({
+      host: "127.0.0.1",
+      port,
+      path: pathname,
+      method,
+    }, response => {
+      const chunks = [];
+      response.on("data", chunk => chunks.push(chunk));
+      response.once("end", () => {
+        const body = Buffer.concat(chunks).toString("utf8");
+        if (!response.statusCode || response.statusCode < 200 || response.statusCode >= 300) {
+          reject(new Error(`System Chrome CDP request failed (${response.statusCode || "unknown"}): ${body.slice(0, 200)}`));
+          return;
+        }
+        if (!expectJson) {
+          resolve(body);
+          return;
+        }
+        try {
+          resolve(JSON.parse(body));
+        } catch {
+          reject(new Error("System Chrome CDP returned invalid JSON"));
+        }
+      });
+    });
+    request.setTimeout(2_000, () => request.destroy(new Error("System Chrome CDP request timed out")));
+    request.once("error", reject);
+    request.end();
+  });
+}
+
+async function listSystemBrowserTargets(port) {
+  const targets = await requestLoopbackCdp(port, "/json/list");
+  if (!Array.isArray(targets)) throw new Error("System Chrome CDP target list is invalid");
+  return targets;
+}
+
+async function activateSystemBrowserTarget(port, targetId) {
+  await requestLoopbackCdp(port, `/json/activate/${encodeURIComponent(targetId)}`, {
+    method: "PUT",
+    expectJson: false,
+  });
+}
+
+async function openSystemBrowserTarget(port, url) {
+  return await requestLoopbackCdp(port, `/json/new?${encodeURIComponent(url)}`, { method: "PUT" });
+}
+
+function isChatGptPageTarget(target) {
+  if (target?.type !== "page" || typeof target.url !== "string") return false;
+  try {
+    const parsed = new URL(target.url);
+    return parsed.protocol === "https:"
+      && (parsed.hostname === "chatgpt.com" || parsed.hostname.endsWith(".chatgpt.com"));
+  } catch {
+    return false;
+  }
+}
+
 class SystemBrowserProcess {
   constructor({
     logger,
@@ -125,6 +187,9 @@ class SystemBrowserProcess {
     spawnProcess = spawn,
     findBrowser = findSystemBrowser,
     waitForReady = waitForLoopbackCdp,
+    listTargets = listSystemBrowserTargets,
+    activateTarget = activateSystemBrowserTarget,
+    openTarget = openSystemBrowserTarget,
   } = {}) {
     this.logger = logger;
     this.env = env;
@@ -133,6 +198,9 @@ class SystemBrowserProcess {
     this.profilePath = systemBrowserProfilePath(env);
     this.sessionPath = path.join(this.profilePath, SYSTEM_BROWSER_SESSION_FILE);
     this.waitForReady = waitForReady;
+    this.listTargets = listTargets;
+    this.activateTarget = activateTarget;
+    this.openTarget = openTarget;
     this.debugPort = 0;
     this.child = null;
     this.initialNavigationCount = 0;
@@ -182,7 +250,8 @@ class SystemBrowserProcess {
 
   async restorePersistedSession() {
     const saved = this.readPersistedSession();
-    if (!saved || !processRunning(saved.pid)) return false;
+    if (!saved) return false;
+    const recordedPidRunning = processRunning(saved.pid);
     try {
       await this.waitForReady(saved.debugPort, 1_500);
     } catch {
@@ -191,6 +260,7 @@ class SystemBrowserProcess {
     this.debugPort = saved.debugPort;
     this.logger?.info("system_browser.session_reattached", {
       pid: saved.pid,
+      recordedPidRunning,
       profilePath: this.profilePath,
       remoteDebugAddress: `127.0.0.1:${this.debugPort}`,
       automaticNavigationCount: 0,
@@ -198,10 +268,38 @@ class SystemBrowserProcess {
     return true;
   }
 
+  async ensureChatGptPage({ activate = false } = {}) {
+    if (!this.debugPort) throw new Error("Open the model browser before selecting ChatGPT");
+    const targets = await this.listTargets(this.debugPort);
+    const existing = targets.find(isChatGptPageTarget);
+    if (existing?.id) {
+      if (activate) await this.activateTarget(this.debugPort, existing.id);
+      this.logger?.info("system_browser.chatgpt_page_reused", {
+        targetId: existing.id,
+        url: existing.url,
+        activated: activate,
+        navigationCount: 0,
+      });
+      return false;
+    }
+    await this.openTarget(this.debugPort, CHATGPT_URL);
+    this.initialNavigationCount += 1;
+    this.logger?.info("system_browser.chatgpt_page_opened", {
+      url: CHATGPT_URL,
+      reason: "missing_chatgpt_page",
+      navigationCount: 1,
+    });
+    return true;
+  }
+
   async open({ focusExisting = true } = {}) {
     if (!this.browser) throw new Error("Google Chrome Stable and Microsoft Edge were not found");
     if (!this.debugPort) await this.restorePersistedSession();
-    if (this.debugPort) return focusExisting ? this.focus() : this.snapshot();
+    if (this.debugPort) {
+      if (focusExisting) return await this.focus();
+      await this.ensureChatGptPage();
+      return this.snapshot();
+    }
     fs.mkdirSync(this.profilePath, { recursive: true, mode: 0o700 });
     this.debugPort = await reserveLoopbackPort();
     const args = systemBrowserArguments({
@@ -231,22 +329,13 @@ class SystemBrowserProcess {
     return this.snapshot();
   }
 
-  focus() {
+  async focus() {
     if (!this.browser || !this.debugPort) throw new Error("Open the model browser before focusing it");
-    this.spawnProcess(this.browser.executable, systemBrowserArguments({
-      debugPort: this.debugPort,
-      profilePath: this.profilePath,
-      initialNavigation: false,
-    }), {
-      detached: false,
-      env: this.env,
-      stdio: "ignore",
-      windowsHide: false,
-    });
+    const navigated = await this.ensureChatGptPage({ activate: true });
     this.focusRequestCount += 1;
     this.logger?.info("system_browser.focus_requested_by_user", {
       focusRequestCount: this.focusRequestCount,
-      automaticNavigationCount: 0,
+      navigationCount: navigated ? 1 : 0,
     });
     return this.snapshot();
   }
@@ -382,7 +471,7 @@ class SystemBrowserHost {
   }
 
   async reveal() {
-    this.browserProcess.focus();
+    await this.browserProcess.focus();
     return this.snapshot();
   }
 
@@ -708,6 +797,10 @@ module.exports = {
   findSystemBrowser,
   waitForLoopbackCdp,
   reserveLoopbackPort,
+  activateSystemBrowserTarget,
+  isChatGptPageTarget,
+  listSystemBrowserTargets,
+  openSystemBrowserTarget,
   systemBrowserArguments,
   systemBrowserProfilePath,
   waitForLoopbackCdp,

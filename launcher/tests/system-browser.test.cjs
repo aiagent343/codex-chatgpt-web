@@ -8,6 +8,7 @@ const {
   SYSTEM_CHROME_MODE,
   SystemBrowserHost,
   SystemBrowserProcess,
+  isChatGptPageTarget,
   findSystemBrowser,
   reserveLoopbackPort,
   systemBrowserArguments,
@@ -43,6 +44,14 @@ test("system browser arguments are visible, loopback-only, persistent, and navig
   const focus = systemBrowserArguments({ ...base, initialNavigation: false });
   assert.equal(focus.some(value => /^https?:/i.test(value)), false);
   assert.equal(focus.includes("--new-window"), false);
+});
+
+test("only real ChatGPT page targets are reused", () => {
+  assert.equal(isChatGptPageTarget({ type: "page", url: "https://chatgpt.com/" }), true);
+  assert.equal(isChatGptPageTarget({ type: "page", url: "https://chatgpt.com/?temporary-chat=true" }), true);
+  assert.equal(isChatGptPageTarget({ type: "page", url: "chrome://newtab/" }), false);
+  assert.equal(isChatGptPageTarget({ type: "iframe", url: "https://chatgpt.com/" }), false);
+  assert.equal(isChatGptPageTarget({ type: "page", url: "https://chatgpt.com.example.test/" }), false);
 });
 
 test("system browser obtains a dynamic port bound only to loopback", async () => {
@@ -235,8 +244,9 @@ test("system Chrome remains an explicit supported mode beside embedded Electron"
   assert.equal(ELECTRON_EMBEDDED_MODE, "ELECTRON_EMBEDDED");
 });
 
-test("a user open launches visible Chrome once and a focus request performs no navigation", async () => {
+test("a user focus activates the existing ChatGPT page without spawning a blank tab", async () => {
   const calls = [];
+  const activations = [];
   const child = { once() {} };
   const processHost = new SystemBrowserProcess({
     env: { LOCALAPPDATA: "C:\\Private" },
@@ -246,15 +256,44 @@ test("a user open launches visible Chrome once and a focus request performs no n
       calls.push({ executable, args, options });
       return child;
     },
+    listTargets: async () => [{ id: "chatgpt-tab", type: "page", url: "https://chatgpt.com/" }],
+    activateTarget: async (port, id) => activations.push({ port, id }),
   });
   await processHost.open();
-  processHost.focus();
-  assert.equal(calls.length, 2);
+  await processHost.focus();
+  assert.equal(calls.length, 1);
   assert.ok(calls[0].args.includes("https://chatgpt.com/"));
-  assert.equal(calls[1].args.some(value => /^https?:/i.test(value)), false);
-  assert.equal(calls[1].args.includes("--new-window"), false);
   assert.equal(calls[0].options.windowsHide, false);
+  assert.deepEqual(activations, [{ port: processHost.debugPort, id: "chatgpt-tab" }]);
   assert.equal(processHost.snapshot().initialNavigationCount, 1);
+});
+
+test("reattaching a browser with only a blank tab opens ChatGPT exactly once", async (context) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zlp-system-browser-blank-session-"));
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const executable = "C:\\Chrome\\chrome.exe";
+  const profilePath = systemBrowserProfilePath({ LOCALAPPDATA: root });
+  fs.mkdirSync(profilePath, { recursive: true });
+  fs.writeFileSync(path.join(profilePath, ".zhiluopan-system-browser.json"), JSON.stringify({
+    version: 1,
+    pid: process.pid,
+    debugPort: 43123,
+    executable,
+    profilePath,
+  }));
+  const opened = [];
+  const processHost = new SystemBrowserProcess({
+    env: { LOCALAPPDATA: root },
+    findBrowser: () => ({ family: "chrome", executable }),
+    waitForReady: async () => true,
+    listTargets: async () => [{ id: "blank-tab", type: "page", url: "chrome://newtab/" }],
+    openTarget: async (port, url) => opened.push({ port, url }),
+  });
+
+  const state = await processHost.open({ focusExisting: false });
+
+  assert.deepEqual(opened, [{ port: 43123, url: "https://chatgpt.com/" }]);
+  assert.equal(state.initialNavigationCount, 1);
 });
 
 test("launcher restart reattaches the persisted dedicated Chrome session without navigation", async (context) => {
@@ -280,12 +319,45 @@ test("launcher restart reattaches the persisted dedicated Chrome session without
       throw new Error("persisted browser must be reused");
     },
     waitForReady: async port => { readyPorts.push(port); },
+    listTargets: async () => [{ id: "chatgpt-tab", type: "page", url: "https://chatgpt.com/" }],
   });
 
   const state = await processHost.open({ focusExisting: false });
 
   assert.equal(spawned, false);
   assert.deepEqual(readyPorts, [43123]);
+  assert.equal(state.remoteDebugAddress, "127.0.0.1:43123");
+  assert.equal(state.initialNavigationCount, 0);
+});
+
+test("launcher restart trusts the live private CDP session when Chrome's bootstrap pid has exited", async (context) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zlp-system-browser-bootstrap-pid-"));
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const executable = "C:\\Chrome\\chrome.exe";
+  const profilePath = systemBrowserProfilePath({ LOCALAPPDATA: root });
+  fs.mkdirSync(profilePath, { recursive: true });
+  fs.writeFileSync(path.join(profilePath, ".zhiluopan-system-browser.json"), JSON.stringify({
+    version: 1,
+    pid: 2_147_483_000,
+    debugPort: 43123,
+    executable,
+    profilePath,
+  }));
+  let spawned = false;
+  const processHost = new SystemBrowserProcess({
+    env: { LOCALAPPDATA: root },
+    findBrowser: () => ({ family: "chrome", executable }),
+    spawnProcess: () => {
+      spawned = true;
+      throw new Error("live persisted CDP must be reused");
+    },
+    waitForReady: async port => assert.equal(port, 43123),
+    listTargets: async () => [{ id: "chatgpt-tab", type: "page", url: "https://chatgpt.com/" }],
+  });
+
+  const state = await processHost.open({ focusExisting: false });
+
+  assert.equal(spawned, false);
   assert.equal(state.remoteDebugAddress, "127.0.0.1:43123");
   assert.equal(state.initialNavigationCount, 0);
 });
