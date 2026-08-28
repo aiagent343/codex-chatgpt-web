@@ -542,6 +542,17 @@ test("advanced model view follows the current semantic sibling menu item without
   expect(workerSource).not.toContain("simple.locator('[role=\"menuitem\"][aria-expanded]')");
 });
 
+test("advanced model view accepts exact semantic direct radio choices without requiring a submenu", () => {
+  const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
+
+  expect(workerSource).toContain("const directModelChoices = intelligenceMenu.locator");
+  expect(workerSource).toContain("detectChatGptModelFromSignals(signals)");
+  expect(workerSource).toContain("recognizedDirectChoices.length > 0 && matchingDirectChoices.length === 0");
+  expect(workerSource).toContain('directChoice.getAttribute("aria-checked")');
+  expect(workerSource).toContain('directChoice.getAttribute("data-state")');
+  expect(workerSource).toContain("matchingDirectChoices.length === 0 && (!modelEntry || !currentBackendModel)");
+});
+
 test("effort selection handles the known ChatGPT rate-limit dialog before trusted pointer activation", () => {
   const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
   const selectionStart = workerSource.indexOf("private async selectModelAndEffort");

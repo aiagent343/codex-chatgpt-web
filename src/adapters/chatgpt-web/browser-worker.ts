@@ -1925,6 +1925,29 @@ export class ChatGptBrowserWorker {
     };
 
     const advancedView = await openAdvancedView();
+    const directModelChoices = intelligenceMenu.locator('[role="menuitemradio"], [role="radio"]')
+      .filter({ visible: true });
+    const recognizedDirectChoices: Array<{ choice: Locator; modelId: string; signals: string[] }> = [];
+    for (let index = 0; index < await directModelChoices.count(); index += 1) {
+      const choice = directModelChoices.nth(index);
+      const signals = (await readSignals(choice)).filter((value): value is string => Boolean(value));
+      const detected = detectChatGptModelFromSignals(signals);
+      if (detected) recognizedDirectChoices.push({ choice, modelId: detected, signals });
+    }
+    const matchingDirectChoices = recognizedDirectChoices.filter(entry => entry.modelId === mode.modelId);
+    if (matchingDirectChoices.length > 1) {
+      throw new ChatGptWebAdapterError(
+        `ChatGPT direct model picker exposed ${matchingDirectChoices.length} matches for ${mode.modelId}`,
+        { status: 502, errorType: "server_error", code: "chatgpt_model_choice_ambiguous", retryable: true },
+      );
+    }
+    if (recognizedDirectChoices.length > 0 && matchingDirectChoices.length === 0) {
+      throw new ChatGptWebAdapterError(
+        `ChatGPT account did not expose requested model ${mode.modelId}`,
+        { status: 400, errorType: "invalid_request_error", code: "chatgpt_model_unavailable", retryable: false },
+      );
+    }
+
     const modelEntries = advancedView.locator('[role="menuitem"][aria-haspopup="menu"]')
       .filter({ visible: true });
     let modelEntry: Locator | undefined;
@@ -1947,20 +1970,31 @@ export class ChatGptBrowserWorker {
         rejectedModelEntries.push(signals.slice(0, 5));
       }
     }
-    if (!modelEntry || !currentBackendModel) {
+    if (matchingDirectChoices.length === 0 && (!modelEntry || !currentBackendModel)) {
       throw new ChatGptWebAdapterError(
         `ChatGPT did not expose a semantic model submenu entry (rejected=${JSON.stringify(rejectedModelEntries)})`,
         { status: 502, errorType: "server_error", code: "chatgpt_model_control_identity_failed", retryable: true },
       );
     }
 
-    if (currentBackendModel !== mode.modelId) {
-      if (await modelEntry.getAttribute("aria-expanded").catch(() => null) !== "true") {
-        await modelEntry.hover();
+    if (matchingDirectChoices.length === 1) {
+      const directChoice = matchingDirectChoices[0]!.choice;
+      const selected = await directChoice.getAttribute("aria-checked").catch(() => null) === "true"
+        || await directChoice.getAttribute("aria-selected").catch(() => null) === "true"
+        || await directChoice.getAttribute("data-state").catch(() => null) === "checked";
+      if (!selected) {
+        await directChoice.click();
+        await settleChatGptUi();
+        await captureDiagnostic?.("backend-model-selected");
+      }
+    } else if (currentBackendModel !== mode.modelId) {
+      const submenuEntry = modelEntry!;
+      if (await submenuEntry.getAttribute("aria-expanded").catch(() => null) !== "true") {
+        await submenuEntry.hover();
         await settleChatGptUi();
       }
-      if (await modelEntry.getAttribute("aria-expanded").catch(() => null) !== "true") {
-        await modelEntry.press("ArrowRight");
+      if (await submenuEntry.getAttribute("aria-expanded").catch(() => null) !== "true") {
+        await submenuEntry.press("ArrowRight");
       }
       const modelChoices = await selectorSupervisor.waitFor("model", async () => {
         const choices = page.locator('[role="menu"][data-state="open"] [role="menuitemradio"]')
