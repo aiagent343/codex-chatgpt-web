@@ -19,11 +19,15 @@ const CHATGPT_URL = "https://chatgpt.com/";
 // another 10 seconds waiting for the model control after CDP attachment. Keep the host
 // deadline above that bounded work so a healthy cold session is not forced into manual auth.
 const MANUAL_AUTH_READINESS_TIMEOUT_MS = 30_000;
-const SAVED_SESSION_READINESS_RETRY_DELAY_MS = 1_500;
+// A cold ChatGPT page can expose the CDP target well before its React composer hydrates.
+// Keep the single automatic retry genuinely delayed so a valid saved session is not left
+// behind the manual confirmation gate just because both probes ran during the same startup
+// hydration window.
+const SAVED_SESSION_READINESS_RETRY_DELAY_MS = 30_000;
 const SYSTEM_BROWSER_READY_TIMEOUT_MS = 12_000;
 const SYSTEM_BROWSER_SESSION_FILE = ".zhiluopan-system-browser.json";
 const AUTH_CHALLENGE_PATTERN = /AUTOMATION_TRIGGERED_SECURITY_CHALLENGE|verify you are human|security check|cloudflare/i;
-const AUTH_SESSION_EXPIRED_PATTERN = /authentication is required|signed out|sign in|login (?:is )?expired|login-button|signup-button/i;
+const AUTH_SESSION_EXPIRED_PATTERN = /authentication is required|signed out|sign in|login (?:is )?expired|login-button|signup-button|chatgpt_auth_session_invalid|chatgpt_authentication_required/i;
 const AUTH_READINESS_TRANSIENT_PATTERN = /(?:browser helper|chatgpt) manual-auth readiness timed out|manual-auth readiness did not expose a model selector|did not expose exactly one visible composer/i;
 
 function loopbackPortAccepting(port, createConnection = net.createConnection) {
@@ -738,9 +742,43 @@ class SystemBrowserHost {
       throw new Error("System Chrome turn ownership does not match the active helper");
     }
     this.activeTurn = null;
+    const failureMessage = message || `Browser turn ${status}`;
+    if (status !== "completed" && AUTH_CHALLENGE_PATTERN.test(failureMessage)) {
+      this.removeDescriptor(true);
+      this.setState({
+        status: "signed-out",
+        message: "Complete the security check manually; no automatic retry will run",
+        authenticated: false,
+        authState: "AUTH_CHALLENGE_REQUIRED",
+        challengeAt: new Date().toISOString(),
+        automaticRetryCount: 0,
+      });
+      this.logger?.warn("browser.turn_auth_challenge_detected", {
+        classification: "AUTOMATION_TRIGGERED_SECURITY_CHALLENGE",
+        traceId,
+        retryCount: 0,
+      });
+      return;
+    }
+    if (status !== "completed" && AUTH_SESSION_EXPIRED_PATTERN.test(failureMessage)) {
+      this.removeDescriptor(true);
+      this.setState({
+        status: "signed-out",
+        message: "The saved ChatGPT login has expired; sign in manually, then confirm login",
+        authenticated: false,
+        authState: "MANUAL_AUTH_REQUIRED",
+        automaticRetryCount: 0,
+      });
+      this.logger?.info("browser.turn_auth_session_expired", {
+        classification: "AUTH_SESSION_EXPIRED",
+        traceId,
+        retryCount: 0,
+      });
+      return;
+    }
     this.setState({
       status: status === "completed" ? "ready" : "error",
-      message: status === "completed" ? "No active task" : (message || `Browser turn ${status}`),
+      message: status === "completed" ? "No active task" : failureMessage,
     });
   }
 

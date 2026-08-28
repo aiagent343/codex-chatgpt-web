@@ -138,6 +138,20 @@ export const CHATGPT_USER_TURN_SELECTOR = [
   '[data-testid^="conversation-turn-"][data-message-author-role="user"]',
   '[data-testid^="conversation-turn-"]:has([data-message-author-role="user"])',
 ].join(", ");
+export const CHATGPT_ACCOUNT_ENTRY_SELECTOR = [
+  '[data-testid="login-button"]',
+  '[data-testid="signup-button"]',
+  'a[href^="/auth/login"]',
+  'a[href^="/auth/signup"]',
+  'a:text-is("Log in")',
+  'button:text-is("Log in")',
+  'a:text-is("Sign up")',
+  'button:text-is("Sign up")',
+  'a:text-is("登录")',
+  'button:text-is("登录")',
+  'a:text-is("免费注册")',
+  'button:text-is("免费注册")',
+].join(", ");
 
 async function anyVisible(locator: Locator): Promise<boolean> {
   const count = await locator.count();
@@ -147,14 +161,18 @@ async function anyVisible(locator: Locator): Promise<boolean> {
   return false;
 }
 
-export async function assertAuthenticatedChatGptPage(page: Page): Promise<void> {
+export async function assertNoVisibleChatGptAccountEntry(page: Page): Promise<void> {
   // Anonymous Temporary Chat renders the same editable composer as an authenticated session. The
   // explicit account-entry controls are authoritative negative evidence and must win before the
   // composer check, otherwise a logged-out page is misreported as a delayed effort selector.
-  const accountEntry = page.locator('[data-testid="login-button"], [data-testid="signup-button"]');
+  const accountEntry = page.locator(CHATGPT_ACCOUNT_ENTRY_SELECTOR);
   if (await anyVisible(accountEntry)) {
     throw new Error("ChatGPT authentication is required: the Temporary Chat page is signed out");
   }
+}
+
+export async function assertAuthenticatedChatGptPage(page: Page): Promise<void> {
+  await assertNoVisibleChatGptAccountEntry(page);
   const composer = page.locator(
     CHATGPT_COMPOSER_SELECTOR,
   );

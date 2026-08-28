@@ -1447,9 +1447,17 @@ class BrowserHost {
         const rect = element.getBoundingClientRect();
         return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
       };
-      const accountEntry = Array.from(document.querySelectorAll(
-        '[data-testid="login-button"], [data-testid="signup-button"]',
-      )).some(visible);
+      const accountEntrySelector = [
+        '[data-testid="login-button"]',
+        '[data-testid="signup-button"]',
+        'a[href^="/auth/login"]',
+        'a[href^="/auth/signup"]',
+      ].join(', ');
+      const accountEntryLabel = /^(?:Log in|Sign up|登录|免费注册)$/i;
+      const accountEntry = Array.from(document.querySelectorAll(accountEntrySelector)).some(visible)
+        || Array.from(document.querySelectorAll('a, button')).some(element => (
+          visible(element) && accountEntryLabel.test((element.textContent || '').replace(/\s+/g, ' ').trim())
+        ));
       return { composer: Boolean(composer), accountEntry, readyState: document.readyState };
     })()`, true).catch(() => ({ composer: false, accountEntry: false, readyState: "unknown" }));
     let result = await probe(this.view.webContents);

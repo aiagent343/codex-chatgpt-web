@@ -31,6 +31,7 @@ import {
 import { estimateCompiledChatGptWebInputTokens } from "./usage";
 import {
   assertAuthenticatedChatGptPage,
+  assertNoVisibleChatGptAccountEntry,
   assertTemporaryChatPage,
   CHATGPT_ASSISTANT_TURN_SELECTOR,
   CHATGPT_COMPLETION_ACTION_SELECTOR,
@@ -2465,6 +2466,7 @@ export class ChatGptBrowserWorker {
     if (!url.startsWith("https://chatgpt.com/")) {
       throw new Error(`ChatGPT manual-auth readiness is on an unexpected page (${url})`);
     }
+    await assertNoVisibleChatGptAccountEntry(page);
     await this.activeComposer(page, 10_000);
     // A restored ChatGPT page can finish CDP attachment before its composer hydrates. Wait for
     // that bounded positive readiness signal before deciding the saved session is signed out;
@@ -2938,10 +2940,17 @@ export class ChatGptBrowserWorker {
       }
       await diagnostics.capture(page, "temporary-chat-navigation-complete");
       try {
-        await this.runStage(turn.traceId, "composer_ready", browserStageTimeouts.composerReady, () => (
-          this.activeComposer(page)
-            .catch(error => { throw classifyPreSubmitBrowserError(error, turn.traceId, "composer_ready"); })
-        ));
+        await this.runStage(turn.traceId, "composer_ready", browserStageTimeouts.composerReady, async () => {
+          try {
+            // Anonymous Temporary Chat can render a composer-like surface. Reject explicit
+            // signed-out evidence before waiting on the editor so an expired login cannot enter
+            // the browser/component recovery ladder as a retryable composer hydration failure.
+            await assertAuthenticatedChatGptWebPage(page);
+            await this.activeComposer(page);
+          } catch (error) {
+            throw classifyPreSubmitBrowserError(error, turn.traceId, "composer_ready");
+          }
+        });
       } catch (error) {
         throw classifyPreSubmitBrowserError(error, turn.traceId, "composer_ready");
       }

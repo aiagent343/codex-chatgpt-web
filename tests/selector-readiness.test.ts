@@ -195,6 +195,21 @@ test("anonymous Temporary Chat composer is rejected before selector readiness", 
   }))).rejects.toThrow("ChatGPT authentication is required");
 });
 
+test("localized account-entry controls are authoritative signed-out evidence", async () => {
+  const locator = (visible: boolean): Locator => ({
+    count: async () => 1,
+    nth: () => locator(visible),
+    isVisible: async () => visible,
+  }) as unknown as Locator;
+  const page = {
+    locator: (selector: string) => locator(selector.includes('button:text-is("登录")')),
+  } as unknown as Page;
+
+  await expect(assertAuthenticatedChatGptPage(page)).rejects.toThrow(
+    "ChatGPT authentication is required",
+  );
+});
+
 test("anonymous Temporary Chat becomes a non-retryable structured authentication failure", async () => {
   await expect(assertAuthenticatedChatGptWebPage(authenticationPage({
     accountEntryVisible: true,

@@ -203,7 +203,7 @@ test("startup retries one bounded readiness timeout after saved-session hydratio
     const state = await item.host.refreshAuthentication("智罗盘AI");
 
     assert.equal(attaches, 2);
-    assert.deepEqual(waits, [1_500]);
+    assert.deepEqual(waits, [30_000]);
     assert.equal(state.authState, "AUTH_READY");
     assert.equal(state.authenticated, true);
     assert.equal(state.postAuthAttachCount, 2);
@@ -269,6 +269,38 @@ test("startup detects an expired saved session and requires manual login without
     assert.equal(state.authenticated, false);
     assert.equal(state.postAuthAttachCount, 1);
     assert.equal(state.automaticRetryCount, 0);
+  } finally {
+    fs.rmSync(item.root, { recursive: true, force: true });
+  }
+});
+
+test("a signed-out browser turn revokes stale AUTH_READY admission immediately", async () => {
+  const item = fixture();
+  try {
+    item.host.state = {
+      ...item.host.state,
+      status: "ready",
+      authenticated: true,
+      authState: "AUTH_READY",
+    };
+    assert.equal(item.host.writeDescriptor(), true);
+    item.host.beginTurn("trace_signed_out", false, 43125);
+
+    await item.host.endTurn(
+      "trace_signed_out",
+      43125,
+      "failed",
+      false,
+      "ChatGPT authentication is required: the Temporary Chat page is signed out",
+    );
+
+    const state = item.host.snapshot();
+    assert.equal(state.authState, "MANUAL_AUTH_REQUIRED");
+    assert.equal(state.authenticated, false);
+    assert.equal(state.activeTraceId, null);
+    assert.equal(state.automaticRetryCount, 0);
+    assert.equal(fs.existsSync(item.descriptorPath), false);
+    await assert.rejects(item.host.recoverBrowserNode(), /authentication must be confirmed/i);
   } finally {
     fs.rmSync(item.root, { recursive: true, force: true });
   }

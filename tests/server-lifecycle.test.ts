@@ -453,6 +453,45 @@ test("launcher-backed model turns fail closed before Mission work when browser a
   }
 });
 
+test("health does not let a cached successful catalog mask missing browser authentication", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cww-browser-catalog-auth-"));
+  const config = {
+    ...defaultConfig("browser-only"),
+    port: 0,
+    browserHost: "launcher" as const,
+    browserHostDescriptorPath: join(root, "missing-launcher-browser.json"),
+  };
+  const server = startServer(config, {
+    fetchUpstream: async () => Response.json({
+      models: [{
+        slug: "gpt-5.6-sol",
+        display_name: "5.6 Sol",
+        visibility: "list",
+        supported_in_api: true,
+        supported_reasoning_levels: [],
+        tool_mode: "code_mode_only",
+      }],
+    }),
+  });
+  const endpoint = `http://127.0.0.1:${server.port}`;
+  try {
+    const models = await fetch(`${endpoint}/v1/models`, {
+      headers: { authorization: "Bearer test-codex-session" },
+    });
+    expect(models.status).toBe(200);
+    expect(await (await fetch(`${endpoint}/healthz`)).json()).toMatchObject({
+      browser_ready: false,
+      account_ready: false,
+      catalog_ready: false,
+      last_model_catalog_http_status: 200,
+      successful_model_catalog_requests: 1,
+    });
+  } finally {
+    await server.stop(true);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("health distinguishes an expired native account from local Provider readiness", async () => {
   const config = { ...defaultConfig("browser-only"), port: 0 };
   const server = startServer(config, {

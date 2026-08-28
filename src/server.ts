@@ -520,7 +520,8 @@ export function startServer(
           model_turns_ready: !draining && browserReadiness.ready !== false,
           account_ready: browserReadiness.ready === false ? false
             : browserReadiness.ready === true ? true : catalogAccountReady,
-          catalog_ready: lastModelCatalogHttpStatus !== null
+          catalog_ready: browserReadiness.ready !== false
+            && lastModelCatalogHttpStatus !== null
             && lastModelCatalogHttpStatus >= 200
             && lastModelCatalogHttpStatus < 300,
           last_model_catalog_http_status: lastModelCatalogHttpStatus,

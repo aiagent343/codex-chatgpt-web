@@ -16,10 +16,23 @@ test("Codex context uses the owned CDP composer transport, never the operating-s
 test("saved-session readiness waits for delayed model-selector hydration within one bounded attach", () => {
   const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
   expect(workerSource).toMatch(
-    /verifyManualAuthReadinessExclusive[\s\S]*await this\.activeComposer\(page, 10_000\);[\s\S]*await assertAuthenticatedChatGptWebPage\(page\)/,
+    /verifyManualAuthReadinessExclusive[\s\S]*await assertNoVisibleChatGptAccountEntry\(page\);[\s\S]*await this\.activeComposer\(page, 10_000\);[\s\S]*await assertAuthenticatedChatGptWebPage\(page\)/,
   );
   expect(workerSource).toContain('modelControl.waitFor({ state: "visible", timeout: 10_000 })');
   expect(workerSource).toContain("ChatGPT manual-auth readiness did not expose a model selector");
+});
+
+test("real turns reject explicit signed-out evidence before waiting for the composer", () => {
+  const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
+  const turnComposerStage = workerSource.slice(
+    workerSource.indexOf('this.runStage(turn.traceId, "composer_ready"'),
+    workerSource.indexOf('diagnostics.capture(page, "composer-ready")'),
+  );
+  expect(turnComposerStage).toContain("await assertAuthenticatedChatGptWebPage(page)");
+  expect(turnComposerStage).toContain("await this.activeComposer(page)");
+  expect(turnComposerStage.indexOf("assertAuthenticatedChatGptWebPage(page)")).toBeLessThan(
+    turnComposerStage.indexOf("this.activeComposer(page)"),
+  );
 });
 
 test("completed prompts activate the scoped semantic send control", () => {
