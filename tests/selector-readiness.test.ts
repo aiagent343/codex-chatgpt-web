@@ -222,6 +222,20 @@ test("anonymous Temporary Chat becomes a non-retryable structured authentication
   });
 });
 
+test("missing composer without account-entry evidence is not mislabeled as authentication", async () => {
+  try {
+    await assertAuthenticatedChatGptWebPage(authenticationPage({
+      accountEntryVisible: false,
+      composerVisible: false,
+    }));
+    throw new Error("expected readiness failure");
+  } catch (error) {
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain("no visible composer");
+    expect((error as { code?: string }).code).toBeUndefined();
+  }
+});
+
 test("authenticated composer remains accepted when account-entry controls are absent", async () => {
   await expect(assertAuthenticatedChatGptPage(authenticationPage({
     accountEntryVisible: false,

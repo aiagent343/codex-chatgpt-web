@@ -189,7 +189,7 @@ export async function assertAuthenticatedChatGptWebPage(page: Page): Promise<voi
     await assertAuthenticatedChatGptPage(page);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (/authentication is required|signed out|no visible composer/i.test(message)) {
+    if (/authentication is required|signed out/i.test(message)) {
       throw new ChatGptWebAdapterError(
         `${message}. Sign in to ChatGPT in the product browser window, then retry.`,
         {
@@ -2945,8 +2945,9 @@ export class ChatGptBrowserWorker {
             // Anonymous Temporary Chat can render a composer-like surface. Reject explicit
             // signed-out evidence before waiting on the editor so an expired login cannot enter
             // the browser/component recovery ladder as a retryable composer hydration failure.
-            await assertAuthenticatedChatGptWebPage(page);
+            await assertNoVisibleChatGptAccountEntry(page);
             await this.activeComposer(page);
+            await assertAuthenticatedChatGptWebPage(page);
           } catch (error) {
             throw classifyPreSubmitBrowserError(error, turn.traceId, "composer_ready");
           }

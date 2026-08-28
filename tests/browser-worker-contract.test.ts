@@ -22,17 +22,22 @@ test("saved-session readiness waits for delayed model-selector hydration within 
   expect(workerSource).toContain("ChatGPT manual-auth readiness did not expose a model selector");
 });
 
-test("real turns reject explicit signed-out evidence before waiting for the composer", () => {
+test("real turns reject signed-out evidence, wait for composer hydration, then verify the session", () => {
   const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
   const turnComposerStage = workerSource.slice(
     workerSource.indexOf('this.runStage(turn.traceId, "composer_ready"'),
     workerSource.indexOf('diagnostics.capture(page, "composer-ready")'),
   );
+  expect(turnComposerStage).toContain("await assertNoVisibleChatGptAccountEntry(page)");
   expect(turnComposerStage).toContain("await assertAuthenticatedChatGptWebPage(page)");
   expect(turnComposerStage).toContain("await this.activeComposer(page)");
-  expect(turnComposerStage.indexOf("assertAuthenticatedChatGptWebPage(page)")).toBeLessThan(
+  expect(turnComposerStage.indexOf("assertNoVisibleChatGptAccountEntry(page)")).toBeLessThan(
     turnComposerStage.indexOf("this.activeComposer(page)"),
   );
+  expect(turnComposerStage.indexOf("this.activeComposer(page)")).toBeLessThan(
+    turnComposerStage.indexOf("assertAuthenticatedChatGptWebPage(page)"),
+  );
+  expect(workerSource).not.toMatch(/authentication is required\|signed out\|no visible composer/);
 });
 
 test("completed prompts activate the scoped semantic send control", () => {
