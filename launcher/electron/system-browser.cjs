@@ -15,11 +15,16 @@ const SYSTEM_CHROME_MODE = "SYSTEM_CHROME";
 const ELECTRON_EMBEDDED_MODE = "ELECTRON_EMBEDDED";
 const SYSTEM_BROWSER_PARTITION = "system:zhiluopan-ai-model-browser";
 const CHATGPT_URL = "https://chatgpt.com/";
-const MANUAL_AUTH_READINESS_TIMEOUT_MS = 10_000;
+// The browser worker can spend up to 10 seconds waiting for the restored composer and
+// another 10 seconds waiting for the model control after CDP attachment. Keep the host
+// deadline above that bounded work so a healthy cold session is not forced into manual auth.
+const MANUAL_AUTH_READINESS_TIMEOUT_MS = 30_000;
+const SAVED_SESSION_READINESS_RETRY_DELAY_MS = 1_500;
 const SYSTEM_BROWSER_READY_TIMEOUT_MS = 12_000;
 const SYSTEM_BROWSER_SESSION_FILE = ".zhiluopan-system-browser.json";
 const AUTH_CHALLENGE_PATTERN = /AUTOMATION_TRIGGERED_SECURITY_CHALLENGE|verify you are human|security check|cloudflare/i;
 const AUTH_SESSION_EXPIRED_PATTERN = /authentication is required|signed out|sign in|login (?:is )?expired|login-button|signup-button/i;
+const AUTH_READINESS_TRANSIENT_PATTERN = /(?:browser helper|chatgpt) manual-auth readiness timed out|manual-auth readiness did not expose a model selector|did not expose exactly one visible composer/i;
 
 function loopbackPortAccepting(port, createConnection = net.createConnection) {
   return new Promise(resolve => {
@@ -351,6 +356,7 @@ class SystemBrowserHost {
     publishState,
     manualAuthSafeMode = true,
     browserProcess,
+    wait,
   }) {
     this.descriptorPath = descriptorPath;
     this.control = control;
@@ -360,6 +366,7 @@ class SystemBrowserHost {
     this.publishState = publishState;
     this.manualAuthSafeMode = manualAuthSafeMode === true;
     this.browserProcess = browserProcess || new SystemBrowserProcess({ logger });
+    this.wait = wait || (delayMs => new Promise(resolve => setTimeout(resolve, delayMs)));
     this.verifyConnectorWithBrowserHelper = verifyConnectorWithBrowserHelper;
     this.verifyManualAuthReadinessWithBrowserHelper = verifyManualAuthReadinessWithBrowserHelper;
     this.surfaceId = randomBytes(24).toString("base64url");
@@ -595,7 +602,6 @@ class SystemBrowserHost {
           message: `Automatic saved-session check did not complete: ${message}`,
           authenticated: false,
           authState: "MANUAL_AUTH_IN_PROGRESS",
-          automaticRetryCount: 0,
         });
       }
       throw error;
@@ -630,20 +636,58 @@ class SystemBrowserHost {
           automaticNavigationCount: opened.initialNavigationCount,
           retryCount: 0,
         });
-        const state = await this.confirmManualAuthentication(appName);
-        this.logger?.info("browser.saved_session_reused", {
-          browserMode: SYSTEM_CHROME_MODE,
-          authState: state.authState,
-          attachCount: this.postAuthAttachCount,
-          retryCount: 0,
-        });
-        return state;
+        let retryCount = 0;
+        for (;;) {
+          try {
+            const state = await this.confirmManualAuthentication(appName);
+            this.logger?.info("browser.saved_session_reused", {
+              browserMode: SYSTEM_CHROME_MODE,
+              authState: state.authState,
+              attachCount: this.postAuthAttachCount,
+              retryCount,
+            });
+            return state;
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            const transientReadinessFailure = AUTH_READINESS_TRANSIENT_PATTERN.test(message)
+              && this.state.authState !== "AUTH_CHALLENGE_REQUIRED"
+              && this.state.authState !== "MANUAL_AUTH_REQUIRED";
+            if (retryCount === 0 && transientReadinessFailure) {
+              retryCount = 1;
+              this.setState({
+                status: "testing",
+                message: "The saved ChatGPT page is still loading; checking once more…",
+                authenticated: false,
+                authState: "AUTH_CONFIRMING",
+                automaticRetryCount: retryCount,
+              });
+              this.logger?.warn("browser.saved_session_readiness_retry_scheduled", {
+                browserMode: SYSTEM_CHROME_MODE,
+                classification: "SAVED_SESSION_HYDRATION_TRANSIENT",
+                message,
+                retryCount,
+                retryDelayMs: SAVED_SESSION_READINESS_RETRY_DELAY_MS,
+                navigationCount: 0,
+                reloadCount: 0,
+              });
+              await this.wait(SAVED_SESSION_READINESS_RETRY_DELAY_MS);
+              continue;
+            }
+            this.logger?.warn("browser.saved_session_check_stopped", {
+              browserMode: SYSTEM_CHROME_MODE,
+              authState: this.state.authState,
+              message,
+              retryCount,
+            });
+            return this.snapshot();
+          }
+        }
       } catch (error) {
         this.logger?.warn("browser.saved_session_check_stopped", {
           browserMode: SYSTEM_CHROME_MODE,
           authState: this.state.authState,
           message: error instanceof Error ? error.message : String(error),
-          retryCount: 0,
+          retryCount: this.state.automaticRetryCount,
         });
         return this.snapshot();
       }

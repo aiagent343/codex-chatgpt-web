@@ -96,6 +96,8 @@ test("manual-auth safe mode automatically reuses a saved session and preserves m
   assert.match(systemBrowserSource, /browser\.saved_session_check_started/);
   assert.match(systemBrowserSource, /browser\.saved_session_reused/);
   assert.match(systemBrowserSource, /AUTH_SESSION_EXPIRED/);
+  assert.match(systemBrowserSource, /MANUAL_AUTH_READINESS_TIMEOUT_MS = 30_000/);
+  assert.match(systemBrowserSource, /browser\.saved_session_readiness_retry_scheduled/);
   assert.match(systemBrowserSource, /focusExisting: false/);
   assert.match(appSource, /runSingleFlight/);
   assert.match(appSource, /copy\.authConfirming/);

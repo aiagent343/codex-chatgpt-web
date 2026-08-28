@@ -125,12 +125,21 @@ export class MissionVerifier {
     const operations = this.repository.listOperations(missionId);
     const steps = this.repository.listSteps(missionId);
     const artifacts = this.listArtifacts(mission.conversationId);
-    const evidence: VerificationEvidence[] = operations.map(operation => ({
+    const conversation = this.repository.database.getConversation(mission.conversationId);
+    const workspace = conversation?.cwd ?? cwd;
+    const workspaceEvidence: VerificationEvidence = {
+      evidenceId: `workspace:${mission.conversationId}:${sha256(pathIdentity(workspace))}`,
+      kind: "WORKSPACE_CONTEXT",
+      sourceId: mission.conversationId,
+      path: workspace,
+      summary: `Durable conversation working directory: ${workspace}`,
+    };
+    const evidence: VerificationEvidence[] = [workspaceEvidence, ...operations.map(operation => ({
       evidenceId: `operation:${operation.id}`, kind: "TOOL_OPERATION", sourceId: operation.id,
       summary: `${operation.toolName} ${operation.status}; safety=${operation.safetyClass}; `
         + `input=${bounded(operation.input)}; output=${bounded(operation.output)}`,
       ...(operation.outputHash ? { sha256: operation.outputHash } : {}),
-    }));
+    }))];
     const requirements: VerificationRequirementResult[] = [];
     const gaps: VerificationGap[] = [];
     const modelAssistedPending: AcceptanceRequirement[] = [];

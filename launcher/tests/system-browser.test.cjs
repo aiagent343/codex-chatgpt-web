@@ -183,6 +183,59 @@ test("startup opens the persistent model browser and reuses a valid saved ChatGP
   }
 });
 
+test("startup retries one bounded readiness timeout after saved-session hydration", async () => {
+  const item = fixture();
+  try {
+    let attaches = 0;
+    const waits = [];
+    item.host.wait = async delayMs => { waits.push(delayMs); };
+    item.host.verifyManualAuthReadinessWithBrowserHelper = async () => {
+      attaches += 1;
+      if (attaches === 1) throw new Error("Browser helper manual-auth readiness timed out");
+      return {
+        authenticated: true,
+        composerReady: true,
+        modelSelectorReady: true,
+        url: "https://chatgpt.com/",
+      };
+    };
+
+    const state = await item.host.refreshAuthentication("智罗盘AI");
+
+    assert.equal(attaches, 2);
+    assert.deepEqual(waits, [1_500]);
+    assert.equal(state.authState, "AUTH_READY");
+    assert.equal(state.authenticated, true);
+    assert.equal(state.postAuthAttachCount, 2);
+    assert.equal(state.automaticRetryCount, 1);
+    assert.equal(state.automaticNavigationCount, 1);
+    assert.equal(state.automaticReloadCount, 0);
+  } finally {
+    fs.rmSync(item.root, { recursive: true, force: true });
+  }
+});
+
+test("startup stops after one repeated transient readiness failure", async () => {
+  const item = fixture();
+  try {
+    let attaches = 0;
+    item.host.wait = async () => {};
+    item.host.verifyManualAuthReadinessWithBrowserHelper = async () => {
+      attaches += 1;
+      throw new Error("ChatGPT manual-auth readiness did not expose a model selector");
+    };
+
+    const state = await item.host.refreshAuthentication("智罗盘AI");
+
+    assert.equal(attaches, 2);
+    assert.equal(state.authState, "MANUAL_AUTH_IN_PROGRESS");
+    assert.equal(state.authenticated, false);
+    assert.equal(state.automaticRetryCount, 1);
+  } finally {
+    fs.rmSync(item.root, { recursive: true, force: true });
+  }
+});
+
 test("opening an already authenticated model browser preserves AUTH_READY", async () => {
   const item = fixture();
   try {

@@ -196,6 +196,26 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     }
   });
 
+  test("model verifier receives the durable conversation working directory", () => {
+    const item = fixture("report the working directory and summarize the fixture");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = item.repository.getAcceptanceContract(mission.id)!;
+    contract.requirements = [
+      { ...requirement("REQ_SEMANTIC", "SEMANTIC_COMPLETENESS"), verificationMode: "MODEL_ASSISTED" },
+    ];
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+
+    const outcome = item.completion.begin(mission.id, `Working directory: ${item.root}`, item.root);
+    expect(outcome.action).toBe("MODEL_VERIFY");
+    if (outcome.action === "MODEL_VERIFY") {
+      const workspace = outcome.deterministic.evidence.find(value => value.kind === "WORKSPACE_CONTEXT");
+      expect(workspace).toMatchObject({ sourceId: item.conversation.id, path: item.root,
+        summary: `Durable conversation working directory: ${item.root}` });
+      expect(workspace?.evidenceId).toStartWith(`workspace:${item.conversation.id}:`);
+      expect(outcome.prompt).toContain(JSON.stringify(item.root));
+    }
+  });
+
   test("completion-verifier tool decisions never enter the business operation ledger", () => {
     const item = fixture("diagnose the project and report completion");
     const mission = item.repository.getMission(item.context.mission.id)!;
