@@ -3,7 +3,7 @@ const path = require("node:path");
 const { renameAtomicFile } = require("./atomic-file.cjs");
 const { runtimeBundlePaths } = require("./runtime-command.cjs");
 
-function validateRuntimeBundle(runtimeRoot, { version, platform, arch, bundleId }) {
+function validateRuntimeBundle(runtimeRoot, { version, platform, arch, buildId, bundleId }) {
   const manifestPath = path.join(runtimeRoot, "manifest.json");
   if (!fs.existsSync(manifestPath)) throw new Error(`Runtime manifest is missing: ${manifestPath}`);
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
@@ -11,7 +11,9 @@ function validateRuntimeBundle(runtimeRoot, { version, platform, arch, bundleId 
     || manifest.appVersion !== version
     || manifest.platform !== platform
     || manifest.arch !== arch
+    || !/^[a-f0-9]{64}$/.test(manifest.buildId)
     || !/^[a-f0-9]{64}$/.test(manifest.bundleId)
+    || (buildId && manifest.buildId !== buildId)
     || (bundleId && manifest.bundleId !== bundleId)) {
     throw new Error(
       `Runtime bundle identity mismatch: expected ${version} ${platform}/${arch}, received ${JSON.stringify(manifest)}`,
@@ -39,7 +41,11 @@ function ensurePackagedRuntime({ app, coreHome, resourcesPath }) {
   const source = path.join(resourcesPath, "runtime");
   validateRuntimeBundle(source, identity);
   const sourceManifest = JSON.parse(fs.readFileSync(path.join(source, "manifest.json"), "utf8"));
-  const expectedIdentity = { ...identity, bundleId: sourceManifest.bundleId };
+  const expectedIdentity = {
+    ...identity,
+    buildId: sourceManifest.buildId,
+    bundleId: sourceManifest.bundleId,
+  };
   const versionsRoot = path.join(coreHome, "versions");
   const destination = path.join(
     versionsRoot,
