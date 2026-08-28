@@ -96,6 +96,14 @@ export interface VerificationResult {
 }
 
 function normalized(value: string): string { return value.replace(/\s+/g, " ").trim(); }
+
+function requiresExplicitUserConfirmation(goal: string): boolean {
+  const withoutNegatedConfirmation = goal
+    .replace(/(?:不需要|不必|不要|不得|不能|不应|不允许|无需|无须|禁止|避免).{0,18}(?:用户确认|人工确认|本人.{0,8}(?:确认|验收|看看)|approve the ui|满意)/gi, " ")
+    .replace(/(?:do not|don't|must not|should not|without|no need to|avoid).{0,28}(?:user confirmation|ask(?:ing)? the user|approve the ui|user approval)/gi, " ");
+  return /本人.{0,12}(确认|验收|看看)|用户确认|user confirmation|approve the ui|满意/i
+    .test(withoutNegatedConfirmation);
+}
 function requirementId(seed: string): string {
   return `REQ_${createHash("sha256").update(seed).digest("hex").slice(0, 12).toUpperCase()}`;
 }
@@ -244,7 +252,7 @@ export function createAcceptanceContract(input: {
     addRequirement(requirements, { description: `Semantic completeness of the requested analysis: ${goal}`,
       type: "SEMANTIC_COMPLETENESS", required: true, verificationMode: "MODEL_ASSISTED" });
   }
-  if (/本人.{0,12}(确认|验收|看看)|用户确认|user confirmation|approve the ui|满意/i.test(goal)) {
+  if (requiresExplicitUserConfirmation(goal)) {
     addRequirement(requirements, { description: "Explicit user confirmation is required", type: "USER_CONFIRMATION",
       required: true, verificationMode: "USER_CONFIRMATION" });
   }

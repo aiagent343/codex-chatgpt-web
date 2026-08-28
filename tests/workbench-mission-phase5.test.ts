@@ -502,6 +502,30 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     expect(explicitCreate.requirements.some(requirement => requirement.type === "FILE_EXISTS")).toBe(true);
   });
 
+  test("negated confirmation language never creates a USER_CONFIRMATION requirement", () => {
+    const requests = [
+      "收到真实 stderr 后，不得请求用户确认，必须在同一 thread 自主纠错。",
+      "无需用户确认，安全失败后继续读取 recovery.txt。",
+      "禁止等待本人验收，完成只读检查后直接总结。",
+      "Do not ask the user for confirmation after the safe read failure.",
+      "Continue without user confirmation and report the read-only result.",
+    ];
+    for (const [index, originalUserRequest] of requests.entries()) {
+      const contract = createAcceptanceContract({ missionId: `negative-confirmation-${index}`,
+        cwd: process.cwd(), originalUserRequest });
+      expect(contract.requirements.some(requirement => requirement.type === "USER_CONFIRMATION")).toBe(false);
+    }
+    for (const [index, originalUserRequest] of [
+      "完成后等待用户确认。",
+      "必须由本人验收后才能继续。",
+      "User confirmation is required before completion.",
+    ].entries()) {
+      const contract = createAcceptanceContract({ missionId: `positive-confirmation-${index}`,
+        cwd: process.cwd(), originalUserRequest });
+      expect(contract.requirements.some(requirement => requirement.type === "USER_CONFIRMATION")).toBe(true);
+    }
+  });
+
   test("mixed Desktop positive and CWD negative target never cross polarity", () => {
     const filename = "phase5_mixed_polarity.txt";
     const desktop = "F:\\onedrive\\桌面"; const cwd = "C:\\Users\\PC";
