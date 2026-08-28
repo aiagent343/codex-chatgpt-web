@@ -415,7 +415,10 @@ describe("ConversationManager", () => {
 
     const mission = repository.latestMissionForConversation(conversation.id)!;
     expect(prompts).toHaveLength(4);
+    expect(prompts[1]).toContain("outer native relay as a DECISION_FINAL response");
+    expect(prompts[1]).toContain("inside that outer relay's FINAL body");
     expect(prompts[2]).toContain("bounded protocol retry 2 of 3");
+    expect(prompts[2]).toContain("outer native relay as a DECISION_FINAL response");
     expect(prompts[3]).toContain("bounded protocol retry 3 of 3");
     expect(mission.status).toBe("COMPLETED");
     expect(mission.recoveryCount).toBe(0);

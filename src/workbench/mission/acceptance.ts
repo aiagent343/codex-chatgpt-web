@@ -291,7 +291,9 @@ export function modelVerifierPrompt(input: { nonce: string; contract: MissionAcc
   return [
     "You are the independent completion verifier for the same Mission. Do not execute tools and do not trust the candidate's self-claim.",
     "Judge only the supplied original request, requirements, durable evidence, and candidate final.",
-    "Return exactly one framed decision with the exact nonce; no Markdown or explanation outside it.",
+    "Reply through the Browser Provider's required outer native relay as a DECISION_FINAL response.",
+    "Place exactly one verifier frame with the exact nonce inside that outer relay's FINAL body; do not emit the verifier frame outside the outer relay envelope.",
+    "Inside the FINAL body, add no Markdown or explanation outside the verifier frame.",
     `<ZLP_VERIFY nonce="${input.nonce}">`,
     "<RESULT>PASS|FAIL_RECOVERABLE|WAITING_USER|FAIL_TERMINAL</RESULT>",
     "<REASON_CODE>short_machine_code</REASON_CODE>",
