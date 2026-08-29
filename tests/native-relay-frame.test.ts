@@ -152,6 +152,68 @@ test("tolerant literal-control repair refuses invalid quotes and multiple JSON v
   )).toThrow("not a valid JSON string literal");
 });
 
+test("tolerant parser completes one provably unterminated JSON string", () => {
+  const command = String.raw`*** Begin Patch\n*** Update File: shipping.py\n@@\n-old\n+new\n*** End Patch`;
+  const valid = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name: "shell_command", arguments: { command } }],
+  }, nonce);
+  const close = `[[[STRING_JSON_END:${nonce}]]]`;
+  const closeAt = valid.indexOf(close);
+  const malformed = `${valid.slice(0, closeAt - 1)}${valid.slice(closeAt)}`;
+  const recovered = parseNativeToolRelayFrameTolerant(
+    malformed,
+    nonce,
+    parsedWithTools("shell_command"),
+  );
+
+  expect(recovered.repairs).toEqual([expect.objectContaining({
+    kind: "APPEND_MISSING_JSON_STRING_QUOTE",
+    expected: "JSON_STRING_TERMINAL_QUOTE",
+  })]);
+  expect((recovered.decision as Extract<typeof recovered.decision, { type: "tool_calls" }>)
+    .requests[0]?.arguments?.command).toBe(command);
+});
+
+test("tolerant parser jointly restores a missing JSON quote and STRING_JSON end marker", () => {
+  const command = String.raw`*** Begin Patch\n*** Update File: report.py\n@@\n-old\n+new\n*** End Patch`;
+  const valid = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name: "shell_command", arguments: { command } }],
+  }, nonce);
+  const close = `[[[STRING_JSON_END:${nonce}]]]`;
+  const closeAt = valid.indexOf(close);
+  const malformed = `${valid.slice(0, closeAt - 1)}${valid.slice(closeAt + close.length)}`;
+  const recovered = parseNativeToolRelayFrameTolerant(
+    malformed,
+    nonce,
+    parsedWithTools("shell_command"),
+  );
+
+  expect(recovered.repairs.map(value => value.kind).sort()).toEqual([
+    "APPEND_MISSING_JSON_STRING_QUOTE",
+    "INSERT_MISSING_END",
+  ]);
+  expect((recovered.decision as Extract<typeof recovered.decision, { type: "tool_calls" }>)
+    .requests[0]?.arguments?.command).toBe(command);
+});
+
+test("missing JSON quote recovery refuses embedded quotes and multiple values", () => {
+  const valid = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name: "shell_command", arguments: { command: "Get-Date" } }],
+  }, nonce);
+  const embeddedQuote = valid.replace('"Get-Date"', '"Write "unsafe"');
+  const multipleValues = valid.replace('"Get-Date"', '"Get-Date" "Get-Location');
+
+  expect(() => parseNativeToolRelayFrameTolerant(
+    embeddedQuote, nonce, parsedWithTools("shell_command"),
+  )).toThrow("not a valid JSON string literal");
+  expect(() => parseNativeToolRelayFrameTolerant(
+    multipleValues, nonce, parsedWithTools("shell_command"),
+  )).toThrow("not a valid JSON string literal");
+});
+
 test("parallel calls forbidden by Codex become a bounded correctable frame error", () => {
   const frame = encodeNativeToolRelayFrame({
     decision: "tool_calls",

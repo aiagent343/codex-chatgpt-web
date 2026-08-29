@@ -43,7 +43,8 @@ export type NativeRelayToleranceRepairKind =
   | "REMOVE_DUPLICATE_FRAME"
   | "WRAP_IMPLICIT_OBJECT"
   | "PARSE_STRICT_JSON_VALUE"
-  | "ESCAPE_LITERAL_JSON_CONTROL";
+  | "ESCAPE_LITERAL_JSON_CONTROL"
+  | "APPEND_MISSING_JSON_STRING_QUOTE";
 
 export interface NativeRelayToleranceRepair {
   kind: NativeRelayToleranceRepairKind;
@@ -535,6 +536,38 @@ function literalJsonControlCandidate(source: string, error: NativeToolRelayFrame
   }, rawStart, closeAt, repaired)];
 }
 
+/**
+ * A model can emit the complete contents of a JSON string and its protocol close marker while
+ * omitting only the terminal JSON quote. Recover that single syntax character only when appending
+ * it makes the entire raw block parse as exactly one JSON string. Embedded unescaped quotes,
+ * trailing escapes, multiple JSON values, and other malformed content remain unrecoverable.
+ */
+function missingJsonStringQuoteCandidate(source: string, error: NativeToolRelayFrameError,
+  expectedNonce: string): RelayRepairCandidate[] {
+  if (error.code !== "invalid_scalar") return [];
+  const open = marker("STRING_JSON_BEGIN", expectedNonce);
+  const close = marker("STRING_JSON_END", expectedNonce);
+  const closeAt = source.lastIndexOf(close, error.parsePosition);
+  if (closeAt < 0 || closeAt + close.length !== error.parsePosition) return [];
+  const openAt = source.lastIndexOf(open, closeAt);
+  if (openAt < 0) return [];
+  const rawStart = openAt + open.length;
+  const raw = source.slice(rawStart, closeAt);
+  if (!raw.startsWith('"') || raw.endsWith('"')) return [];
+  const repaired = `${raw}"`;
+  try {
+    if (typeof JSON.parse(repaired) !== "string") return [];
+  } catch {
+    return [];
+  }
+  return [candidate(source, {
+    kind: "APPEND_MISSING_JSON_STRING_QUOTE",
+    position: closeAt,
+    expected: "JSON_STRING_TERMINAL_QUOTE",
+    actual: "STRING_JSON_END",
+  }, closeAt, closeAt, '"')];
+}
+
 function generateRepairCandidates(source: string, error: NativeToolRelayFrameError,
   expectedNonce: string): RelayRepairCandidate[] {
   const candidates = [
@@ -546,6 +579,7 @@ function generateRepairCandidates(source: string, error: NativeToolRelayFrameErr
     ...implicitObjectCandidate(source, error, expectedNonce),
     ...strictJsonValueCandidate(source, error, expectedNonce),
     ...literalJsonControlCandidate(source, error, expectedNonce),
+    ...missingJsonStringQuoteCandidate(source, error, expectedNonce),
   ];
   const seen = new Set<string>();
   return candidates.filter(value => {

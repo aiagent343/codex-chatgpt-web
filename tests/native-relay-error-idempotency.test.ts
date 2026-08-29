@@ -999,6 +999,52 @@ test("a completed relay with literal multiline JSON controls dispatches exactly 
   }
 });
 
+test("a relay missing one JSON quote and string close dispatches exactly once", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-missing-string-close-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let browserStarts = 0;
+  const command = String.raw`*** Begin Patch\n*** Update File: shipping.py\n@@\n-old\n+new\n*** End Patch`;
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    browserStarts += 1;
+    const prepared = await turn.prepare();
+    try {
+      const valid = frameForPrompt(prepared.text, {
+        decision: "tool_call",
+        calls: [{ name: "exec_command", arguments: { command } }],
+      });
+      const nonceMatch = /\[\[\[STRING_JSON_END:([a-f0-9]{32})\]\]\]/.exec(valid);
+      if (!nonceMatch) throw new Error("Expected STRING_JSON_END marker");
+      const close = nonceMatch[0];
+      const closeAt = valid.indexOf(close);
+      return `${valid.slice(0, closeAt - 1)}${valid.slice(closeAt + close.length)}`;
+    } finally {
+      prepared.release();
+    }
+  };
+  const events: AdapterEvent[] = [];
+  try {
+    await createChatGptWebAdapter(provider).runTurn!(
+      nativeRelayRequest(),
+      { headers: new Headers() },
+      event => events.push(event),
+    );
+    expect(browserStarts).toBe(1);
+    expect(events.filter(event => event.type === "tool_call_start")).toHaveLength(1);
+    expect(events.filter(event => event.type === "tool_call_delta")).toEqual([
+      expect.objectContaining({ arguments: JSON.stringify({ command }) }),
+    ]);
+    expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "tool_use", endTurn: false });
+  } finally {
+    chatGptNativeRelayRuns.clear();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
 test("ambiguous Native relay exhausts two semantic regenerations with one cached safe refusal", async () => {
   const provider: CodexProviderConfig = {
     adapter: "chatgpt-web",
