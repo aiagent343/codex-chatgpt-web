@@ -42,7 +42,8 @@ export type NativeRelayToleranceRepairKind =
   | "NORMALIZE_INTERNAL_NONCE"
   | "REMOVE_DUPLICATE_FRAME"
   | "WRAP_IMPLICIT_OBJECT"
-  | "PARSE_STRICT_JSON_VALUE";
+  | "PARSE_STRICT_JSON_VALUE"
+  | "ESCAPE_LITERAL_JSON_CONTROL";
 
 export interface NativeRelayToleranceRepair {
   kind: NativeRelayToleranceRepairKind;
@@ -489,6 +490,51 @@ function strictJsonValueCandidate(source: string, error: NativeToolRelayFrameErr
   }
 }
 
+function jsonControlEscape(character: string): string {
+  switch (character) {
+    case "\b": return "\\b";
+    case "\f": return "\\f";
+    case "\n": return "\\n";
+    case "\r": return "\\r";
+    case "\t": return "\\t";
+    default: return `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`;
+  }
+}
+
+/**
+ * Browsers preserve model-authored line breaks in protocol text. A literal JSON control character
+ * inside an otherwise valid STRING_JSON has one lossless interpretation: the same character after
+ * JSON decoding. Escape every literal control character as one bounded repair, then require the
+ * complete value and envelope to pass the normal strict parser. Invalid quotes, backslashes,
+ * multiple values, or any other ambiguity remain rejected.
+ */
+function literalJsonControlCandidate(source: string, error: NativeToolRelayFrameError,
+  expectedNonce: string): RelayRepairCandidate[] {
+  if (error.code !== "invalid_scalar") return [];
+  const open = marker("STRING_JSON_BEGIN", expectedNonce);
+  const close = marker("STRING_JSON_END", expectedNonce);
+  const closeAt = source.lastIndexOf(close, error.parsePosition);
+  if (closeAt < 0 || closeAt + close.length !== error.parsePosition) return [];
+  const openAt = source.lastIndexOf(open, closeAt);
+  if (openAt < 0) return [];
+  const rawStart = openAt + open.length;
+  const raw = source.slice(rawStart, closeAt);
+  const firstControl = raw.search(/[\u0000-\u001f]/u);
+  if (firstControl < 0) return [];
+  const repaired = raw.replace(/[\u0000-\u001f]/gu, jsonControlEscape);
+  try {
+    if (typeof JSON.parse(repaired) !== "string") return [];
+  } catch {
+    return [];
+  }
+  return [candidate(source, {
+    kind: "ESCAPE_LITERAL_JSON_CONTROL",
+    position: rawStart + firstControl,
+    expected: "JSON_ESCAPED_CONTROL_CHARACTER",
+    actual: `U+${raw.charCodeAt(firstControl).toString(16).padStart(4, "0").toUpperCase()}`,
+  }, rawStart, closeAt, repaired)];
+}
+
 function generateRepairCandidates(source: string, error: NativeToolRelayFrameError,
   expectedNonce: string): RelayRepairCandidate[] {
   const candidates = [
@@ -499,6 +545,7 @@ function generateRepairCandidates(source: string, error: NativeToolRelayFrameErr
     ...duplicateFrameCandidate(source, error),
     ...implicitObjectCandidate(source, error, expectedNonce),
     ...strictJsonValueCandidate(source, error, expectedNonce),
+    ...literalJsonControlCandidate(source, error, expectedNonce),
   ];
   const seen = new Set<string>();
   return candidates.filter(value => {

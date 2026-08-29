@@ -958,6 +958,47 @@ test("a uniquely recoverable completed relay frame dispatches one tool without r
   }
 });
 
+test("a completed relay with literal multiline JSON controls dispatches exactly once", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-literal-controls-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let browserStarts = 0;
+  const command = "*** Begin Patch\n*** Update File: inventory.py\n@@\n-old\n+new\n*** End Patch";
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    browserStarts += 1;
+    const prepared = await turn.prepare();
+    try {
+      return frameForPrompt(prepared.text, {
+        decision: "tool_call",
+        calls: [{ name: "exec_command", arguments: { command } }],
+      }).replaceAll("\\n", "\n");
+    } finally {
+      prepared.release();
+    }
+  };
+  const events: AdapterEvent[] = [];
+  try {
+    await createChatGptWebAdapter(provider).runTurn!(
+      nativeRelayRequest(),
+      { headers: new Headers() },
+      event => events.push(event),
+    );
+    expect(browserStarts).toBe(1);
+    expect(events.filter(event => event.type === "tool_call_start")).toHaveLength(1);
+    expect(events.filter(event => event.type === "tool_call_delta")).toEqual([
+      expect.objectContaining({ arguments: JSON.stringify({ command }) }),
+    ]);
+    expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "tool_use", endTurn: false });
+  } finally {
+    chatGptNativeRelayRuns.clear();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
 test("ambiguous Native relay exhausts two semantic regenerations with one cached safe refusal", async () => {
   const provider: CodexProviderConfig = {
     adapter: "chatgpt-web",

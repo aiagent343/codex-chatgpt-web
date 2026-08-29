@@ -102,6 +102,56 @@ test("v3 parser rejects an unescaped line break inside STRING_JSON before tool e
   )).toThrow("not a valid JSON string literal");
 });
 
+test("tolerant parser losslessly escapes literal JSON controls in a complete tool string", () => {
+  const command = [
+    "*** Begin Patch",
+    "*** Update File: inventory.py",
+    "@@",
+    "-    return opening + reserve",
+    "+    return opening - reserve",
+    "*** End Patch",
+  ].join("\n");
+  const valid = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name: "shell_command", arguments: { command } }],
+  }, nonce);
+  const withLiteralControls = valid.replaceAll("\\n", "\n");
+
+  expect(() => parseNativeToolRelayFrame(
+    withLiteralControls,
+    nonce,
+    parsedWithTools("shell_command"),
+  )).toThrow("not a valid JSON string literal");
+  const recovered = parseNativeToolRelayFrameTolerant(
+    withLiteralControls,
+    nonce,
+    parsedWithTools("shell_command"),
+  );
+  expect(recovered.repairs).toEqual([expect.objectContaining({
+    kind: "ESCAPE_LITERAL_JSON_CONTROL",
+    expected: "JSON_ESCAPED_CONTROL_CHARACTER",
+    actual: "U+000A",
+  })]);
+  expect((recovered.decision as Extract<typeof recovered.decision, { type: "tool_calls" }>)
+    .requests[0]?.arguments?.command).toBe(command);
+});
+
+test("tolerant literal-control repair refuses invalid quotes and multiple JSON values", () => {
+  const valid = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name: "shell_command", arguments: { command: "Get-Date" } }],
+  }, nonce);
+  const invalidQuotes = valid.replace('"Get-Date"', '"Write "unsafe"\nGet-Date"');
+  const multipleValues = valid.replace('"Get-Date"', '"Get-Date"\n"Get-Location"');
+
+  expect(() => parseNativeToolRelayFrameTolerant(
+    invalidQuotes, nonce, parsedWithTools("shell_command"),
+  )).toThrow("not a valid JSON string literal");
+  expect(() => parseNativeToolRelayFrameTolerant(
+    multipleValues, nonce, parsedWithTools("shell_command"),
+  )).toThrow("not a valid JSON string literal");
+});
+
 test("parallel calls forbidden by Codex become a bounded correctable frame error", () => {
   const frame = encodeNativeToolRelayFrame({
     decision: "tool_calls",
