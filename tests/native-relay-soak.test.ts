@@ -10,7 +10,7 @@ import type { AdapterEvent, CodexParsedRequest, CodexProviderConfig } from "../s
 const configuredDurationMs = Math.max(0, Number(process.env.CODEX_CHATGPT_WEB_SOAK_MS ?? 0));
 
 function nonce(prompt: string): string {
-  return prompt.match(/JDCLOUD_NATIVE_RELAY_V3_BEGIN:([a-f0-9]{32})/)?.[1]
+  return prompt.match(/JDCLOUD_NATIVE_RELAY_V4_BEGIN:([a-f0-9]{32})/)?.[1]
     ?? (() => { throw new Error("soak relay nonce missing"); })();
 }
 

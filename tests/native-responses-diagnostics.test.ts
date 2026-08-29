@@ -99,8 +99,8 @@ test("malformed relay diagnostics identify a missing delimiter by safe code poin
   const error = Object.assign(new Error("expected a framed value"), {
     code: "invalid_value",
     parsePosition,
-    expected: "[[[STRING_JSON_BEGIN:0123456789abcdef0123456789abcdef]]]",
-    actual: "[[STRING_JSON_BEGIN:fedcba9876543210fedcba9876543210]]",
+    expected: "[[[STRING_RAW_BEGIN:0123456789abcdef0123456789abcdef]]]",
+    actual: "[[STRING_RAW_BEGIN:fedcba9876543210fedcba9876543210]]",
   });
   const summary = summarizeMalformedNativeRelay(raw, error);
 
@@ -108,8 +108,8 @@ test("malformed relay diagnostics identify a missing delimiter by safe code poin
     parsePosition,
     parseErrorCode: "invalid_value",
     parseWindowSafeFragment: "[[aaaa]][[[aaaaa_aaa]]]",
-    expected: "[[[STRING_JSON_BEGIN:<nonce>]]]",
-    actual: "[[STRING_JSON_BEGIN:<nonce>]]",
+    expected: "[[[STRING_RAW_BEGIN:<nonce>]]]",
+    actual: "[[STRING_RAW_BEGIN:<nonce>]]",
   });
   expect(JSON.stringify(summary)).not.toContain("0123456789abcdef0123456789abcdef");
   expect(JSON.stringify(summary)).not.toContain("fedcba9876543210fedcba9876543210");
@@ -118,7 +118,7 @@ test("malformed relay diagnostics identify a missing delimiter by safe code poin
 
 test("malformed relay diagnostics redact the per-attempt framing nonce", () => {
   const nonce = "0123456789abcdef0123456789abcdef";
-  const raw = `[[[JDCLOUD_NATIVE_RELAY_V3_BEGIN:${nonce}]]]BROKEN`;
+  const raw = `[[[JDCLOUD_NATIVE_RELAY_V4_BEGIN:${nonce}]]]BROKEN`;
   const summary = summarizeMalformedNativeRelay(
     raw,
     Object.assign(

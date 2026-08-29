@@ -6,7 +6,7 @@ import {
 } from "./native-tool-decision";
 
 const NONCE_PATTERN = /^[a-f0-9]{32}$/;
-export const NATIVE_RELAY_FRAME_VERSION = 3;
+export const NATIVE_RELAY_FRAME_VERSION = 4;
 export const NATIVE_RELAY_MAX_FRAME_CHARS = 4_000_000;
 const MAX_RAW_STRING_CHARS = 2_000_000;
 const MAX_CONTAINER_ITEMS = 4_096;
@@ -42,9 +42,7 @@ export type NativeRelayToleranceRepairKind =
   | "NORMALIZE_INTERNAL_NONCE"
   | "REMOVE_DUPLICATE_FRAME"
   | "WRAP_IMPLICIT_OBJECT"
-  | "PARSE_STRICT_JSON_VALUE"
-  | "ESCAPE_LITERAL_JSON_CONTROL"
-  | "APPEND_MISSING_JSON_STRING_QUOTE";
+  | "PARSE_STRICT_JSON_VALUE";
 
 export interface NativeRelayToleranceRepair {
   kind: NativeRelayToleranceRepairKind;
@@ -156,17 +154,7 @@ function parseNumber(cursor: FrameCursor): number {
 }
 
 function parseTransportString(cursor: FrameCursor): string {
-  const raw = cursor.rawBlock("STRING_JSON");
-  try {
-    const value = JSON.parse(raw) as unknown;
-    if (typeof value !== "string") {
-      cursor.fail("STRING_JSON is not a JSON string literal", "invalid_scalar");
-    }
-    return value;
-  } catch (error) {
-    if (error instanceof NativeToolRelayFrameError) throw error;
-    cursor.fail("STRING_JSON is not a valid JSON string literal", "invalid_scalar");
-  }
+  return cursor.rawBlock("STRING_RAW");
 }
 
 function parseValue(cursor: FrameCursor, depth: number): unknown {
@@ -176,7 +164,7 @@ function parseValue(cursor: FrameCursor, depth: number): unknown {
   cursor.countItem();
   const nonce = cursor.nonce;
 
-  if (cursor.startsWith(marker("STRING_JSON_BEGIN", nonce))) {
+  if (cursor.startsWith(marker("STRING_RAW_BEGIN", nonce))) {
     return parseTransportString(cursor);
   }
   if (cursor.startsWith(marker("NUMBER_BEGIN", nonce))) {
@@ -215,7 +203,7 @@ function parseValue(cursor: FrameCursor, depth: number): unknown {
     cursor.consume(marker("ARRAY_END"));
     return array;
   }
-  cursor.fail("expected a framed STRING_JSON, NUMBER, BOOLEAN, NULL, OBJECT, or ARRAY value", "invalid_value");
+  cursor.fail("expected a framed STRING_RAW, NUMBER, BOOLEAN, NULL, OBJECT, or ARRAY value", "invalid_value");
 }
 
 function parseCall(cursor: FrameCursor): Record<string, unknown> {
@@ -359,7 +347,7 @@ function alternateNonceCandidate(source: string, error: NativeToolRelayFrameErro
   expectedNonce: string): RelayRepairCandidate[] {
   const position = error.parsePosition;
   const remaining = source.slice(position);
-  const begin = /^\[\[\[(STRING_JSON|NUMBER|FIELD|TOOL|FINAL)_BEGIN:([a-f0-9]{32})\]\]\]/.exec(remaining);
+  const begin = /^\[\[\[(STRING_RAW|NUMBER|FIELD|TOOL|FINAL)_BEGIN:([a-f0-9]{32})\]\]\]/.exec(remaining);
   if (!begin || begin[2] === expectedNonce) return [];
   const kind = begin[1]!;
   const alternateNonce = begin[2]!;
@@ -381,7 +369,7 @@ function doubleWidthValueCandidate(source: string, error: NativeToolRelayFrameEr
   if (error.code !== "invalid_value") return [];
   const position = error.parsePosition;
   const remaining = source.slice(position);
-  const begin = new RegExp(`^\\[\\[(STRING_JSON|NUMBER)_BEGIN:${expectedNonce}\\]\\]`).exec(remaining);
+  const begin = new RegExp(`^\\[\\[(STRING_RAW|NUMBER)_BEGIN:${expectedNonce}\\]\\]`).exec(remaining);
   if (!begin) return [];
   const kind = begin[1]!;
   const open = begin[0];
@@ -491,83 +479,6 @@ function strictJsonValueCandidate(source: string, error: NativeToolRelayFrameErr
   }
 }
 
-function jsonControlEscape(character: string): string {
-  switch (character) {
-    case "\b": return "\\b";
-    case "\f": return "\\f";
-    case "\n": return "\\n";
-    case "\r": return "\\r";
-    case "\t": return "\\t";
-    default: return `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`;
-  }
-}
-
-/**
- * Browsers preserve model-authored line breaks in protocol text. A literal JSON control character
- * inside an otherwise valid STRING_JSON has one lossless interpretation: the same character after
- * JSON decoding. Escape every literal control character as one bounded repair, then require the
- * complete value and envelope to pass the normal strict parser. Invalid quotes, backslashes,
- * multiple values, or any other ambiguity remain rejected.
- */
-function literalJsonControlCandidate(source: string, error: NativeToolRelayFrameError,
-  expectedNonce: string): RelayRepairCandidate[] {
-  if (error.code !== "invalid_scalar") return [];
-  const open = marker("STRING_JSON_BEGIN", expectedNonce);
-  const close = marker("STRING_JSON_END", expectedNonce);
-  const closeAt = source.lastIndexOf(close, error.parsePosition);
-  if (closeAt < 0 || closeAt + close.length !== error.parsePosition) return [];
-  const openAt = source.lastIndexOf(open, closeAt);
-  if (openAt < 0) return [];
-  const rawStart = openAt + open.length;
-  const raw = source.slice(rawStart, closeAt);
-  const firstControl = raw.search(/[\u0000-\u001f]/u);
-  if (firstControl < 0) return [];
-  const repaired = raw.replace(/[\u0000-\u001f]/gu, jsonControlEscape);
-  try {
-    if (typeof JSON.parse(repaired) !== "string") return [];
-  } catch {
-    return [];
-  }
-  return [candidate(source, {
-    kind: "ESCAPE_LITERAL_JSON_CONTROL",
-    position: rawStart + firstControl,
-    expected: "JSON_ESCAPED_CONTROL_CHARACTER",
-    actual: `U+${raw.charCodeAt(firstControl).toString(16).padStart(4, "0").toUpperCase()}`,
-  }, rawStart, closeAt, repaired)];
-}
-
-/**
- * A model can emit the complete contents of a JSON string and its protocol close marker while
- * omitting only the terminal JSON quote. Recover that single syntax character only when appending
- * it makes the entire raw block parse as exactly one JSON string. Embedded unescaped quotes,
- * trailing escapes, multiple JSON values, and other malformed content remain unrecoverable.
- */
-function missingJsonStringQuoteCandidate(source: string, error: NativeToolRelayFrameError,
-  expectedNonce: string): RelayRepairCandidate[] {
-  if (error.code !== "invalid_scalar") return [];
-  const open = marker("STRING_JSON_BEGIN", expectedNonce);
-  const close = marker("STRING_JSON_END", expectedNonce);
-  const closeAt = source.lastIndexOf(close, error.parsePosition);
-  if (closeAt < 0 || closeAt + close.length !== error.parsePosition) return [];
-  const openAt = source.lastIndexOf(open, closeAt);
-  if (openAt < 0) return [];
-  const rawStart = openAt + open.length;
-  const raw = source.slice(rawStart, closeAt);
-  if (!raw.startsWith('"') || raw.endsWith('"')) return [];
-  const repaired = `${raw}"`;
-  try {
-    if (typeof JSON.parse(repaired) !== "string") return [];
-  } catch {
-    return [];
-  }
-  return [candidate(source, {
-    kind: "APPEND_MISSING_JSON_STRING_QUOTE",
-    position: closeAt,
-    expected: "JSON_STRING_TERMINAL_QUOTE",
-    actual: "STRING_JSON_END",
-  }, closeAt, closeAt, '"')];
-}
-
 function generateRepairCandidates(source: string, error: NativeToolRelayFrameError,
   expectedNonce: string): RelayRepairCandidate[] {
   const candidates = [
@@ -578,8 +489,6 @@ function generateRepairCandidates(source: string, error: NativeToolRelayFrameErr
     ...duplicateFrameCandidate(source, error),
     ...implicitObjectCandidate(source, error, expectedNonce),
     ...strictJsonValueCandidate(source, error, expectedNonce),
-    ...literalJsonControlCandidate(source, error, expectedNonce),
-    ...missingJsonStringQuoteCandidate(source, error, expectedNonce),
   ];
   const seen = new Set<string>();
   return candidates.filter(value => {
@@ -656,8 +565,8 @@ export function nativeRelayFrameMarkers(nonce: string): Record<string, string> {
   return {
     begin: marker(`JDCLOUD_NATIVE_RELAY_V${NATIVE_RELAY_FRAME_VERSION}_BEGIN`, nonce),
     end: marker(`JDCLOUD_NATIVE_RELAY_V${NATIVE_RELAY_FRAME_VERSION}_END`, nonce),
-    stringBegin: marker("STRING_JSON_BEGIN", nonce),
-    stringEnd: marker("STRING_JSON_END", nonce),
+    stringBegin: marker("STRING_RAW_BEGIN", nonce),
+    stringEnd: marker("STRING_RAW_END", nonce),
     finalBegin: marker("FINAL_BEGIN", nonce),
     finalEnd: marker("FINAL_END", nonce),
   };
@@ -672,15 +581,7 @@ function encodeRawBlock(kind: string, raw: string, nonce: string): string {
 }
 
 function encodeTransportString(value: string, nonce: string): string {
-  const encoded = JSON.stringify(value).replace(/\s/gu, character => {
-    const codePoint = character.codePointAt(0)!;
-    if (codePoint <= 0xffff) return `\\u${codePoint.toString(16).padStart(4, "0")}`;
-    const adjusted = codePoint - 0x10000;
-    const high = 0xd800 + (adjusted >> 10);
-    const low = 0xdc00 + (adjusted & 0x3ff);
-    return `\\u${high.toString(16)}\\u${low.toString(16)}`;
-  });
-  return encodeRawBlock("STRING_JSON", encoded, nonce);
+  return encodeRawBlock("STRING_RAW", value, nonce);
 }
 
 function encodeValue(value: unknown, nonce: string, depth: number): string {

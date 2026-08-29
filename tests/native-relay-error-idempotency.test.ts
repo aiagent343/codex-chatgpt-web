@@ -9,7 +9,7 @@ import { parseRequest } from "../src/responses/parser";
 import type { AdapterEvent, CodexParsedRequest, CodexProviderConfig } from "../src/types";
 
 function relayNonceFromPrompt(prompt: string): string {
-  const match = prompt.match(/\[\[\[JDCLOUD_NATIVE_RELAY_V3_BEGIN:([a-f0-9]{32})\]\]\]/);
+  const match = prompt.match(/\[\[\[JDCLOUD_NATIVE_RELAY_V4_BEGIN:([a-f0-9]{32})\]\]\]/);
   if (!match) throw new Error("Native relay nonce missing from prompt");
   return match[1]!;
 }
@@ -999,7 +999,7 @@ test("a completed relay with literal multiline JSON controls dispatches exactly 
   }
 });
 
-test("a relay missing one JSON quote and string close dispatches exactly once", async () => {
+test("a relay missing one raw string close dispatches exactly once", async () => {
   const provider: CodexProviderConfig = {
     adapter: "chatgpt-web",
     baseUrl: `browser://native-relay-missing-string-close-${process.pid}-${Date.now()}`,
@@ -1017,11 +1017,11 @@ test("a relay missing one JSON quote and string close dispatches exactly once", 
         decision: "tool_call",
         calls: [{ name: "exec_command", arguments: { command } }],
       });
-      const nonceMatch = /\[\[\[STRING_JSON_END:([a-f0-9]{32})\]\]\]/.exec(valid);
-      if (!nonceMatch) throw new Error("Expected STRING_JSON_END marker");
+      const nonceMatch = /\[\[\[STRING_RAW_END:([a-f0-9]{32})\]\]\]/.exec(valid);
+      if (!nonceMatch) throw new Error("Expected STRING_RAW_END marker");
       const close = nonceMatch[0];
       const closeAt = valid.indexOf(close);
-      return `${valid.slice(0, closeAt - 1)}${valid.slice(closeAt + close.length)}`;
+      return `${valid.slice(0, closeAt)}${valid.slice(closeAt + close.length)}`;
     } finally {
       prepared.release();
     }
