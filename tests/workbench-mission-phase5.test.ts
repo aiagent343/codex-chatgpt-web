@@ -184,13 +184,37 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
       type: "VERIFICATION_COMMAND_SUCCESS", status: "FAIL",
     }));
     expect(result.gaps).toContainEqual(expect.objectContaining({
-      requirementType: "VERIFICATION_COMMAND_SUCCESS", actual: "exitCode=1",
+      requirementType: "VERIFICATION_COMMAND_SUCCESS", actual: expect.stringContaining("exitCode=1"),
     }));
     expect(result.evidence.find(value => value.sourceId === failed.id)?.summary)
       .toContain("COMPLETED; exitCode=1;");
     expect(item.repository.listCheckpoints(mission.id)).toContainEqual(expect.objectContaining({
       state: expect.objectContaining({ missionEvent: "MISSION_FALSE_SUCCESS_PREVENTED",
         mismatchType: "FAILED_VERIFICATION_COMMAND", published: false }),
+    }));
+  });
+
+  test("compound verification cannot hide an earlier test failure behind a final zero exit", () => {
+    const item = fixture("repair the modules and ensure all unit tests pass");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = item.repository.getAcceptanceContract(mission.id)!;
+    contract.requirements = [requirement("REQ_OP", "OPERATION_RESOLUTION")];
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    completedOperation(item,
+      "python -m unittest tests.test_pricing -v; python -m unittest discover -s tests -v; git diff --check",
+      0,
+      "Traceback (most recent call last):\nIndentationError: expected an indented block\nFAILED (errors=2)\ndiff complete");
+
+    const result = item.verifier.verifyDeterministic(mission.id, item.root,
+      "Verification completed: all tests passed and git diff --check passed.");
+
+    expect(result.status).toBe("FAIL_RECOVERABLE");
+    expect(result.requirements).toContainEqual(expect.objectContaining({
+      type: "VERIFICATION_COMMAND_SUCCESS", status: "FAIL",
+    }));
+    expect(result.gaps).toContainEqual(expect.objectContaining({
+      requirementType: "VERIFICATION_COMMAND_SUCCESS",
+      actual: expect.stringContaining("failureSignal=Traceback (most recent call last):"),
     }));
   });
 

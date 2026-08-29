@@ -65,6 +65,7 @@ interface FailedVerificationCommand {
   commandKey: string;
   command: string;
   exitCode: number | null;
+  failureSignal: string | null;
 }
 
 function normalizeVerificationCommand(command: string): string {
@@ -89,21 +90,33 @@ function verificationCommandKeys(command: string): Array<{ key: string; command:
   return results;
 }
 
+/**
+ * A compound shell command can finish with exit code 0 even when an earlier test or compile
+ * fragment failed (for example `unittest; git diff --check`). Treat strong durable failure
+ * markers as authoritative instead of allowing the final fragment to mask them.
+ */
+function verificationFailureSignal(output: string): string | null {
+  const match = /(?:Traceback \(most recent call last\):|\b(?:Indentation|Syntax|Compilation)Error:|^FAILED(?:\s*\([^\r\n)]*(?:failures|errors)=\d+[^\r\n)]*\))?|^ERRORS?!?\b|\b\d+\s+failed\b|\btests?\s+failed\b|npm ERR!|\bELIFECYCLE\b|\berror TS\d+:)/im.exec(output);
+  return match?.[0] ?? null;
+}
+
 function latestFailedVerificationCommands(
   operations: ReturnType<MissionRepository["listOperations"]>,
 ): FailedVerificationCommand[] {
-  const latest = new Map<string, { operationId: string; command: string; exitCode: number | null; status: string }>();
+  const latest = new Map<string, { operationId: string; command: string; exitCode: number | null;
+    failureSignal: string | null; status: string }>();
   for (const operation of operations) {
     const exitCode = operationExitCode(operation.output);
+    const failureSignal = verificationFailureSignal(operationOutputText(operation.output));
     for (const verification of verificationCommandKeys(operationCommand(operation.input))) {
       latest.set(verification.key, { operationId: operation.id, command: verification.command,
-        exitCode, status: operation.status });
+        exitCode, failureSignal, status: operation.status });
     }
   }
   return [...latest.entries()].filter(([, value]) => value.status === "FAILED"
-      || (value.exitCode !== null && value.exitCode !== 0))
+      || (value.exitCode !== null && value.exitCode !== 0) || value.failureSignal !== null)
     .map(([commandKey, value]) => ({ commandKey, operationId: value.operationId,
-      command: value.command, exitCode: value.exitCode }));
+      command: value.command, exitCode: value.exitCode, failureSignal: value.failureSignal }));
 }
 
 function objectClaimsSuccess(value: unknown): boolean {
@@ -521,7 +534,7 @@ export class MissionVerifier {
       const evidenceRefs = failedVerificationCommands.map(value => {
         const evidenceId = `verification_command_failure:${value.operationId}:${sha256(value.commandKey)}`;
         evidence.push({ evidenceId, kind: "VERIFICATION_COMMAND_FAILURE", sourceId: value.operationId,
-          summary: `exitCode=${value.exitCode ?? "unknown"}; command=${bounded(value.command, 500)}` });
+          summary: `exitCode=${value.exitCode ?? "unknown"}; failureSignal=${value.failureSignal ?? "none"}; command=${bounded(value.command, 500)}` });
         return evidenceId;
       });
       requirements.push(resultFor(synthetic, "FAIL",
@@ -530,7 +543,8 @@ export class MissionVerifier {
         gaps.push({ gapId: `GAP_VERIFY_COMMAND_${gaps.length + 1}_${synthetic.requirementId}`,
           requirementId: synthetic.requirementId, requirementType: synthetic.type,
           reason: "Candidate final claims success while the latest matching verification command failed",
-          expected: `${value.command} exits 0`, actual: `exitCode=${value.exitCode ?? "unknown"}`,
+          expected: `${value.command} exits 0 without durable failure markers`,
+          actual: `exitCode=${value.exitCode ?? "unknown"}; failureSignal=${value.failureSignal ?? "none"}`,
           repairInstruction: "Repair the underlying defect, then rerun this verification command successfully before claiming completion." });
       }
       const alreadyRecorded = this.repository.listCheckpoints(missionId).some(checkpoint => {
