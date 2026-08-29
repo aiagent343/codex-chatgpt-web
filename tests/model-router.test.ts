@@ -58,6 +58,10 @@ describe("Model Router capacity recovery", () => {
     const complex = routeAdaptiveMission({ requestedModel: "chatgpt-web/medium",
       prompt: "修改多文件代码，运行测试并处理恢复检查点。" });
     expect(complex.selectedModel).toBe("chatgpt-web/high");
+    const englishRepair = routeAdaptiveMission({ requestedModel: "chatgpt-web/medium",
+      prompt: "Repair the production code in ledger.py and report.py. Inspect the repository, do not modify tests, and run the known-answer fixture." });
+    expect(englishRepair).toMatchObject({ selectedModel: "chatgpt-web/high",
+      taskFeatures: { taskClass: "COMPLEX_OR_HIGH_RISK", codeChange: true, readOnly: false } });
     const historyForced = routeAdaptiveMission({ requestedModel: "chatgpt-web/medium",
       prompt: "只读检查 fixture 并返回精确答案 marker ZLP_ROUTE_OK。",
       history: { comparableMissions: 1, comparableFailures: 0, falseSuccesses: 1 } });

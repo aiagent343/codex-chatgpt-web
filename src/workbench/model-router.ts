@@ -70,7 +70,7 @@ export function classifyAdaptiveTask(prompt: string, history: AdaptiveRoutingHis
 }): AdaptiveTaskFeatures {
   const compact = prompt.replace(/\s+/g, " ").trim();
   const promptChars = prompt.length;
-  const codeChange = /(?:修改|修复|重构|实现|新增|删除|编辑|写入|创建|安装|打包|构建|提交)|\b(?:deploy|implement|fix|refactor|edit|write|create|delete|install|package|build|commit)\b/i.test(compact);
+  const codeChange = /(?:修改|修复|重构|实现|新增|删除|编辑|写入|创建|安装|打包|构建|提交)|\b(?:deploy|implement|fix|repair|refactor|modify|patch|correct|edit|write|create|delete|install|package|build|commit)\b/i.test(compact);
   const recoveryOrCompaction = /(?:恢复|重试|检查点|压缩|长上下文|中断|崩溃|recovery|retry|checkpoint|compact|long context|crash)/i.test(compact);
   const highImpact = /(?:真实账户|生产|远程服务器|交易|资金|密钥|密码|认证|授权|安全|不可逆|部署|release|production|remote server|account|trade|fund|credential|password|auth|security|irreversible)/i.test(compact);
   const ambiguous = /(?:自行判断|看情况|尽可能|适当|大概|可能|分析并决定|自行选择|as appropriate|use judgment|maybe|possibly|analy[sz]e and decide)/i.test(compact);

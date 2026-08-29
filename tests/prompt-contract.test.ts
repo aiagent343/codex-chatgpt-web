@@ -89,6 +89,23 @@ test("native relay prompts require nonce framing and raw lossless strings withou
   expect(compiled.text).not.toContain("Do not loop on a failed call");
 });
 
+test("native relay gives freeform apply_patch its exact structural grammar", () => {
+  const relay = request("high");
+  relay.context.tools = [{ name: "apply_patch", description: "Patch files", parameters: {}, freeform: true }];
+  const compiled = compileChatGptWebPrompt(
+    relay,
+    { localToolsEnabled: false, proAvailable: true },
+    undefined,
+    true,
+    "0123456789abcdef0123456789abcdef",
+  );
+
+  expect(compiled.text).toContain("For freeform apply_patch, the raw input must use native patch grammar exactly");
+  expect(compiled.text).toContain("the first line is *** Begin Patch");
+  expect(compiled.text).toContain("the final line is *** End Patch");
+  expect(compiled.text).toContain("Never send an empty patch or a prose-only hunk");
+});
+
 test("compaction prompts are isolated summarization turns without local or native tool instructions", () => {
   const compact = request("high");
   compact._compactionRequest = true;

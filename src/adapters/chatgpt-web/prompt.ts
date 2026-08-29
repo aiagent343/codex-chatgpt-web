@@ -270,6 +270,9 @@ export function compileChatGptWebPrompt(
       `A string value is ${relayMarkers!.stringBegin}RAW_STRING${relayMarkers!.stringEnd}. RAW_STRING is copied verbatim and may contain quotes, backslashes, newlines, PowerShell syntax, braces, or Markdown without escaping.`,
       `A number is [[[NUMBER_BEGIN:${nativeRelayNonce}]]]123[[[NUMBER_END:${nativeRelayNonce}]]]. Booleans are [[[BOOLEAN_TRUE]]] or [[[BOOLEAN_FALSE]]]. Null is [[[NULL]]].`,
       `For a freeform tool, use an OBJECT with field input whose value is a raw STRING block.`,
+      ...((parsed.context.tools ?? []).some(tool => tool.name.toLowerCase() === "apply_patch") ? [
+        "For freeform apply_patch, the raw input must use native patch grammar exactly: the first line is *** Begin Patch; each file has an *** Update File:, *** Add File:, or *** Delete File: directive; Update File changes use @@ hunks whose content lines start with a space, +, or -; and the final line is *** End Patch. Never send an empty patch or a prose-only hunk.",
+      ] : []),
       `One-call example: ${relayMarkers!.begin}[[[DECISION_TOOL_CALL]]][[[CALLS_BEGIN]]][[[CALL_BEGIN]]][[[TOOL_BEGIN:${nativeRelayNonce}]]]shell_command[[[TOOL_END:${nativeRelayNonce}]]][[[ARGUMENTS_BEGIN]]][[[OBJECT_BEGIN]]][[[FIELD_BEGIN:${nativeRelayNonce}]]]command[[[FIELD_END:${nativeRelayNonce}]]]${relayMarkers!.stringBegin}Get-Date | ForEach-Object { $_.ToString("yyyy-MM-dd HH:mm:ss") }${relayMarkers!.stringEnd}[[[OBJECT_END]]][[[ARGUMENTS_END]]][[[CALL_END]]][[[CALLS_END]]]${relayMarkers!.end}`,
       `When no Codex tool is needed, use ${relayMarkers!.begin}[[[DECISION_FINAL]]]${relayMarkers!.finalBegin}THE COMPLETE USER-FACING ANSWER${relayMarkers!.finalEnd}${relayMarkers!.end}`,
       "Do not use Markdown fences. Do not add commentary, explanations, indentation, or line breaks outside raw STRING/FINAL bodies.",
