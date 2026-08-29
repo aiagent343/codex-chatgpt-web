@@ -8,7 +8,7 @@ export const VERIFICATION_MODES = [
 export const DETERMINISTIC_REQUIREMENT_TYPES = new Set([
   "UNSAFE_OPERATION_GATE", "OPERATION_RESOLUTION", "DIRECTORY_EXISTS", "FILE_EXISTS", "FILE_EXACT",
   "FILE_ABSENT", "READBACK_CONFIRMED", "FILE_SHA256", "FILE_COUNT", "TOOL_OUTPUT_PATTERN",
-  "GIT_HEAD", "GIT_COMMIT", "ARTIFACT_READY",
+  "GIT_HEAD", "GIT_COMMIT", "ARTIFACT_READY", "FINAL_EXACT",
 ]);
 export type VerificationMode = typeof VERIFICATION_MODES[number];
 export type AcceptanceRequirementStatus = "PENDING" | "PASS" | "FAIL" | "WAITING_USER";
@@ -150,6 +150,24 @@ function authoritativeBytes(content: string): Record<string, unknown> {
     expectedByteLength: bytes.byteLength, expectedBytesEncoding: "utf8", expectedBytesSource: "USER_REQUEST_LITERAL" };
 }
 
+function exactFinalAnswer(goal: string): string | undefined {
+  const lines = goal.split(/\r?\n/);
+  const directive = /(?:(?:最终|最后)(?:答案|回复|响应).*(?:只(?:能|需|要)?输出|仅输出|必须输出).*(?:一行|合法\s*json|严格|精确)|final\s+(?:answer|response).*(?:only|exact(?:ly)?|strict))/i;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!.trim();
+    if (!directive.test(line)) continue;
+    const inline = /[：:]\s*(\S.*)$/.exec(line)?.[1]?.trim();
+    if (inline) return inline;
+    for (let cursor = index + 1; cursor < lines.length; cursor += 1) {
+      const candidate = lines[cursor]!.trim();
+      if (!candidate || /^```(?:json|text)?$/i.test(candidate)) continue;
+      if (candidate === "```") break;
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
 function desktopRequested(goal: string): boolean {
   return /桌面|\bdesktop\b/i.test(goal);
 }
@@ -244,6 +262,12 @@ export function createAcceptanceContract(input: {
     required: true, verificationMode: "TOOL_EVIDENCE" });
   explicitFileRequirements(input.originalUserRequest, input.cwd, requirements, targets,
     input.knownFolder ?? resolveWindowsKnownFolder);
+  const exactFinal = exactFinalAnswer(input.originalUserRequest);
+  if (exactFinal) addRequirement(requirements, {
+    description: "Candidate final exactly matches the explicit output contract",
+    type: "FINAL_EXACT", required: true, verificationMode: "DETERMINISTIC", polarity: "POSITIVE",
+    expected: { content: exactFinal, ...authoritativeBytes(exactFinal) },
+  });
   if (/\b(pptx|powerpoint|slide deck)\b|PPT|幻灯片|演示文稿/i.test(goal)) {
     addRequirement(requirements, { description: "Requested presentation artifact is registered, present, and valid",
       type: "ARTIFACT_READY", required: true, verificationMode: "ARTIFACT_EVIDENCE" });
@@ -256,7 +280,10 @@ export function createAcceptanceContract(input: {
     addRequirement(requirements, { description: "Explicit user confirmation is required", type: "USER_CONFIRMATION",
       required: true, verificationMode: "USER_CONFIRMATION" });
   }
-  if (requirements.length === 2) {
+  const hasSubstantiveClosure = requirements.some(requirement => ![
+    "UNSAFE_OPERATION_GATE", "OPERATION_RESOLUTION", "FINAL_EXACT",
+  ].includes(requirement.type));
+  if (!hasSubstantiveClosure && !requirements.some(requirement => requirement.verificationMode === "MODEL_ASSISTED")) {
     addRequirement(requirements, { description: `The final answer substantively satisfies the user request: ${goal}`,
       type: "SEMANTIC_COMPLETENESS", required: true, verificationMode: "MODEL_ASSISTED" });
   }
@@ -339,7 +366,8 @@ export function acceptanceContractFromJson(raw: string): MissionAcceptanceContra
     if (requirement.type === "FILE_ABSENT" && requirement.polarity !== undefined && requirement.polarity !== "NEGATIVE") {
       throw new Error("Acceptance Contract contains an invalid negative requirement polarity");
     }
-    if (requirement.type === "FILE_EXACT" && requirement.expected?.expectedBytesBase64 !== undefined) {
+    if (["FILE_EXACT", "FINAL_EXACT"].includes(requirement.type)
+      && requirement.expected?.expectedBytesBase64 !== undefined) {
       const encoded = requirement.expected.expectedBytesBase64;
       const expectedHash = requirement.expected.expectedBytesSha256;
       const expectedLength = requirement.expected.expectedByteLength;

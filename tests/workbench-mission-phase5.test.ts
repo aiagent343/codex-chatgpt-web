@@ -399,6 +399,33 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
       .toEqual(createAcceptanceContract({ missionId, originalUserRequest: "create result.txt", cwd: root, createdAt }));
   });
 
+  test("explicit exact final output becomes a deterministic byte-exact requirement", () => {
+    const expected = '{"result":"PASS","count":7}';
+    const contract = createAcceptanceContract({ missionId: randomUUID(), cwd: process.cwd(),
+      originalUserRequest: `修复两个模块。\n最终答案只输出一行合法JSON，结构和值域严格为：\n${expected}` });
+    expect(contract.requirements.find(value => value.type === "FINAL_EXACT")?.expected)
+      .toMatchObject({ content: expected, expectedByteLength: Buffer.byteLength(expected) });
+    expect(contract.requirements.some(value => value.verificationMode === "MODEL_ASSISTED")).toBe(true);
+  });
+
+  test("deterministic verifier blocks prose when the user required an exact final", () => {
+    const item = fixture("placeholder"); const mission = item.repository.getMission(item.context.mission.id)!;
+    const expected = '{"result":"PASS","count":7}';
+    const contract = createAcceptanceContract({ missionId: mission.id, cwd: item.root,
+      originalUserRequest: `Final answer only; return exactly:\n${expected}` });
+    contract.requirements = contract.requirements.filter(value => value.type !== "SEMANTIC_COMPLETENESS");
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    const rejected = item.verifier.verifyDeterministic(mission.id, item.root, "Implemented the requested fixes.");
+    expect(rejected.requirements.find(value => value.type === "FINAL_EXACT")?.status).toBe("FAIL");
+    expect(rejected.candidateClaimMismatchCount).toBe(1);
+    expect(item.repository.listCheckpoints(mission.id).some(checkpoint =>
+      (checkpoint.state as { missionEvent?: string; mismatchType?: string }).missionEvent === "MISSION_FALSE_SUCCESS_PREVENTED"
+      && (checkpoint.state as { mismatchType?: string }).mismatchType === "FINAL_EXACT")).toBe(true);
+    const accepted = item.verifier.verifyDeterministic(mission.id, item.root, expected);
+    expect(accepted.requirements.find(value => value.type === "FINAL_EXACT")?.status).toBe("PASS");
+    expect(accepted.status).toBe("PASS");
+  });
+
   test("Chinese exact-content phrase excludes grammar particles from expected bytes", () => {
     const contract = createAcceptanceContract({ missionId: randomUUID(),
       originalUserRequest: "创建 result.txt，内容必须为 VERIFY_ME_20260812，并读回确认", cwd: process.cwd() });

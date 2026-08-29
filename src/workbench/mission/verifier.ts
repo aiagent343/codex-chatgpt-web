@@ -13,7 +13,7 @@ export const PHASE5_VERIFICATION_REPAIR_BUDGET = 3;
 export const MISSION_VERIFIER_CLOSURE_TYPES = new Set([
   "UNSAFE_OPERATION_GATE", "OPERATION_RESOLUTION", "DIRECTORY_EXISTS", "FILE_EXISTS", "FILE_EXACT",
   "FILE_ABSENT", "READBACK_CONFIRMED", "FILE_SHA256", "FILE_COUNT", "TOOL_OUTPUT_PATTERN",
-  "GIT_HEAD", "GIT_COMMIT", "ARTIFACT_READY",
+  "GIT_HEAD", "GIT_COMMIT", "ARTIFACT_READY", "FINAL_EXACT",
 ]);
 
 function sha256(value: string | Uint8Array): string { return createHash("sha256").update(value).digest("hex"); }
@@ -204,6 +204,7 @@ export class MissionVerifier {
     const gaps: VerificationGap[] = [];
     const modelAssistedPending: AcceptanceRequirement[] = [];
     let waitingUser = false;
+    let exactFinalMismatchCount = 0;
 
     for (const requirement of contract.requirements) {
       const evidenceRefs: string[] = [];
@@ -226,6 +227,33 @@ export class MissionVerifier {
           gaps.push(gap(gaps.length + 1, requirement, "all dispatched operations COMPLETED or safely CANCELLED",
             unresolved.map(value => `${value.toolName}:${value.status}`).join(", ")));
         } else current = resultFor(requirement, "PASS", `${operations.length} durable operation(s) resolved`, operations.map(value => `operation:${value.id}`));
+      } else if (requirement.type === "FINAL_EXACT") {
+        const expected = expectedBytes(requirement);
+        const actual = Buffer.from(candidateFinal ?? "", "utf8");
+        const exact = expected !== undefined && actual.equals(expected);
+        const id = `candidate_final_exact:${requirement.requirementId}:${sha256(actual)}`;
+        evidence.push({ evidenceId: id, kind: "CANDIDATE_FINAL_EXACT", requirementId: requirement.requirementId,
+          summary: `candidate final; bytes=${actual.byteLength}; exact=${exact}`, sha256: sha256(actual), exact,
+          actualLength: actual.byteLength, ...(expected ? { expectedLength: expected.byteLength,
+            expectedSha256: sha256(expected) } : {}) });
+        if (!exact) {
+          exactFinalMismatchCount += 1;
+          current = resultFor(requirement, "FAIL", "Candidate final does not exactly match the explicit output contract", [id]);
+          gaps.push(gap(gaps.length + 1, requirement,
+            JSON.stringify(expected?.toString("utf8") ?? "missing authoritative expected bytes"),
+            JSON.stringify(candidateFinal ?? "")));
+          const candidateHash = sha256(candidateFinal ?? "");
+          const alreadyRecorded = this.repository.listCheckpoints(missionId).some(checkpoint => {
+            const state = checkpoint.state as Record<string, unknown> | null;
+            return state?.missionEvent === "MISSION_FALSE_SUCCESS_PREVENTED" && state.candidateFinalHash === candidateHash;
+          });
+          if (!alreadyRecorded) {
+            this.repository.checkpoint({ missionId, stepId: mission.currentStepId ?? undefined, eventType: "VERIFY_RESULT",
+              state: { missionEvent: "MISSION_FALSE_SUCCESS_PREVENTED", candidateFinalHash: candidateHash,
+                mismatchCount: 1, mismatchType: "FINAL_EXACT", expectedHash: expected ? sha256(expected) : null,
+                actualHash: sha256(actual), published: false } }, mission.fencingToken);
+          }
+        } else current = resultFor(requirement, "PASS", "Candidate final byte-exact output contract passed", [id]);
       } else if (requirement.type === "DIRECTORY_EXISTS") {
         const path = String(requirement.expected?.path ?? "");
         if (!path || !existsSync(path) || !statSync(path).isDirectory()) {
@@ -411,7 +439,7 @@ export class MissionVerifier {
     return { contract: durableContract, requirements, evidence, gaps, modelAssistedPending, status,
       reasonCode: waitingUser ? "user_confirmation_or_unsafe_unknown" : gaps.length ? "deterministic_gaps"
         : modelAssistedPending.length ? "model_assisted_pending" : "deterministic_pass",
-      candidateClaimMismatchCount: claimMismatches.length };
+      candidateClaimMismatchCount: claimMismatches.length + exactFinalMismatchCount };
   }
 
   createResult(missionId: string, deterministic: DeterministicVerification, candidateFinalHash: string,
