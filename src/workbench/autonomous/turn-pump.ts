@@ -6,7 +6,7 @@ import { AutonomousRepairEscalationLayer, type AutonomousRepairEscalationDecisio
 export type AutonomousTurnPumpDecision =
   | { action: "CANDIDATE_FINAL" }
   | { action: "HANDOFF"; handoff: CodexAgentLoopHandoff; outcome: CodexAgentLoopTurnOutcome;
-    repairEscalation: Extract<AutonomousRepairEscalationDecision, { action: "CONTINUE" }> | null }
+    repairEscalation: Extract<AutonomousRepairEscalationDecision, { action: "CONTINUE" | "REMIND" }> | null }
   | { action: "REPAIR_WAITING_USER"; handoff: CodexAgentLoopHandoff;
     repairEscalation: Extract<AutonomousRepairEscalationDecision, { action: "WAITING_USER" }> };
 
@@ -92,6 +92,10 @@ export class AutonomousTurnPump {
     }
     if (repairEscalation.action === "CONTINUE" && outcome.action === "CONTINUE") {
       this.repairEscalation.recordContinuation(missionId, repairEscalation, outcome.context.attempt.id);
+      return { action: "HANDOFF", handoff, repairEscalation,
+        outcome: { ...outcome, prompt: `${outcome.prompt}\n\n${repairEscalation.prompt}` } };
+    }
+    if (repairEscalation.action === "REMIND" && outcome.action === "CONTINUE") {
       return { action: "HANDOFF", handoff, repairEscalation,
         outcome: { ...outcome, prompt: `${outcome.prompt}\n\n${repairEscalation.prompt}` } };
     }

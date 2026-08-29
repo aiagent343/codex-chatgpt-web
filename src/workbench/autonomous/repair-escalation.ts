@@ -32,6 +32,23 @@ export type AutonomousRepairEscalationDecision =
   | { action: "CONVERGED"; sourceOperationId: string; repairLevel: number;
     retrospectiveSourceOperationId?: string }
   | {
+    action: "REMIND";
+    level: 1 | 2 | 3;
+    sourceOperationId: string;
+    toolName: string;
+    errorClass: string;
+    diagnosticClass: RepairDiagnosticClass;
+    strategy: RepairStrategy;
+    targetKeys: string[];
+    sameFailureCount: number;
+    sameDiagnosticCount: number;
+    fileStateRead: boolean;
+    verificationRerun: boolean;
+    patchRetryAllowed: boolean;
+    prohibitedToolNames: string[];
+    prompt: string;
+  }
+  | {
     action: "CONTINUE";
     level: 1 | 2 | 3;
     sourceOperationId: string;
@@ -208,6 +225,36 @@ export class AutonomousRepairEscalationLayer {
       const successful = prior ? this.successfulRepairAfter(missionId, prior.sourceOperationId) : null;
       if (prior && successful) {
         return { action: "CONVERGED", sourceOperationId: successful.id, repairLevel: prior.repairLevel };
+      }
+      // A read-only or duplicate-operation reconciliation does not converge an
+      // active repair sequence. Keep its durable structural policy in every
+      // subsequent same-thread handoff until a verified repair converges it.
+      // Without this reminder, the next turn sees only the duplicate guard and
+      // can repeatedly request the same stale read while the patch prohibition
+      // and required alternate mutation mechanism silently disappear.
+      const source = prior ? operations.find(operation => operation.id === prior.sourceOperationId) : undefined;
+      const sourceFailure = source ? classifyRepairFailure(source) : null;
+      if (prior && sourceFailure) {
+        const evidence = this.evidenceAnalyzer.analyze(operations, sourceFailure);
+        const level = Math.max(1, Math.min(AUTONOMOUS_REPAIR_MAX_LEVEL, prior.repairLevel)) as 1 | 2 | 3;
+        const patchRetryAllowed = !(sourceFailure.diagnosticClass === "PATCH_FORMAT_ERROR"
+          && evidence.sameFailureCount >= 2);
+        return {
+          action: "REMIND", level, sourceOperationId: sourceFailure.operation.id,
+          toolName: sourceFailure.operation.toolName, errorClass: sourceFailure.errorClass,
+          diagnosticClass: sourceFailure.diagnosticClass, strategy: sourceFailure.strategy,
+          targetKeys: sourceFailure.targetKeys, sameFailureCount: evidence.sameFailureCount,
+          sameDiagnosticCount: evidence.sameDiagnosticCount,
+          fileStateRead: evidence.fileStateReadAfterPriorFailure,
+          verificationRerun: evidence.verificationRerunAfterPriorFailure,
+          patchRetryAllowed, prohibitedToolNames: patchRetryAllowed ? [] : ["apply_patch"],
+          prompt: escalationPrompt(sourceFailure, level, {
+            sameFailureCount: evidence.sameFailureCount,
+            sameDiagnosticCount: evidence.sameDiagnosticCount,
+            fileStateRead: evidence.fileStateReadAfterPriorFailure,
+            verificationRerun: evidence.verificationRerunAfterPriorFailure,
+          }),
+        };
       }
       return { action: "NONE" };
     }

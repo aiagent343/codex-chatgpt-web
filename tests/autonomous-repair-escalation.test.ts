@@ -95,10 +95,28 @@ describe("Autonomous repair strategy escalation", () => {
         output: { output: "current file contents", exitCode: 0 } });
       const afterRead = decide(value, read.id, 4);
       expect(afterRead.action).toBe("HANDOFF");
-      if (afterRead.action === "HANDOFF") expect(afterRead.repairEscalation).toBeNull();
+      if (afterRead.action !== "HANDOFF" || afterRead.outcome.action !== "CONTINUE") {
+        throw new Error("Active repair reminder missing");
+      }
+      expect(afterRead.repairEscalation).toMatchObject({ action: "REMIND", level: 2,
+        sourceOperationId: second.id, patchRetryAllowed: false, prohibitedToolNames: ["apply_patch"] });
+      expect(afterRead.outcome.prompt).toContain("apply_patch is prohibited");
+      expect(afterRead.outcome.prompt).toContain("whole-file rewrite or a Python file-editing script");
+
+      const replayedRead = decide(value, read.id, 5);
+      expect(replayedRead.action).toBe("HANDOFF");
+      if (replayedRead.action !== "HANDOFF" || replayedRead.outcome.action !== "CONTINUE") {
+        throw new Error("Repeated active repair reminder missing");
+      }
+      expect(replayedRead.repairEscalation).toMatchObject({ action: "REMIND", level: 2,
+        sourceOperationId: second.id, prohibitedToolNames: ["apply_patch"] });
+      expect(replayedRead.outcome.prompt).toContain("apply_patch is prohibited");
+      expect(value.repository.listCheckpoints(value.context.mission.id).filter(checkpoint =>
+        (checkpoint.state as Record<string, unknown>)?.missionEvent === "AUTONOMOUS_REPAIR_ESCALATED"))
+        .toHaveLength(2);
 
       const third = completeOperation(value, 4, { toolName: "apply_patch", output: MALFORMED_PATCH });
-      const level3 = decide(value, third.id, 5);
+      const level3 = decide(value, third.id, 6);
       expect(level3.action).toBe("HANDOFF");
       if (level3.action !== "HANDOFF" || level3.outcome.action !== "CONTINUE") throw new Error("Level 3 missing");
       expect(level3.repairEscalation).toMatchObject({ level: 3, sameFailureCount: 3 });
