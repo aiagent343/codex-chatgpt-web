@@ -155,12 +155,6 @@ function parseNumber(cursor: FrameCursor): number {
 
 function parseTransportString(cursor: FrameCursor): string {
   const raw = cursor.rawBlock("STRING_JSON");
-  if (/\s/u.test(raw)) {
-    cursor.fail(
-      "STRING_JSON contains literal whitespace instead of JSON escapes",
-      "invalid_scalar",
-    );
-  }
   try {
     const value = JSON.parse(raw) as unknown;
     if (typeof value !== "string") {
@@ -288,6 +282,15 @@ export function parseNativeToolRelayFrame(
 
   cursor.consume(marker(`JDCLOUD_NATIVE_RELAY_V${NATIVE_RELAY_FRAME_VERSION}_END`, expectedNonce), "invalid_nonce");
   cursor.finish();
+  if (value.decision === "tool_calls"
+    && parsed.options.parallelToolCalls === false
+    && Array.isArray(value.calls)
+    && value.calls.length > 1) {
+    cursor.fail(
+      "parallel_tool_calls is false, so exactly one CALL is allowed",
+      "invalid_call_count",
+    );
+  }
   return normalizeNativeToolDecision(value, parsed);
 }
 

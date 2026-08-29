@@ -267,7 +267,7 @@ export function compileChatGptWebPrompt(
       `Each call is [[[CALL_BEGIN]]][[[TOOL_BEGIN:${nativeRelayNonce}]]]EXACT_TOOL_NAME[[[TOOL_END:${nativeRelayNonce}]]][[[ARGUMENTS_BEGIN]]]OBJECT_VALUE[[[ARGUMENTS_END]]][[[CALL_END]]].`,
       `An object is [[[OBJECT_BEGIN]]] followed by zero or more fields. Each field starts with [[[FIELD_BEGIN:${nativeRelayNonce}]]]FIELD_NAME[[[FIELD_END:${nativeRelayNonce}]]] followed immediately by one framed value, then the object ends with [[[OBJECT_END]]].`,
       "An array is [[[ARRAY_BEGIN]]] followed directly by zero or more framed values, then [[[ARRAY_END]]]. There is no ITEM delimiter.",
-      `A string value is ${relayMarkers!.stringBegin}JSON_STRING${relayMarkers!.stringEnd}. JSON_STRING must include its opening and closing double quotes and use JSON escapes. Encode every whitespace character inside it, including ordinary spaces, as an escape such as \\u0020, \\n, \\r, or \\t; never place literal whitespace inside STRING_JSON. Decoding must reproduce the exact original string, including indentation, quotes, backslashes, newlines, PowerShell syntax, braces, and Markdown.`,
+      `A string value is ${relayMarkers!.stringBegin}JSON_STRING${relayMarkers!.stringEnd}. JSON_STRING must include its opening and closing double quotes. Ordinary spaces may remain literal, but line breaks, tabs, carriage returns, quotes, and backslashes must use valid JSON escapes such as \\n, \\t, \\r, \\" and \\\\. Decoding must reproduce the exact original string, including indentation, quotes, backslashes, newlines, PowerShell syntax, braces, and Markdown.`,
       `A number is [[[NUMBER_BEGIN:${nativeRelayNonce}]]]123[[[NUMBER_END:${nativeRelayNonce}]]]. Booleans are [[[BOOLEAN_TRUE]]] or [[[BOOLEAN_FALSE]]]. Null is [[[NULL]]].`,
       `For a freeform tool, use an OBJECT with field input whose value is a STRING_JSON block.`,
       ...((parsed.context.tools ?? []).some(tool => tool.name.toLowerCase() === "apply_patch") ? [
@@ -364,7 +364,7 @@ export function compileNativeRelayRegenerationPrompt(
     "Use the same complete Codex task context and the same tool_result above to regenerate the entire native tool decision from scratch.",
     `Use only the new nonce ${nativeRelayNonce} printed in this prompt and return exactly one complete framed envelope.`,
     "Do not return JSON, Markdown, a code fence, commentary, or explanatory prose.",
-    "Encode STRING_JSON bodies as exact JSON string literals with every whitespace character escaped and no literal whitespace; keep FINAL raw. Reproduce every required framing delimiter exactly.",
+    "Encode STRING_JSON bodies as exact JSON string literals. Ordinary spaces may remain literal; encode line breaks, tabs, carriage returns, quotes, and backslashes with valid JSON escapes. Keep FINAL raw and reproduce every framing delimiter exactly.",
     "Include every semantic field required by the selected tool schema; do not patch, quote, or repeat the malformed prior text.",
     "</native_relay_regeneration>",
   ].join("\n");

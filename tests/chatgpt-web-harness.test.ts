@@ -1179,7 +1179,7 @@ describe("ChatGPT outer-native harness v3", () => {
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
       browserStarts += 1;
       expect(turn.modelId).toBe(CHATGPT_WEB_MODEL_ID);
-      expect(turn.responseTextMode).toBe("visible-text");
+      expect(turn.responseTextMode).toBe("protocol-text");
       const prepared = await turn.prepare();
       try {
         expect(prepared.text).toContain(

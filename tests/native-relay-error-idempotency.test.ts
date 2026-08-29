@@ -104,7 +104,7 @@ test("pre-tool Something went wrong opens one fresh BrowserTurn and then reaches
   const prompts: string[] = [];
   (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
     browserStarts += 1;
-    expect(turn.responseTextMode).toBe("visible-text");
+    expect(turn.responseTextMode).toBe("protocol-text");
     const prepared = await turn.prepare();
     try {
       prompts.push(prepared.text);
@@ -136,6 +136,60 @@ test("pre-tool Something went wrong opens one fresh BrowserTurn and then reaches
     expect(browserStarts).toBe(2);
     expect(prompts[1]).toBe(prompts[0]);
   } finally {
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+test("parallel calls forbidden by Codex regenerate before any tool dispatch", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-serial-correction-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let browserStarts = 0;
+  const prompts: string[] = [];
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    browserStarts += 1;
+    const prepared = await turn.prepare();
+    try {
+      prompts.push(prepared.text);
+      if (browserStarts === 1) {
+        return frameForPrompt(prepared.text, {
+          decision: "tool_calls",
+          calls: [
+            { name: "exec_command", arguments: { command: "Get-Date" } },
+            { name: "exec_command", arguments: { command: "Get-Location" } },
+          ],
+        });
+      }
+      return frameForPrompt(prepared.text, {
+        decision: "tool_call",
+        calls: [{ name: "exec_command", arguments: { command: "Get-Date" } }],
+      });
+    } finally {
+      prepared.release();
+    }
+  };
+  const request = nativeRelayRequest();
+  request.options.parallelToolCalls = false;
+  const events: AdapterEvent[] = [];
+  try {
+    await createChatGptWebAdapter(provider).runTurn!(
+      request,
+      { headers: new Headers() },
+      event => events.push(event),
+    );
+    expect(browserStarts).toBe(2);
+    expect(prompts[1]).toContain("native_relay_regeneration");
+    expect(events.filter(event => event.type === "tool_call_start")).toHaveLength(1);
+    expect(events.find(event => event.type === "tool_call_delta")).toMatchObject({
+      arguments: JSON.stringify({ command: "Get-Date" }),
+    });
+    expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "tool_use", endTurn: false });
+  } finally {
+    chatGptNativeRelayRuns.clear();
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
   }
 });
@@ -408,7 +462,7 @@ test("Native Responses tool output starts one new browser round while exact retr
 
   (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
     browserStarts += 1;
-    expect(turn.responseTextMode).toBe("visible-text");
+    expect(turn.responseTextMode).toBe("protocol-text");
     const prepared = await turn.prepare();
     try {
       if (browserStarts === 1) {

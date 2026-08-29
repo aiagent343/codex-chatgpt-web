@@ -78,18 +78,43 @@ test("v3 string transport contains no literal whitespace and preserves Python in
   expect(commandFromFrame(frame)).toBe(command);
 });
 
-test("v3 parser rejects literal whitespace inside STRING_JSON before tool execution", () => {
+test("v3 parser accepts literal ordinary spaces without changing the command", () => {
   const valid = encodeNativeToolRelayFrame({
     decision: "tool_call",
     calls: [{ name: "shell_command", arguments: { command: "Get-Date" } }],
   }, nonce);
-  const malformed = valid.replace('"Get-Date"', '"Get Date"');
+  const withLiteralSpaces = valid.replace('"Get-Date"', '"Get   Date"');
+
+  expect(commandFromFrame(withLiteralSpaces)).toBe("Get   Date");
+});
+
+test("v3 parser rejects an unescaped line break inside STRING_JSON before tool execution", () => {
+  const valid = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name: "shell_command", arguments: { command: "Get-Date" } }],
+  }, nonce);
+  const malformed = valid.replace('"Get-Date"', '"Get\nDate"');
 
   expect(() => parseNativeToolRelayFrame(
     malformed,
     nonce,
     parsedWithTools("shell_command"),
-  )).toThrow("literal whitespace");
+  )).toThrow("not a valid JSON string literal");
+});
+
+test("parallel calls forbidden by Codex become a bounded correctable frame error", () => {
+  const frame = encodeNativeToolRelayFrame({
+    decision: "tool_calls",
+    calls: [
+      { name: "shell_command", arguments: { command: "Get-Date" } },
+      { name: "shell_command", arguments: { command: "Get-Location" } },
+    ],
+  }, nonce);
+  const parsed = parsedWithTools("shell_command");
+  parsed.options.parallelToolCalls = false;
+
+  expect(() => parseNativeToolRelayFrame(frame, nonce, parsed))
+    .toThrow("parallel_tool_calls is false, so exactly one CALL is allowed");
 });
 
 test("dot-leading Windows path components remain lossless through relay and Responses serialization", () => {

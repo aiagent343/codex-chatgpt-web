@@ -21,19 +21,19 @@ const browserHelperMainSource = readFileSync(
   "utf8",
 );
 
-test("native Responses machine decisions use DOM visible text instead of Markdown serialization", () => {
-  expect(workerSource).toContain('responseTextMode?: "markdown" | "visible-text";');
+test("native Responses machine decisions use lossless DOM text instead of rendered whitespace or Markdown", () => {
+  expect(workerSource).toContain('responseTextMode?: "markdown" | "visible-text" | "protocol-text";');
   expect(workerSource).toContain(
-    'const serializeAsMarkdown = turn.responseTextMode !== "visible-text";',
+    'protocolText: renderedRoots',
   );
   expect(workerSource).toContain(
     '? markdownBuffer.observe(snapshot.markdownSegments)',
   );
   expect(workerSource).toContain(
-    'if (turn.responseTextMode === "visible-text") {',
+    'if (turn.responseTextMode === "protocol-text") {',
   );
-  expect(workerSource).toContain("finalText = snapshot.visibleText;");
-  expect(adapterSource).toContain('responseTextMode: "visible-text",');
+  expect(workerSource).toContain("finalText = snapshot.protocolText;");
+  expect(adapterSource).toContain('responseTextMode: "protocol-text",');
 });
 
 test("launcher helper preserves the native response text mode across IPC", () => {
@@ -50,13 +50,16 @@ test("launcher helper preserves the native response text mode across IPC", () =>
     'message.turn.responseTextMode !== "visible-text"',
   );
   expect(browserHelperMainSource).toContain(
+    'message.turn.responseTextMode !== "protocol-text"',
+  );
+  expect(browserHelperMainSource).toContain(
     "responseTextMode: message.turn.responseTextMode,",
   );
 });
 
 test("ordinary browser turns retain Markdown as the default response path", () => {
   expect(workerSource).toContain(
-    'const serializeAsMarkdown = turn.responseTextMode !== "visible-text";',
+    'turn.responseTextMode === "markdown";',
   );
   expect(workerSource).toContain("const final = markdownBuffer.finish();");
   expect(workerSource).toContain("finalText = final.markdown;");

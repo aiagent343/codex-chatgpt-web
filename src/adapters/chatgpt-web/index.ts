@@ -459,7 +459,7 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                     modelId: parsed.modelId,
                     reasoning: parsed.options.reasoning,
                     capabilities: turnCapabilities,
-                    responseTextMode: "visible-text",
+                    responseTextMode: "protocol-text",
                     prepare: async () => ({ ...recoveryPrompt, release: () => {} }),
                     abortSignal: browserAbortSignal,
                     onStateChange: state => relayState.browser(state),

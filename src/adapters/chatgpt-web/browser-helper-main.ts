@@ -108,6 +108,7 @@ async function run(message: RunMessage): Promise<void> {
     message.turn.responseTextMode !== undefined
     && message.turn.responseTextMode !== "markdown"
     && message.turn.responseTextMode !== "visible-text"
+    && message.turn.responseTextMode !== "protocol-text"
   ) {
     throw new Error("Browser helper response text mode is invalid");
   }

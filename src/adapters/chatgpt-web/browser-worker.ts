@@ -356,10 +356,10 @@ export interface BrowserTurn {
   reasoning?: string;
   capabilities: ChatGptWebCapabilities;
   /**
-   * Machine-readable native Responses decisions must bypass Markdown/Turndown.
+   * Machine-readable native Responses decisions must bypass rendered whitespace and Markdown/Turndown.
    * Normal ChatGPT prose keeps the existing Markdown serialization path.
    */
-  responseTextMode?: "markdown" | "visible-text";
+  responseTextMode?: "markdown" | "visible-text" | "protocol-text";
   /** Internal bounded retry override; never changes the public Responses contract. */
   forceTransportTier?: ChatGptLosslessTransportTier;
   prepare: () => Promise<CompiledChatGptWebPrompt & { release: () => void }>;
@@ -883,6 +883,7 @@ export interface ChatGptVisibleTraceEvent {
 interface ChatGptResponseDomSnapshot {
   responsePresent: boolean;
   visibleText: string;
+  protocolText: string;
   fullHtml: string;
   markdownSegments: ChatGptMarkdownSegment[];
   completionActionVisible: boolean;
@@ -892,6 +893,7 @@ interface ChatGptResponseDomSnapshot {
 const absentResponseDomSnapshot = (): ChatGptResponseDomSnapshot => ({
   responsePresent: false,
   visibleText: "",
+  protocolText: "",
   fullHtml: "",
   markdownSegments: [],
   completionActionVisible: false,
@@ -2745,6 +2747,10 @@ export class ChatGptBrowserWorker {
       return {
         responsePresent: true,
         visibleText: renderedRoots.map(candidate => candidate.innerText.trim()).filter(Boolean).join("\n\n"),
+        protocolText: renderedRoots
+          .map(candidate => candidate.textContent?.trim() ?? "")
+          .filter(Boolean)
+          .join("\n\n"),
         fullHtml: renderedRoots.map(candidate => candidate.innerHTML).join(""),
         markdownSegments,
         completionActionVisible: completionAction !== undefined,
@@ -3159,7 +3165,11 @@ export class ChatGptBrowserWorker {
         supervisor.observe({
           visibleText: snapshot.visibleText,
           reasoningText: snapshot.traceBlocks.map(block => `${block.kind}:${block.text}`).join("\n"),
-          ...(turn.responseTextMode === "visible-text" ? { relayText: snapshot.visibleText } : {}),
+          ...(turn.responseTextMode === "visible-text"
+            ? { relayText: snapshot.visibleText }
+            : turn.responseTextMode === "protocol-text"
+              ? { relayText: snapshot.protocolText }
+              : {}),
           generationState: running
             ? "GENERATING"
             : snapshot.responsePresent
@@ -3172,7 +3182,8 @@ export class ChatGptBrowserWorker {
             capturedResponse = true;
             await diagnostics.capture(page, "response-visible");
           }
-          const serializeAsMarkdown = turn.responseTextMode !== "visible-text";
+          const serializeAsMarkdown = turn.responseTextMode === undefined
+            || turn.responseTextMode === "markdown";
           const textDelta = serializeAsMarkdown
             ? markdownBuffer.observe(snapshot.markdownSegments)
             : "";
@@ -3202,6 +3213,10 @@ export class ChatGptBrowserWorker {
             }
             if (turn.responseTextMode === "visible-text") {
               finalText = snapshot.visibleText;
+              break;
+            }
+            if (turn.responseTextMode === "protocol-text") {
+              finalText = snapshot.protocolText;
               break;
             }
             const final = markdownBuffer.finish();

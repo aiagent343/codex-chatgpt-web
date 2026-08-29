@@ -78,7 +78,7 @@ test("native relay prompts require nonce framing and transport-safe lossless str
 
   expect(compiled.text).toContain("relay envelope is not a JSON document");
   expect(compiled.text).toContain("JDCLOUD_NATIVE_RELAY_V3_BEGIN:0123456789abcdef0123456789abcdef");
-  expect(compiled.text).toContain("never place literal whitespace inside STRING_JSON");
+  expect(compiled.text).toContain("Ordinary spaces may remain literal");
   expect(compiled.text).toContain("There is no ITEM delimiter");
   expect(compiled.text).not.toContain("[[[ITEM]]]");
   expect(compiled.text).toContain('Get-Date\\u0020|\\u0020ForEach-Object');
