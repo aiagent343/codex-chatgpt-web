@@ -217,6 +217,43 @@ test("v4 arrays are strictly self-delimiting and reject the malformed legacy ITE
   )).toThrow("expected a framed STRING");
 });
 
+test("tool arguments fail closed when an omitted string placeholder reaches the relay", () => {
+  const omitted = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name: "shell_command", arguments: { command: "[string omitted]" } }],
+  }, nonce);
+  expect(() => parseNativeToolRelayFrame(
+    omitted,
+    nonce,
+    parsedWithTools("shell_command"),
+  )).toThrow("omitted-value placeholder");
+  expect(() => parseNativeToolRelayFrameTolerant(
+    omitted,
+    nonce,
+    parsedWithTools("shell_command"),
+  )).toThrow("omitted-value placeholder");
+
+  const nested = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name: "shell_command", arguments: { wrapper: { command: " [STRING OMITTED] " } } }],
+  }, nonce);
+  expect(() => parseNativeToolRelayFrame(
+    nested,
+    nonce,
+    parsedWithTools("shell_command"),
+  )).toThrow("omitted-value placeholder");
+
+  const literalMention = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name: "shell_command", arguments: { command: "Write-Output '[string omitted]'" } }],
+  }, nonce);
+  expect(parseNativeToolRelayFrame(
+    literalMention,
+    nonce,
+    parsedWithTools("shell_command"),
+  )).toMatchObject({ type: "tool_calls" });
+});
+
 test("final answers use an explicit raw block and preserve content exactly", () => {
   const content = "## Final\r\n\r\nQuotes \" ' \\ and [[[CALL_BEGIN]]] remain ordinary answer text.";
   const decision = parseNativeToolRelayFrame(

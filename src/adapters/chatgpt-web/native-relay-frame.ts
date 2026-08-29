@@ -157,6 +157,13 @@ function parseTransportString(cursor: FrameCursor): string {
   return cursor.rawBlock("STRING_RAW");
 }
 
+function containsOmittedArgumentPlaceholder(value: unknown): boolean {
+  if (typeof value === "string") return value.trim().toLowerCase() === "[string omitted]";
+  if (Array.isArray(value)) return value.some(containsOmittedArgumentPlaceholder);
+  if (!value || typeof value !== "object") return false;
+  return Object.values(value as Record<string, unknown>).some(containsOmittedArgumentPlaceholder);
+}
+
 function parseValue(cursor: FrameCursor, depth: number): unknown {
   if (depth > MAX_NESTING_DEPTH) {
     cursor.fail(`relay value nesting exceeds ${MAX_NESTING_DEPTH}`, "limit_exceeded");
@@ -212,6 +219,12 @@ function parseCall(cursor: FrameCursor): Record<string, unknown> {
   if (!name) cursor.fail("tool name is empty", "invalid_tool");
   cursor.consume(marker("ARGUMENTS_BEGIN"));
   const argumentsValue = parseValue(cursor, 0);
+  if (containsOmittedArgumentPlaceholder(argumentsValue)) {
+    cursor.fail(
+      "tool arguments contain the omitted-value placeholder [string omitted]",
+      "omitted_argument_placeholder",
+    );
+  }
   cursor.consume(marker("ARGUMENTS_END"));
   cursor.consume(marker("CALL_END"));
   return { name, arguments: argumentsValue };
