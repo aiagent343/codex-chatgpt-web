@@ -167,6 +167,64 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     }
   });
 
+  test("candidate PASS is deterministically rejected while the latest verification command has a nonzero exit", () => {
+    const item = fixture("repair the modules and ensure all unit tests pass");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = item.repository.getAcceptanceContract(mission.id)!;
+    contract.requirements = [requirement("REQ_OP", "OPERATION_RESOLUTION")];
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    const failed = completedOperation(item, "python -m unittest tests.test_ledger -v", 1,
+      `IndentationError: expected an indented block\n${"diagnostic ".repeat(200)}`);
+
+    const result = item.verifier.verifyDeterministic(mission.id, item.root,
+      '{"status":"PASS","result":"L7_REPAIR_PASS"}');
+
+    expect(result.status).toBe("FAIL_RECOVERABLE");
+    expect(result.requirements).toContainEqual(expect.objectContaining({
+      type: "VERIFICATION_COMMAND_SUCCESS", status: "FAIL",
+    }));
+    expect(result.gaps).toContainEqual(expect.objectContaining({
+      requirementType: "VERIFICATION_COMMAND_SUCCESS", actual: "exitCode=1",
+    }));
+    expect(result.evidence.find(value => value.sourceId === failed.id)?.summary)
+      .toContain("COMPLETED; exitCode=1;");
+    expect(item.repository.listCheckpoints(mission.id)).toContainEqual(expect.objectContaining({
+      state: expect.objectContaining({ missionEvent: "MISSION_FALSE_SUCCESS_PREVENTED",
+        mismatchType: "FAILED_VERIFICATION_COMMAND", published: false }),
+    }));
+  });
+
+  test("a later successful rerun of the same normalized verification command clears the deterministic failure", () => {
+    const item = fixture("repair the modules and ensure all unit tests pass");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = item.repository.getAcceptanceContract(mission.id)!;
+    contract.requirements = [requirement("REQ_OP", "OPERATION_RESOLUTION")];
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    completedOperation(item, "python.exe -m unittest tests.test_ledger --verbose", 1, "FAILED (errors=1)");
+    completedOperation(item, "python -m unittest tests.test_ledger -v", 0, "Ran 4 tests\nOK");
+
+    const result = item.verifier.verifyDeterministic(mission.id, item.root,
+      '{"status":"PASS","result":"L7_REPAIR_PASS"}');
+
+    expect(result.status).toBe("PASS");
+    expect(result.requirements.some(value => value.type === "VERIFICATION_COMMAND_SUCCESS")).toBe(false);
+  });
+
+  test("an explicitly expected failing-test Mission may report successful reproduction without requiring exit zero", () => {
+    const item = fixture("reproduce the expected failing test and capture its diagnostic");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = item.repository.getAcceptanceContract(mission.id)!;
+    contract.requirements = [requirement("REQ_OP", "OPERATION_RESOLUTION")];
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    completedOperation(item, "python -m unittest tests.test_regression -v", 1, "FAILED (failures=1)");
+
+    const result = item.verifier.verifyDeterministic(mission.id, item.root,
+      '{"status":"PASS","result":"EXPECTED_FAILURE_REPRODUCED_PASS"}');
+
+    expect(result.status).toBe("PASS");
+    expect(result.requirements.some(value => value.type === "VERIFICATION_COMMAND_SUCCESS")).toBe(false);
+  });
+
   test("model verifier receives exact durable update_plan input instead of output-only evidence", () => {
     const item = fixture("follow an explicit native plan and report completion");
     const mission = item.repository.getMission(item.context.mission.id)!;

@@ -60,6 +60,88 @@ function operationOutputText(output: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
+interface FailedVerificationCommand {
+  operationId: string;
+  commandKey: string;
+  command: string;
+  exitCode: number | null;
+}
+
+function normalizeVerificationCommand(command: string): string {
+  return command.trim().replace(/^['"]|['"]$/g, "").replace(/\bpython\.exe\b/gi, "python")
+    .replace(/\s+(?:-v|--verbose|--rerun)\b/gi, "").replace(/\s+/g, " ").toLowerCase();
+}
+
+/** Returns stable identities only for commands whose success can be decided from their exit code. */
+function verificationCommandKeys(command: string): Array<{ key: string; command: string }> {
+  const results: Array<{ key: string; command: string }> = [];
+  for (const fragment of command.split(/(?:\r?\n|;|&&|\|\|)/)) {
+    const trimmed = fragment.trim();
+    if (!trimmed) continue;
+    const isVerification = /\b(?:pytest|unittest|vitest|jest|ctest|py_compile)\b/i.test(trimmed)
+      || /\b(?:npm|pnpm|yarn|bun)\s+(?:(?:run|exec)\s+)?(?:test|build|typecheck|lint)\b/i.test(trimmed)
+      || /\b(?:tsc|eslint|ruff|mypy)\b/i.test(trimmed)
+      || /\bgit\s+diff\s+--check\b/i.test(trimmed);
+    if (!isVerification) continue;
+    const normalized = normalizeVerificationCommand(trimmed);
+    if (normalized) results.push({ key: normalized, command: trimmed });
+  }
+  return results;
+}
+
+function latestFailedVerificationCommands(
+  operations: ReturnType<MissionRepository["listOperations"]>,
+): FailedVerificationCommand[] {
+  const latest = new Map<string, { operationId: string; command: string; exitCode: number | null; status: string }>();
+  for (const operation of operations) {
+    const exitCode = operationExitCode(operation.output);
+    for (const verification of verificationCommandKeys(operationCommand(operation.input))) {
+      latest.set(verification.key, { operationId: operation.id, command: verification.command,
+        exitCode, status: operation.status });
+    }
+  }
+  return [...latest.entries()].filter(([, value]) => value.status === "FAILED"
+      || (value.exitCode !== null && value.exitCode !== 0))
+    .map(([commandKey, value]) => ({ commandKey, operationId: value.operationId,
+      command: value.command, exitCode: value.exitCode }));
+}
+
+function objectClaimsSuccess(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(objectClaimsSuccess);
+  if (!value || typeof value !== "object") return false;
+  return Object.entries(value as Record<string, unknown>).some(([rawKey, item]) => {
+    const key = rawKey.toLowerCase();
+    if (typeof item === "boolean" && item
+      && /^(?:ok|pass(?:ed)?|success(?:ful)?|valid|verified)$/.test(key)) return true;
+    if (typeof item === "string") {
+      const normalized = item.trim().toUpperCase();
+      if (/_PASS$/.test(normalized)) return true;
+      if (/(?:status|result|outcome|verification|verifier|test|build|typecheck|compile)/.test(key)
+        && /^(?:PASS(?:ED)?|SUCCESS|SUCCEEDED|COMPLETE(?:D)?|OK)$/.test(normalized)) return true;
+    }
+    return objectClaimsSuccess(item);
+  });
+}
+
+function candidateClaimsVerificationSuccess(candidateFinal: string): boolean {
+  try {
+    if (objectClaimsSuccess(JSON.parse(candidateFinal))) return true;
+  } catch {}
+  const english = /\b(?:tests?|build|typecheck|compil(?:e|ation)|verification|checks?)\b[^\r\n.]{0,80}\b(?:pass(?:ed)?|succeed(?:ed)?|complete(?:d)?|green)\b/i
+    .exec(candidateFinal)?.[0];
+  const chinese = /(?:测试|构建|编译|类型检查|验证)[^。\r\n]{0,40}(?:通过|成功|完成)/.exec(candidateFinal)?.[0];
+  const englishNegatesSuccess = english
+    && /\b(?:not|never|unable|fail(?:ed)?)\b[^\r\n.]{0,12}\b(?:pass|succeed|complete|green)/i.test(english);
+  const chineseNegatesSuccess = chinese && /(?:未|不|没有|尚未).{0,4}(?:通过|成功|完成)/.test(chinese);
+  return Boolean(english && !englishNegatesSuccess) || Boolean(chinese && !chineseNegatesSuccess);
+}
+
+function missionExpectsVerificationFailure(goal: string): boolean {
+  return /\b(?:expect(?:ed)?|should|must)\s+(?:the\s+)?(?:test|build|command)?\s*(?:to\s+)?fail\b|\breproduc(?:e|ing)\b[^\r\n.]{0,50}\bfail/i
+      .test(goal)
+    || /(?:预期|应当|应该|必须).{0,20}失败|复现.{0,20}失败/.test(goal);
+}
+
 function commandReadBasename(command: string): string | null {
   if (!/\bGet-Content\b/i.test(command)) return null;
   const match = /-(?:LiteralPath|Path)\s+(?:"([^"]+)"|'([^']+)'|([^\s;|]+))/i.exec(command);
@@ -196,7 +278,8 @@ export class MissionVerifier {
     };
     const evidence: VerificationEvidence[] = [workspaceEvidence, ...operations.map(operation => ({
       evidenceId: `operation:${operation.id}`, kind: "TOOL_OPERATION", sourceId: operation.id,
-      summary: `${operation.toolName} ${operation.status}; safety=${operation.safetyClass}; `
+      summary: `${operation.toolName} ${operation.status}; exitCode=${operationExitCode(operation.output) ?? "unknown"}; `
+        + `safety=${operation.safetyClass}; `
         + `input=${bounded(operation.input)}; output=${bounded(operation.output)}`,
       ...(operation.outputHash ? { sha256: operation.outputHash } : {}),
     }))];
@@ -422,6 +505,47 @@ export class MissionVerifier {
       }
     }
 
+    const failedVerificationCommands = candidateFinal && candidateClaimsVerificationSuccess(candidateFinal)
+      && !missionExpectsVerificationFailure(mission.goal) ? latestFailedVerificationCommands(operations) : [];
+    if (failedVerificationCommands.length) {
+      const candidateHash = sha256(candidateFinal!);
+      const synthetic: AcceptanceRequirement = {
+        requirementId: `REQ_VERIFICATION_COMMAND_SUCCESS_${candidateHash.slice(0, 12).toUpperCase()}`,
+        description: "Candidate success claims require successful latest deterministic verification commands",
+        type: "VERIFICATION_COMMAND_SUCCESS",
+        required: true,
+        verificationMode: "TOOL_EVIDENCE",
+        evidenceRefs: [],
+        status: "FAIL",
+      };
+      const evidenceRefs = failedVerificationCommands.map(value => {
+        const evidenceId = `verification_command_failure:${value.operationId}:${sha256(value.commandKey)}`;
+        evidence.push({ evidenceId, kind: "VERIFICATION_COMMAND_FAILURE", sourceId: value.operationId,
+          summary: `exitCode=${value.exitCode ?? "unknown"}; command=${bounded(value.command, 500)}` });
+        return evidenceId;
+      });
+      requirements.push(resultFor(synthetic, "FAIL",
+        `${failedVerificationCommands.length} latest verification command(s) contradict candidate success claims`, evidenceRefs));
+      for (const value of failedVerificationCommands) {
+        gaps.push({ gapId: `GAP_VERIFY_COMMAND_${gaps.length + 1}_${synthetic.requirementId}`,
+          requirementId: synthetic.requirementId, requirementType: synthetic.type,
+          reason: "Candidate final claims success while the latest matching verification command failed",
+          expected: `${value.command} exits 0`, actual: `exitCode=${value.exitCode ?? "unknown"}`,
+          repairInstruction: "Repair the underlying defect, then rerun this verification command successfully before claiming completion." });
+      }
+      const alreadyRecorded = this.repository.listCheckpoints(missionId).some(checkpoint => {
+        const state = checkpoint.state as Record<string, unknown> | null;
+        return state?.missionEvent === "MISSION_FALSE_SUCCESS_PREVENTED" && state.candidateFinalHash === candidateHash
+          && state.mismatchType === "FAILED_VERIFICATION_COMMAND";
+      });
+      if (!alreadyRecorded) {
+        this.repository.checkpoint({ missionId, stepId: mission.currentStepId ?? undefined, eventType: "VERIFY_RESULT",
+          state: { missionEvent: "MISSION_FALSE_SUCCESS_PREVENTED", candidateFinalHash: candidateHash,
+            mismatchType: "FAILED_VERIFICATION_COMMAND", mismatchCount: failedVerificationCommands.length,
+            failedVerificationCommands, published: false } }, mission.fencingToken);
+      }
+    }
+
     const incompleteSteps = steps.filter(step => step.id !== mission.currentStepId && step.status !== "COMPLETED");
     if (incompleteSteps.length) {
       const synthetic: AcceptanceRequirement = { requirementId: "REQ_REQUIRED_STEPS", description: "All required prior Steps complete",
@@ -439,7 +563,7 @@ export class MissionVerifier {
     return { contract: durableContract, requirements, evidence, gaps, modelAssistedPending, status,
       reasonCode: waitingUser ? "user_confirmation_or_unsafe_unknown" : gaps.length ? "deterministic_gaps"
         : modelAssistedPending.length ? "model_assisted_pending" : "deterministic_pass",
-      candidateClaimMismatchCount: claimMismatches.length + exactFinalMismatchCount };
+      candidateClaimMismatchCount: claimMismatches.length + exactFinalMismatchCount + failedVerificationCommands.length };
   }
 
   createResult(missionId: string, deterministic: DeterministicVerification, candidateFinalHash: string,
