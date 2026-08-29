@@ -6,6 +6,7 @@ import type { MissionRepository } from "./repository";
 import { isOperationTerminal, MissionRuntimeError, type MissionAttemptRecord, type MissionOperationRecord, type MissionRecord,
   type MissionStepRecord, type OperationSafetyClass } from "./types";
 import { createAcceptanceContract, type AcceptanceTarget, type VerificationResult } from "./acceptance";
+import type { AdaptiveModelRoutingDecision } from "../model-router";
 import type { KnownFolderResolver } from "../known-folders";
 import { deriveAgentLoopOperationBudget, deriveAgentLoopProgress, type AgentLoopOperationBudgetSnapshot,
   type AgentLoopProgressSnapshot } from "./agent-loop-progress";
@@ -218,7 +219,7 @@ export class PostToolRecoveryCoordinator {
   }
 
   createTurnMission(input: { conversationId: string; title: string; goal: string; cwd?: string; threadId?: string;
-    knownFolder?: KnownFolderResolver }): MissionContext {
+    knownFolder?: KnownFolderResolver; modelRouting?: AdaptiveModelRoutingDecision }): MissionContext {
     const missionId = randomUUID();
     const createdAt = new Date().toISOString();
     const acceptance = createAcceptanceContract({ missionId, originalUserRequest: input.goal,
@@ -236,6 +237,13 @@ export class PostToolRecoveryCoordinator {
     this.repository.checkpoint({ missionId: owned.id, eventType: "PLAN_CREATED",
       state: { missionEvent: "ACCEPTANCE_CONTRACT_CREATED", contractVersion: acceptance.contractVersion,
         requirementIds: acceptance.requirements.map(value => value.requirementId) } }, owned.fencingToken);
+    if (input.modelRouting) {
+      this.repository.checkpoint({ missionId: owned.id, eventType: "MODEL_REQUEST_CREATED",
+        state: { missionEvent: "MISSION_MODEL_ROUTED", routing: input.modelRouting,
+          independentVerifierTurn: true,
+          differentVerifierModelRoute: input.modelRouting.verifierModel !== input.modelRouting.selectedModel,
+          falseSuccessCount: 0 } }, owned.fencingToken);
+    }
     this.repository.transitionMission(owned.id, "PLANNING", owned.fencingToken);
     const step = this.repository.addStep({
       missionId: owned.id, ordinal: 1, kind: "CODEX_TURN", title: input.title,

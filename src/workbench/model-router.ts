@@ -20,6 +20,111 @@ export const MODEL_FALLBACK_POLICY = [
 
 const ENABLED_MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
 
+export type AdaptiveTaskClass = "SIMPLE_DETERMINISTIC_READ" | "ORDINARY_SAFE" | "COMPLEX_OR_HIGH_RISK";
+
+export interface AdaptiveTaskFeatures {
+  promptChars: number;
+  estimatedSteps: number;
+  estimatedTools: number;
+  codeChange: boolean;
+  longContext: boolean;
+  recoveryOrCompaction: boolean;
+  ambiguous: boolean;
+  highImpact: boolean;
+  readOnly: boolean;
+  deterministicOracle: boolean;
+  dependentSteps: boolean;
+  taskClass: AdaptiveTaskClass;
+  priorComparableMissions: number;
+  priorComparableFailures: number;
+  priorFalseSuccesses: number;
+}
+
+export interface AdaptiveModelRoutingDecision {
+  schemaVersion: 1;
+  requestedModel: string;
+  selectedModel: "chatgpt-web/light" | "chatgpt-web/medium" | "chatgpt-web/high" | "chatgpt-web/gpt-5.5";
+  reasoningEffort: "low" | "medium" | "high";
+  verifierModel: "chatgpt-web/high";
+  taskFeatures: AdaptiveTaskFeatures;
+  routingReason: string;
+  escalationCount: number;
+}
+
+export interface AdaptiveRoutingHistory {
+  comparableMissions: number;
+  comparableFailures: number;
+  falseSuccesses: number;
+}
+
+function occurrences(value: string, pattern: RegExp): number {
+  return [...value.matchAll(pattern)].length;
+}
+
+/**
+ * Conservative, deterministic task classification.  This is a control-plane decision only:
+ * Codex remains the sole semantic Agent and the Browser Provider still only transports model I/O.
+ */
+export function classifyAdaptiveTask(prompt: string, history: AdaptiveRoutingHistory = {
+  comparableMissions: 0, comparableFailures: 0, falseSuccesses: 0,
+}): AdaptiveTaskFeatures {
+  const compact = prompt.replace(/\s+/g, " ").trim();
+  const promptChars = prompt.length;
+  const codeChange = /(?:修改|修复|重构|实现|新增|删除|编辑|写入|创建|安装|打包|构建|提交)|\b(?:deploy|implement|fix|refactor|edit|write|create|delete|install|package|build|commit)\b/i.test(compact);
+  const recoveryOrCompaction = /(?:恢复|重试|检查点|压缩|长上下文|中断|崩溃|recovery|retry|checkpoint|compact|long context|crash)/i.test(compact);
+  const highImpact = /(?:真实账户|生产|远程服务器|交易|资金|密钥|密码|认证|授权|安全|不可逆|部署|release|production|remote server|account|trade|fund|credential|password|auth|security|irreversible)/i.test(compact);
+  const ambiguous = /(?:自行判断|看情况|尽可能|适当|大概|可能|分析并决定|自行选择|as appropriate|use judgment|maybe|possibly|analy[sz]e and decide)/i.test(compact);
+  const readOnly = /(?:只读|读取|检查|查看|列出|统计|比较|汇总|read[- ]?only|inspect|read|list|count|compare|summari[sz]e)/i.test(compact)
+    && !codeChange;
+  const deterministicOracle = /(?:已知答案|精确答案|逐项一致|完全一致|哈希|sha-?256|marker|fixture|oracle|exact answer|expected output|ZLP_[A-Z0-9_]+)/i.test(prompt);
+  const longContext = promptChars >= 8_000 || occurrences(prompt, /\r?\n/g) >= 80;
+  const explicitSteps = occurrences(prompt, /(?:^|\r?\n)\s*(?:\d+[.)、]|[-*])\s+/gm);
+  const sequencing = occurrences(compact, /(?:然后|随后|之后|再|依次|同时|最后|then|after|next|finally)/gi);
+  const estimatedSteps = Math.max(1, Math.min(20, explicitSteps || sequencing + 1));
+  const estimatedTools = Math.max(1, Math.min(20, occurrences(compact,
+    /(?:读取|检查|查看|搜索|列出|统计|比较|运行|测试|构建|写入|创建|修改|read|inspect|search|list|count|compare|run|test|build|write|create|edit)/gi)));
+  const dependentSteps = estimatedSteps >= 3 || sequencing >= 2;
+  const historyUnsafe = history.falseSuccesses > 0 || (history.comparableMissions >= 3
+    && history.comparableFailures / history.comparableMissions > 0.2);
+  const taskClass: AdaptiveTaskClass = historyUnsafe || codeChange || longContext || recoveryOrCompaction
+    || highImpact || ambiguous || dependentSteps || estimatedTools > 4
+    ? "COMPLEX_OR_HIGH_RISK"
+    : readOnly && deterministicOracle && estimatedTools <= 2 && estimatedSteps <= 2
+      ? "SIMPLE_DETERMINISTIC_READ"
+      : "ORDINARY_SAFE";
+  return { promptChars, estimatedSteps, estimatedTools, codeChange, longContext, recoveryOrCompaction,
+    ambiguous, highImpact, readOnly, deterministicOracle, dependentSteps, taskClass,
+    priorComparableMissions: history.comparableMissions, priorComparableFailures: history.comparableFailures,
+    priorFalseSuccesses: history.falseSuccesses };
+}
+
+export function routeAdaptiveMission(input: { prompt: string; requestedModel: string;
+  history?: AdaptiveRoutingHistory }): AdaptiveModelRoutingDecision {
+  const taskFeatures = classifyAdaptiveTask(input.prompt, input.history);
+  const explicitlyHigh = input.requestedModel === "chatgpt-web/high"
+    || input.requestedModel === "chatgpt-web/extra-high" || input.requestedModel === "chatgpt-web/pro";
+  const distinctFallbackRequested = input.requestedModel === "chatgpt-web/gpt-5.5";
+  const selectedModel = distinctFallbackRequested ? "chatgpt-web/gpt-5.5"
+    : explicitlyHigh || taskFeatures.taskClass === "COMPLEX_OR_HIGH_RISK" ? "chatgpt-web/high"
+    : taskFeatures.taskClass === "SIMPLE_DETERMINISTIC_READ" ? "chatgpt-web/light" : "chatgpt-web/medium";
+  const reasoningEffort = selectedModel === "chatgpt-web/light" ? "low"
+    : selectedModel === "chatgpt-web/medium" || selectedModel === "chatgpt-web/gpt-5.5" ? "medium" : "high";
+  const routingReason = distinctFallbackRequested ? "explicit_distinct_capacity_route_preserved"
+    : explicitlyHigh ? "explicit_high_route_preserved"
+    : taskFeatures.priorFalseSuccesses > 0 ? "comparable_false_success_forces_high"
+      : taskFeatures.taskClass === "SIMPLE_DETERMINISTIC_READ" ? "bounded_read_only_task_with_deterministic_oracle"
+        : taskFeatures.taskClass === "ORDINARY_SAFE" ? "ordinary_safe_task_requires_medium"
+          : "complex_ambiguous_or_high_impact_task_requires_high";
+  return { schemaVersion: 1, requestedModel: input.requestedModel, selectedModel, reasoningEffort,
+    verifierModel: "chatgpt-web/high", taskFeatures, routingReason, escalationCount: 0 };
+}
+
+export function nextCorrectnessEscalation(model: string): "chatgpt-web/medium" | "chatgpt-web/high" | null {
+  if (model === "chatgpt-web/light") return "chatgpt-web/medium";
+  if (model === "chatgpt-web/medium") return "chatgpt-web/high";
+  return null;
+}
+
 interface ModelFallbackHistoryEntry {
   fromModel: string;
   toModel: string;

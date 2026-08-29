@@ -822,6 +822,12 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     expect(outcome.action).toBe("REPAIR");
     expect(item.repository.getMission(mission.id)?.status).not.toBe("COMPLETED");
     expect(readFileSync(target, "utf8")).toBe("byte-exact ASCII：");
+    const prevented = item.repository.listCheckpoints(mission.id).find(checkpoint =>
+      (checkpoint.state as { missionEvent?: string }).missionEvent === "MISSION_MODEL_ROUTE_OUTCOME");
+    expect(prevented?.state).toMatchObject({ finalCorrect: false, falseSuccessCount: 1,
+      reasonCode: "deterministic_reread_rejected_candidate_pass", published: false });
+    expect(item.repository.adaptiveRoutingHistory("COMPLEX_OR_HIGH_RISK"))
+      .toMatchObject({ comparableMissions: 1, falseSuccesses: 1 });
   });
 
   test("exit zero and VERIFIER=PASS cannot satisfy FILE_EXACT against wrong real bytes", () => {

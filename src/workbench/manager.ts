@@ -27,7 +27,8 @@ import { ModelGenerationRecoveryController } from "./model-generation-recovery";
 import {
   classifyMissionError, MissionFailureDiagnosticController, normalizeModelProviderFailure,
 } from "./mission/failure-diagnostics";
-import { ModelRouter } from "./model-router";
+import { classifyAdaptiveTask, ModelRouter, nextCorrectnessEscalation, routeAdaptiveMission,
+  type AdaptiveModelRoutingDecision } from "./model-router";
 
 const MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
 const MAX_PROMPT_CHARS = 64 * 1024;
@@ -420,6 +421,40 @@ export class ConversationManager {
       });
     }
 
+    let modelRouting: AdaptiveModelRoutingDecision | undefined;
+    if (this.missionRecovery) {
+      const preliminary = classifyAdaptiveTask(prompt);
+      const history = this.missionRecovery.repository.adaptiveRoutingHistory(preliminary.taskClass);
+      const priorMission = this.missionRecovery.repository.latestMissionForConversation(conversationId);
+      const priorRouting = priorMission
+        ? this.missionRecovery.repository.latestAdaptiveRouting(priorMission.id) : null;
+      const priorFallbackSelectedCurrent = Boolean(priorMission && priorRouting
+        && this.missionRecovery.repository.listRecoveryEvents(priorMission.id).some(event => {
+          if (event.eventType !== "MODEL_FALLBACK_STARTED" || !event.plan
+            || typeof event.plan !== "object" || Array.isArray(event.plan)) return false;
+          return (event.plan as Record<string, unknown>).toModel === conversation.model;
+        }));
+      const requestedModel = priorRouting
+        && (priorRouting.selectedModel === conversation.model || priorFallbackSelectedCurrent)
+        ? priorRouting.requestedModel : conversation.model;
+      modelRouting = routeAdaptiveMission({ prompt, requestedModel, history });
+      if (conversation.model !== modelRouting.selectedModel || conversation.effort !== modelRouting.reasoningEffort) {
+        conversation = this.database.updateConversation(conversationId, {
+          model: modelRouting.selectedModel,
+          effort: modelRouting.reasoningEffort,
+        })!;
+      }
+      this.logger.write("info", "mission.model_routed", {
+        conversationId,
+        requestedModel: modelRouting.requestedModel,
+        selectedModel: modelRouting.selectedModel,
+        reasoningEffort: modelRouting.reasoningEffort,
+        verifierModel: modelRouting.verifierModel,
+        routingReason: modelRouting.routingReason,
+        taskFeatures: modelRouting.taskFeatures,
+      });
+    }
+
     const authoritativeEffort = effortForModel(conversation.model);
     if (conversation.effort !== authoritativeEffort) {
       conversation = this.database.updateConversation(conversationId, { effort: authoritativeEffort })!;
@@ -472,6 +507,7 @@ export class ConversationManager {
         cwd: conversation.cwd,
         ...(conversation.codexThreadId ? { threadId: conversation.codexThreadId } : {}),
         ...(desktop ? { knownFolder: () => desktop.path } : {}),
+        ...(modelRouting ? { modelRouting } : {}),
       };
       missionContext = this.autonomousMode?.enabled
         ? this.autonomousMode.createMission(missionInput)
@@ -885,6 +921,7 @@ export class ConversationManager {
   ): Promise<void> {
     let candidateFinal: { text: string; itemId: string | null } | null = null;
     let terminalEventError: Error | null = null;
+    const turnStartedAt = Date.now();
     try {
       const result = await this.runner.runTurn({
         conversationId: conversation.id,
@@ -1015,6 +1052,17 @@ export class ConversationManager {
           throw new Error("Codex CLI emitted malformed JSONL");
         }
       }, controller.signal);
+
+      const measuredMissionId = this.active?.runId === runId ? this.active.missionId : undefined;
+      if (measuredMissionId && this.missionRecovery) {
+        const owned = this.missionRecovery.ensureMissionLease(measuredMissionId);
+        if (owned) this.missionRecovery.repository.checkpoint({ missionId: measuredMissionId,
+          stepId: owned.currentStepId ?? undefined, eventType: "MODEL_REQUEST_CREATED",
+          state: { missionEvent: "MISSION_MODEL_EXECUTION_ATTEMPT_COMPLETED", runId,
+            selectedModel: conversation.model, reasoningEffort: conversation.effort,
+            latencyMs: Date.now() - turnStartedAt, tokenUsage: null,
+            exitCode: result.exitCode, cancelled: result.cancelled } }, owned.fencingToken);
+      }
 
       if (result.threadId && !this.database.getSessionLink(conversation.id)) {
         this.database.upsertSessionLink({
@@ -1494,6 +1542,26 @@ export class ConversationManager {
       const missionId = this.active.missionId;
       this.active.attemptId = verification.context.attempt.id;
       const threadId = verification.context.attempt.codexThreadId ?? conversation.codexThreadId ?? undefined;
+      const routing = this.missionRecovery?.repository.latestAdaptiveRouting(missionId);
+      const verifierModel = routing?.verifierModel ?? "chatgpt-web/high";
+      const verifierEffort = effortForModel(verifierModel);
+      if (this.missionRecovery) {
+        const owned = this.missionRecovery.ensureMissionLease(missionId);
+        if (!owned) throw new Error("Mission verifier could not acquire the durable Mission lease");
+        this.missionRecovery.repository.checkpoint({ missionId, stepId: verification.context.step.id,
+          attemptId: verification.context.attempt.id, eventType: "MODEL_REQUEST_CREATED",
+          state: { missionEvent: "MISSION_MODEL_VERIFIER_ROUTED", verifierModel, verifierEffort,
+            executionModel: conversation.model,
+            originallySelectedModel: routing?.selectedModel ?? conversation.model,
+            independentVerifierTurn: true, differentModelRoute: verifierModel !== conversation.model,
+            requirementIds: verification.deterministic.modelAssistedPending.map(value => value.requirementId),
+            evidenceRefs: verification.deterministic.evidence.map(value => value.evidenceId),
+            verificationInputSha256: createHash("sha256").update(JSON.stringify({
+              requirements: verification.deterministic.modelAssistedPending,
+              evidence: verification.deterministic.evidence,
+              candidateFinalHash: verification.candidateFinalHash,
+            })).digest("hex") } }, owned.fencingToken);
+      }
       const runVerifier = async (): Promise<CompletionGateOutcome> => {
         for (let protocolAttempt = 1; protocolAttempt <= MAX_MODEL_VERIFIER_PROTOCOL_ATTEMPTS; protocolAttempt += 1) {
           let verifierText: string | null = null;
@@ -1501,11 +1569,12 @@ export class ConversationManager {
           const prompt = protocolAttempt === 1 ? verification.prompt
             : modelVerifierProtocolRetryPrompt(verification.nonce, protocolAttempt);
           let verifierRun: Awaited<ReturnType<CodexRunner["runTurn"]>>;
+          const verifierStartedAt = Date.now();
           try {
             verifierRun = await this.runner.runTurn({ conversationId: conversation.id, prompt,
-              cwd: conversation.cwd, model: conversation.model, effort: conversation.effort,
+              cwd: conversation.cwd, model: verifierModel, effort: verifierEffort,
               ...(threadId ? { threadId,
-                modelAutoCompactTokenLimit: modelVerifierAutoCompactTokenLimit(conversation.model, prompt) } : {}) }, event => {
+                modelAutoCompactTokenLimit: modelVerifierAutoCompactTokenLimit(verifierModel, prompt) } : {}) }, event => {
               if (event.type === "thread.started" && typeof event.thread_id === "string"
                 && this.active?.missionId && this.active.attemptId) {
                 if (this.autonomousMode?.enabled) {
@@ -1521,9 +1590,18 @@ export class ConversationManager {
                 verifierText = event.item.text;
               }
               if (event.type === "error") verifierError = normalizeModelProviderFailure(event, {
-                provider: "browser_chatgpt", model: conversation.model, message: "Verifier BrowserTurn failed",
+                provider: "browser_chatgpt", model: verifierModel, message: "Verifier BrowserTurn failed",
               });
             }, controller.signal);
+            if (this.missionRecovery) {
+              const owned = this.missionRecovery.ensureMissionLease(missionId);
+              if (owned) this.missionRecovery.repository.checkpoint({ missionId,
+                stepId: verification.context.step.id, attemptId: verification.context.attempt.id,
+                eventType: "MODEL_REQUEST_CREATED",
+                state: { missionEvent: "MISSION_MODEL_VERIFIER_ATTEMPT_COMPLETED", verifierModel,
+                  verifierEffort, protocolAttempt, latencyMs: Date.now() - verifierStartedAt,
+                  tokenUsage: null, exitCode: verifierRun.exitCode, cancelled: verifierRun.cancelled } }, owned.fencingToken);
+            }
           } catch (error) {
             if (!(error instanceof ModelVerifierToolAttemptError)) throw error;
             this.logger.write(protocolAttempt < MAX_MODEL_VERIFIER_PROTOCOL_ATTEMPTS ? "warn" : "error",
@@ -1547,7 +1625,7 @@ export class ConversationManager {
           if (verifierRun.cancelled || verifierRun.exitCode !== 0 || verifierError || !verifierText) {
             throw verifierError ?? normalizeModelProviderFailure({ code: "codex_model_provider_failure",
               message: verifierRun.stderr || "Verifier BrowserTurn completed without a decision" }, {
-              provider: "browser_chatgpt", model: conversation.model,
+              provider: "browser_chatgpt", model: verifierModel,
             });
           }
           try {
@@ -1612,20 +1690,48 @@ export class ConversationManager {
       return false;
     }
     if (outcome.action === "REPAIR") {
+      let repairConversation = conversation;
+      const nextModel = nextCorrectnessEscalation(conversation.model);
+      if (nextModel && this.missionRecovery) {
+        const owned = this.missionRecovery.ensureMissionLease(outcome.context.mission.id);
+        const currentRouting = this.missionRecovery.repository.latestAdaptiveRouting(outcome.context.mission.id);
+        if (owned && currentRouting) {
+          const escalated: AdaptiveModelRoutingDecision = { ...currentRouting, selectedModel: nextModel,
+            reasoningEffort: effortForModel(nextModel) as AdaptiveModelRoutingDecision["reasoningEffort"],
+            routingReason: `correctness_verifier_failed:${currentRouting.routingReason}`,
+            escalationCount: currentRouting.escalationCount + 1 };
+          this.missionRecovery.repository.checkpoint({ missionId: owned.id, stepId: outcome.context.step.id,
+            attemptId: outcome.context.attempt.id, eventType: "MODEL_REQUEST_CREATED",
+            state: { missionEvent: "MISSION_MODEL_ESCALATED", fromModel: conversation.model,
+              toModel: nextModel, reason: outcome.result.reasonCode, routing: escalated,
+              completedOperationIds: this.missionRecovery.repository.listOperations(owned.id)
+                .filter(operation => operation.status === "COMPLETED").map(operation => operation.id),
+              duplicateToolExecutionAllowed: false } }, owned.fencingToken);
+          repairConversation = this.database.updateConversation(conversation.id,
+            { model: nextModel, effort: effortForModel(nextModel) })!;
+          this.publishStatus(conversation.id, `独立验证未通过，已将执行模型升级为 ${nextModel} 后继续修复。`,
+            "mission_model_correctness_escalated", { missionId: owned.id, fromModel: conversation.model,
+              toModel: nextModel, escalationCount: escalated.escalationCount,
+              duplicateToolExecutionAllowed: false });
+          this.logger.write("warn", "mission.model_correctness_escalated", { missionId: owned.id,
+            conversationId: conversation.id, fromModel: conversation.model, toModel: nextModel,
+            escalationCount: escalated.escalationCount, reasonCode: outcome.result.reasonCode });
+        }
+      }
       this.publishStatus(conversation.id, `发现未完成项，继续处理：\n${outcome.result.gaps.map(formatVerificationGap).join("\n")}`,
         "mission_gap_repair", { runId, verificationId: outcome.result.verificationId });
-      const threadId = outcome.context.attempt.codexThreadId ?? conversation.codexThreadId;
-      return this.scheduleContinuation(conversation, { missionId: outcome.context.mission.id, kind: "REPAIR",
+      const threadId = outcome.context.attempt.codexThreadId ?? repairConversation.codexThreadId;
+      return this.scheduleContinuation(repairConversation, { missionId: outcome.context.mission.id, kind: "REPAIR",
         stepId: outcome.context.step.id, attemptId: outcome.context.attempt.id,
         ...(threadId ? { threadId } : {}) }, () => {
         const nextRunId = randomUUID();
         const nextController = new AbortController();
         const repairArtifact = this.artifacts && this.missionRecovery
           && this.artifacts.isPresentationRequest(outcome.context.mission.goal)
-          ? this.artifacts.prepare(conversation.id, nextRunId) : null;
-        this.active = { conversationId: conversation.id, controller: nextController, runId: nextRunId,
+          ? this.artifacts.prepare(repairConversation.id, nextRunId) : null;
+        this.active = { conversationId: repairConversation.id, controller: nextController, runId: nextRunId,
           artifact: repairArtifact, missionId: outcome.context.mission.id, attemptId: outcome.context.attempt.id };
-        void this.executeTurn({ ...conversation, ...(threadId ? { codexThreadId: threadId } : {}) },
+        void this.executeTurn({ ...repairConversation, ...(threadId ? { codexThreadId: threadId } : {}) },
           outcome.prompt, nextRunId, nextController, repairArtifact);
       });
     }

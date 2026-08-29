@@ -65,21 +65,31 @@ export class MissionCompletionCoordinator {
   private finish(missionId: string, candidateFinal: string, candidateFinalHash: string,
     deterministic: DeterministicVerification, cwd: string, modelDecision?: ModelVerifierDecision): CompletionGateOutcome {
     let result = this.verifier.createResult(missionId, deterministic, candidateFinalHash, modelDecision);
+    let preventedFalseSuccessCount = 0;
+    let preventedFalseSuccessRecorded = false;
     if (result.status === "PASS") {
       // A candidate final, successful ToolOutput, or completed repair is never authoritative.
       // Re-read the real filesystem immediately before the irreversible COMPLETED transition.
       deterministic = this.verifier.verifyDeterministic(missionId, cwd);
       result = this.verifier.createResult(missionId, deterministic, candidateFinalHash, modelDecision);
+      if (result.status !== "PASS") preventedFalseSuccessCount = 1;
     }
     if (result.status === "PASS") {
+      this.recordRoutingOutcome(missionId, true, 0, result.reasonCode);
       this.recovery.verificationPassed(missionId, result);
       return { action: "COMPLETE", result, candidateFinal };
+    }
+    if (preventedFalseSuccessCount) {
+      this.recordRoutingOutcome(missionId, false, preventedFalseSuccessCount,
+        "deterministic_reread_rejected_candidate_pass");
+      preventedFalseSuccessRecorded = true;
     }
     if (result.status === "FAIL_RECOVERABLE" && result.repairAttempt < this.repairBudget) {
       const previous = this.recovery.repository.latestVerificationResult(missionId);
       if (previous && verificationProgressFingerprint(previous) === verificationProgressFingerprint(result)) {
         result = { ...result, status: "FAIL_TERMINAL", reasonCode: "verification_no_progress",
           recommendedNextAction: "TERMINAL" };
+        this.recordRoutingOutcome(missionId, false, preventedFalseSuccessRecorded ? 0 : preventedFalseSuccessCount, result.reasonCode);
         this.recovery.verificationFailedTerminal(missionId, result);
         return { action: "TERMINAL", result };
       }
@@ -95,14 +105,32 @@ export class MissionCompletionCoordinator {
           ? "model_assisted_verification_repair_budget_exhausted"
           : "deterministic_verification_repair_budget_exhausted",
         recommendedNextAction: "TERMINAL" };
+      this.recordRoutingOutcome(missionId, false, preventedFalseSuccessRecorded ? 0 : preventedFalseSuccessCount, result.reasonCode);
       this.recovery.verificationFailedTerminal(missionId, result);
       return { action: "TERMINAL", result };
     }
     if (result.status === "FAIL_TERMINAL") {
+      this.recordRoutingOutcome(missionId, false, preventedFalseSuccessRecorded ? 0 : preventedFalseSuccessCount, result.reasonCode);
       this.recovery.verificationFailedTerminal(missionId, result);
       return { action: "TERMINAL", result };
     }
+    this.recordRoutingOutcome(missionId, false, preventedFalseSuccessRecorded ? 0 : preventedFalseSuccessCount, result.reasonCode);
     this.recovery.verificationWaitingUser(missionId, result);
     return { action: "WAITING_USER", result };
+  }
+
+  private recordRoutingOutcome(missionId: string, finalCorrect: boolean, falseSuccessCount: number,
+    reasonCode: string): void {
+    const mission = this.recovery.ensureMissionLease(missionId);
+    if (!mission) throw new Error(`Mission unavailable for routing outcome: ${missionId}`);
+    const routing = this.recovery.repository.latestAdaptiveRouting(missionId);
+    this.recovery.repository.checkpoint({ missionId, stepId: mission.currentStepId ?? undefined,
+      eventType: "VERIFY_RESULT", state: { missionEvent: "MISSION_MODEL_ROUTE_OUTCOME",
+        requestedModel: routing?.requestedModel ?? null, selectedModel: routing?.selectedModel ?? null,
+        reasoningEffort: routing?.reasoningEffort ?? null, verifierModel: routing?.verifierModel ?? "chatgpt-web/high",
+        routingReason: routing?.routingReason ?? "legacy_mission_without_adaptive_route",
+        taskClass: routing?.taskFeatures.taskClass ?? "COMPLEX_OR_HIGH_RISK",
+        escalationCount: routing?.escalationCount ?? 0, finalCorrect, falseSuccessCount,
+        reasonCode, published: finalCorrect } }, mission.fencingToken);
   }
 }

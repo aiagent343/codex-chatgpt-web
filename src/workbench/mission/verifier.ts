@@ -325,11 +325,13 @@ export class MissionVerifier {
     }));
     const status = deterministic.status === "WAITING_USER" || deterministic.gaps.length ? deterministic.status
       : deterministic.modelAssistedPending.length ? modelDecision?.status ?? "FAIL_RECOVERABLE" : "PASS";
+    const modelEvidenceRefs = deterministic.evidence.map(value => value.evidenceId);
     return { verificationId: randomUUID(), missionId, checkedAt: new Date().toISOString(),
       contractVersion: deterministic.contract.contractVersion, status,
       requirements: deterministic.requirements.map(requirement => deterministic.modelAssistedPending.some(value => value.requirementId === requirement.requirementId)
         ? { ...requirement, status: status === "PASS" ? "PASS" : status === "WAITING_USER" ? "WAITING_USER" : "FAIL",
-          reason: modelDecision?.reasonCode ?? requirement.reason } : requirement),
+          reason: modelDecision?.reasonCode ?? requirement.reason,
+          evidenceRefs: modelDecision ? modelEvidenceRefs : requirement.evidenceRefs } : requirement),
       evidence: deterministic.evidence, gaps: [...deterministic.gaps, ...modelGaps],
       reasonCode: deterministic.gaps.length || deterministic.status === "WAITING_USER" ? deterministic.reasonCode
         : modelDecision?.reasonCode ?? deterministic.reasonCode,

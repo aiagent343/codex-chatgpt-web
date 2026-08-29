@@ -7,6 +7,7 @@ import { AutonomousVerificationCoordinator } from "./verification-coordinator";
 import { MissionRecoveryController, type ContextOverflowRecoveryDecision,
   type MissionRecoveryLedgerEntry } from "./recovery-controller";
 import type { MissionOperationRecord } from "../mission/types";
+import type { AdaptiveModelRoutingDecision } from "../model-router";
 import { MissionCheckpointResumeController, MISSION_CHECKPOINT_PLAN_CONTRACT,
   type MissionCheckpointResumePlan } from "./mission-checkpoint-resume";
 
@@ -24,6 +25,7 @@ export interface AutonomousMissionInput {
   cwd?: string;
   threadId?: string;
   knownFolder?: KnownFolderResolver;
+  modelRouting?: AdaptiveModelRoutingDecision;
 }
 
 export type AutonomousTurnDecision = AutonomousTurnPumpDecision

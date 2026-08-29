@@ -26,6 +26,7 @@ import {
 } from "./types";
 import { recoveryLadderStep } from "./phase4-recovery";
 import { acceptanceTargetIdentitySnapshot, type MissionAcceptanceContract, type VerificationResult } from "./acceptance";
+import type { AdaptiveModelRoutingDecision, AdaptiveRoutingHistory, AdaptiveTaskClass } from "../model-router";
 
 const ACTIVE_MISSION_STATUSES = ["RUNNING", "RECOVERING", "VERIFYING"] as const;
 const NON_TERMINAL_ATTEMPTS = ["CREATED", "STARTED", "ACTIVE"] as const;
@@ -362,6 +363,45 @@ export class MissionRepository {
   listCheckpoints(missionId: string): MissionCheckpointRecord[] {
     return (this.database.sqlite.query("SELECT * FROM mission_checkpoints WHERE mission_id = ? ORDER BY sequence")
       .all(missionId) as any[]).map(checkpointFromRow);
+  }
+  latestAdaptiveRouting(missionId: string): AdaptiveModelRoutingDecision | null {
+    for (const checkpoint of this.listCheckpoints(missionId).reverse()) {
+      if (checkpoint.eventType !== "MODEL_REQUEST_CREATED" || !checkpoint.state
+        || typeof checkpoint.state !== "object" || Array.isArray(checkpoint.state)) continue;
+      const state = checkpoint.state as Record<string, unknown>;
+      if ((state.missionEvent !== "MISSION_MODEL_ROUTED" && state.missionEvent !== "MISSION_MODEL_ESCALATED")
+        || !state.routing || typeof state.routing !== "object" || Array.isArray(state.routing)) continue;
+      const routing = state.routing as Partial<AdaptiveModelRoutingDecision>;
+      if (routing.schemaVersion === 1 && typeof routing.requestedModel === "string"
+        && typeof routing.selectedModel === "string" && typeof routing.reasoningEffort === "string"
+        && typeof routing.routingReason === "string" && routing.taskFeatures) {
+        return routing as AdaptiveModelRoutingDecision;
+      }
+    }
+    return null;
+  }
+  adaptiveRoutingHistory(taskClass: AdaptiveTaskClass, limit = 20): AdaptiveRoutingHistory {
+    const rows = this.database.sqlite.query(`SELECT mission_id,state_json FROM mission_checkpoints
+      WHERE event_type='VERIFY_RESULT' ORDER BY sequence DESC LIMIT 400`)
+      .all() as Array<{ mission_id: string; state_json: string }>;
+    const outcomes = new Map<string, { finalCorrect: boolean; falseSuccessCount: number }>();
+    for (const row of rows) {
+      const state = parseJson(row.state_json);
+      if (!state || typeof state !== "object" || Array.isArray(state)) continue;
+      const value = state as Record<string, unknown>;
+      if (value.missionEvent !== "MISSION_MODEL_ROUTE_OUTCOME" || value.taskClass !== taskClass) continue;
+      const existing = outcomes.get(row.mission_id);
+      if (existing) {
+        existing.falseSuccessCount += typeof value.falseSuccessCount === "number" ? value.falseSuccessCount : 0;
+      } else if (outcomes.size < limit) {
+        outcomes.set(row.mission_id, { finalCorrect: value.finalCorrect === true,
+          falseSuccessCount: typeof value.falseSuccessCount === "number" ? value.falseSuccessCount : 0 });
+      }
+    }
+    const values = [...outcomes.values()];
+    return { comparableMissions: values.length,
+      comparableFailures: values.filter(value => !value.finalCorrect).length,
+      falseSuccesses: values.reduce((sum, value) => sum + value.falseSuccessCount, 0) };
   }
   findActiveMissionContext(input: { threadId?: string; cwd?: string }, options: { includePaused?: boolean } = {}): {
     mission: MissionRecord; step: MissionStepRecord; attempt: MissionAttemptRecord;
