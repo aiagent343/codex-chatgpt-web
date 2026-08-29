@@ -59,7 +59,7 @@ test("pre-tool confirmed stall abandons the old Temporary Chat and recovers with
   (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
     traces.push(turn.traceId);
     if (traces.length === 1) throw stall();
-    const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V2_BEGIN:([a-f0-9]{32})\]\]\]/.exec((await turn.prepare()).text)?.[1];
+    const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V3_BEGIN:([a-f0-9]{32})\]\]\]/.exec((await turn.prepare()).text)?.[1];
     if (!nonce) throw new Error("nonce missing");
     return encodeNativeToolRelayFrame({ decision: "final", content: "recovered" }, nonce);
   };

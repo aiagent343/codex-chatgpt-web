@@ -9,7 +9,7 @@ import { parseRequest } from "../src/responses/parser";
 import type { AdapterEvent, CodexParsedRequest, CodexProviderConfig } from "../src/types";
 
 function relayNonceFromPrompt(prompt: string): string {
-  const match = prompt.match(/\[\[\[JDCLOUD_NATIVE_RELAY_V2_BEGIN:([a-f0-9]{32})\]\]\]/);
+  const match = prompt.match(/\[\[\[JDCLOUD_NATIVE_RELAY_V3_BEGIN:([a-f0-9]{32})\]\]\]/);
   if (!match) throw new Error("Native relay nonce missing from prompt");
   return match[1]!;
 }

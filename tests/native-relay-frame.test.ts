@@ -56,6 +56,42 @@ test("nonce-framed shell command round-trips every required PowerShell character
   expect(commandFromFrame(frame)).toBe(command);
 });
 
+test("v3 string transport contains no literal whitespace and preserves Python indentation exactly", () => {
+  const command = [
+    "def available_stock(opening, reserved):",
+    "    if opening < 0:",
+    "        raise ValueError(\"negative opening\")",
+    "    return opening - reserved",
+    "",
+    "\t# tab-indented fixture",
+  ].join("\r\n");
+  const frame = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name: "shell_command", arguments: { command } }],
+  }, nonce);
+  const begin = `[[[STRING_JSON_BEGIN:${nonce}]]]`;
+  const end = `[[[STRING_JSON_END:${nonce}]]]`;
+  const encoded = frame.slice(frame.indexOf(begin) + begin.length, frame.indexOf(end));
+
+  expect(encoded).not.toMatch(/\s/u);
+  expect(encoded).toContain("\\u0020\\u0020\\u0020\\u0020if");
+  expect(commandFromFrame(frame)).toBe(command);
+});
+
+test("v3 parser rejects literal whitespace inside STRING_JSON before tool execution", () => {
+  const valid = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name: "shell_command", arguments: { command: "Get-Date" } }],
+  }, nonce);
+  const malformed = valid.replace('"Get-Date"', '"Get Date"');
+
+  expect(() => parseNativeToolRelayFrame(
+    malformed,
+    nonce,
+    parsedWithTools("shell_command"),
+  )).toThrow("literal whitespace");
+});
+
 test("dot-leading Windows path components remain lossless through relay and Responses serialization", () => {
   const paths = [
     String.raw`C:\A\.hidden\file`,
@@ -128,13 +164,13 @@ test("framed values preserve nested arrays, objects, scalars, and parallel calls
   ]);
 });
 
-test("v2 arrays are strictly self-delimiting and reject the malformed legacy ITEM marker", () => {
+test("v3 arrays are strictly self-delimiting and reject the malformed legacy ITEM marker", () => {
   const frame = encodeNativeToolRelayFrame({
     decision: "tool_call",
     calls: [{ name: "array_probe", arguments: { items: ["alpha", "beta"] } }],
   }, nonce);
 
-  expect(frame).toContain(`[[[JDCLOUD_NATIVE_RELAY_V2_BEGIN:${nonce}]]]`);
+  expect(frame).toContain(`[[[JDCLOUD_NATIVE_RELAY_V3_BEGIN:${nonce}]]]`);
   expect(frame).toContain("[[[ARRAY_BEGIN]]]");
   expect(frame).not.toContain("[[[ITEM]]]");
   expect(parseNativeToolRelayFrame(frame, nonce, parsedWithTools("array_probe"))).toMatchObject({
@@ -142,7 +178,7 @@ test("v2 arrays are strictly self-delimiting and reject the malformed legacy ITE
     requests: [{ wireName: "array_probe", arguments: { items: ["alpha", "beta"] } }],
   });
 
-  const firstValue = `[[[STRING_BEGIN:${nonce}]]]alpha`;
+  const firstValue = `[[[STRING_JSON_BEGIN:${nonce}]]]"alpha"`;
   const malformed = frame.replace(firstValue, `[[ITEM]]${firstValue}`);
   expect(() => parseNativeToolRelayFrame(
     malformed,
@@ -184,7 +220,7 @@ test("nonce framing rejects wrong nonce, truncation, duplicate fields, and trail
 
   const duplicate = frame.replace(
     "[[[OBJECT_END]]]",
-    `[[[FIELD_BEGIN:${nonce}]]]command[[[FIELD_END:${nonce}]]][[[STRING_BEGIN:${nonce}]]]Again[[[STRING_END:${nonce}]]][[[OBJECT_END]]]`,
+    `[[[FIELD_BEGIN:${nonce}]]]command[[[FIELD_END:${nonce}]]][[[STRING_JSON_BEGIN:${nonce}]]]"Again"[[[STRING_JSON_END:${nonce}]]][[[OBJECT_END]]]`,
   );
   expect(() => parseNativeToolRelayFrame(
     duplicate,
@@ -240,8 +276,8 @@ test("tolerant parser accepts a paired internal nonce without weakening the oute
     calls: [{ name: "shell_command", arguments: { command: String.raw`Get-Item C:\Users\PC\.ssh\key` } }],
   }, nonce);
   const malformed = valid
-    .replace(`[[[STRING_BEGIN:${nonce}]]]`, `[[[STRING_BEGIN:${alternate}]]]`)
-    .replace(`[[[STRING_END:${nonce}]]]`, `[[[STRING_END:${alternate}]]]`);
+    .replace(`[[[STRING_JSON_BEGIN:${nonce}]]]`, `[[[STRING_JSON_BEGIN:${alternate}]]]`)
+    .replace(`[[[STRING_JSON_END:${nonce}]]]`, `[[[STRING_JSON_END:${alternate}]]]`);
 
   const recovered = parseNativeToolRelayFrameTolerant(malformed, nonce, parsedWithTools("shell_command"));
   expect(recovered.recovered).toBe(true);
@@ -250,21 +286,21 @@ test("tolerant parser accepts a paired internal nonce without weakening the oute
     .requests[0]?.arguments?.command).toBe(String.raw`Get-Item C:\Users\PC\.ssh\key`);
 
   const wrongOuter = malformed.replace(
-    `[[[JDCLOUD_NATIVE_RELAY_V2_BEGIN:${nonce}]]]`,
-    `[[[JDCLOUD_NATIVE_RELAY_V2_BEGIN:${alternate}]]]`,
+    `[[[JDCLOUD_NATIVE_RELAY_V3_BEGIN:${nonce}]]]`,
+    `[[[JDCLOUD_NATIVE_RELAY_V3_BEGIN:${alternate}]]]`,
   );
   expect(() => parseNativeToolRelayFrameTolerant(
     wrongOuter, nonce, parsedWithTools("shell_command"),
   )).toThrow();
 });
 
-test("tolerant parser restores one uniquely located missing STRING end marker", () => {
+test("tolerant parser restores one uniquely located missing STRING_JSON end marker", () => {
   const command = `Get-Date | ForEach-Object { $_.ToString("yyyy-MM-dd HH:mm:ss") }`;
   const valid = encodeNativeToolRelayFrame({
     decision: "tool_call",
     calls: [{ name: "shell_command", arguments: { command } }],
   }, nonce);
-  const malformed = valid.replace(`[[[STRING_END:${nonce}]]]`, "");
+  const malformed = valid.replace(`[[[STRING_JSON_END:${nonce}]]]`, "");
   const recovered = parseNativeToolRelayFrameTolerant(malformed, nonce, parsedWithTools("shell_command"));
 
   expect(recovered.recovered).toBe(true);
@@ -273,14 +309,14 @@ test("tolerant parser restores one uniquely located missing STRING end marker", 
     .requests[0]?.arguments?.command).toBe(command);
 });
 
-test("tolerant parser normalizes consistent double-width raw string framing", () => {
+test("tolerant parser normalizes consistent double-width transport string framing", () => {
   const valid = encodeNativeToolRelayFrame({
     decision: "tool_call",
     calls: [{ name: "shell_command", arguments: { command: "Get-Date" } }],
   }, nonce);
   const malformed = valid
-    .replace(`[[[STRING_BEGIN:${nonce}]]]`, `[[STRING_BEGIN:${nonce}]]`)
-    .replace(`[[[STRING_END:${nonce}]]]`, `[[STRING_END:${nonce}]]`);
+    .replace(`[[[STRING_JSON_BEGIN:${nonce}]]]`, `[[STRING_JSON_BEGIN:${nonce}]]`)
+    .replace(`[[[STRING_JSON_END:${nonce}]]]`, `[[STRING_JSON_END:${nonce}]]`);
   const recovered = parseNativeToolRelayFrameTolerant(malformed, nonce, parsedWithTools("shell_command"));
 
   expect(recovered.recovered).toBe(true);
@@ -313,8 +349,8 @@ test("tolerant parser refuses a truncated string when complete tool arguments ca
     decision: "tool_call",
     calls: [{ name: "shell_command", arguments: { command: "Get-Date" } }],
   }, nonce);
-  const stringStart = valid.indexOf(`[[[STRING_BEGIN:${nonce}]]]`);
-  const malformed = `${valid.slice(0, stringStart)}[[[STRING_BEGIN:${nonce}]]]incomplete command`;
+  const stringStart = valid.indexOf(`[[[STRING_JSON_BEGIN:${nonce}]]]`);
+  const malformed = `${valid.slice(0, stringStart)}[[[STRING_JSON_BEGIN:${nonce}]]]"incomplete command`;
   expect(() => parseNativeToolRelayFrameTolerant(
     malformed, nonce, parsedWithTools("shell_command"),
   )).toThrow("malformed envelope");

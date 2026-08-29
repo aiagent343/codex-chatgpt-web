@@ -6,7 +6,7 @@ import {
 } from "./native-tool-decision";
 
 const NONCE_PATTERN = /^[a-f0-9]{32}$/;
-export const NATIVE_RELAY_FRAME_VERSION = 2;
+export const NATIVE_RELAY_FRAME_VERSION = 3;
 export const NATIVE_RELAY_MAX_FRAME_CHARS = 4_000_000;
 const MAX_RAW_STRING_CHARS = 2_000_000;
 const MAX_CONTAINER_ITEMS = 4_096;
@@ -153,6 +153,26 @@ function parseNumber(cursor: FrameCursor): number {
   return value;
 }
 
+function parseTransportString(cursor: FrameCursor): string {
+  const raw = cursor.rawBlock("STRING_JSON");
+  if (/\s/u.test(raw)) {
+    cursor.fail(
+      "STRING_JSON contains literal whitespace instead of JSON escapes",
+      "invalid_scalar",
+    );
+  }
+  try {
+    const value = JSON.parse(raw) as unknown;
+    if (typeof value !== "string") {
+      cursor.fail("STRING_JSON is not a JSON string literal", "invalid_scalar");
+    }
+    return value;
+  } catch (error) {
+    if (error instanceof NativeToolRelayFrameError) throw error;
+    cursor.fail("STRING_JSON is not a valid JSON string literal", "invalid_scalar");
+  }
+}
+
 function parseValue(cursor: FrameCursor, depth: number): unknown {
   if (depth > MAX_NESTING_DEPTH) {
     cursor.fail(`relay value nesting exceeds ${MAX_NESTING_DEPTH}`, "limit_exceeded");
@@ -160,8 +180,8 @@ function parseValue(cursor: FrameCursor, depth: number): unknown {
   cursor.countItem();
   const nonce = cursor.nonce;
 
-  if (cursor.startsWith(marker("STRING_BEGIN", nonce))) {
-    return cursor.rawBlock("STRING");
+  if (cursor.startsWith(marker("STRING_JSON_BEGIN", nonce))) {
+    return parseTransportString(cursor);
   }
   if (cursor.startsWith(marker("NUMBER_BEGIN", nonce))) {
     return parseNumber(cursor);
@@ -199,7 +219,7 @@ function parseValue(cursor: FrameCursor, depth: number): unknown {
     cursor.consume(marker("ARRAY_END"));
     return array;
   }
-  cursor.fail("expected a framed STRING, NUMBER, BOOLEAN, NULL, OBJECT, or ARRAY value", "invalid_value");
+  cursor.fail("expected a framed STRING_JSON, NUMBER, BOOLEAN, NULL, OBJECT, or ARRAY value", "invalid_value");
 }
 
 function parseCall(cursor: FrameCursor): Record<string, unknown> {
@@ -334,7 +354,7 @@ function alternateNonceCandidate(source: string, error: NativeToolRelayFrameErro
   expectedNonce: string): RelayRepairCandidate[] {
   const position = error.parsePosition;
   const remaining = source.slice(position);
-  const begin = /^\[\[\[(STRING|NUMBER|FIELD|TOOL|FINAL)_BEGIN:([a-f0-9]{32})\]\]\]/.exec(remaining);
+  const begin = /^\[\[\[(STRING_JSON|NUMBER|FIELD|TOOL|FINAL)_BEGIN:([a-f0-9]{32})\]\]\]/.exec(remaining);
   if (!begin || begin[2] === expectedNonce) return [];
   const kind = begin[1]!;
   const alternateNonce = begin[2]!;
@@ -356,7 +376,7 @@ function doubleWidthValueCandidate(source: string, error: NativeToolRelayFrameEr
   if (error.code !== "invalid_value") return [];
   const position = error.parsePosition;
   const remaining = source.slice(position);
-  const begin = new RegExp(`^\\[\\[(STRING|NUMBER)_BEGIN:${expectedNonce}\\]\\]`).exec(remaining);
+  const begin = new RegExp(`^\\[\\[(STRING_JSON|NUMBER)_BEGIN:${expectedNonce}\\]\\]`).exec(remaining);
   if (!begin) return [];
   const kind = begin[1]!;
   const open = begin[0];
@@ -552,8 +572,8 @@ export function nativeRelayFrameMarkers(nonce: string): Record<string, string> {
   return {
     begin: marker(`JDCLOUD_NATIVE_RELAY_V${NATIVE_RELAY_FRAME_VERSION}_BEGIN`, nonce),
     end: marker(`JDCLOUD_NATIVE_RELAY_V${NATIVE_RELAY_FRAME_VERSION}_END`, nonce),
-    stringBegin: marker("STRING_BEGIN", nonce),
-    stringEnd: marker("STRING_END", nonce),
+    stringBegin: marker("STRING_JSON_BEGIN", nonce),
+    stringEnd: marker("STRING_JSON_END", nonce),
     finalBegin: marker("FINAL_BEGIN", nonce),
     finalEnd: marker("FINAL_END", nonce),
   };
@@ -567,9 +587,21 @@ function encodeRawBlock(kind: string, raw: string, nonce: string): string {
   return `${marker(`${kind}_BEGIN`, nonce)}${raw}${close}`;
 }
 
+function encodeTransportString(value: string, nonce: string): string {
+  const encoded = JSON.stringify(value).replace(/\s/gu, character => {
+    const codePoint = character.codePointAt(0)!;
+    if (codePoint <= 0xffff) return `\\u${codePoint.toString(16).padStart(4, "0")}`;
+    const adjusted = codePoint - 0x10000;
+    const high = 0xd800 + (adjusted >> 10);
+    const low = 0xdc00 + (adjusted & 0x3ff);
+    return `\\u${high.toString(16)}\\u${low.toString(16)}`;
+  });
+  return encodeRawBlock("STRING_JSON", encoded, nonce);
+}
+
 function encodeValue(value: unknown, nonce: string, depth: number): string {
   if (depth > MAX_NESTING_DEPTH) throw new Error("Native relay value nesting is too deep");
-  if (typeof value === "string") return encodeRawBlock("STRING", value, nonce);
+  if (typeof value === "string") return encodeTransportString(value, nonce);
   if (typeof value === "number") {
     if (!Number.isFinite(value)) throw new Error("Native relay numbers must be finite");
     return encodeRawBlock("NUMBER", JSON.stringify(value), nonce);

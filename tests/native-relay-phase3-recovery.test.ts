@@ -153,7 +153,7 @@ describe("Phase 3 native relay post-tool recovery", () => {
         physicalTurns += 1;
         traces.push(turn.traceId);
         const prepared = await turn.prepare();
-        const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V2_BEGIN:([a-f0-9]{32})\]\]\]/.exec(prepared.text)?.[1];
+        const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V3_BEGIN:([a-f0-9]{32})\]\]\]/.exec(prepared.text)?.[1];
         if (!nonce) throw new Error("nonce missing");
         if (prepared.text.includes('"role":"tool_result"') || prepared.text.includes("post_tool_continuation_recovery")) {
           continuationTurns += 1;
@@ -246,7 +246,7 @@ describe("Phase 3 native relay post-tool recovery", () => {
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
       browserTurns += 1;
       const prepared = await turn.prepare();
-      const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V2_BEGIN:([a-f0-9]{32})\]\]\]/.exec(prepared.text)?.[1];
+      const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V3_BEGIN:([a-f0-9]{32})\]\]\]/.exec(prepared.text)?.[1];
       if (!nonce) throw new Error("nonce missing");
       return encodeNativeToolRelayFrame({ decision: "tool_call", calls: [{
         name: "shell_command", arguments: { command: "Set-Content phase3-reconcile.txt written-once" },
@@ -288,7 +288,7 @@ describe("Phase 3 native relay post-tool recovery", () => {
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
       browserTurns += 1;
       const prepared = await turn.prepare();
-      const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V2_BEGIN:([a-f0-9]{32})\]\]\]/.exec(prepared.text)?.[1];
+      const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V3_BEGIN:([a-f0-9]{32})\]\]\]/.exec(prepared.text)?.[1];
       if (!nonce) throw new Error("nonce missing");
       return encodeNativeToolRelayFrame({ decision: "tool_call", calls: [{
         name: "apply_patch", arguments: {
@@ -441,7 +441,7 @@ describe("Phase 3 native relay post-tool recovery", () => {
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
       browserTurns += 1;
       const prepared = await turn.prepare();
-      const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V2_BEGIN:([a-f0-9]{32})\]\]\]/.exec(prepared.text)?.[1];
+      const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V3_BEGIN:([a-f0-9]{32})\]\]\]/.exec(prepared.text)?.[1];
       if (!nonce) throw new Error("nonce missing");
       return encodeNativeToolRelayFrame({ decision: "tool_call", calls: [{
         name: "shell_command", arguments: { command: browserTurns === 1 ? "Start-Sleep -Seconds 5" : "Get-Content phase6.txt" },
