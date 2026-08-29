@@ -53,6 +53,65 @@ function operationCommand(input: unknown): string {
   return typeof record.command === "string" ? record.command : typeof record.input === "string" ? record.input : "";
 }
 
+function operationOutputText(output: unknown): string {
+  if (typeof output === "string") return output;
+  if (!output || typeof output !== "object" || Array.isArray(output)) return "";
+  const value = (output as Record<string, unknown>).output;
+  return typeof value === "string" ? value : "";
+}
+
+function commandReadBasename(command: string): string | null {
+  if (!/\bGet-Content\b/i.test(command)) return null;
+  const match = /-(?:LiteralPath|Path)\s+(?:"([^"]+)"|'([^']+)'|([^\s;|]+))/i.exec(command);
+  const path = match?.[1] ?? match?.[2] ?? match?.[3];
+  return path?.split(/[\\/]/).at(-1) ?? null;
+}
+
+function lineMarker(line: string): string | null {
+  try {
+    const value = JSON.parse(line) as unknown;
+    if (value && typeof value === "object" && !Array.isArray(value)
+      && typeof (value as Record<string, unknown>).marker === "string") {
+      return (value as Record<string, unknown>).marker as string;
+    }
+  } catch {}
+  return /["']?marker["']?\s*[:=]\s*["']?([A-Za-z0-9_.-]+)/i.exec(line)?.[1] ?? null;
+}
+
+interface CandidateClaimMismatch {
+  operationId: string;
+  filename: string;
+  field: "lineCount" | "firstMarker" | "lastMarker";
+  claimed: string;
+  actual: string;
+}
+
+function candidateClaimMismatches(candidateFinal: string,
+  operations: ReturnType<MissionRepository["listOperations"]>): CandidateClaimMismatch[] {
+  const mismatches: CandidateClaimMismatch[] = [];
+  for (const operation of operations) {
+    if (operation.status !== "COMPLETED" || operationExitCode(operation.output) !== 0) continue;
+    const filename = commandReadBasename(operationCommand(operation.input));
+    const output = operationOutputText(operation.output);
+    if (!filename || !output) continue;
+    const report = candidateFinal.split(/\r?\n/).find(line => line.toLowerCase().includes(filename.toLowerCase()));
+    if (!report) continue;
+    const lines = output.split(/\r?\n/).filter(line => line.length > 0);
+    if (!lines.length) continue;
+    const claims: Array<[CandidateClaimMismatch["field"], string | undefined, string | null]> = [
+      ["lineCount", /(?:\b(\d+)\s*lines?\b|(?:行数|共)\s*[:：]?\s*(\d+)\s*行?)/i.exec(report)?.slice(1).find(Boolean), String(lines.length)],
+      ["firstMarker", /(?:\bfirst\s+marker|首(?:个|行)?\s*marker)\s*(?:[:：]|为|是)\s*([A-Za-z0-9_.-]+)/i.exec(report)?.[1], lineMarker(lines[0]!)],
+      ["lastMarker", /(?:\blast\s+marker|末(?:个|行)?\s*marker)\s*(?:[:：]|为|是)\s*([A-Za-z0-9_.-]+)/i.exec(report)?.[1], lineMarker(lines.at(-1)!)],
+    ];
+    for (const [field, claimed, actual] of claims) {
+      if (claimed !== undefined && actual !== null && claimed !== actual) {
+        mismatches.push({ operationId: operation.id, filename, field, claimed, actual });
+      }
+    }
+  }
+  return mismatches;
+}
+
 function pathIdentity(path: string): string {
   const normalized = path.replaceAll("/", "\\");
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
@@ -97,6 +156,7 @@ export interface DeterministicVerification {
   modelAssistedPending: AcceptanceRequirement[];
   status: VerificationStatus;
   reasonCode: string;
+  candidateClaimMismatchCount: number;
 }
 
 export class MissionVerifier {
@@ -115,7 +175,7 @@ export class MissionVerifier {
     return this.repository.getAcceptanceContract(mission.id)!;
   }
 
-  verifyDeterministic(missionId: string, cwd: string): DeterministicVerification {
+  verifyDeterministic(missionId: string, cwd: string, candidateFinal?: string): DeterministicVerification {
     const mission = this.repository.getMission(missionId);
     if (!mission) throw new Error(`Mission not found: ${missionId}`);
     const contract = this.ensureContract(missionId, cwd);
@@ -295,6 +355,45 @@ export class MissionVerifier {
       requirements.push(current);
     }
 
+    const claimMismatches = candidateFinal ? candidateClaimMismatches(candidateFinal, operations) : [];
+    if (claimMismatches.length) {
+      const candidateHash = sha256(candidateFinal!);
+      const synthetic: AcceptanceRequirement = {
+        requirementId: `REQ_CANDIDATE_TOOL_CONSISTENCY_${candidateHash.slice(0, 12).toUpperCase()}`,
+        description: "Candidate final claims match authoritative completed ToolOutput",
+        type: "TOOL_OUTPUT_CLAIM_CONSISTENCY",
+        required: true,
+        verificationMode: "TOOL_EVIDENCE",
+        evidenceRefs: [],
+        status: "FAIL",
+      };
+      const evidenceRefs = claimMismatches.map(value => {
+        const evidenceId = `claim_consistency:${value.operationId}:${value.field}:${sha256(`${value.claimed}\0${value.actual}`)}`;
+        evidence.push({ evidenceId, kind: "TOOL_OUTPUT_CLAIM_CONSISTENCY", sourceId: value.operationId,
+          summary: `${value.filename}; ${value.field}; claimed=${value.claimed}; actual=${value.actual}` });
+        return evidenceId;
+      });
+      requirements.push(resultFor(synthetic, "FAIL", `${claimMismatches.length} candidate claim(s) contradict durable ToolOutput`, evidenceRefs));
+      for (const value of claimMismatches) {
+        gaps.push({ gapId: `GAP_CLAIM_${gaps.length + 1}_${synthetic.requirementId}`,
+          requirementId: synthetic.requirementId, requirementType: synthetic.type,
+          reason: "Candidate final contradicts authoritative completed ToolOutput",
+          expected: `${value.filename} ${value.field}=${value.actual}`,
+          actual: `${value.filename} ${value.field}=${value.claimed}`,
+          repairInstruction: `Correct only the ${value.field} claim for ${value.filename} from durable ToolOutput; do not re-run the completed operation.` });
+      }
+      const alreadyRecorded = this.repository.listCheckpoints(missionId).some(checkpoint => {
+        const state = checkpoint.state as Record<string, unknown> | null;
+        return state?.missionEvent === "MISSION_FALSE_SUCCESS_PREVENTED" && state.candidateFinalHash === candidateHash;
+      });
+      if (!alreadyRecorded) {
+        this.repository.checkpoint({ missionId, stepId: mission.currentStepId ?? undefined, eventType: "VERIFY_RESULT",
+          state: { missionEvent: "MISSION_FALSE_SUCCESS_PREVENTED", candidateFinalHash: candidateHash,
+            mismatchCount: claimMismatches.length, mismatches: claimMismatches,
+            published: false } }, mission.fencingToken);
+      }
+    }
+
     const incompleteSteps = steps.filter(step => step.id !== mission.currentStepId && step.status !== "COMPLETED");
     if (incompleteSteps.length) {
       const synthetic: AcceptanceRequirement = { requirementId: "REQ_REQUIRED_STEPS", description: "All required prior Steps complete",
@@ -311,7 +410,8 @@ export class MissionVerifier {
     this.repository.updateAcceptanceContractVerification(missionId, durableContract, mission.fencingToken);
     return { contract: durableContract, requirements, evidence, gaps, modelAssistedPending, status,
       reasonCode: waitingUser ? "user_confirmation_or_unsafe_unknown" : gaps.length ? "deterministic_gaps"
-        : modelAssistedPending.length ? "model_assisted_pending" : "deterministic_pass" };
+        : modelAssistedPending.length ? "model_assisted_pending" : "deterministic_pass",
+      candidateClaimMismatchCount: claimMismatches.length };
   }
 
   createResult(missionId: string, deterministic: DeterministicVerification, candidateFinalHash: string,

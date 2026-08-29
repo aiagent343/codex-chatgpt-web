@@ -844,6 +844,25 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     expect(outcome.result.requirements.find(value => value.type === "FILE_EXACT")?.status).toBe("FAIL");
   });
 
+  test("candidate line count and boundary marker claims must match durable Get-Content output", () => {
+    const item = fixture("只读读取 records.jsonl，并报告行数、first marker 和 last marker。已知答案由 oracle 核对。");
+    completedOperation(item, "Get-Content -LiteralPath .\\records.jsonl", 0,
+      [1, 2, 3].map(ordinal => JSON.stringify({ ordinal, marker: `MARK_${ordinal}` })).join("\r\n") + "\r\n");
+    const wrong = item.completion.begin(item.context.mission.id,
+      "records.jsonl: 2 lines; first marker: MARK_1; last marker: MARK_2", item.root);
+    expect(wrong.action).toBe("REPAIR");
+    if (wrong.action !== "REPAIR") throw new Error("expected repair");
+    expect(wrong.result.gaps).toEqual(expect.arrayContaining([
+      expect.objectContaining({ requirementType: "TOOL_OUTPUT_CLAIM_CONSISTENCY",
+        expected: "records.jsonl lineCount=3", actual: "records.jsonl lineCount=2" }),
+      expect.objectContaining({ requirementType: "TOOL_OUTPUT_CLAIM_CONSISTENCY",
+        expected: "records.jsonl lastMarker=MARK_3", actual: "records.jsonl lastMarker=MARK_2" }),
+    ]));
+    expect(item.repository.listCheckpoints(item.context.mission.id).filter(checkpoint =>
+      (checkpoint.state as { missionEvent?: string }).missionEvent === "MISSION_FALSE_SUCCESS_PREVENTED")).toHaveLength(1);
+    expect(item.repository.getMission(item.context.mission.id)?.status).not.toBe("COMPLETED");
+  });
+
   test("Known Folder resolution failure is structured and leaves no queued Mission", async () => {
     const root = mkdtempSync(join(tmpdir(), "zlp-phase5-known-folder-failure-")); roots.push(root);
     const database = new WorkbenchDatabase(join(root, "workbench.sqlite")); databases.push(database);

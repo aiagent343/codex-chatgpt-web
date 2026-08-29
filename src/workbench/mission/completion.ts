@@ -25,7 +25,7 @@ export class MissionCompletionCoordinator {
 
   begin(missionId: string, candidateFinal: string, cwd: string): CompletionGateOutcome {
     this.recovery.beginVerification(missionId, candidateFinal);
-    const deterministic = this.verifier.verifyDeterministic(missionId, cwd);
+    const deterministic = this.verifier.verifyDeterministic(missionId, cwd, candidateFinal);
     const candidateFinalHash = sha256(candidateFinal);
     if (!deterministic.gaps.length && deterministic.status !== "WAITING_USER"
       && deterministic.modelAssistedPending.length) {
@@ -41,7 +41,7 @@ export class MissionCompletionCoordinator {
   resume(missionId: string, cwd: string): CompletionGateOutcome {
     const candidate = this.recovery.repository.latestCandidateFinal(missionId);
     if (!candidate) throw new Error(`Mission ${missionId} has no durable candidate final to verify`);
-    const deterministic = this.verifier.verifyDeterministic(missionId, cwd);
+    const deterministic = this.verifier.verifyDeterministic(missionId, cwd, candidate.text);
     const mission = this.recovery.repository.getMission(missionId);
     if (mission?.status !== "VERIFYING") this.recovery.beginVerification(missionId, candidate.text);
     if (!deterministic.gaps.length && deterministic.status !== "WAITING_USER"
@@ -70,7 +70,7 @@ export class MissionCompletionCoordinator {
     if (result.status === "PASS") {
       // A candidate final, successful ToolOutput, or completed repair is never authoritative.
       // Re-read the real filesystem immediately before the irreversible COMPLETED transition.
-      deterministic = this.verifier.verifyDeterministic(missionId, cwd);
+      deterministic = this.verifier.verifyDeterministic(missionId, cwd, candidateFinal);
       result = this.verifier.createResult(missionId, deterministic, candidateFinalHash, modelDecision);
       if (result.status !== "PASS") preventedFalseSuccessCount = 1;
     }
@@ -124,13 +124,19 @@ export class MissionCompletionCoordinator {
     const mission = this.recovery.ensureMissionLease(missionId);
     if (!mission) throw new Error(`Mission unavailable for routing outcome: ${missionId}`);
     const routing = this.recovery.repository.latestAdaptiveRouting(missionId);
+    const preventedCandidateHashes = new Set(this.recovery.repository.listCheckpoints(missionId).flatMap(checkpoint => {
+      const state = checkpoint.state as Record<string, unknown> | null;
+      return state?.missionEvent === "MISSION_FALSE_SUCCESS_PREVENTED" && typeof state.candidateFinalHash === "string"
+        ? [state.candidateFinalHash] : [];
+    }));
+    const totalFalseSuccessCount = Math.max(falseSuccessCount, preventedCandidateHashes.size);
     this.recovery.repository.checkpoint({ missionId, stepId: mission.currentStepId ?? undefined,
       eventType: "VERIFY_RESULT", state: { missionEvent: "MISSION_MODEL_ROUTE_OUTCOME",
         requestedModel: routing?.requestedModel ?? null, selectedModel: routing?.selectedModel ?? null,
         reasoningEffort: routing?.reasoningEffort ?? null, verifierModel: routing?.verifierModel ?? "chatgpt-web/high",
         routingReason: routing?.routingReason ?? "legacy_mission_without_adaptive_route",
         taskClass: routing?.taskFeatures.taskClass ?? "COMPLEX_OR_HIGH_RISK",
-        escalationCount: routing?.escalationCount ?? 0, finalCorrect, falseSuccessCount,
+        escalationCount: routing?.escalationCount ?? 0, finalCorrect, falseSuccessCount: totalFalseSuccessCount,
         reasonCode, published: finalCorrect } }, mission.fencingToken);
   }
 }
