@@ -195,7 +195,10 @@ export const NATIVE_TOOL_RELAY_MAX_REGENERATIONS = 2;
 export const NATIVE_RELAY_TRANSIENT_MAX_RECOVERIES = 2;
 
 export interface ChatGptWebAdapterOptions {
-  validatePowerShellSyntax?: typeof validatePowerShellToolSyntax;
+  validatePowerShellSyntax?: (
+    parsed: CodexParsedRequest,
+    requests: readonly BrokerToolRequest[],
+  ) => void | Promise<void>;
 }
 
 export function isChatGptTransientGenerationError(error: unknown): error is ChatGptWebAdapterError {
@@ -704,7 +707,7 @@ export function createChatGptWebAdapter(
                 );
                 if (decision.type === "tool_calls") {
                   validateBatchTools(parsed, decision.requests);
-                  (options.validatePowerShellSyntax ?? validatePowerShellToolSyntax)(parsed, decision.requests);
+                  await (options.validatePowerShellSyntax ?? validatePowerShellToolSyntax)(parsed, decision.requests);
                   const patchFailureCallIds = nativePatchFormatFailureCallIds(parsed._rawBody, identity.turnId);
                   const requestsPatch = decision.requests.some(request => request.wireName.toLowerCase() === "apply_patch");
                   if (requestsPatch && patchFailureCallIds.length >= 2) {

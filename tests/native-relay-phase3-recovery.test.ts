@@ -8,6 +8,7 @@ import { PHASE3_POST_TOOL_FAULT_ENV, resetPhase3PostToolFaultsForTest, takePhase
 import { ChatGptBrowserWorker, type BrowserTurn } from "../src/adapters/chatgpt-web/browser-worker";
 import { chatGptNativeRelayRuns, createChatGptWebAdapter } from "../src/adapters/chatgpt-web/index";
 import { encodeNativeToolRelayFrame } from "../src/adapters/chatgpt-web/native-relay-frame";
+import { PowerShellSyntaxValidatorUnavailableError } from "../src/adapters/chatgpt-web/powershell-syntax";
 import { parseCodexAgentLoopHandoff } from "../src/workbench/mission/agent-loop-handoff";
 import { WorkbenchDatabase } from "../src/workbench/database";
 import { installPostToolRecoveryCoordinator, PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
@@ -122,6 +123,71 @@ describe("Phase 3 native relay post-tool recovery", () => {
       status: "DISPATCHED",
       toolName: "shell_command",
       input: { command: validCommand },
+    });
+  });
+
+  test("awaits an asynchronous PowerShell validator before durable prepare and dispatch", async () => {
+    const { repository, context } = harness();
+    let releaseValidation!: () => void;
+    let markValidationStarted!: () => void;
+    const validationGate = new Promise<void>(resolve => { releaseValidation = resolve; });
+    const validationStarted = new Promise<void>(resolve => { markValidationStarted = resolve; });
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+      const prepared = await turn.prepare();
+      try {
+        const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V4_BEGIN:([a-f0-9]{32})\]\]\]/.exec(prepared.text)?.[1];
+        if (!nonce) throw new Error("nonce missing");
+        return encodeNativeToolRelayFrame({ decision: "tool_call", calls: [{
+          name: "shell_command", arguments: { command: "Get-Content -LiteralPath '.\\async-fixture.txt'" },
+        }] }, nonce);
+      } finally { prepared.release(); }
+    };
+    const events: AdapterEvent[] = [];
+    const turn = createChatGptWebAdapter(provider, {
+      validatePowerShellSyntax: async () => {
+        markValidationStarted();
+        await validationGate;
+      },
+    }).runTurn!(request([user]), { headers: new Headers() }, event => events.push(event));
+
+    await validationStarted;
+    expect(repository.listOperations(context.mission.id)).toHaveLength(0);
+    expect(events.filter(event => event.type === "tool_call_start")).toHaveLength(0);
+
+    releaseValidation();
+    await turn;
+    expect(repository.listOperations(context.mission.id)).toHaveLength(1);
+    expect(repository.listOperations(context.mission.id)[0]?.status).toBe("DISPATCHED");
+    expect(events.filter(event => event.type === "tool_call_start")).toHaveLength(1);
+  });
+
+  test("an asynchronous PowerShell validator rejection fails closed before durable prepare", async () => {
+    const { repository, context } = harness();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+      const prepared = await turn.prepare();
+      try {
+        const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V4_BEGIN:([a-f0-9]{32})\]\]\]/.exec(prepared.text)?.[1];
+        if (!nonce) throw new Error("nonce missing");
+        return encodeNativeToolRelayFrame({ decision: "tool_call", calls: [{
+          name: "shell_command", arguments: { command: "Get-Date" },
+        }] }, nonce);
+      } finally { prepared.release(); }
+    };
+    const events: AdapterEvent[] = [];
+    await createChatGptWebAdapter(provider, {
+      validatePowerShellSyntax: async () => {
+        await Promise.resolve();
+        throw new PowerShellSyntaxValidatorUnavailableError({
+          reason: "parser_unavailable", toolName: "shell_command", commandSha256: "c".repeat(64),
+        });
+      },
+    }).runTurn!(request([user]), { headers: new Headers() }, event => events.push(event));
+
+    expect(repository.listOperations(context.mission.id)).toHaveLength(0);
+    expect(events.filter(event => event.type === "tool_call_start")).toHaveLength(0);
+    expect(events.find(event => event.type === "error")).toMatchObject({
+      code: "native_tool_relay_pre_dispatch_validator_unavailable",
+      metadata: { toolDispatched: false },
     });
   });
 

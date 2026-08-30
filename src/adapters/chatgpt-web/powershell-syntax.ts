@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
 import { namespacedToolName, type CodexParsedRequest } from "../../types";
 import type { BrokerToolRequest } from "./turn-broker";
 import { ChatGptWebAdapterError } from "./adapter-error";
-import { runCommand, type CommandResult } from "../../process";
+import type { CommandResult } from "../../process";
 
 const POWERSHELL_PARSER_TIMEOUT_MS = 5_000;
 const POWERSHELL_PARSER_MAX_OUTPUT_BYTES = 64 * 1024;
@@ -35,7 +36,7 @@ export type PowerShellSyntaxValidatorFailureReason =
 
 export interface PowerShellSyntaxValidationOptions {
   platform?: NodeJS.Platform;
-  runParser?: (command: string) => CommandResult;
+  runParser?: (command: string) => CommandResult | Promise<CommandResult>;
 }
 
 export class NativeToolRelayPreDispatchError extends Error {
@@ -122,19 +123,68 @@ function parseResult(stdout: string): PowerShellParserResult | null {
   }
 }
 
-function runPowerShellParser(command: string): CommandResult {
-  return runCommand("powershell.exe", [
-    "-NoLogo",
-    "-NoProfile",
-    "-NonInteractive",
-    "-WindowStyle",
-    "Hidden",
-    "-Command",
-    POWERSHELL_PARSER_SCRIPT,
-  ], {
-    input: command,
-    timeout: POWERSHELL_PARSER_TIMEOUT_MS,
-    maxBuffer: POWERSHELL_PARSER_MAX_OUTPUT_BYTES,
+function parserProcessError(code: string, message: string): NodeJS.ErrnoException {
+  const error = new Error(message) as NodeJS.ErrnoException;
+  error.code = code;
+  return error;
+}
+
+function runPowerShellParser(command: string): Promise<CommandResult> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("powershell.exe", [
+      "-NoLogo",
+      "-NoProfile",
+      "-NonInteractive",
+      "-WindowStyle",
+      "Hidden",
+      "-Command",
+      POWERSHELL_PARSER_SCRIPT,
+    ], {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = (result: CommandResult | NodeJS.ErrnoException, failed: boolean): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (failed) {
+        try { child.kill(); } catch {}
+        reject(result);
+      } else {
+        resolve(result as CommandResult);
+      }
+    };
+    const append = (stream: "stdout" | "stderr", chunk: Buffer): void => {
+      const bytes = chunk.byteLength;
+      if (stream === "stdout") {
+        stdoutBytes += bytes;
+        if (stdoutBytes <= POWERSHELL_PARSER_MAX_OUTPUT_BYTES) stdout += chunk.toString("utf8");
+      } else {
+        stderrBytes += bytes;
+        if (stderrBytes <= POWERSHELL_PARSER_MAX_OUTPUT_BYTES) stderr += chunk.toString("utf8");
+      }
+      if (stdoutBytes > POWERSHELL_PARSER_MAX_OUTPUT_BYTES
+        || stderrBytes > POWERSHELL_PARSER_MAX_OUTPUT_BYTES) {
+        finish(parserProcessError("ENOBUFS", "PowerShell parser output exceeded the bounded limit"), true);
+      }
+    };
+
+    child.on("error", error => finish(error, true));
+    child.stdout.on("data", (chunk: Buffer) => append("stdout", chunk));
+    child.stderr.on("data", (chunk: Buffer) => append("stderr", chunk));
+    child.stdin.on("error", error => finish(error, true));
+    child.on("close", status => finish({ status: status ?? 1, stdout, stderr }, false));
+    timer = setTimeout(() => finish(
+      parserProcessError("ETIMEDOUT", "PowerShell parser exceeded the bounded deadline"), true,
+    ), POWERSHELL_PARSER_TIMEOUT_MS);
+    child.stdin.end(command, "utf8");
   });
 }
 
@@ -150,11 +200,11 @@ function parserFailureReason(error: unknown): PowerShellSyntaxValidatorFailureRe
  * Parse provider-generated Windows PowerShell without executing it. Invalid candidates are rejected
  * before durable operation preparation and physical dispatch; valid command text is never rewritten.
  */
-export function validatePowerShellToolSyntax(
+export async function validatePowerShellToolSyntax(
   parsed: CodexParsedRequest,
   requests: readonly BrokerToolRequest[],
   options: PowerShellSyntaxValidationOptions = {},
-): void {
+): Promise<void> {
   if ((options.platform ?? process.platform) !== "win32") return;
   const eligible = powerShellTools(parsed);
   if (eligible.size === 0) return;
@@ -168,7 +218,7 @@ export function validatePowerShellToolSyntax(
 
     let result;
     try {
-      result = parser(command);
+      result = await parser(command);
     } catch (error) {
       throw new PowerShellSyntaxValidatorUnavailableError({
         reason: parserFailureReason(error),

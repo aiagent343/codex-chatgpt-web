@@ -47,10 +47,10 @@ for (const [name, thrown, expectedReason] of [
   ["parser oversized output", Object.assign(new Error("overflow " + secretCommand), { code: "ENOBUFS" }), "parser_output_limit"],
   ["parser process failure", new Error("abnormal " + secretCommand), "parser_process_error"],
 ] as const) {
-  test(`${name} fails closed with hash-only diagnostics`, () => {
+  test(`${name} fails closed with hash-only diagnostics`, async () => {
     let caught: unknown;
     try {
-      validatePowerShellToolSyntax(parsed(), [request()], {
+      await validatePowerShellToolSyntax(parsed(), [request()], {
         platform: "win32",
         runParser: () => { throw thrown; },
       });
@@ -72,10 +72,10 @@ for (const [name, result, reason] of [
   ["extra JSON fields", { status: 0, stdout: '{"count":0,"command":"DO_NOT_LEAK_7f924d"}', stderr: "" }, "parser_malformed_output"],
   ["oversized returned output", { status: 0, stdout: "x".repeat(65 * 1024), stderr: secretCommand }, "parser_output_limit"],
 ] as const) {
-  test(`${name} is untrusted and fails closed without command disclosure`, () => {
+  test(`${name} is untrusted and fails closed without command disclosure`, async () => {
     let caught: unknown;
     try {
-      validatePowerShellToolSyntax(parsed(), [request()], {
+      await validatePowerShellToolSyntax(parsed(), [request()], {
         platform: "win32",
         runParser: () => result,
       });
@@ -91,10 +91,10 @@ for (const [name, result, reason] of [
   });
 }
 
-test("valid parser output preserves CRLF command bytes", () => {
+test("valid parser output preserves CRLF command bytes", async () => {
   const command = "$items = @(\r\n  1,\r\n  2\r\n)\r\nWrite-Output $items[0]";
   let parserInput = "";
-  validatePowerShellToolSyntax(parsed(), [request("shell_command", command)], {
+  await validatePowerShellToolSyntax(parsed(), [request("shell_command", command)], {
     platform: "win32",
     runParser: input => {
       parserInput = input;
@@ -105,10 +105,37 @@ test("valid parser output preserves CRLF command bytes", () => {
   expect(Buffer.from(parserInput)).toEqual(Buffer.from(command));
 });
 
-test("syntax errors expose only bounded parser facts and command hash", () => {
+test("awaits an asynchronous parser result without rewriting the command", async () => {
+  const command = "$path = '.\\async-fixture.txt'\r\nGet-Content -LiteralPath $path";
+  let parserInput = "";
+  let parserCompleted = false;
+  await validatePowerShellToolSyntax(parsed(), [request("shell_command", command)], {
+    platform: "win32",
+    runParser: async input => {
+      parserInput = input;
+      await Promise.resolve();
+      parserCompleted = true;
+      return { status: 0, stdout: '{"count":0}', stderr: "" };
+    },
+  });
+  expect(parserCompleted).toBe(true);
+  expect(Buffer.from(parserInput)).toEqual(Buffer.from(command));
+});
+
+test("real Windows parser accepts repeated bounded commands through explicit async stdin EOF", async () => {
+  if (process.platform !== "win32") return;
+  for (const command of [
+    "Get-Content -LiteralPath '.\\attachment-l1-eta.md'; (Get-Item -LiteralPath '.\\attachment-l1-eta.md').Length",
+    "Get-Content -LiteralPath '.\\attachment-l1-theta.txt'; (Get-FileHash -Algorithm SHA256 -LiteralPath '.\\attachment-l1-theta.txt').Hash",
+  ]) {
+    await validatePowerShellToolSyntax(parsed(), [request("shell_command", command)], { platform: "win32" });
+  }
+});
+
+test("syntax errors expose only bounded parser facts and command hash", async () => {
   let caught: unknown;
   try {
-    validatePowerShellToolSyntax(parsed(), [request()], {
+    await validatePowerShellToolSyntax(parsed(), [request()], {
       platform: "win32",
       runParser: () => ({ status: 2, stdout: '{"count":1,"errorId":"MissingTypename","offset":0}', stderr: secretCommand }),
     });
@@ -119,18 +146,18 @@ test("syntax errors expose only bounded parser facts and command hash", () => {
   expect(JSON.stringify(caught)).not.toContain("DO_NOT_LEAK_7f924d");
 });
 
-test("namespaced shell_command is outside the PowerShell parser contract", () => {
+test("namespaced shell_command is outside the PowerShell parser contract", async () => {
   let parserRuns = 0;
-  validatePowerShellToolSyntax(parsed("third_party"), [request("third_party.shell_command", "[invalid")], {
+  await validatePowerShellToolSyntax(parsed("third_party"), [request("third_party.shell_command", "[invalid")], {
     platform: "win32",
     runParser: () => { parserRuns += 1; return { status: 2, stdout: "", stderr: "" }; },
   });
   expect(parserRuns).toBe(0);
 });
 
-test("non-Windows shell_command bypasses the PowerShell parser", () => {
+test("non-Windows shell_command bypasses the PowerShell parser", async () => {
   let parserRuns = 0;
-  validatePowerShellToolSyntax(parsed(), [request("shell_command", "[invalid")], {
+  await validatePowerShellToolSyntax(parsed(), [request("shell_command", "[invalid")], {
     platform: "linux",
     runParser: () => { parserRuns += 1; return { status: 2, stdout: "", stderr: "" }; },
   });
