@@ -2,7 +2,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { WorkbenchDatabase, deterministicTitle } from "../src/workbench/database";
+import {
+  MaintenanceProgressTransitionError,
+  WorkbenchDatabase,
+  deterministicTitle,
+} from "../src/workbench/database";
 
 const temporaryDirectories: string[] = [];
 function temporaryDirectory(): string {
@@ -96,5 +100,83 @@ describe("WorkbenchDatabase", () => {
   test("builds deterministic bounded titles", () => {
     expect(deterministicTitle("  analyze\n this   project  ")).toBe("analyze this project");
     expect(deterministicTitle("x".repeat(100))).toHaveLength(72);
+  });
+
+  test("persists idempotent maintenance progress and rebuilds the latest run after reopen", () => {
+    const path = join(temporaryDirectory(), "maintenance.sqlite");
+    let database = new WorkbenchDatabase(path);
+    const first = database.upsertMaintenanceProgress({
+      runId: "ai-30-20260830t0511z",
+      eventKey: "health-gate",
+      title: "智罗盘AI 持续升级",
+      status: "RUNNING",
+      phase: "健康检查",
+      summary: "A/B/C、SQLite 与 outbox 已通过。",
+      currentAction: "准备运行定向测试",
+      sourceCommit: "eba7593c8cb5b83762b95eff46d96c0635b1e380",
+      evidence: ["17841=ok", "17842=ok", "sqlite=ok"],
+    });
+    expect(first.created).toBe(true);
+    const duplicate = database.upsertMaintenanceProgress({
+      runId: "ai-30-20260830t0511z",
+      eventKey: "health-gate",
+      title: "智罗盘AI 持续升级",
+      status: "RUNNING",
+      phase: "健康检查",
+      summary: "A/B/C、SQLite 与 outbox 已通过。",
+      currentAction: "准备运行定向测试",
+      sourceCommit: "eba7593c8cb5b83762b95eff46d96c0635b1e380",
+      evidence: ["17841=ok", "17842=ok", "sqlite=ok"],
+    });
+    expect(duplicate.created).toBe(false);
+    expect(duplicate.progress.events).toHaveLength(1);
+    const blocked = database.upsertMaintenanceProgress({
+      runId: "ai-30-20260830t0511z",
+      eventKey: "install-gate",
+      title: "智罗盘AI 持续升级",
+      status: "WAITING_USER",
+      phase: "安装门",
+      summary: "候选包已验证，安装等待一次性迁移决定。",
+      blocker: "旧专用 Chrome 仍属于 Launcher Windows Job。",
+      sourceCommit: "eba7593c8cb5b83762b95eff46d96c0635b1e380",
+      buildId: "a786a0661de3509bd513a0b958b683b17e1cb4eb93d40684d96c37e1db244c47",
+      evidence: ["PACKAGED_LAUNCHER_SMOKE_OK win32/x64"],
+    });
+    expect(blocked.progress.events.map(event => event.sequence)).toEqual([1, 2]);
+    expect(blocked.progress.status).toBe("WAITING_USER");
+    const completed = database.upsertMaintenanceProgress({
+      runId: "ai-30-20260830t0511z",
+      eventKey: "completed",
+      title: "智罗盘AI 持续升级",
+      status: "COMPLETED",
+      phase: "维护完成",
+      summary: "所有门槛均已通过。",
+      sourceCommit: "eba7593c8cb5b83762b95eff46d96c0635b1e380",
+    });
+    expect(completed.progress.completedAt).toBeString();
+    expect(() => database.upsertMaintenanceProgress({
+      runId: "ai-30-20260830t0511z",
+      eventKey: "late-regression",
+      title: "智罗盘AI 持续升级",
+      status: "RUNNING",
+      phase: "错误回退",
+      summary: "该事件不得写入。",
+    })).toThrow(MaintenanceProgressTransitionError);
+    expect(database.maintenanceProgress("ai-30-20260830t0511z")).toMatchObject({
+      status: "COMPLETED",
+      phase: "维护完成",
+      events: [{ sequence: 1 }, { sequence: 2 }, { sequence: 3 }],
+    });
+    database.close();
+
+    database = new WorkbenchDatabase(path);
+    expect(database.latestMaintenanceProgress()).toMatchObject({
+      runId: "ai-30-20260830t0511z",
+      status: "COMPLETED",
+      phase: "维护完成",
+    });
+    expect(database.latestMaintenanceProgress()?.events).toHaveLength(3);
+    expect(database.integrityCheck()).toBe("ok");
+    database.close();
   });
 });

@@ -12,6 +12,7 @@ const state = {
   attachments: [],
   pendingAttachments: [],
   mission: null,
+  maintenance: null,
   archived: false,
   query: "",
   stream: null,
@@ -69,6 +70,11 @@ const MISSION_LABELS = {
   COMPLETED: "已完成", FAILED: "失败",
 };
 
+const MAINTENANCE_LABELS = {
+  RUNNING: "维护中", VERIFYING: "验证中", BLOCKED: "已停级", WAITING_USER: "等待确认",
+  COMPLETED: "已完成", FAILED: "维护失败",
+};
+
 function duration(value) {
   const seconds = Math.max(0, Math.floor(value / 1000));
   const hours = String(Math.floor(seconds / 3600)).padStart(2, "0");
@@ -80,6 +86,47 @@ function progressAgo(value) {
   if (!value) return "—";
   const seconds = Math.max(0, Math.floor((Date.now() - new Date(value).getTime()) / 1000));
   return seconds < 60 ? `${seconds} 秒前` : seconds < 3600 ? `${Math.floor(seconds / 60)} 分钟前` : `${Math.floor(seconds / 3600)} 小时前`;
+}
+
+function renderMaintenance() {
+  const progress = state.maintenance;
+  const panel = byId("maintenance-progress");
+  panel.classList.toggle("hidden", !progress);
+  if (!progress) return;
+  const badge = byId("maintenance-status");
+  badge.textContent = MAINTENANCE_LABELS[progress.status] || progress.status;
+  badge.className = `maintenance-status ${String(progress.status).toLowerCase()}`;
+  byId("maintenance-title").textContent = progress.title || "系统维护进展";
+  byId("maintenance-updated").textContent = `更新于 ${progressAgo(progress.updatedAt)}`;
+  byId("maintenance-phase").textContent = `当前阶段 · ${progress.phase}`;
+  byId("maintenance-summary").textContent = progress.summary;
+  const action = byId("maintenance-action");
+  action.textContent = progress.currentAction ? `当前动作：${progress.currentAction}` : "";
+  action.classList.toggle("hidden", !progress.currentAction);
+  const blocker = byId("maintenance-blocker");
+  blocker.textContent = progress.blocker ? `阻塞原因：${progress.blocker}` : "";
+  blocker.classList.toggle("hidden", !progress.blocker);
+  byId("maintenance-build").textContent = [
+    progress.sourceCommit ? `source ${progress.sourceCommit.slice(0, 12)}` : "",
+    progress.buildId ? `build ${progress.buildId.slice(0, 12)}` : "",
+    `run ${progress.runId}`,
+  ].filter(Boolean).join(" · ");
+  const events = [...(progress.events || [])].reverse();
+  byId("maintenance-events").replaceChildren(...events.map((event) => {
+    const item = document.createElement("li");
+    const heading = document.createElement("strong");
+    heading.textContent = `${event.phase} · ${MAINTENANCE_LABELS[event.status] || event.status}`;
+    const summary = document.createElement("span");
+    summary.textContent = ` · ${event.summary} · ${relativeTime(event.createdAt)}`;
+    item.append(heading, summary);
+    if (event.evidence?.length) {
+      const evidence = document.createElement("span");
+      evidence.className = "maintenance-event-evidence";
+      evidence.textContent = event.evidence.join(" · ");
+      item.append(evidence);
+    }
+    return item;
+  }));
 }
 
 function renderMission() {
@@ -408,6 +455,19 @@ async function loadConversations(selectFirst = false) {
   if (selectFirst && !state.current && state.conversations[0]) await openConversation(state.conversations[0].id);
 }
 
+let maintenanceRefreshActive = false;
+async function refreshMaintenance() {
+  if (maintenanceRefreshActive) return;
+  maintenanceRefreshActive = true;
+  try {
+    const payload = await api("/api/maintenance");
+    state.maintenance = payload.maintenance || null;
+    renderMaintenance();
+  } finally {
+    maintenanceRefreshActive = false;
+  }
+}
+
 async function openConversation(id) {
   const switching = Boolean(state.current?.id && state.current.id !== id);
   if (switching) abortPendingUploads();
@@ -699,6 +759,8 @@ function bindSuggestions() {
 async function init() {
   try {
     state.bootstrap = await api("/api/bootstrap");
+    state.maintenance = state.bootstrap.maintenance || null;
+    renderMaintenance();
     for (const model of state.bootstrap.models) {
       const effortLabel = ({ low: "Instant", medium: "Medium", high: "High", xhigh: "Extra High", ultra: "Pro" })[model.defaultEffort] || model.defaultEffort;
       const backendLabel = model.backendModelId === "gpt-5.5" ? "GPT-5.5" : "GPT-5.6 Sol";
@@ -839,5 +901,9 @@ byId("open-sidebar").addEventListener("click", () => document.querySelector(".si
 byId("sidebar-toggle").addEventListener("click", () => document.querySelector(".sidebar").classList.remove("open"));
 window.addEventListener("beforeunload", () => { abortPendingUploads(); closeStream(); });
 setInterval(() => { if (state.mission) renderMission(); }, 1_000);
+setInterval(() => {
+  if (state.maintenance) renderMaintenance();
+  void refreshMaintenance().catch(() => {});
+}, 5_000);
 
 void init();

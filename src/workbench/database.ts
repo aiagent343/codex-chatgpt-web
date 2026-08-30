@@ -7,12 +7,28 @@ import type {
   AttachmentRecord,
   ArtifactRecord,
   MessageRecord,
+  MaintenanceEventRecord,
+  MaintenanceProgressInput,
+  MaintenanceProgressRecord,
+  MaintenanceRunStatus,
   SessionLinkRecord,
   ToolCallRecord,
   WorkbenchEventType,
 } from "./types";
 import { ensureParentDirectory } from "./paths";
 import { MISSION_SCHEMA, MISSION_SCHEMA_VERSION } from "./mission/schema";
+
+export class MaintenanceProgressTransitionError extends Error {
+  readonly runId: string;
+  readonly currentStatus: MaintenanceRunStatus;
+
+  constructor(runId: string, currentStatus: MaintenanceRunStatus) {
+    super(`Maintenance run ${runId} is already terminal (${currentStatus})`);
+    this.name = "MaintenanceProgressTransitionError";
+    this.runId = runId;
+    this.currentStatus = currentStatus;
+  }
+}
 
 interface ConversationRow {
   id: string;
@@ -85,6 +101,33 @@ interface AttachmentRow {
   error: string | null;
   created_at: string;
   updated_at: string;
+}
+
+interface MaintenanceRunRow {
+  id: string;
+  title: string;
+  status: MaintenanceRunStatus;
+  phase: string;
+  summary: string;
+  current_action: string | null;
+  blocker: string | null;
+  source_commit: string | null;
+  build_id: string | null;
+  started_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+interface MaintenanceEventRow {
+  id: string;
+  run_id: string;
+  event_key: string;
+  sequence: number;
+  status: MaintenanceRunStatus;
+  phase: string;
+  summary: string;
+  evidence_json: string;
+  created_at: string;
 }
 
 const SCHEMA = `
@@ -185,6 +228,33 @@ CREATE TABLE IF NOT EXISTS attachments (
   updated_at TEXT NOT NULL,
   UNIQUE(conversation_id, id)
 );
+CREATE TABLE IF NOT EXISTS maintenance_runs (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('RUNNING','VERIFYING','BLOCKED','WAITING_USER','COMPLETED','FAILED')),
+  phase TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  current_action TEXT,
+  blocker TEXT,
+  source_commit TEXT,
+  build_id TEXT,
+  started_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  completed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS maintenance_events (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES maintenance_runs(id) ON DELETE CASCADE,
+  event_key TEXT NOT NULL,
+  sequence INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('RUNNING','VERIFYING','BLOCKED','WAITING_USER','COMPLETED','FAILED')),
+  phase TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  evidence_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  UNIQUE(run_id, event_key),
+  UNIQUE(run_id, sequence)
+);
 CREATE INDEX IF NOT EXISTS idx_conversations_updated ON conversations(archived, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_conversations_status ON conversations(status);
 CREATE INDEX IF NOT EXISTS idx_messages_conversation_seq ON messages(conversation_id, seq);
@@ -192,6 +262,8 @@ CREATE INDEX IF NOT EXISTS idx_tool_calls_conversation ON tool_calls(conversatio
 CREATE INDEX IF NOT EXISTS idx_session_links_thread ON session_links(codex_thread_id);
 CREATE INDEX IF NOT EXISTS idx_artifacts_conversation ON artifacts(conversation_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_attachments_conversation ON attachments(conversation_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_maintenance_runs_updated ON maintenance_runs(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_maintenance_events_run_sequence ON maintenance_events(run_id, sequence DESC);
 `;
 
 function now(): string {
@@ -267,6 +339,25 @@ function attachmentFromRow(row: AttachmentRow): AttachmentRecord {
     error: row.error,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+  };
+}
+
+function maintenanceEventFromRow(row: MaintenanceEventRow): MaintenanceEventRecord {
+  let evidence: string[] = [];
+  try {
+    const parsed = JSON.parse(row.evidence_json) as unknown;
+    if (Array.isArray(parsed) && parsed.every(item => typeof item === "string")) evidence = parsed;
+  } catch {}
+  return {
+    id: row.id,
+    runId: row.run_id,
+    eventKey: row.event_key,
+    sequence: row.sequence,
+    status: row.status,
+    phase: row.phase,
+    summary: row.summary,
+    evidence,
+    createdAt: row.created_at,
   };
 }
 
@@ -759,6 +850,101 @@ export class WorkbenchDatabase {
       startedAt: row.started_at,
       completedAt: row.completed_at,
     } : null;
+  }
+
+  upsertMaintenanceProgress(input: MaintenanceProgressInput): { created: boolean; progress: MaintenanceProgressRecord } {
+    const timestamp = now();
+    const terminal = input.status === "COMPLETED" || input.status === "FAILED";
+    const write = this.sqlite.transaction(() => {
+      const duplicate = this.sqlite.query(
+        "SELECT id FROM maintenance_events WHERE run_id=? AND event_key=?",
+      ).get(input.runId, input.eventKey) as { id: string } | null;
+      if (duplicate) return false;
+      const existing = this.sqlite.query(
+        "SELECT status FROM maintenance_runs WHERE id=?",
+      ).get(input.runId) as { status: MaintenanceRunStatus } | null;
+      if (existing && (existing.status === "COMPLETED" || existing.status === "FAILED")) {
+        throw new MaintenanceProgressTransitionError(input.runId, existing.status);
+      }
+      this.sqlite.query(`
+        INSERT INTO maintenance_runs(
+          id,title,status,phase,summary,current_action,blocker,source_commit,build_id,started_at,updated_at,completed_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET
+          title=excluded.title,status=excluded.status,phase=excluded.phase,summary=excluded.summary,
+          current_action=excluded.current_action,blocker=excluded.blocker,source_commit=excluded.source_commit,
+          build_id=excluded.build_id,updated_at=excluded.updated_at,completed_at=excluded.completed_at
+      `).run(
+        input.runId,
+        input.title,
+        input.status,
+        input.phase,
+        input.summary,
+        input.currentAction ?? null,
+        input.blocker ?? null,
+        input.sourceCommit ?? null,
+        input.buildId ?? null,
+        timestamp,
+        timestamp,
+        terminal ? timestamp : null,
+      );
+      const next = this.sqlite.query(
+        "SELECT COALESCE(MAX(sequence),0)+1 AS sequence FROM maintenance_events WHERE run_id=?",
+      ).get(input.runId) as { sequence: number };
+      this.sqlite.query(`
+        INSERT INTO maintenance_events(
+          id,run_id,event_key,sequence,status,phase,summary,evidence_json,created_at
+        ) VALUES (?,?,?,?,?,?,?,?,?)
+      `).run(
+        randomUUID(),
+        input.runId,
+        input.eventKey,
+        next.sequence,
+        input.status,
+        input.phase,
+        input.summary,
+        JSON.stringify(input.evidence ?? []),
+        timestamp,
+      );
+      return true;
+    });
+    const created = write();
+    const progress = this.maintenanceProgress(input.runId);
+    if (!progress) throw new Error(`Maintenance progress write was not durable: ${input.runId}`);
+    return { created, progress };
+  }
+
+  maintenanceProgress(runId: string, eventLimit = 50): MaintenanceProgressRecord | null {
+    const row = this.sqlite.query("SELECT * FROM maintenance_runs WHERE id=?").get(runId) as MaintenanceRunRow | null;
+    if (!row) return null;
+    const boundedLimit = Math.max(1, Math.min(200, Math.floor(eventLimit)));
+    const events = this.sqlite.query(`
+      SELECT * FROM (
+        SELECT * FROM maintenance_events WHERE run_id=? ORDER BY sequence DESC LIMIT ?
+      ) ORDER BY sequence ASC
+    `).all(runId, boundedLimit) as MaintenanceEventRow[];
+    return {
+      runId: row.id,
+      title: row.title,
+      status: row.status,
+      phase: row.phase,
+      summary: row.summary,
+      currentAction: row.current_action,
+      blocker: row.blocker,
+      sourceCommit: row.source_commit,
+      buildId: row.build_id,
+      startedAt: row.started_at,
+      updatedAt: row.updated_at,
+      completedAt: row.completed_at,
+      events: events.map(maintenanceEventFromRow),
+    };
+  }
+
+  latestMaintenanceProgress(eventLimit = 50): MaintenanceProgressRecord | null {
+    const latest = this.sqlite.query(
+      "SELECT id FROM maintenance_runs ORDER BY updated_at DESC, started_at DESC LIMIT 1",
+    ).get() as { id: string } | null;
+    return latest ? this.maintenanceProgress(latest.id, eventLimit) : null;
   }
 
   counts(): { conversations: number; messages: number } {

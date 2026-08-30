@@ -11,6 +11,59 @@ export const WORKBENCH_EVENT_TYPES = [
 export type WorkbenchEventType = typeof WORKBENCH_EVENT_TYPES[number];
 export type ConversationStatus = "idle" | "running" | "stopping" | "error" | "read_only";
 
+export const MAINTENANCE_RUN_STATUSES = [
+  "RUNNING",
+  "VERIFYING",
+  "BLOCKED",
+  "WAITING_USER",
+  "COMPLETED",
+  "FAILED",
+] as const;
+
+export type MaintenanceRunStatus = typeof MAINTENANCE_RUN_STATUSES[number];
+
+export interface MaintenanceEventRecord {
+  id: string;
+  runId: string;
+  eventKey: string;
+  sequence: number;
+  status: MaintenanceRunStatus;
+  phase: string;
+  summary: string;
+  evidence: string[];
+  createdAt: string;
+}
+
+export interface MaintenanceProgressRecord {
+  runId: string;
+  title: string;
+  status: MaintenanceRunStatus;
+  phase: string;
+  summary: string;
+  currentAction: string | null;
+  blocker: string | null;
+  sourceCommit: string | null;
+  buildId: string | null;
+  startedAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+  events: MaintenanceEventRecord[];
+}
+
+export interface MaintenanceProgressInput {
+  runId: string;
+  eventKey: string;
+  title: string;
+  status: MaintenanceRunStatus;
+  phase: string;
+  summary: string;
+  currentAction?: string | null;
+  blocker?: string | null;
+  sourceCommit?: string | null;
+  buildId?: string | null;
+  evidence?: string[];
+}
+
 export interface ConversationRecord {
   id: string;
   title: string;

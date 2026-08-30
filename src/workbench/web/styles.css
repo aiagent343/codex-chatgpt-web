@@ -74,7 +74,7 @@ button { color: inherit; }
 .status-dot.ok { background: var(--accent); box-shadow: 0 0 0 4px rgba(139,213,202,.09); }
 .status-dot.error { background: var(--danger); box-shadow: 0 0 0 4px rgba(255,143,143,.08); }
 
-.workspace { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto minmax(0, 1fr) auto; min-width: 0; height: 100vh; }
+.workspace { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto auto minmax(0, 1fr) auto; min-width: 0; height: 100vh; }
 .topbar { display: flex; align-items: center; gap: 14px; min-height: 76px; padding: 14px 28px; border-bottom: 1px solid var(--line); background: rgba(13,15,18,.86); backdrop-filter: blur(18px); }
 .title-block { min-width: 0; flex: 1; }
 .eyebrow { margin-bottom: 5px; color: var(--faint); font: 700 9px/1.2 ui-monospace, SFMono-Regular, Consolas, monospace; letter-spacing: .15em; }
@@ -194,6 +194,33 @@ button { color: inherit; }
 .toast.show { opacity: 1; transform: translateY(0); }
 .toast.error { border-color: #613b41; color: #ffb4b4; }
 .hidden { display: none !important; }
+.maintenance-progress {
+  width: auto; min-width: 0; margin: 10px 18px 0; padding: 12px 14px; border: 1px solid #315d58;
+  border-radius: 12px; background: linear-gradient(145deg, #14201f, #11171a); display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(240px, .42fr); align-items: start; gap: 16px;
+}
+.maintenance-progress-main { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
+.maintenance-progress-copy { min-width: 0; flex: 1; }
+.maintenance-progress-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.maintenance-progress-heading strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.maintenance-progress-heading .muted { flex: none; font-size: 10px; }
+.maintenance-status { flex: none; padding: 4px 8px; border-radius: 999px; background: #17477a; color: #bdddff; font-size: 11px; font-weight: 700; }
+.maintenance-status.verifying { background: #443275; color: #d9c8ff; }
+.maintenance-status.blocked,.maintenance-status.waiting_user { background: #6b4b0b; color: #ffe3a1; }
+.maintenance-status.completed { background: #174c36; color: #a9efd0; }
+.maintenance-status.failed { background: #642d34; color: #ffb8bf; }
+.maintenance-phase { margin-top: 3px; color: var(--accent); font-size: 11px; }
+.maintenance-progress p { margin: 5px 0 0; color: #dce1e7; font-size: 12px; line-height: 1.45; }
+.maintenance-progress .maintenance-action { color: var(--muted); }
+.maintenance-progress .maintenance-blocker { color: var(--warning); }
+.maintenance-progress-side { min-width: 0; color: var(--muted); font-size: 10px; }
+.maintenance-build { overflow: hidden; margin-bottom: 7px; text-overflow: ellipsis; white-space: nowrap; }
+.maintenance-progress details { border-top: 1px solid var(--line); padding-top: 7px; }
+.maintenance-progress summary { color: var(--muted); cursor: pointer; }
+.maintenance-events { max-height: 180px; margin: 8px 0 0; padding-left: 20px; overflow-y: auto; }
+.maintenance-events li { margin: 0 0 7px; color: var(--muted); line-height: 1.4; }
+.maintenance-events strong { color: #cbd1d8; }
+.maintenance-event-evidence { display: block; margin-top: 2px; color: var(--faint); overflow-wrap: anywhere; }
 .mission-control { width: auto; max-width: none; min-width: 0; margin: 10px 18px 0; padding: 12px 14px; border: 1px solid var(--line-strong); border-radius: 12px; background: #171d24; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, auto) auto; align-self: stretch; justify-self: stretch; align-items: center; gap: 12px; }
 .mission-primary { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .mission-primary strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -238,6 +265,7 @@ button { color: inherit; }
   .session-bar { grid-template-columns: 1fr 1fr auto; }
   .cwd-field { grid-column: 1 / -1; }
   .mission-control { grid-template-columns: 1fr auto; }
+  .maintenance-progress { grid-template-columns: 1fr; }
   .mission-metrics { grid-column: 1 / -1; flex-wrap: wrap; }
 }
 

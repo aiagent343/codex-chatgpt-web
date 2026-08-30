@@ -2,13 +2,20 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { WorkbenchDatabase } from "./database";
+import { MaintenanceProgressTransitionError, WorkbenchDatabase } from "./database";
 import { importCodexHistory } from "./importer";
 import { ProcessCodexRunner } from "./codex-runner";
 import { redactWorkbenchText, WorkbenchLogger } from "./logging";
 import { ConversationManager, WORKBENCH_LIMITS, WorkbenchError } from "./manager";
 import { isolatedCodexHome, WORKBENCH_HOST, WORKBENCH_PORT, workbenchDataDir } from "./paths";
-import type { CodexRunner, MessageRecord, WorkbenchHealth } from "./types";
+import {
+  MAINTENANCE_RUN_STATUSES,
+  type CodexRunner,
+  type MaintenanceProgressInput,
+  type MaintenanceRunStatus,
+  type MessageRecord,
+  type WorkbenchHealth,
+} from "./types";
 import { VERSION } from "../version";
 import { CHATGPT_WEB_MODEL_ROUTES } from "../chatgpt-web-models";
 import { ArtifactService } from "./artifacts";
@@ -25,6 +32,7 @@ const MAX_JSON_BODY_BYTES = 128 * 1024;
 const SESSION_COOKIE = "cww_session";
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NEW_CONVERSATION_CWD_KEY = "new_conversation_cwd";
+const MAINTENANCE_ID_PATTERN = /^[a-z0-9][a-z0-9._:-]{0,127}$/i;
 
 export interface WorkbenchServerOptions {
   host?: string;
@@ -153,6 +161,61 @@ function requestAttachmentIds(pathname: string): { conversationId: string; attac
   const match = /^\/api\/conversations\/([^/]+)\/attachments\/([^/]+)$/.exec(pathname);
   if (!match || !UUID_PATTERN.test(match[1]!) || !UUID_PATTERN.test(match[2]!)) return null;
   return { conversationId: match[1]!, attachmentId: match[2]! };
+}
+
+function maintenanceProgressInput(body: Record<string, unknown>): MaintenanceProgressInput {
+  const requiredString = (key: string, maximum: number): string => {
+    const value = body[key];
+    if (typeof value !== "string" || !value.trim() || value.length > maximum) {
+      throw new WorkbenchError(`${key} must be a non-empty string of at most ${maximum} characters`, 400,
+        "invalid_maintenance_progress");
+    }
+    return redactWorkbenchText(value.trim(), maximum);
+  };
+  const optionalString = (key: string, maximum: number): string | null => {
+    const value = body[key];
+    if (value === undefined || value === null || value === "") return null;
+    if (typeof value !== "string" || value.length > maximum) {
+      throw new WorkbenchError(`${key} must be a string of at most ${maximum} characters`, 400,
+        "invalid_maintenance_progress");
+    }
+    return redactWorkbenchText(value.trim(), maximum) || null;
+  };
+  const runId = requiredString("runId", 128);
+  const eventKey = requiredString("eventKey", 128);
+  if (!MAINTENANCE_ID_PATTERN.test(runId) || !MAINTENANCE_ID_PATTERN.test(eventKey)) {
+    throw new WorkbenchError("runId and eventKey contain unsupported characters", 400, "invalid_maintenance_progress");
+  }
+  const status = body.status;
+  if (typeof status !== "string" || !MAINTENANCE_RUN_STATUSES.includes(status as MaintenanceRunStatus)) {
+    throw new WorkbenchError("status is not a supported maintenance state", 400, "invalid_maintenance_progress");
+  }
+  const sourceCommit = optionalString("sourceCommit", 64);
+  if (sourceCommit && !/^[0-9a-f]{7,64}$/i.test(sourceCommit)) {
+    throw new WorkbenchError("sourceCommit must be a git object id", 400, "invalid_maintenance_progress");
+  }
+  const buildId = optionalString("buildId", 64);
+  if (buildId && !/^[0-9a-f]{64}$/i.test(buildId)) {
+    throw new WorkbenchError("buildId must be a SHA-256 value", 400, "invalid_maintenance_progress");
+  }
+  const evidenceValue = body.evidence;
+  if (evidenceValue !== undefined && (!Array.isArray(evidenceValue) || evidenceValue.length > 32
+    || !evidenceValue.every(value => typeof value === "string" && value.length <= 1_000))) {
+    throw new WorkbenchError("evidence must contain at most 32 bounded strings", 400, "invalid_maintenance_progress");
+  }
+  return {
+    runId,
+    eventKey,
+    title: requiredString("title", 160),
+    status: status as MaintenanceRunStatus,
+    phase: requiredString("phase", 80),
+    summary: requiredString("summary", 4_000),
+    currentAction: optionalString("currentAction", 2_000),
+    blocker: optionalString("blocker", 2_000),
+    sourceCommit,
+    buildId,
+    evidence: (evidenceValue as string[] | undefined)?.map(value => redactWorkbenchText(value.trim(), 1_000)) ?? [],
+  };
 }
 
 export function launchWorkbench(options: WorkbenchServerOptions = {}): WorkbenchServerHandle {
@@ -312,8 +375,33 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
             limits: WORKBENCH_LIMITS,
             activeConversationId: manager.activeConversationId(),
             autonomousEngineerMode: manager.autonomousEngineerModeEnabled(),
+            maintenance: database.latestMaintenanceProgress(),
             health: health(),
           });
+        }
+        if (req.method === "GET" && url.pathname === "/api/maintenance") {
+          return json({ maintenance: database.latestMaintenanceProgress() });
+        }
+        if (req.method === "POST" && url.pathname === "/api/maintenance/events") {
+          let result;
+          try {
+            result = database.upsertMaintenanceProgress(maintenanceProgressInput(await readJsonBody(req)));
+          } catch (error) {
+            if (error instanceof MaintenanceProgressTransitionError) {
+              throw new WorkbenchError(error.message, 409, "maintenance_run_terminal", {
+                runId: error.runId,
+                currentStatus: error.currentStatus,
+              });
+            }
+            throw error;
+          }
+          logger.write("info", result.created ? "maintenance.progress_recorded" : "maintenance.progress_duplicate", {
+            runId: result.progress.runId,
+            status: result.progress.status,
+            phase: result.progress.phase,
+            eventCount: result.progress.events.length,
+          });
+          return json({ maintenance: result.progress, duplicate: !result.created }, result.created ? 201 : 200);
         }
         if (req.method === "GET" && url.pathname === "/api/conversations") {
           const archived = url.searchParams.get("archived") === "true";

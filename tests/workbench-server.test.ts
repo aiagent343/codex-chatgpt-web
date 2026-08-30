@@ -149,6 +149,78 @@ describe("Workbench HTTP server", () => {
     })).status).toBe(403);
   });
 
+  test("records idempotent maintenance progress through the protected API and restores it in bootstrap", async () => {
+    const { handle, database, cookie, csrf } = await startHarness();
+    const mutation = authenticatedHeaders(cookie, {
+      origin: handle.url,
+      "x-workbench-csrf": csrf,
+      "content-type": "application/json",
+    });
+    const progress = {
+      runId: "ai-30-20260830t0511z",
+      eventKey: "targeted-tests",
+      title: "智罗盘AI 持续升级",
+      status: "VERIFYING",
+      phase: "定向验证",
+      summary: "维护进展接口和网页持久化测试正在运行。",
+      currentAction: "运行 workbench targeted tests",
+      sourceCommit: "eba7593c8cb5b83762b95eff46d96c0635b1e380",
+      evidence: ["provider=browser_chatgpt", "openai_remote_api_calls=0"],
+    };
+    const created = await fetch(`${handle.url}/api/maintenance/events`, {
+      method: "POST", headers: mutation, body: JSON.stringify(progress),
+    });
+    expect(created.status).toBe(201);
+    expect(await created.json()).toMatchObject({
+      duplicate: false,
+      maintenance: { runId: progress.runId, phase: progress.phase, events: [{ eventKey: progress.eventKey }] },
+    });
+    const duplicate = await fetch(`${handle.url}/api/maintenance/events`, {
+      method: "POST", headers: mutation, body: JSON.stringify(progress),
+    });
+    expect(duplicate.status).toBe(200);
+    expect(await duplicate.json()).toMatchObject({ duplicate: true, maintenance: { events: [{ sequence: 1 }] } });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM maintenance_events").get()).toEqual({ count: 1 });
+    const current = await (await fetch(`${handle.url}/api/maintenance`, {
+      headers: authenticatedHeaders(cookie),
+    })).json();
+    expect(current.maintenance).toMatchObject({ status: "VERIFYING", currentAction: progress.currentAction });
+    const bootstrap = await (await fetch(`${handle.url}/api/bootstrap`, {
+      headers: authenticatedHeaders(cookie),
+    })).json();
+    expect(bootstrap.maintenance).toEqual(current.maintenance);
+
+    const invalid = await fetch(`${handle.url}/api/maintenance/events`, {
+      method: "POST", headers: mutation, body: JSON.stringify({ ...progress, eventKey: "invalid event key" }),
+    });
+    expect(invalid.status).toBe(400);
+    expect((await invalid.json()).error.code).toBe("invalid_maintenance_progress");
+
+    const completed = await fetch(`${handle.url}/api/maintenance/events`, {
+      method: "POST", headers: mutation, body: JSON.stringify({
+        ...progress, eventKey: "completed", status: "COMPLETED", phase: "维护完成", currentAction: null,
+      }),
+    });
+    expect(completed.status).toBe(201);
+    const regression = await fetch(`${handle.url}/api/maintenance/events`, {
+      method: "POST", headers: mutation, body: JSON.stringify({
+        ...progress, eventKey: "late-regression", status: "RUNNING", phase: "错误回退",
+      }),
+    });
+    expect(regression.status).toBe(409);
+    expect(await regression.json()).toMatchObject({
+      error: {
+        code: "maintenance_run_terminal",
+        details: { runId: progress.runId, currentStatus: "COMPLETED" },
+      },
+    });
+    expect(database.latestMaintenanceProgress()).toMatchObject({
+      status: "COMPLETED",
+      phase: "维护完成",
+      events: [{ sequence: 1 }, { sequence: 2 }],
+    });
+  });
+
   test("creates, updates, streams, completes, archives, and deletes a conversation", async () => {
     const { handle, cookie, csrf } = await startHarness();
     const mutation = authenticatedHeaders(cookie, {
@@ -272,6 +344,21 @@ describe("Workbench HTTP server", () => {
     expect(app).toContain("message.metadata.attachments.map(persistedAttachmentCard)");
     expect(app).toContain("JSON.stringify({ prompt, attachmentIds })");
     expect(app).toContain('/attachments/${item.id}`');
+  });
+
+  test("Workbench exposes durable global maintenance progress instead of presenting it as a Mission", () => {
+    const html = readFileSync(join(import.meta.dir, "..", "src", "workbench", "web", "index.html"), "utf8");
+    const app = readFileSync(join(import.meta.dir, "..", "src", "workbench", "web", "app.js"), "utf8");
+    const css = readFileSync(join(import.meta.dir, "..", "src", "workbench", "web", "styles.css"), "utf8");
+    expect(html).toContain('id="maintenance-progress"');
+    expect(html).toContain('id="maintenance-events"');
+    expect(html).toContain("查看维护证据与历史");
+    expect(app).toContain('state.maintenance = state.bootstrap.maintenance || null');
+    expect(app).toContain('api("/api/maintenance")');
+    expect(app).toContain("renderMaintenance()");
+    expect(app).toContain("event.evidence.join");
+    expect(css).toContain(".maintenance-progress");
+    expect(app).not.toContain("state.mission = state.maintenance");
   });
 
   test("atomically binds uploaded bytes to the user Turn and injects verified data into Codex Harness", async () => {
@@ -488,7 +575,7 @@ describe("Workbench HTTP server", () => {
     const app = readFileSync(join(import.meta.dir, "..", "src", "workbench", "web", "app.js"), "utf8");
     expect(css).toContain("@media (max-width: 1380px)");
     expect(css).toContain(".workspace { position: relative; display: grid; grid-template-columns: minmax(0, 1fr);");
-    expect(css).toContain("grid-template-rows: auto auto auto minmax(0, 1fr) auto");
+    expect(css).toContain("grid-template-rows: auto auto auto auto minmax(0, 1fr) auto");
     expect(css).toContain("grid-template-columns: minmax(0, 1fr) auto");
     expect(css).toContain(".mission-control { width: auto; max-width: none; min-width: 0;");
     expect(css).toContain("align-self: stretch; justify-self: stretch;");

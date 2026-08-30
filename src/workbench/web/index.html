@@ -65,6 +65,29 @@
           </div>
         </header>
 
+        <section id="maintenance-progress" class="maintenance-progress hidden" aria-live="polite">
+          <div class="maintenance-progress-main">
+            <span id="maintenance-status" class="maintenance-status">维护中</span>
+            <div class="maintenance-progress-copy">
+              <div class="maintenance-progress-heading">
+                <strong id="maintenance-title">系统维护进展</strong>
+                <span id="maintenance-updated" class="muted">刚刚</span>
+              </div>
+              <div id="maintenance-phase" class="maintenance-phase"></div>
+              <p id="maintenance-summary"></p>
+              <p id="maintenance-action" class="maintenance-action hidden"></p>
+              <p id="maintenance-blocker" class="maintenance-blocker hidden"></p>
+            </div>
+          </div>
+          <div class="maintenance-progress-side">
+            <div id="maintenance-build" class="maintenance-build muted"></div>
+            <details>
+              <summary>查看维护证据与历史</summary>
+              <ol id="maintenance-events" class="maintenance-events"></ol>
+            </details>
+          </div>
+        </section>
+
         <section class="session-bar" aria-label="对话设置">
           <label class="field cwd-field">
             <span>工作目录</span>
