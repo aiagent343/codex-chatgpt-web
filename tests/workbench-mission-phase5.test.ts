@@ -95,17 +95,44 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     expect(existsSync(join(item.root, "result.txt"))).toBe(false);
   });
 
-  test("exact file evidence PASS is the only completion path", () => {
+  test("exact file evidence still requires an independent verifier PASS before completion", () => {
     const item = fixture("write result.txt content VERIFY_ME_20260812");
     const contract = item.repository.getAcceptanceContract(item.context.mission.id)!;
     const path = join(item.root, "result.txt");
     contract.requirements = [requirement("REQ_FILE", "FILE_EXACT", { path, content: "VERIFY_ME_20260812" })];
     item.repository.setAcceptanceContract(item.context.mission.id, contract, item.repository.getMission(item.context.mission.id)!.fencingToken);
     writeFileSync(path, "VERIFY_ME_20260812");
-    const outcome = item.completion.begin(item.context.mission.id, "verified", item.root);
+    const pending = item.completion.begin(item.context.mission.id, "verified", item.root);
+    expect(pending.action).toBe("MODEL_VERIFY");
+    if (pending.action !== "MODEL_VERIFY") throw new Error("independent verifier was not routed");
+    expect(pending.prompt).toContain("REQ_FILE");
+    expect(item.repository.getMission(item.context.mission.id)?.status).toBe("VERIFYING");
+    const outcome = item.completion.finishModel(item.context.mission.id, pending,
+      { status: "PASS", reasonCode: "independent_evidence_pass", gaps: [] });
     expect(outcome.action).toBe("COMPLETE");
     expect(item.repository.getMission(item.context.mission.id)?.status).toBe("COMPLETED");
     expect(item.repository.latestVerificationResult(item.context.mission.id)?.status).toBe("PASS");
+  });
+
+  test("deterministic PASS cannot complete when the independent verifier rejects the candidate", () => {
+    const item = fixture("write result.txt content VERIFY_ME_20260812");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = item.repository.getAcceptanceContract(mission.id)!;
+    const path = join(item.root, "result.txt");
+    contract.requirements = [requirement("REQ_FILE", "FILE_EXACT", { path, content: "VERIFY_ME_20260812" })];
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    writeFileSync(path, "VERIFY_ME_20260812");
+    const pending = item.completion.begin(mission.id, "verified", item.root);
+    expect(pending.action).toBe("MODEL_VERIFY");
+    if (pending.action !== "MODEL_VERIFY") throw new Error("independent verifier was not routed");
+
+    const rejected = item.completion.finishModel(mission.id, pending,
+      { status: "FAIL_RECOVERABLE", reasonCode: "independent_evidence_rejected",
+        gaps: ["candidate final does not explain the durable evidence"] });
+
+    expect(rejected.action).toBe("REPAIR");
+    expect(item.repository.getMission(mission.id)?.status).not.toBe("COMPLETED");
+    expect(item.repository.latestVerificationResult(mission.id)?.status).toBe("FAIL_RECOVERABLE");
   });
 
   test("repository rejects VERIFYING to COMPLETED without a matching PASS", () => {
@@ -1066,7 +1093,11 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
       return result;
     };
     const completion = new MissionCompletionCoordinator(item.recovery, verifier);
-    const outcome = completion.begin(mission.id, "PHASE6_FINAL_USER_ACCEPTANCE_PASS", "C:\\Users\\PC");
+    const pending = completion.begin(mission.id, "PHASE6_FINAL_USER_ACCEPTANCE_PASS", "C:\\Users\\PC");
+    expect(pending.action).toBe("MODEL_VERIFY");
+    if (pending.action !== "MODEL_VERIFY") throw new Error("independent verifier was not routed");
+    const outcome = completion.finishModel(mission.id, pending,
+      { status: "PASS", reasonCode: "independent_evidence_pass", gaps: [] });
     expect(outcome.action).toBe("REPAIR");
     expect(item.repository.getMission(mission.id)?.status).not.toBe("COMPLETED");
     expect(readFileSync(target, "utf8")).toBe("byte-exact ASCII：");
@@ -1161,7 +1192,11 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     const target = join(item.root, filename);
     writeFileSync(target, "PHASE5_RETEST_OK");
     completedOperation(item, `[IO.File]::ReadAllBytes('${target}')`);
-    const completed = item.completion.begin(mission.id, "已创建、重新读取并精确验证文件。", "C:\\Users\\PC");
+    const pending = item.completion.begin(mission.id, "已创建、重新读取并精确验证文件。", "C:\\Users\\PC");
+    expect(pending.action).toBe("MODEL_VERIFY");
+    if (pending.action !== "MODEL_VERIFY") throw new Error("independent verifier was not routed");
+    const completed = item.completion.finishModel(mission.id, pending,
+      { status: "PASS", reasonCode: "independent_evidence_pass", gaps: [] });
     expect(completed.action).toBe("COMPLETE");
     expect(item.repository.getMission(mission.id)?.status).toBe("COMPLETED");
     const results = item.repository.listVerificationResults(mission.id);
@@ -1188,6 +1223,12 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
       calls += 1; await emit({ type: "thread.started", thread_id: "thread-phase5-real-desktop" });
       if (calls === 1) {
         await emit({ type: "item.completed", item: { id: "false-final", type: "agent_message", text: "任务已经完成。" } });
+      } else if (options.prompt.includes("independent completion verifier")) {
+        const nonce = /<ZLP_VERIFY nonce="([a-f0-9]{32})">/.exec(options.prompt)?.[1];
+        if (!nonce) throw new Error("verifier nonce missing");
+        await emit({ type: "item.completed", item: { id: "verifier", type: "agent_message",
+          text: `<ZLP_VERIFY nonce="${nonce}"><RESULT>PASS</RESULT><REASON_CODE>verified</REASON_CODE>`
+            + `<GAPS>NONE</GAPS></ZLP_VERIFY nonce="${nonce}">` } });
       } else {
         expect(options.prompt).toContain(JSON.stringify(desktopPath));
         expect(options.prompt).not.toContain(`\"allowedWriteTargets\":[${JSON.stringify(cwdPath)}]`);
@@ -1218,11 +1259,17 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
         if (Date.now() - started > 5_000) throw new Error("real Desktop Phase 5 E2E timed out");
         await Bun.sleep(10);
       }
-      expect(calls).toBe(2); expect(writes).toBe(1);
+      expect(calls).toBe(3); expect(writes).toBe(1);
       expect(readFileSync(desktopPath, "utf8")).toBe("PHASE5_CANONICAL_OK");
       expect(existsSync(cwdPath)).toBe(false);
       const mission = repository.database.sqlite.query("SELECT id FROM missions").get() as { id: string };
       expect(repository.getMission(mission.id)?.status).toBe("COMPLETED");
+      const verifierRoute = repository.listCheckpoints(mission.id).find(checkpoint =>
+        (checkpoint.state as { missionEvent?: string }).missionEvent === "MISSION_MODEL_VERIFIER_ROUTED");
+      expect(verifierRoute?.state).toMatchObject({ independentVerifierTurn: true });
+      expect((verifierRoute?.state as { requirementIds?: string[] }).requirementIds)
+        .toEqual(expect.arrayContaining(repository.getAcceptanceContract(mission.id)!.requirements
+          .map(value => value.requirementId)));
       const results = repository.listVerificationResults(mission.id);
       expect(results.map(value => value.status)).toEqual(["FAIL_RECOVERABLE", "PASS"]);
       expect(results.at(-1)?.repairAttempt).toBe(1);
@@ -1282,6 +1329,12 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
       await emit({ type: "thread.started", thread_id: "thread-phase5-manager" });
       if (calls === 1) {
         await emit({ type: "item.completed", item: { id: "premature", type: "agent_message", text: "任务已经完成。" } });
+      } else if (options.prompt.includes("independent completion verifier")) {
+        const nonce = /<ZLP_VERIFY nonce="([a-f0-9]{32})">/.exec(options.prompt)?.[1];
+        if (!nonce) throw new Error("verifier nonce missing");
+        await emit({ type: "item.completed", item: { id: "verifier", type: "agent_message",
+          text: `<ZLP_VERIFY nonce="${nonce}"><RESULT>PASS</RESULT><REASON_CODE>verified</REASON_CODE>`
+            + `<GAPS>NONE</GAPS></ZLP_VERIFY nonce="${nonce}">` } });
       } else {
         expect(options.prompt).toContain("verification_gap_repair");
         writeFileSync(join(root, "result.txt"), "VERIFY_ME_20260812");
@@ -1305,7 +1358,7 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
       await Bun.sleep(10);
     }
     const messages = database.listMessages(conversation.id);
-    expect(calls).toBe(2);
+    expect(calls).toBe(3);
     expect(prompts[1]).toContain("result.txt");
     expect(messages.filter(value => value.eventType === "ASSISTANT").map(value => value.content))
       .toEqual(["已创建并核对 result.txt，内容为 VERIFY_ME_20260812。"]);

@@ -27,13 +27,12 @@ export class MissionCompletionCoordinator {
     this.recovery.beginVerification(missionId, candidateFinal);
     const deterministic = this.verifier.verifyDeterministic(missionId, cwd, candidateFinal);
     const candidateFinalHash = sha256(candidateFinal);
-    if (!deterministic.gaps.length && deterministic.status !== "WAITING_USER"
-      && deterministic.modelAssistedPending.length) {
+    if (!deterministic.gaps.length && deterministic.status !== "WAITING_USER") {
       const nonce = verifierNonce();
       const context = this.recovery.beginModelVerifierAttempt(missionId);
       return { action: "MODEL_VERIFY", nonce, candidateFinal, candidateFinalHash, deterministic, cwd, context,
         prompt: modelVerifierPrompt({ nonce, contract: deterministic.contract, candidateFinal,
-          evidence: deterministic.evidence, requirements: deterministic.modelAssistedPending }) };
+          evidence: deterministic.evidence, requirements: deterministic.contract.requirements }) };
     }
     return this.finish(missionId, candidateFinal, candidateFinalHash, deterministic, cwd);
   }
@@ -44,14 +43,13 @@ export class MissionCompletionCoordinator {
     const deterministic = this.verifier.verifyDeterministic(missionId, cwd, candidate.text);
     const mission = this.recovery.repository.getMission(missionId);
     if (mission?.status !== "VERIFYING") this.recovery.beginVerification(missionId, candidate.text);
-    if (!deterministic.gaps.length && deterministic.status !== "WAITING_USER"
-      && deterministic.modelAssistedPending.length) {
+    if (!deterministic.gaps.length && deterministic.status !== "WAITING_USER") {
       const nonce = verifierNonce();
       const context = this.recovery.beginModelVerifierAttempt(missionId, "mission-verifier-restart");
       return { action: "MODEL_VERIFY", nonce, candidateFinal: candidate.text, candidateFinalHash: candidate.hash, cwd,
         deterministic, context, prompt: modelVerifierPrompt({ nonce, contract: deterministic.contract,
           candidateFinal: candidate.text, evidence: deterministic.evidence,
-          requirements: deterministic.modelAssistedPending }) };
+          requirements: deterministic.contract.requirements }) };
     }
     return this.finish(missionId, candidate.text, candidate.hash, deterministic, cwd);
   }

@@ -1581,7 +1581,7 @@ export class ConversationManager {
             executionModel: conversation.model,
             originallySelectedModel: routing?.selectedModel ?? conversation.model,
             independentVerifierTurn: true, differentModelRoute: verifierModel !== conversation.model,
-            requirementIds: verification.deterministic.modelAssistedPending.map(value => value.requirementId),
+            requirementIds: verification.deterministic.contract.requirements.map(value => value.requirementId),
             evidenceRefs: verification.deterministic.evidence.map(value => value.evidenceId),
             verificationInputSha256: createHash("sha256").update(JSON.stringify({
               requirements: verification.deterministic.modelAssistedPending,

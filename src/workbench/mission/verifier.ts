@@ -788,8 +788,10 @@ export class MissionVerifier {
       expected: "semantic requirement satisfied", actual: description,
       repairInstruction: `Resolve only this semantic verification gap: ${description}`,
     }));
+    // Deterministic evidence is necessary but never sufficient for Mission completion. Every
+    // candidate must also carry an explicit decision from the independent verifier turn.
     const status = deterministic.status === "WAITING_USER" || deterministic.gaps.length ? deterministic.status
-      : deterministic.modelAssistedPending.length ? modelDecision?.status ?? "FAIL_RECOVERABLE" : "PASS";
+      : modelDecision?.status ?? "FAIL_RECOVERABLE";
     const modelEvidenceRefs = deterministic.evidence.map(value => value.evidenceId);
     return { verificationId: randomUUID(), missionId, checkedAt: new Date().toISOString(),
       contractVersion: deterministic.contract.contractVersion, status,
