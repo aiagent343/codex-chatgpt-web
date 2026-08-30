@@ -514,6 +514,48 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     expect(item.verifier.verifyDeterministic(item.context.mission.id, item.root).status).toBe("PASS");
   });
 
+  test("architecture-document acceptance rejects a ready PPTX and requires a matching Markdown artifact", () => {
+    const item = fixture("请生成一份架构文档");
+    const pptxPath = join(item.root, "wrong-type.pptx");
+    const pptxBytes = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
+    writeFileSync(pptxPath, pptxBytes);
+    const pptxId = randomUUID();
+    item.database.createArtifact({ id: pptxId, conversationId: item.conversation.id, turnId: "pptx-turn", type: "pptx",
+      filename: "wrong-type.pptx", absolutePath: pptxPath,
+      mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation" });
+    item.database.updateArtifact(pptxId, { status: "ready", sizeBytes: pptxBytes.length,
+      sha256: createHash("sha256").update(pptxBytes).digest("hex") });
+    expect(item.verifier.verifyDeterministic(item.context.mission.id, item.root).status).toBe("FAIL_RECOVERABLE");
+    const markdownPath = join(item.root, "architecture.md");
+    const markdownBytes = Buffer.from(`# Architecture
+
+## Goals and scope
+Bounded goal.
+
+## System components
+Harness and Provider.
+
+## Data flow and interfaces
+Durable Turn flow.
+
+## Security and permissions
+Harness owns authorization.
+
+## Reliability and recovery
+Checkpoint recovery.
+
+## Testing and acceptance
+Independent verification.
+`, "utf8");
+    writeFileSync(markdownPath, markdownBytes);
+    const markdownId = randomUUID();
+    item.database.createArtifact({ id: markdownId, conversationId: item.conversation.id, turnId: "markdown-turn",
+      type: "markdown", filename: "architecture.md", absolutePath: markdownPath, mimeType: "text/markdown; charset=utf-8" });
+    item.database.updateArtifact(markdownId, { status: "ready", sizeBytes: markdownBytes.length,
+      sha256: createHash("sha256").update(markdownBytes).digest("hex") });
+    expect(item.verifier.verifyDeterministic(item.context.mission.id, item.root).status).toBe("PASS");
+  });
+
   test("UNKNOWN non-idempotent side effect enters WAITING_USER", () => {
     const item = fixture("perform action"); const mission = item.repository.getMission(item.context.mission.id)!;
     const operation = item.repository.prepareOperation({ missionId: mission.id, stepId: item.context.step.id,

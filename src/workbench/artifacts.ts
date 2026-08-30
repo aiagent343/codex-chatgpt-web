@@ -1,17 +1,20 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { parseArtifactResult } from "../artifacts/cli";
 import { assertArtifactPath, generatePptx, PPTX_MIME, validatePptx } from "../artifacts/pptx";
 import { parsePresentationMarkdown, presentationFilename } from "../artifacts/semantic-presentation";
-import type { ArtifactGenerationRequest, ArtifactGenerationResult } from "../artifacts/types";
+import { architectureDocumentFilename, MARKDOWN_MIME, validateArchitectureMarkdown } from "../artifacts/semantic-document";
+import type { ArtifactGenerationRequest, ArtifactGenerationResult, ArtifactType } from "../artifacts/types";
 import type { ArtifactRecord, PublicArtifactRecord } from "./types";
 import { WorkbenchDatabase } from "./database";
 
 const PPTX_INTENT = /(?:\bpptx?\b|power\s*point|幻灯片|演示文稿|做成\s*(?:一份|一个)?\s*ppt)/iu;
+const ARCHITECTURE_DOCUMENT_INTENT = /(?:(?:生成|创建|编写|撰写|制作|输出|交付|做|需要|想要)(?:一份|一个)?[^\n]{0,24}(?:架构文档|架构设计文档|技术架构文档)|(?:write|create|generate|produce|deliver|need|want)[^\n]{0,24}(?:architecture|system\s+design)\s+(?:document|doc))/iu;
 
 export interface PreparedArtifact {
   artifactId: string;
+  type: ArtifactType;
   requestPath: string;
   specPath: string;
   request: ArtifactGenerationRequest;
@@ -63,11 +66,22 @@ export class ArtifactService {
     return PPTX_INTENT.test(prompt);
   }
 
-  prepare(conversationId: string, turnId: string): PreparedArtifact {
+  requestType(prompt: string): ArtifactType | null {
+    if (this.isPresentationRequest(prompt)) return "pptx";
+    return ARCHITECTURE_DOCUMENT_INTENT.test(prompt) ? "markdown" : null;
+  }
+
+  prepareForPrompt(conversationId: string, turnId: string, prompt: string): PreparedArtifact | null {
+    const type = this.requestType(prompt);
+    return type ? this.prepare(conversationId, turnId, type) : null;
+  }
+
+  prepare(conversationId: string, turnId: string, type: ArtifactType = "pptx"): PreparedArtifact {
     const artifactId = randomUUID();
     const nonce = randomBytes(32).toString("base64url");
     const request: ArtifactGenerationRequest = {
       schemaVersion: 1,
+      type,
       artifactId,
       conversationId,
       turnId,
@@ -75,22 +89,24 @@ export class ArtifactService {
       outputRoot: this.root,
     };
     const requestPath = join(this.requestRoot, `${turnId}.json`);
-    const specPath = join(this.requestRoot, `${turnId}.presentation.md`);
+    const specPath = join(this.requestRoot, `${turnId}.${type === "pptx" ? "presentation" : "architecture"}.md`);
     writeFileSync(requestPath, `${JSON.stringify(request)}\n`, { encoding: "utf8", mode: 0o600 });
-    const planned = assertArtifactPath(this.root, join(this.root, conversationId, artifactId, "presentation.pptx"));
+    const plannedFilename = type === "pptx" ? "presentation.pptx" : "architecture-document.md";
+    const planned = assertArtifactPath(this.root, join(this.root, conversationId, artifactId, plannedFilename));
     this.database.createArtifact({
       id: artifactId,
       conversationId,
       turnId,
-      type: "pptx",
-      filename: "presentation.pptx",
+      type,
+      filename: plannedFilename,
       absolutePath: planned,
-      mimeType: PPTX_MIME,
+      mimeType: type === "pptx" ? PPTX_MIME : MARKDOWN_MIME,
     });
-    return { artifactId, requestPath, specPath, request };
+    return { artifactId, type, requestPath, specPath, request };
   }
 
   finishFromToolOutput(prepared: PreparedArtifact, output: string): ArtifactRecord | null {
+    if (prepared.type !== "pptx") return null;
     const result = parseArtifactResult(output);
     if (!result) return null;
     this.assertResult(prepared, result);
@@ -127,6 +143,7 @@ export class ArtifactService {
     assistantText: string,
   ): Promise<{ record: ArtifactRecord; displayText: string }> {
     try {
+      if (prepared.type === "markdown") return this.finishMarkdownFromAssistant(prepared, assistantText);
       const extracted = extractPresentationEnvelope(assistantText, prepared.request.nonce);
       writeFileSync(prepared.specPath, `${extracted.markdown}\n`, { encoding: "utf8", mode: 0o600 });
       const spec = parsePresentationMarkdown(extracted.markdown);
@@ -152,6 +169,43 @@ export class ArtifactService {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.database.updateArtifact(prepared.artifactId, { status: "failed", error: message.slice(0, 2_000) });
+      throw error;
+    }
+  }
+
+  private finishMarkdownFromAssistant(
+    prepared: PreparedArtifact,
+    assistantText: string,
+  ): { record: ArtifactRecord; displayText: string } {
+    const parsed = validateArchitectureMarkdown(assistantText);
+    const filename = architectureDocumentFilename(parsed.title);
+    const directory = assertArtifactPath(this.root, join(this.root, prepared.request.conversationId, prepared.artifactId));
+    mkdirSync(directory, { recursive: true });
+    const absolutePath = assertArtifactPath(this.root, resolve(directory, filename));
+    const temporaryPath = assertArtifactPath(this.root, resolve(directory, `.${filename}.${prepared.request.nonce}.tmp`));
+    try {
+      writeFileSync(temporaryPath, parsed.markdown, { encoding: "utf8", mode: 0o600, flag: "wx" });
+      renameSync(temporaryPath, absolutePath);
+      const readback = validateArchitectureMarkdown(readFileSync(absolutePath, "utf8"));
+      if (readback.validation.sha256 !== parsed.validation.sha256
+        || readback.validation.sizeBytes !== parsed.validation.sizeBytes) {
+        throw new Error("Architecture document failed deterministic UTF-8 readback validation");
+      }
+      const record = this.database.updateArtifact(prepared.artifactId, {
+        filename,
+        absolutePath,
+        sizeBytes: parsed.validation.sizeBytes,
+        sha256: parsed.validation.sha256,
+        status: "ready",
+        backend: "deterministic-markdown",
+        slideCount: null,
+        error: null,
+      });
+      if (!record) throw new Error("Artifact registry row disappeared during generation");
+      return { record, displayText: `Markdown 架构文档已生成：${filename}` };
+    } catch (error) {
+      try { unlinkSync(temporaryPath); } catch {}
+      try { unlinkSync(absolutePath); } catch {}
       throw error;
     }
   }
@@ -221,6 +275,7 @@ export class ArtifactService {
       || result.conversationId !== prepared.request.conversationId
       || result.turnId !== prepared.request.turnId
       || result.nonce !== prepared.request.nonce
+      || prepared.type !== "pptx"
       || result.type !== "pptx"
       || result.mimeType !== PPTX_MIME) {
       throw new Error("Artifact result did not match its one-time registry request");
@@ -230,6 +285,8 @@ export class ArtifactService {
   private assertRegisteredPath(record: ArtifactRecord): void {
     const actual = assertArtifactPath(this.root, record.absolutePath);
     const owner = resolve(this.root, record.conversationId, record.id);
-    if (dirname(actual) !== owner || !actual.endsWith(".pptx")) throw new Error("Artifact registry path is invalid");
+    const validExtension = record.type === "pptx" ? actual.toLowerCase().endsWith(".pptx")
+      : record.type === "markdown" && actual.toLowerCase().endsWith(".md");
+    if (dirname(actual) !== owner || !validExtension) throw new Error("Artifact registry path is invalid");
   }
 }

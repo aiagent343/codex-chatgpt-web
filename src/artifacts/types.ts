@@ -1,5 +1,5 @@
 export type ArtifactStatus = "generating" | "ready" | "failed";
-export type ArtifactType = "pptx";
+export type ArtifactType = "pptx" | "markdown";
 
 export interface PresentationSlideSpec {
   title: string;
@@ -22,6 +22,7 @@ export interface PptxValidation {
 
 export interface ArtifactGenerationRequest {
   schemaVersion: 1;
+  type: ArtifactType;
   artifactId: string;
   conversationId: string;
   turnId: string;

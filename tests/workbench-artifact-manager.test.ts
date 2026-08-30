@@ -47,6 +47,52 @@ describe("Workbench PPTX integration", () => {
     database.close();
   });
 
+  test("registers a deterministic Markdown architecture document on the same artifact timeline", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-manager-architecture-artifact-"));
+    roots.push(root);
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const artifacts = new ArtifactService(database, join(root, "artifacts"));
+    const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b09082e";
+    const runner: CodexRunner = {
+      cliVersion: "0.146.1",
+      async runTurn(options, emit) {
+        expect(options.artifactType).toBe("markdown");
+        await emit({ type: "thread.started", thread_id: threadId });
+        await emit({ type: "item.completed", item: { id: "architecture", type: "agent_message", text: `# 可恢复 Agent 架构
+
+## 目标与范围
+Codex Harness 是唯一语义 Agent。
+
+## 系统组件
+Workbench、Runtime 和 Browser Provider 分层。
+
+## 数据流与接口
+Turn、Operation 与 Tool Result 形成持久链路。
+
+## 安全与权限
+Harness 独占授权，网页模型不能越权。
+
+## 可靠性与恢复
+同一 thread 从 checkpoint 恢复且不重复 operation。
+
+## 测试与验收
+oracle 与 independent verifier 共同闭环。
+` } });
+        return { exitCode: 0, threadId, stderr: "", cancelled: false };
+      },
+    };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(root, "workbench.log")), artifacts);
+    const owner = manager.createConversation({ cwd: process.cwd() });
+    await manager.submitTurn(owner.id, "请生成一份架构文档并提供下载");
+    for (let index = 0; index < 500 && manager.activeTurnCount(); index += 1) await Bun.sleep(10);
+    expect(database.listArtifacts(owner.id)[0]).toMatchObject({
+      type: "markdown", status: "ready", backend: "deterministic-markdown", slideCount: null,
+    });
+    expect(database.listMessages(owner.id).find(message => message.eventType === "ASSISTANT")?.content)
+      .toContain("Markdown 架构文档已生成");
+    database.close();
+  });
+
   test("marks a stopped presentation request failed without dispatching a generator", async () => {
     const root = mkdtempSync(join(tmpdir(), "cww-manager-artifact-stop-"));
     roots.push(root);

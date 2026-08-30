@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { Database as BunDatabase } from "bun:sqlite";
+import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ARTIFACT_RESULT_PREFIX, parseArtifactResult } from "../src/artifacts/cli";
 import { generatePptx, powerPointComAvailable, PPTX_MIME, validatePptx } from "../src/artifacts/pptx";
 import { parsePresentationMarkdown, presentationFilename } from "../src/artifacts/semantic-presentation";
+import { architectureDocumentFilename, MARKDOWN_MIME, validateArchitectureMarkdown } from "../src/artifacts/semantic-document";
 import type { ArtifactGenerationResult } from "../src/artifacts/types";
 import { ArtifactService, extractPresentationEnvelope } from "../src/workbench/artifacts";
 import { WorkbenchDatabase } from "../src/workbench/database";
@@ -31,6 +33,29 @@ function markdown(slides = 10): string {
       "- 每页只表达一个核心判断",
     ].join("\n")),
   ].join("\n\n");
+}
+
+function architectureMarkdown(): string {
+  return `# 智罗盘AI 架构设计
+
+## 目标与范围
+Codex Harness 是唯一语义 Agent。
+
+## 系统组件
+Workbench、Runtime 与 Browser Provider 分层运行。
+
+## 数据流与接口
+Turn 进入 Harness，工具结果持久化后再交给模型继续推理。
+
+## 安全与权限
+Browser ChatGPT 只提供模型能力，不能决定工具授权。
+
+## 可靠性与恢复
+Mission 从 checkpoint 在同一 thread 恢复，不重复不可重放 operation。
+
+## 测试与验收
+确定性 oracle 与独立 verifier 必须同时通过。
+`;
 }
 
 function conversation(database: WorkbenchDatabase, id?: string) {
@@ -146,6 +171,78 @@ describe("PPTX artifact generation", () => {
     expect(() => parsePresentationMarkdown("no headings")).toThrow("needs Markdown headings");
     expect(() => parsePresentationMarkdown("# Deck only")).toThrow("content slides");
     expect(parseArtifactResult("not a marker")).toBeNull();
+  });
+});
+
+describe("Markdown architecture artifact generation", () => {
+  test("validates required architecture sections and derives a safe filename", () => {
+    const parsed = validateArchitectureMarkdown(architectureMarkdown());
+    expect(parsed.validation.architectureSections).toEqual([
+      "scope", "components", "data-flow", "security", "reliability", "verification",
+    ]);
+    expect(parsed.validation.sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(architectureDocumentFilename(parsed.title)).toBe("智罗盘AI_架构设计.md");
+    expect(() => validateArchitectureMarkdown("# 标题\n\n## 只有一节\n内容")).toThrow("six level-2 sections");
+  });
+
+  test("atomically persists, hashes, reloads, and owns a Markdown artifact", async () => {
+    const data = root();
+    const databasePath = join(data, "workbench.sqlite");
+    let database = new WorkbenchDatabase(databasePath);
+    const owner = conversation(database);
+    let service = new ArtifactService(database, join(data, "artifacts"));
+    expect(service.requestType("检查现有架构文档是否完整")).toBeNull();
+    expect(service.requestType("review the current architecture document")).toBeNull();
+    expect(service.requestType("请生成一份架构文档并给我下载")).toBe("markdown");
+    expect(service.requestType("create an architecture document for download")).toBe("markdown");
+    const prepared = service.prepare(owner.id, crypto.randomUUID(), "markdown");
+    const completed = await service.finishFromAssistant(prepared, architectureMarkdown());
+    expect(completed.record).toMatchObject({ type: "markdown", status: "ready", mimeType: MARKDOWN_MIME,
+      backend: "deterministic-markdown" });
+    expect(readFileSync(completed.record.absolutePath, "utf8")).toBe(validateArchitectureMarkdown(architectureMarkdown()).markdown);
+    expect(completed.record.sizeBytes).not.toBeNull();
+    expect(service.fileBytes(completed.record).byteLength).toBe(completed.record.sizeBytes!);
+    database.close();
+
+    database = new WorkbenchDatabase(databasePath);
+    service = new ArtifactService(database, join(data, "artifacts"));
+    expect(service.listPublic(owner.id)[0]).toMatchObject({ type: "markdown", exists: true, status: "ready" });
+    database.close();
+  });
+
+  test("fails closed and removes unregistered files for an invalid architecture document", async () => {
+    const data = root();
+    const database = new WorkbenchDatabase(join(data, "workbench.sqlite"));
+    const owner = conversation(database);
+    const service = new ArtifactService(database, join(data, "artifacts"));
+    const prepared = service.prepare(owner.id, crypto.randomUUID(), "markdown");
+    await expect(service.finishFromAssistant(prepared, "# 伪架构\n\n## 目标\n不足")).rejects.toThrow();
+    const failed = database.getArtifact(prepared.artifactId)!;
+    expect(failed.status).toBe("failed");
+    expect(existsSync(failed.absolutePath)).toBe(false);
+    database.close();
+  });
+
+  test("upgrades the installed PPTX-only artifact table before registering Markdown", () => {
+    const data = root();
+    const databasePath = join(data, "workbench.sqlite");
+    const legacy = new BunDatabase(databasePath, { create: true });
+    legacy.exec(`CREATE TABLE artifacts (
+      id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+      type TEXT NOT NULL CHECK (type IN ('pptx')), filename TEXT NOT NULL, absolute_path TEXT NOT NULL,
+      mime_type TEXT NOT NULL, size_bytes INTEGER, sha256 TEXT,
+      status TEXT NOT NULL CHECK (status IN ('generating','ready','failed')), backend TEXT, slide_count INTEGER,
+      error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(conversation_id, turn_id, id));`);
+    legacy.close();
+    const database = new WorkbenchDatabase(databasePath);
+    const owner = conversation(database);
+    expect(() => database.createArtifact({ id: crypto.randomUUID(), conversationId: owner.id,
+      turnId: crypto.randomUUID(), type: "markdown", filename: "architecture.md",
+      absolutePath: join(data, "architecture.md"), mimeType: MARKDOWN_MIME })).not.toThrow();
+    const schema = database.sqlite.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='artifacts'")
+      .get() as { sql: string };
+    expect(schema.sql).toContain("'markdown'");
+    database.close();
   });
 });
 

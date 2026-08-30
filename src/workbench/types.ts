@@ -121,7 +121,7 @@ export interface ArtifactRecord {
   id: string;
   conversationId: string;
   turnId: string;
-  type: "pptx";
+  type: "pptx" | "markdown";
   filename: string;
   absolutePath: string;
   mimeType: string;
@@ -207,6 +207,7 @@ export interface RunTurnOptions {
   effort: string;
   threadId?: string;
   artifactNonce?: string;
+  artifactType?: "pptx" | "markdown";
   /** Per-run native Codex compaction threshold for bounded same-thread continuity turns. */
   modelAutoCompactTokenLimit?: number;
 }

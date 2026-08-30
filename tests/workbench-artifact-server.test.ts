@@ -52,6 +52,32 @@ describe("Workbench artifact HTTP API", () => {
     expect(download.status).toBe(200);
     expect(download.headers.get("content-type")).toContain("presentationml.presentation");
     expect((await download.arrayBuffer()).byteLength).toBe(generated.validation.sizeBytes);
+    const markdownPrepared = handle.artifacts.prepare(owner.id, crypto.randomUUID(), "markdown");
+    const markdown = await handle.artifacts.finishFromAssistant(markdownPrepared, `# 下载测试架构
+
+## 目标与范围
+生成可下载架构文档。
+
+## 系统组件
+Harness 与 Provider 分层。
+
+## 数据流与接口
+Turn 经过持久化操作账本。
+
+## 安全与权限
+Harness 独占工具授权。
+
+## 可靠性与恢复
+Checkpoint 支持同线程恢复。
+
+## 测试与验收
+哈希和回读必须一致。
+`);
+    const markdownDownload = await fetch(`${handle.url}/api/conversations/${owner.id}/artifacts/${markdownPrepared.artifactId}/download`, { headers });
+    expect(markdownDownload.status).toBe(200);
+    expect(markdownDownload.headers.get("content-type")).toContain("text/markdown");
+    expect(markdownDownload.headers.get("content-disposition")).toContain(encodeURIComponent(markdown.record.filename));
+    expect(await markdownDownload.text()).toContain("# 下载测试架构");
     expect((await fetch(`${handle.url}/api/conversations/${other.id}/artifacts/${prepared.artifactId}/download`, { headers })).status).toBe(404);
     expect((await fetch(`${handle.url}/api/artifacts/download?path=${encodeURIComponent(output)}`, { headers })).status).toBe(404);
     expect(html).toContain("workbench-csrf");

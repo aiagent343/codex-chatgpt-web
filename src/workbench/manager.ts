@@ -352,8 +352,7 @@ export class ConversationManager {
       ...(threadId ? { threadId } : {}) }, () => {
       const runId = randomUUID();
       const controller = new AbortController();
-      const artifact = this.artifacts?.isPresentationRequest(mission.goal)
-        ? this.artifacts.prepare(conversation.id, runId) : null;
+      const artifact = this.artifacts?.prepareForPrompt(conversation.id, runId, mission.goal) ?? null;
       this.active = { conversationId: conversation.id, controller, runId, artifact,
         missionId: mission.id, attemptId: repair.context.attempt.id };
       this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
@@ -533,9 +532,7 @@ export class ConversationManager {
       this.database.updateConversation(conversationId, { title: deterministicTitle(prompt) });
     }
     const runId = randomUUID();
-    const artifact = this.artifacts?.isPresentationRequest(prompt)
-      ? this.artifacts.prepare(conversationId, runId)
-      : null;
+    const artifact = this.artifacts?.prepareForPrompt(conversationId, runId, prompt) ?? null;
     const controller = new AbortController();
     let desktop: { path: string } | undefined;
     try {
@@ -996,6 +993,7 @@ export class ConversationManager {
         effort: conversation.effort,
         ...(conversation.codexThreadId ? { threadId: conversation.codexThreadId } : {}),
         ...(artifact ? { artifactNonce: artifact.request.nonce } : {}),
+        ...(artifact ? { artifactType: artifact.type } : {}),
         ...(this.active?.runId === runId && this.active.missionId
           ? { modelAutoCompactTokenLimit: this.autonomousMode
             ?.checkpointAutoCompactTokenLimit(this.active.missionId) }
@@ -1093,7 +1091,7 @@ export class ConversationManager {
           const framedPlan = activeMissionId ? this.autonomousMode?.isFramedPlan(activeMissionId, assistantText) : false;
           if (!framedPlan && artifact && this.artifacts) {
             const completion = await this.artifacts.finishFromAssistant(artifact, assistantText);
-            assistantText = completion.displayText || `PPTX 已生成：${completion.record.filename}`;
+            assistantText = completion.displayText || `产物已生成：${completion.record.filename}`;
             this.logger.write("info", "artifact.completed", {
               conversationId: conversation.id,
               runId,
@@ -1184,7 +1182,7 @@ export class ConversationManager {
           return;
         }
         if (artifact && this.artifacts) {
-          this.artifacts.failIfPending(artifact, "Codex completed without invoking the PPTX artifact generator.");
+          this.artifacts.failIfPending(artifact, "Codex completed without producing a valid registered artifact.");
         }
         if (activeMissionId && this.completion) {
           this.publishStatus(conversation.id, "正在验证任务完成情况…", "mission_verifying", { runId, missionId: activeMissionId });
@@ -1516,8 +1514,7 @@ export class ConversationManager {
       stepId: decision.context.step.id, attemptId: decision.context.attempt.id, threadId }, () => {
       const nextRunId = randomUUID();
       const nextController = new AbortController();
-      const artifact = this.artifacts?.isPresentationRequest(decision.context.mission.goal)
-        ? this.artifacts.prepare(conversation.id, nextRunId) : null;
+      const artifact = this.artifacts?.prepareForPrompt(conversation.id, nextRunId, decision.context.mission.goal) ?? null;
       this.active = { conversationId: conversation.id, controller: nextController, runId: nextRunId, artifact,
         missionId: activeMissionId, attemptId: decision.context.attempt.id };
       this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
@@ -1565,8 +1562,7 @@ export class ConversationManager {
       stepId: outcome.context.step.id, attemptId: outcome.context.attempt.id, threadId }, () => {
       const nextRunId = randomUUID();
       const nextController = new AbortController();
-      const artifact = this.artifacts?.isPresentationRequest(outcome.context.mission.goal)
-        ? this.artifacts.prepare(conversation.id, nextRunId) : null;
+      const artifact = this.artifacts?.prepareForPrompt(conversation.id, nextRunId, outcome.context.mission.goal) ?? null;
       this.active = { conversationId: conversation.id, controller: nextController, runId: nextRunId, artifact,
         missionId: activeMissionId, attemptId: outcome.context.attempt.id };
       this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
@@ -1796,8 +1792,7 @@ export class ConversationManager {
         const nextRunId = randomUUID();
         const nextController = new AbortController();
         const repairArtifact = this.artifacts && this.missionRecovery
-          && this.artifacts.isPresentationRequest(outcome.context.mission.goal)
-          ? this.artifacts.prepare(repairConversation.id, nextRunId) : null;
+          ? this.artifacts.prepareForPrompt(repairConversation.id, nextRunId, outcome.context.mission.goal) : null;
         this.active = { conversationId: repairConversation.id, controller: nextController, runId: nextRunId,
           artifact: repairArtifact, missionId: outcome.context.mission.id, attemptId: outcome.context.attempt.id };
         void this.executeTurn({ ...repairConversation, ...(threadId ? { codexThreadId: threadId } : {}) },

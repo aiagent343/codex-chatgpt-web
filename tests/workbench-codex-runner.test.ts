@@ -64,4 +64,13 @@ describe("Workbench Codex runner contract", () => {
     expect(prompt).not.toContain("ZHILUOPAN_ARTIFACT_RUNTIME");
     expect(prompt).not.toContain("Set-Content");
   });
+
+  test("requests a Harness-owned architecture document artifact without shell file writes", () => {
+    const prompt = artifactAwarePrompt({ ...base, artifactNonce: "a".repeat(43), artifactType: "markdown" });
+    expect(prompt).toContain("架构文档文件请求");
+    expect(prompt).toContain("Codex Harness 负责工具授权");
+    expect(prompt).toContain("最终回答只返回完整 Markdown 文档");
+    expect(prompt).toContain("目标/范围、组件/模块、数据流/接口、安全/权限、可靠性/恢复、测试/验收");
+    expect(prompt).toContain("不要用 shell 写文件");
+  });
 });

@@ -20,6 +20,7 @@ function readRequest(pathname: string): ArtifactGenerationRequest {
   if (!isAbsolute(pathname) || !existsSync(pathname)) throw new Error("Artifact request descriptor is missing");
   const parsed = JSON.parse(readFileSync(pathname, "utf8")) as Partial<ArtifactGenerationRequest>;
   if (parsed.schemaVersion !== 1
+    || parsed.type !== "pptx"
     || !parsed.artifactId || !UUID_PATTERN.test(parsed.artifactId)
     || !parsed.conversationId || !UUID_PATTERN.test(parsed.conversationId)
     || !parsed.turnId || !UUID_PATTERN.test(parsed.turnId)

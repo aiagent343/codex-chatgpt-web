@@ -273,7 +273,11 @@ export function createAcceptanceContract(input: {
   });
   if (/\b(pptx|powerpoint|slide deck)\b|PPT|幻灯片|演示文稿/i.test(goal)) {
     addRequirement(requirements, { description: "Requested presentation artifact is registered, present, and valid",
-      type: "ARTIFACT_READY", required: true, verificationMode: "ARTIFACT_EVIDENCE" });
+      type: "ARTIFACT_READY", required: true, verificationMode: "ARTIFACT_EVIDENCE", expected: { artifactType: "pptx" } });
+  }
+  if (/(?:架构文档|架构设计文档|技术架构文档|architecture\s+(?:document|doc)|system\s+design\s+(?:document|doc))/i.test(goal)) {
+    addRequirement(requirements, { description: "Requested architecture document is registered, present, and valid",
+      type: "ARTIFACT_READY", required: true, verificationMode: "ARTIFACT_EVIDENCE", expected: { artifactType: "markdown" } });
   }
   if (/分析|梳理|总结|识别|列出|analy[sz]e|review|summari[sz]e|identify|explain/i.test(goal)) {
     addRequirement(requirements, { description: `Semantic completeness of the requested analysis: ${goal}`,

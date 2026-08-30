@@ -74,7 +74,7 @@ interface ArtifactRow {
   id: string;
   conversation_id: string;
   turn_id: string;
-  type: "pptx";
+  type: "pptx" | "markdown";
   filename: string;
   absolute_path: string;
   mime_type: string;
@@ -199,7 +199,7 @@ CREATE TABLE IF NOT EXISTS artifacts (
   id TEXT PRIMARY KEY,
   conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
   turn_id TEXT NOT NULL,
-  type TEXT NOT NULL CHECK (type IN ('pptx')),
+  type TEXT NOT NULL CHECK (type IN ('pptx','markdown')),
   filename TEXT NOT NULL,
   absolute_path TEXT NOT NULL,
   mime_type TEXT NOT NULL,
@@ -382,6 +382,7 @@ export class WorkbenchDatabase {
       this.sqlite.exec("PRAGMA synchronous = FULL");
     }
     this.sqlite.exec(SCHEMA);
+    this.upgradeArtifactTypes();
     this.sqlite.transaction(() => {
       this.sqlite.exec(MISSION_SCHEMA);
       this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('schema_version', ?)")
@@ -395,6 +396,38 @@ export class WorkbenchDatabase {
   close(): void {
     Bun.gc(true);
     this.sqlite.close(true);
+  }
+
+  private upgradeArtifactTypes(): void {
+    const row = this.sqlite.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='artifacts'")
+      .get() as { sql: string } | null;
+    if (!row || row.sql.includes("'markdown'")) return;
+    this.sqlite.transaction(() => {
+      this.sqlite.exec(`
+        CREATE TABLE artifacts_type_upgrade (
+          id TEXT PRIMARY KEY,
+          conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+          turn_id TEXT NOT NULL,
+          type TEXT NOT NULL CHECK (type IN ('pptx','markdown')),
+          filename TEXT NOT NULL,
+          absolute_path TEXT NOT NULL,
+          mime_type TEXT NOT NULL,
+          size_bytes INTEGER,
+          sha256 TEXT,
+          status TEXT NOT NULL CHECK (status IN ('generating','ready','failed')),
+          backend TEXT,
+          slide_count INTEGER,
+          error TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(conversation_id, turn_id, id)
+        );
+        INSERT INTO artifacts_type_upgrade SELECT * FROM artifacts;
+        DROP TABLE artifacts;
+        ALTER TABLE artifacts_type_upgrade RENAME TO artifacts;
+        CREATE INDEX idx_artifacts_conversation ON artifacts(conversation_id, created_at);
+      `);
+    })();
   }
 
   getMeta(key: string): string | null {
@@ -664,7 +697,7 @@ export class WorkbenchDatabase {
     id: string;
     conversationId: string;
     turnId: string;
-    type: "pptx";
+    type: "pptx" | "markdown";
     filename: string;
     absolutePath: string;
     mimeType: string;

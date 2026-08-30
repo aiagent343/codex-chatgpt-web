@@ -6,6 +6,7 @@ import { acceptanceTargetForRequirement, createAcceptanceContract, type Acceptan
   type VerificationResult, type VerificationStatus } from "./acceptance";
 import type { ArtifactRecord } from "../types";
 import type { MissionRepository } from "./repository";
+import { validateArchitectureMarkdown } from "../../artifacts/semantic-document";
 import { isOperationTerminal } from "./types";
 import { resolveWindowsKnownFolder, type KnownFolderResolver } from "../known-folders";
 
@@ -583,10 +584,14 @@ export class MissionVerifier {
           gaps.push(gap(gaps.length + 1, requirement, expected, actual || "not found"));
         } else current = resultFor(requirement, "PASS", "Git identity verified");
       } else if (requirement.type === "ARTIFACT_READY") {
-        const ready = artifacts.filter(artifact => artifact.status === "ready" && artifact.sha256 && existsSync(artifact.absolutePath));
+        const expectedType = typeof requirement.expected?.artifactType === "string"
+          ? requirement.expected.artifactType : null;
+        const ready = artifacts.filter(artifact => (!expectedType || artifact.type === expectedType)
+          && artifact.status === "ready" && artifact.sha256 && existsSync(artifact.absolutePath));
         if (!ready.length) {
-          current = resultFor(requirement, "FAIL", "No ready artifact with a readable file and SHA exists");
-          gaps.push(gap(gaps.length + 1, requirement, "ready artifact registry row + file + SHA", "missing"));
+          current = resultFor(requirement, "FAIL", `No ready ${expectedType ?? ""} artifact with a readable file and SHA exists`.replace("  ", " "));
+          gaps.push(gap(gaps.length + 1, requirement,
+            `${expectedType ? `${expectedType} ` : ""}ready artifact registry row + file + SHA`, "missing"));
         } else {
           for (const artifact of ready) {
             const actualHash = sha256(readFileSync(artifact.absolutePath));
@@ -598,10 +603,17 @@ export class MissionVerifier {
           const mismatch = ready.some(artifact => sha256(readFileSync(artifact.absolutePath)) !== artifact.sha256);
           const invalidPptx = ready.some(artifact => artifact.filename.toLowerCase().endsWith(".pptx")
             && !readFileSync(artifact.absolutePath).subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04])));
+          const invalidMarkdown = ready.some(artifact => {
+            if (artifact.type !== "markdown") return false;
+            try { validateArchitectureMarkdown(readFileSync(artifact.absolutePath, "utf8")); return false; }
+            catch { return true; }
+          });
           if (mismatch) { current = resultFor(requirement, "FAIL", "Artifact SHA mismatch", evidenceRefs);
             gaps.push(gap(gaps.length + 1, requirement, "artifact SHA matches registry", "mismatch")); }
           else if (invalidPptx) { current = resultFor(requirement, "FAIL", "PPTX does not have a ZIP/OOXML signature", evidenceRefs);
             gaps.push(gap(gaps.length + 1, requirement, "valid PPTX/ZIP signature", "invalid")); }
+          else if (invalidMarkdown) { current = resultFor(requirement, "FAIL", "Markdown architecture structure is invalid", evidenceRefs);
+            gaps.push(gap(gaps.length + 1, requirement, "valid architecture Markdown structure", "invalid")); }
           else current = resultFor(requirement, "PASS", "Artifact registry, file, and SHA evidence passed", evidenceRefs);
         }
       } else current = resultFor(requirement, "FAIL", "Unsupported deterministic requirement type");

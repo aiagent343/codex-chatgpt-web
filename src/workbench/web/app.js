@@ -307,7 +307,7 @@ function messageElement(message, toolOutputs) {
     card.className = `artifact-card ${artifact.status}${artifact.exists ? "" : " missing"}`;
     const icon = document.createElement("div");
     icon.className = "artifact-icon";
-    icon.textContent = "PPTX";
+    icon.textContent = artifact.type === "markdown" ? "MD" : "PPTX";
     const detail = document.createElement("div");
     detail.className = "artifact-detail";
     const name = document.createElement("div");
@@ -318,7 +318,8 @@ function messageElement(message, toolOutputs) {
     const size = artifact.sizeBytes ? `${(artifact.sizeBytes / 1024).toFixed(1)} KB` : "";
     const slides = artifact.slideCount ? `${artifact.slideCount} 页` : "";
     const sha = artifact.sha256 ? `SHA-256 ${artifact.sha256.slice(0, 12)}…` : "";
-    meta.textContent = artifact.status === "generating" ? "正在生成可编辑演示文稿…"
+    meta.textContent = artifact.status === "generating"
+      ? (artifact.type === "markdown" ? "正在生成可下载架构文档…" : "正在生成可编辑演示文稿…")
       : artifact.status === "failed" ? (artifact.error || "生成失败")
         : artifact.exists ? [slides, size, sha].filter(Boolean).join(" · ") : "文件已被移动或删除";
     detail.append(name, meta);
