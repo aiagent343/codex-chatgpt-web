@@ -91,6 +91,40 @@ function transient(kind: "stall" | "capacity" | "temporary" | "transport"): Chat
 }
 
 describe("Phase 3 native relay post-tool recovery", () => {
+  const windowsPowerShellTest = process.platform === "win32" ? test : test.skip;
+
+  windowsPowerShellTest("invalid PowerShell creates zero durable Operations before corrected dispatch", async () => {
+    const { repository, context } = harness();
+    let browserTurns = 0;
+    const invalidCommand = "[$p='.\\attachment.txt'; Get-Content -LiteralPath $p";
+    const validCommand = "$p='.\\attachment.txt'; Get-Content -LiteralPath $p";
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+      browserTurns += 1;
+      if (browserTurns === 2) expect(repository.listOperations(context.mission.id)).toHaveLength(0);
+      const prepared = await turn.prepare();
+      try {
+        const nonce = /\[\[\[JDCLOUD_NATIVE_RELAY_V4_BEGIN:([a-f0-9]{32})\]\]\]/.exec(prepared.text)?.[1];
+        if (!nonce) throw new Error("nonce missing");
+        return encodeNativeToolRelayFrame({
+          decision: "tool_call",
+          calls: [{ name: "shell_command", arguments: {
+            command: browserTurns === 1 ? invalidCommand : validCommand,
+          } }],
+        }, nonce);
+      } finally { prepared.release(); }
+    };
+
+    const events = await run(request([user]));
+    expect(browserTurns).toBe(2);
+    expect(events.filter(event => event.type === "tool_call_start")).toHaveLength(1);
+    expect(repository.listOperations(context.mission.id)).toHaveLength(1);
+    expect(repository.listOperations(context.mission.id)[0]).toMatchObject({
+      status: "DISPATCHED",
+      toolName: "shell_command",
+      input: { command: validCommand },
+    });
+  });
+
   test("bounded operation-only activity yields to the same Codex thread before another BrowserTurn", async () => {
     const { repository, coordinator, context } = harness();
     let browserTurns = 0;

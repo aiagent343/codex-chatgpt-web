@@ -259,7 +259,7 @@ windowsPowerShellTest("valid PowerShell bracket syntax is preserved byte-for-byt
   };
   const worker = ChatGptBrowserWorker.forProvider(provider);
   const originalRun = worker.run.bind(worker);
-  const command = "$items = @(1, 2); Write-Output $items[0]";
+  const command = "$items = @(\r\n  1,\r\n  2\r\n)\r\nWrite-Output $items[0]";
   let browserStarts = 0;
   (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
     browserStarts += 1;

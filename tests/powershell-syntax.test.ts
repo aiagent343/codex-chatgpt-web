@@ -1,0 +1,137 @@
+import { createHash } from "node:crypto";
+import { expect, test } from "bun:test";
+import { ChatGptWebAdapterError } from "../src/adapters/chatgpt-web/adapter-error";
+import {
+  NativeToolRelayPreDispatchError,
+  validatePowerShellToolSyntax,
+} from "../src/adapters/chatgpt-web/powershell-syntax";
+import type { BrokerToolRequest } from "../src/adapters/chatgpt-web/turn-broker";
+import type { CodexParsedRequest } from "../src/types";
+
+const secretCommand = "$privateMarker='DO_NOT_LEAK_7f924d'; Write-Output $privateMarker";
+const commandSha256 = createHash("sha256").update(secretCommand).digest("hex");
+
+function parsed(namespace?: string): CodexParsedRequest {
+  return {
+    modelId: "gpt-5.6-sol",
+    stream: true,
+    options: {},
+    context: {
+      messages: [],
+      tools: [{
+        name: "shell_command",
+        ...(namespace ? { namespace } : {}),
+        description: "PowerShell",
+        parameters: { type: "object" },
+      }],
+    },
+    _rawBody: {},
+  } as unknown as CodexParsedRequest;
+}
+
+function request(wireName = "shell_command", command = secretCommand): BrokerToolRequest {
+  return { callId: "call-syntax", wireName, freeform: false, arguments: { command } };
+}
+
+function captured(error: unknown): { code?: string; metadata?: Record<string, unknown>; serialized: string } {
+  const adapter = error as ChatGptWebAdapterError;
+  return { code: adapter.code, metadata: adapter.metadata, serialized: JSON.stringify({
+    name: adapter.name, message: adapter.message, code: adapter.code, metadata: adapter.metadata,
+  }) };
+}
+
+for (const [name, thrown, expectedReason] of [
+  ["parser absence", Object.assign(new Error("powershell missing " + secretCommand), { code: "ENOENT" }), "parser_unavailable"],
+  ["parser timeout", Object.assign(new Error("timeout " + secretCommand), { code: "ETIMEDOUT" }), "parser_timeout"],
+  ["parser oversized output", Object.assign(new Error("overflow " + secretCommand), { code: "ENOBUFS" }), "parser_output_limit"],
+  ["parser process failure", new Error("abnormal " + secretCommand), "parser_process_error"],
+] as const) {
+  test(`${name} fails closed with hash-only diagnostics`, () => {
+    let caught: unknown;
+    try {
+      validatePowerShellToolSyntax(parsed(), [request()], {
+        platform: "win32",
+        runParser: () => { throw thrown; },
+      });
+    } catch (error) { caught = error; }
+    expect(caught).toBeInstanceOf(ChatGptWebAdapterError);
+    const evidence = captured(caught);
+    expect(evidence).toMatchObject({
+      code: "powershell_syntax_validator_unavailable",
+      metadata: { toolDispatched: false, commandSha256, reason: expectedReason },
+    });
+    expect(evidence.serialized).not.toContain(secretCommand);
+    expect(evidence.serialized).not.toContain("DO_NOT_LEAK_7f924d");
+  });
+}
+
+for (const [name, result] of [
+  ["abnormal exit", { status: 1, stdout: '{"count":0}', stderr: secretCommand }],
+  ["malformed output", { status: 0, stdout: "not-json-" + secretCommand, stderr: "" }],
+  ["extra JSON fields", { status: 0, stdout: '{"count":0,"command":"DO_NOT_LEAK_7f924d"}', stderr: "" }],
+  ["oversized returned output", { status: 0, stdout: "x".repeat(65 * 1024), stderr: secretCommand }],
+] as const) {
+  test(`${name} is untrusted and fails closed without command disclosure`, () => {
+    let caught: unknown;
+    try {
+      validatePowerShellToolSyntax(parsed(), [request()], {
+        platform: "win32",
+        runParser: () => result,
+      });
+    } catch (error) { caught = error; }
+    expect(caught).toBeInstanceOf(ChatGptWebAdapterError);
+    const evidence = captured(caught);
+    expect(evidence).toMatchObject({
+      code: "powershell_syntax_validator_unavailable",
+      metadata: { toolDispatched: false, commandSha256 },
+    });
+    expect(evidence.serialized).not.toContain(secretCommand);
+    expect(evidence.serialized).not.toContain("DO_NOT_LEAK_7f924d");
+  });
+}
+
+test("valid parser output preserves CRLF command bytes", () => {
+  const command = "$items = @(\r\n  1,\r\n  2\r\n)\r\nWrite-Output $items[0]";
+  let parserInput = "";
+  validatePowerShellToolSyntax(parsed(), [request("shell_command", command)], {
+    platform: "win32",
+    runParser: input => {
+      parserInput = input;
+      return { status: 0, stdout: '{"count":0}', stderr: "" };
+    },
+  });
+  expect(parserInput).toBe(command);
+  expect(Buffer.from(parserInput)).toEqual(Buffer.from(command));
+});
+
+test("syntax errors expose only bounded parser facts and command hash", () => {
+  let caught: unknown;
+  try {
+    validatePowerShellToolSyntax(parsed(), [request()], {
+      platform: "win32",
+      runParser: () => ({ status: 2, stdout: '{"count":1,"errorId":"MissingTypename","offset":0}', stderr: secretCommand }),
+    });
+  } catch (error) { caught = error; }
+  expect(caught).toBeInstanceOf(NativeToolRelayPreDispatchError);
+  expect(caught).toMatchObject({ errorId: "MissingTypename", errorCount: 1, offset: 0, commandSha256 });
+  expect(JSON.stringify(caught)).not.toContain(secretCommand);
+  expect(JSON.stringify(caught)).not.toContain("DO_NOT_LEAK_7f924d");
+});
+
+test("namespaced shell_command is outside the PowerShell parser contract", () => {
+  let parserRuns = 0;
+  validatePowerShellToolSyntax(parsed("third_party"), [request("third_party.shell_command", "[invalid")], {
+    platform: "win32",
+    runParser: () => { parserRuns += 1; return { status: 2, stdout: "", stderr: "" }; },
+  });
+  expect(parserRuns).toBe(0);
+});
+
+test("non-Windows shell_command bypasses the PowerShell parser", () => {
+  let parserRuns = 0;
+  validatePowerShellToolSyntax(parsed(), [request("shell_command", "[invalid")], {
+    platform: "linux",
+    runParser: () => { parserRuns += 1; return { status: 2, stdout: "", stderr: "" }; },
+  });
+  expect(parserRuns).toBe(0);
+});

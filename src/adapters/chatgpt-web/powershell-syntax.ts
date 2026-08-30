@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { namespacedToolName, type CodexParsedRequest } from "../../types";
 import type { BrokerToolRequest } from "./turn-broker";
 import { ChatGptWebAdapterError } from "./adapter-error";
-import { runCommand } from "../../process";
+import { runCommand, type CommandResult } from "../../process";
 
 const POWERSHELL_PARSER_TIMEOUT_MS = 5_000;
 const POWERSHELL_PARSER_MAX_OUTPUT_BYTES = 64 * 1024;
@@ -23,6 +23,11 @@ interface PowerShellParserResult {
   count: number;
   errorId?: string;
   offset?: number;
+}
+
+export interface PowerShellSyntaxValidationOptions {
+  platform?: NodeJS.Platform;
+  runParser?: (command: string) => CommandResult;
 }
 
 export class NativeToolRelayPreDispatchError extends Error {
@@ -54,16 +59,42 @@ function powerShellTools(parsed: CodexParsedRequest): Set<string> {
 
 function parseResult(stdout: string): PowerShellParserResult | null {
   try {
-    const value = JSON.parse(stdout) as Partial<PowerShellParserResult>;
-    if (!Number.isInteger(value.count) || value.count! < 0) return null;
-    return {
-      count: value.count!,
-      ...(typeof value.errorId === "string" ? { errorId: value.errorId } : {}),
-      ...(Number.isInteger(value.offset) ? { offset: value.offset } : {}),
-    };
+    const value = JSON.parse(stdout) as unknown;
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    const record = value as Record<string, unknown>;
+    if (!Object.keys(record).every(key => key === "count" || key === "errorId" || key === "offset")) return null;
+    if (!Number.isInteger(record.count) || (record.count as number) < 0) return null;
+    if (record.count === 0) return Object.keys(record).length === 1 ? { count: 0 } : null;
+    if (typeof record.errorId !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(record.errorId)) return null;
+    if (!Number.isInteger(record.offset) || (record.offset as number) < 0) return null;
+    return { count: record.count as number, errorId: record.errorId, offset: record.offset as number };
   } catch {
     return null;
   }
+}
+
+function runPowerShellParser(command: string): CommandResult {
+  return runCommand("powershell.exe", [
+    "-NoLogo",
+    "-NoProfile",
+    "-NonInteractive",
+    "-WindowStyle",
+    "Hidden",
+    "-Command",
+    POWERSHELL_PARSER_SCRIPT,
+  ], {
+    input: command,
+    timeout: POWERSHELL_PARSER_TIMEOUT_MS,
+    maxBuffer: POWERSHELL_PARSER_MAX_OUTPUT_BYTES,
+  });
+}
+
+function parserFailureReason(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === "ETIMEDOUT") return "parser_timeout";
+  if (code === "ENOBUFS" || code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return "parser_output_limit";
+  if (code === "ENOENT") return "parser_unavailable";
+  return "parser_process_error";
 }
 
 /**
@@ -73,31 +104,22 @@ function parseResult(stdout: string): PowerShellParserResult | null {
 export function validatePowerShellToolSyntax(
   parsed: CodexParsedRequest,
   requests: readonly BrokerToolRequest[],
+  options: PowerShellSyntaxValidationOptions = {},
 ): void {
-  if (process.platform !== "win32") return;
+  if ((options.platform ?? process.platform) !== "win32") return;
   const eligible = powerShellTools(parsed);
   if (eligible.size === 0) return;
+  const parser = options.runParser ?? runPowerShellParser;
 
   for (const request of requests) {
     if (!eligible.has(request.wireName)) continue;
     const command = request.arguments?.command;
     if (typeof command !== "string") continue;
+    const commandSha256 = createHash("sha256").update(command).digest("hex");
 
     let result;
     try {
-      result = runCommand("powershell.exe", [
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-WindowStyle",
-        "Hidden",
-        "-Command",
-        POWERSHELL_PARSER_SCRIPT,
-      ], {
-        input: command,
-        timeout: POWERSHELL_PARSER_TIMEOUT_MS,
-        maxBuffer: POWERSHELL_PARSER_MAX_OUTPUT_BYTES,
-      });
+      result = parser(command);
     } catch (error) {
       throw new ChatGptWebAdapterError(
         "PowerShell syntax validation was unavailable; no tool was dispatched",
@@ -109,13 +131,15 @@ export function validatePowerShellToolSyntax(
           metadata: {
             toolName: request.wireName,
             toolDispatched: false,
-            reason: error instanceof Error ? error.name : "unknown_error",
+            commandSha256,
+            reason: parserFailureReason(error),
           },
         },
       );
     }
 
-    const parsedResult = parseResult(result.stdout.trim());
+    const outputWithinLimit = Buffer.byteLength(result.stdout, "utf8") <= POWERSHELL_PARSER_MAX_OUTPUT_BYTES;
+    const parsedResult = outputWithinLimit ? parseResult(result.stdout.trim()) : null;
     if (result.status === 0 && parsedResult?.count === 0) continue;
     if (result.status === 2 && parsedResult && parsedResult.count > 0) {
       throw new NativeToolRelayPreDispatchError(request.wireName, parsedResult, command);
@@ -130,7 +154,9 @@ export function validatePowerShellToolSyntax(
         metadata: {
           toolName: request.wireName,
           toolDispatched: false,
+          commandSha256,
           parserStatus: result.status,
+          parserOutputWithinLimit: outputWithinLimit,
           parserOutputTrusted: parsedResult !== null,
         },
       },
