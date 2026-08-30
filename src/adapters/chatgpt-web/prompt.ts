@@ -374,6 +374,29 @@ export function compileNativeRelayRegenerationPrompt(
   };
 }
 
+/** Correct a provider-generated PowerShell candidate that the Harness parser rejected pre-dispatch. */
+export function compileNativeRelayPowerShellSyntaxCorrectionPrompt(
+  parsed: CodexParsedRequest,
+  capabilities: ChatGptWebCapabilities,
+  nativeRelayNonce: string,
+  retryAttempt: number,
+): CompiledChatGptWebPrompt {
+  if (!Number.isInteger(retryAttempt) || retryAttempt < 1) {
+    throw new Error("Native relay PowerShell correction attempt must be a positive integer");
+  }
+  const compiled = compileChatGptWebPrompt(parsed, capabilities, undefined, true, nativeRelayNonce);
+  const instruction = [
+    "<native_relay_powershell_syntax_correction>",
+    `Pre-dispatch correction attempt ${retryAttempt}. The preceding shell_command candidate was rejected by the Windows PowerShell parser before any Operation or Tool Call was dispatched.`,
+    "Regenerate the entire native tool decision from the same complete Codex task context and obey the active tool schema and the user's exact-call constraints.",
+    "If selecting shell_command, produce syntactically valid PowerShell and do not add wrapper brackets, quotes, code fences, prose, or any characters not required by the command itself.",
+    `Use only the new nonce ${nativeRelayNonce} printed in this prompt and return exactly one complete framed envelope.`,
+    "Do not claim that the rejected candidate ran; it produced no Tool Result and changed no task state.",
+    "</native_relay_powershell_syntax_correction>",
+  ].join("\n");
+  return { ...compiled, text: `${compiled.text}\n${instruction}` };
+}
+
 /**
  * Regenerate a syntactically valid FINAL that contradicted the active relay capability contract.
  * This is protocol correction only: the Provider neither chooses a tool nor supplies a technical

@@ -194,6 +194,158 @@ test("parallel calls forbidden by Codex regenerate before any tool dispatch", as
   }
 });
 
+const windowsPowerShellTest = process.platform === "win32" ? test : test.skip;
+
+windowsPowerShellTest("invalid PowerShell regenerates before any durable tool dispatch", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-powershell-preflight-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  const invalidCommand = "[$p='.\\attachment.txt'; Get-Content -LiteralPath $p";
+  const validCommand = "$p='.\\attachment.txt'; Get-Content -LiteralPath $p";
+  const prompts: string[] = [];
+
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    const prepared = await turn.prepare();
+    try {
+      prompts.push(prepared.text);
+      return frameForPrompt(prepared.text, {
+        decision: "tool_call",
+        calls: [{
+          name: "shell_command",
+          arguments: { command: prompts.length === 1 ? invalidCommand : validCommand },
+        }],
+      });
+    } finally {
+      prepared.release();
+    }
+  };
+
+  const request = nativeRelayRequest();
+  request.context.tools![0] = {
+    name: "shell_command",
+    description: "Runs a PowerShell command (Windows)",
+    parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+  };
+  const events: AdapterEvent[] = [];
+  try {
+    await createChatGptWebAdapter(provider).runTurn!(
+      request,
+      { headers: new Headers() },
+      event => events.push(event),
+    );
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("native_relay_powershell_syntax_correction");
+    expect(prompts[1]).toContain("before any Operation or Tool Call was dispatched");
+    expect(events.filter(event => event.type === "tool_call_start")).toHaveLength(1);
+    expect(events.find(event => event.type === "tool_call_delta")).toMatchObject({
+      arguments: JSON.stringify({ command: validCommand }),
+    });
+    expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "tool_use", endTurn: false });
+  } finally {
+    chatGptNativeRelayRuns.clear();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+windowsPowerShellTest("valid PowerShell bracket syntax is preserved byte-for-byte", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-powershell-preserve-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  const command = "$items = @(1, 2); Write-Output $items[0]";
+  let browserStarts = 0;
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    browserStarts += 1;
+    const prepared = await turn.prepare();
+    try {
+      return frameForPrompt(prepared.text, {
+        decision: "tool_call",
+        calls: [{ name: "shell_command", arguments: { command } }],
+      });
+    } finally {
+      prepared.release();
+    }
+  };
+
+  const request = nativeRelayRequest();
+  request.context.tools![0] = {
+    name: "shell_command",
+    description: "Runs a PowerShell command (Windows)",
+    parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+  };
+  const events: AdapterEvent[] = [];
+  try {
+    await createChatGptWebAdapter(provider).runTurn!(
+      request,
+      { headers: new Headers() },
+      event => events.push(event),
+    );
+    expect(browserStarts).toBe(1);
+    expect(events.find(event => event.type === "tool_call_delta")).toMatchObject({
+      arguments: JSON.stringify({ command }),
+    });
+  } finally {
+    chatGptNativeRelayRuns.clear();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+windowsPowerShellTest("repeated invalid PowerShell fails closed without tool dispatch", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-powershell-exhaustion-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let browserStarts = 0;
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    browserStarts += 1;
+    const prepared = await turn.prepare();
+    try {
+      return frameForPrompt(prepared.text, {
+        decision: "tool_call",
+        calls: [{ name: "shell_command", arguments: { command: "[Get-Date" } }],
+      });
+    } finally {
+      prepared.release();
+    }
+  };
+
+  const request = nativeRelayRequest();
+  request.context.tools![0] = {
+    name: "shell_command",
+    description: "Runs a PowerShell command (Windows)",
+    parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+  };
+  const events: AdapterEvent[] = [];
+  try {
+    await createChatGptWebAdapter(provider).runTurn!(
+      request,
+      { headers: new Headers() },
+      event => events.push(event),
+    );
+    expect(browserStarts).toBe(3);
+    expect(events.filter(event => event.type === "tool_call_start")).toHaveLength(0);
+    expect(events.find(event => event.type === "error")).toMatchObject({
+      code: "native_tool_relay_pre_dispatch_rejected",
+      status: 422,
+      retryable: false,
+      metadata: { attempts: 3, toolDispatched: false },
+    });
+  } finally {
+    chatGptNativeRelayRuns.clear();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
 test("two completed transient BrowserTurns recover on the third attempt", async () => {
   const provider: CodexProviderConfig = {
     adapter: "chatgpt-web",
@@ -1173,14 +1325,12 @@ test("failed PowerShell output continues to a corrected call and final answer", 
   const originalRun = worker.run.bind(worker);
   let browserStarts = 0;
   let failureContinuationStarts = 0;
-  const failingCommand = "Get-Date -Format \"yyyy-MM-dd HH:mm:ss zzz\" BROKEN(";
+  const failingCommand = "Get-Content -LiteralPath '.\\missing-native-relay-fixture.txt'";
   const correctedCommand = "Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'";
   const stderr = [
-    "ParserError:",
-    "Line | 1 | Get-Date BROKEN(",
-    "MissingEndParenthesisInMethodCall",
-    "CategoryInfo          : ParserError: (:) [], ParentContainsErrorRecordException",
-    "FullyQualifiedErrorId : MissingEndParenthesisInMethodCall",
+    "Get-Content: Cannot find path '.\\missing-native-relay-fixture.txt' because it does not exist.",
+    "CategoryInfo          : ObjectNotFound: (.\\missing-native-relay-fixture.txt:String) [Get-Content], ItemNotFoundException",
+    "FullyQualifiedErrorId : PathNotFound,Microsoft.PowerShell.Commands.GetContentCommand",
   ].join("\r\n");
 
   (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
@@ -1188,9 +1338,9 @@ test("failed PowerShell output continues to a corrected call and final answer", 
     const prepared = await turn.prepare();
     try {
       if (prepared.text.includes("2026-08-11 14:00:00 +08:00")) {
-        return frameForPrompt(prepared.text, { decision: "final", content: "Recovered after the parser error; current time collected." });
+        return frameForPrompt(prepared.text, { decision: "final", content: "Recovered after the runtime error; current time collected." });
       }
-      if (prepared.text.includes("MissingEndParenthesisInMethodCall")) {
+      if (prepared.text.includes("PathNotFound")) {
         expect(prepared.text).toContain("exit code: 1");
         failureContinuationStarts += 1;
         if (failureContinuationStarts === 1) throw transientGenerationError();
@@ -1275,7 +1425,7 @@ test("failed PowerShell output continues to a corrected call and final answer", 
     expect(browserStarts).toBe(4);
     expect(failureContinuationStarts).toBe(2);
     expect(final.find(event => event.type === "text_delta")).toMatchObject({
-      text: "Recovered after the parser error; current time collected.",
+      text: "Recovered after the runtime error; current time collected.",
     });
     expect(final.at(-1)).toMatchObject({ type: "done", stopReason: "stop", endTurn: true });
   } finally {

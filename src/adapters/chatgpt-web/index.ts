@@ -28,7 +28,8 @@ import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity } from "./env
 import { resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
 import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt,
   compileNativeRelayCapabilityCorrectionPrompt, compileNativeRelayRegenerationPrompt,
-  compileNativeRelayPatchStrategyCorrectionPrompt, compilePostToolContinuationRecoveryPrompt } from "./prompt";
+  compileNativeRelayPatchStrategyCorrectionPrompt, compileNativeRelayPowerShellSyntaxCorrectionPrompt,
+  compilePostToolContinuationRecoveryPrompt } from "./prompt";
 import { TurnBroker, type BrokerToolRequest, type BrokerToolResult } from "./turn-broker";
 import { ChatGptBrowserProgressFeed, ChatGptNativeRelayRuns, ChatGptTextFeed, ChatGptTraceFeed, chatGptCompactionSourceExecutionKey, chatGptNativeRelayExecutionKey, chatGptTurnExecutionKey, chatGptTurnSessions, type ChatGptBrowserOutcome, type ChatGptTraceEvent, type ChatGptTurnRuntime, type ChatGptTurnSession } from "./turn-execution";
 import { estimateChatGptWebUsage } from "./usage";
@@ -38,6 +39,7 @@ import { classifyPostToolRecoveryError, postToolRecoveryCoordinator,
   type PreparedBatch } from "../../workbench/mission/post-tool-recovery";
 import { encodeCodexAgentLoopHandoff } from "../../workbench/mission/agent-loop-handoff";
 import { takePhase3PostToolFault } from "./phase3-fault-injection";
+import { NativeToolRelayPreDispatchError, validatePowerShellToolSyntax } from "./powershell-syntax";
 
 function brokerSocketPath(provider: CodexProviderConfig): string {
   const configured = provider.chatgptWeb?.brokerSocketPath?.trim();
@@ -418,7 +420,8 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
               return { decision: { type: "final", content: handoff }, state: relayState };
             }
             const maxAttempts = NATIVE_TOOL_RELAY_MAX_REGENERATIONS + 1;
-            let correctionReason: "active_tool_capability_denied" | "patch_format_retry_exhausted" | undefined;
+            let correctionReason: "active_tool_capability_denied" | "patch_format_retry_exhausted"
+              | "powershell_syntax_invalid" | undefined;
             for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
               const retryAttempt = attempt - 1;
               const baseBrowserTurnId = retryAttempt === 0
@@ -433,6 +436,10 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                   )
                 : correctionReason === "patch_format_retry_exhausted"
                   ? compileNativeRelayPatchStrategyCorrectionPrompt(
+                    parsed, turnCapabilities, relayNonce, retryAttempt,
+                  )
+                : correctionReason === "powershell_syntax_invalid"
+                  ? compileNativeRelayPowerShellSyntaxCorrectionPrompt(
                     parsed, turnCapabilities, relayNonce, retryAttempt,
                   )
                 : compileNativeRelayRegenerationPrompt(parsed, turnCapabilities, relayNonce, retryAttempt);
@@ -682,6 +689,7 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                 );
                 if (decision.type === "tool_calls") {
                   validateBatchTools(parsed, decision.requests);
+                  validatePowerShellToolSyntax(parsed, decision.requests);
                   const patchFailureCallIds = nativePatchFormatFailureCallIds(parsed._rawBody, identity.turnId);
                   const requestsPatch = decision.requests.some(request => request.wireName.toLowerCase() === "apply_patch");
                   if (requestsPatch && patchFailureCallIds.length >= 2) {
@@ -789,10 +797,47 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                     ...summarizeNativeDecisionError(error),
                   },
                 );
-                if (!(error instanceof NativeToolRelayFrameError)) {
+                if (!(error instanceof NativeToolRelayFrameError)
+                  && !(error instanceof NativeToolRelayPreDispatchError)) {
                   relayState.fatal(error instanceof ChatGptWebAdapterError
                     ? error.code : error instanceof Error ? error.name : "native_relay_parse_error");
                   throw error;
+                }
+
+                if (error instanceof NativeToolRelayPreDispatchError) {
+                  const rejection = {
+                    traceId,
+                    browserTurnId,
+                    attempt,
+                    retryAttempt,
+                    maxAttempts,
+                    reason: error.code,
+                    toolName: error.toolName,
+                    errorId: error.errorId,
+                    errorCount: error.errorCount,
+                    offset: error.offset,
+                    commandSha256: error.commandSha256,
+                    toolDispatched: false,
+                  };
+                  logNativeResponsesDiagnostic("pre_dispatch_rejection", rejection);
+                  console.warn(`[chatgpt-web] native relay rejected before dispatch ${JSON.stringify(rejection)}`);
+                  if (attempt < maxAttempts) {
+                    correctionReason = "powershell_syntax_invalid";
+                    relayState.abandoned("invalid_powershell_syntax");
+                    continue;
+                  }
+                  relayState.fatal("native_tool_relay_pre_dispatch_rejected");
+                  throw new ChatGptWebAdapterError(
+                    `ChatGPT native tool relay repeatedly produced invalid PowerShell after ${attempt} completed attempts; no tool was dispatched`
+                    + ` (trace=${traceId}, errorId=${error.errorId})`,
+                    {
+                      status: 422,
+                      errorType: "invalid_request_error",
+                      code: "native_tool_relay_pre_dispatch_rejected",
+                      retryable: false,
+                      metadata: { ...rejection, attempts: attempt },
+                    },
+                  );
                 }
 
                 const malformed = summarizeMalformedNativeRelay(rawAnswer, error);
