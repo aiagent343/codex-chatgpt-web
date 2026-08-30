@@ -220,6 +220,7 @@ export function classifyOperationSafety(request: BrokerToolRequest): OperationSa
   const powershellCommands = commandPositionPowerShellCommands(shellPayload, wrappedPowerShell);
   const readOnlyPowerShell = powershellCommands.length > 0 && powershellCommands.every(token => (
     /^(get|select|where|format|measure|compare|test|resolve|convertfrom|convertto)-/.test(token)
+    || token === "import-csv"
     || /^(out-string|write-output|write-host|write-information|write-verbose|write-debug|foreach-object|sort-object|group-object|join-path|split-path)$/.test(token)
   ));
   if (readOnlyPowerShell

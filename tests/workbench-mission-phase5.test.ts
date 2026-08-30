@@ -878,6 +878,12 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     completedOperation(assignedAfterRead,
       "Get-Content -LiteralPath $p; $p='.\\late-relative.txt'", 0, "UNRELATED");
     expect(status(assignedAfterRead)).toBe("FAIL");
+
+    const importedCsv = makeItem("import-relative.csv");
+    completedOperation(importedCsv,
+      "Import-Csv -LiteralPath '.\\import-relative.csv' | ConvertTo-Json -Compress", 0,
+      '[{"value":"OK"}]');
+    expect(status(importedCsv)).toBe("PASS");
   });
 
   test("every required deterministic requirement type has a closure evaluator", () => {

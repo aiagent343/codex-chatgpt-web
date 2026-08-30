@@ -299,8 +299,8 @@ function commandReadOperands(command: string): CommandReadOperand[] {
   }
   const reads: Array<{ operand: string; index: number }> = [];
   const patterns = [
-    /\b(?:Get-Content|gc)\b[^;\r\n|]*?-(?:LiteralPath|Path)\s+(\$[A-Za-z_][A-Za-z0-9_]*|"[^"\r\n]*"|'[^'\r\n]*'|[^\s;|]+)/gi,
-    /\b(?:Get-Content|gc)\b\s+(\$[A-Za-z_][A-Za-z0-9_]*|"[^"\r\n]*"|'[^'\r\n]*'|[^\s;|]+)/gi,
+    /\b(?:Get-Content|Import-Csv|gc)\b[^;\r\n|]*?-(?:LiteralPath|Path)\s+(\$[A-Za-z_][A-Za-z0-9_]*|"[^"\r\n]*"|'[^'\r\n]*'|[^\s;|]+)/gi,
+    /\b(?:Get-Content|Import-Csv|gc)\b\s+(\$[A-Za-z_][A-Za-z0-9_]*|"[^"\r\n]*"|'[^'\r\n]*'|[^\s;|]+)/gi,
     /\b(?:ReadAllBytes|ReadAllText)\s*\(\s*(\$[A-Za-z_][A-Za-z0-9_]*|"[^"\r\n]*"|'[^'\r\n]*'|[^)\s;]+)\s*\)/gi,
     /\btype\s+(\$[A-Za-z_][A-Za-z0-9_]*|"[^"\r\n]*"|'[^'\r\n]*'|[^\s;|]+)/gi,
   ];
@@ -348,7 +348,7 @@ function successfulReadbackOperation(operations: ReturnType<MissionRepository["l
     if (operation.status !== "COMPLETED" || operationExitCode(operation.output) !== 0) return false;
     const command = operationCommand(operation.input);
     if (/^\s*node(?:\.exe)?\b/i.test(command)) return false;
-    if (!/\b(?:ReadAllBytes|ReadAllText|Get-Content|gc\s+-(?:LiteralPath|Path)|type\s+)/i.test(command)) return false;
+    if (!/\b(?:ReadAllBytes|ReadAllText|Get-Content|Import-Csv|gc\s+-(?:LiteralPath|Path)|type\s+)/i.test(command)) return false;
     if (commandReadOperands(command).some(operand => readOperandTargetsPath(operand.value, path, relativePath))) return true;
     const knownFolderBinding = filename && command.toLowerCase().includes(filename)
       && /GetFolderPath\s*\(\s*(?:['"]?Desktop['"]?|\[Environment\+SpecialFolder\]::Desktop)\s*\)/i.test(command);

@@ -359,6 +359,9 @@ describe("Mission Runtime Phase 3 durable operations", () => {
       + "(Get-Item -LiteralPath $p).Length; (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash")))
       .toBe("READ_ONLY");
     expect(classifyOperationSafety(request("Get-Content -LiteralPath .\\attachment-l1-beta.md"))).toBe("READ_ONLY");
+    expect(classifyOperationSafety(request("Import-Csv -LiteralPath '.\\attachment-l2-alpha.csv' | "
+      + "ConvertTo-Json -Compress; (Get-FileHash -Algorithm SHA256 -LiteralPath '.\\attachment-l2-alpha.csv').Hash")))
+      .toBe("READ_ONLY");
     expect(classifyOperationSafety(request("Write-Output 'Remove-Item is attachment data'; "
       + "Get-Content -LiteralPath '.\\read-only-file.md'"))).toBe("READ_ONLY");
     expect(classifyOperationSafety(request("'attachment-l1-beta.md'; Remove-Item -LiteralPath '.\\real-target.md'")))
