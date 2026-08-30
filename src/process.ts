@@ -25,6 +25,7 @@ export function runCommand(command: string, args: string[], options: SpawnSyncOp
   const result = spawnSync(command, args, {
     encoding: "utf8",
     stdio: "pipe",
+    windowsHide: true,
     ...options,
   });
   if (result.error) throw result.error;
@@ -45,6 +46,11 @@ export function runChecked(command: string, args: string[], options: SpawnSyncOp
 }
 
 export function spawnDetached(command: string, args: string[], options: SpawnOptions = {}): void {
-  const child = spawn(command, args, { detached: true, stdio: "ignore", ...options });
+  const child = spawn(command, args, {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+    ...options,
+  });
   child.unref();
 }

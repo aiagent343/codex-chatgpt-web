@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { artifactAwarePrompt, buildCodexArguments } from "../src/workbench/codex-runner";
 
 const base = {
@@ -10,6 +12,11 @@ const base = {
 };
 
 describe("Workbench Codex runner contract", () => {
+  test("keeps every native Codex subprocess window hidden on Windows", () => {
+    const source = readFileSync(join(import.meta.dir, "..", "src", "workbench", "codex-runner.ts"), "utf8");
+    expect(source.match(/windowsHide:\s*true/g)).toHaveLength(2);
+  });
+
   test("places global sandbox options before exec and reads the prompt from stdin", () => {
     const args = buildCodexArguments(base);
     expect(args.slice(0, 6)).toEqual(["-m", "chatgpt-web/medium", "-a", "never", "-s", "danger-full-access"]);

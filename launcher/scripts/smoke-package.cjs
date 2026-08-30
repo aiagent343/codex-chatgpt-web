@@ -112,7 +112,10 @@ try {
   }
   process.stdout.write(`PACKAGED_LAUNCHER_SMOKE_OK ${process.platform}/${process.arch}\n`);
 } finally {
-  fs.rmSync(scratch, { recursive: true, force: true });
+  // Electron, signing helpers, and virus scanners can briefly retain handles
+  // after the packaged launcher exits on Windows. Keep cleanup bounded while
+  // tolerating that transient EBUSY/EPERM race.
+  fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 }
 }
 

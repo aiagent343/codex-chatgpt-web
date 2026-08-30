@@ -101,6 +101,8 @@ test("packaged smoke executes the relocated runtime instead of only checking cop
   assert.match(smoke, /launcherManifest\.build\.executableName/);
   assert.match(smoke, /getPath7za/);
   assert.match(smoke, /\["x", "-bd", installer, `-o\$\{stage\}`, "-y"\]/);
+  assert.match(smoke, /maxRetries:\s*10/);
+  assert.match(smoke, /retryDelay:\s*200/);
   assert.doesNotMatch(smoke, /run\(installer, \["\/S"\]/);
   assert.doesNotMatch(smoke, /"Programs",\s*"Codex Web GPT"/);
 });

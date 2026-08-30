@@ -127,7 +127,11 @@ export class ProcessCodexRunner implements CodexRunner {
   async verifyVersion(): Promise<string> {
     if (this.versionPromise) return this.versionPromise;
     this.versionPromise = (async () => {
-      const child = Bun.spawn([this.executable, "--version"], { stdout: "pipe", stderr: "pipe" });
+      const child = Bun.spawn([this.executable, "--version"], {
+        stdout: "pipe",
+        stderr: "pipe",
+        windowsHide: true,
+      });
       const [stdout, stderr, code] = await Promise.all([
         new Response(child.stdout).text(),
         new Response(child.stderr).text(),
@@ -164,6 +168,7 @@ export class ProcessCodexRunner implements CodexRunner {
       stdin: new Blob([artifactAwarePrompt(options)]),
       stdout: "pipe",
       stderr: "pipe",
+      windowsHide: true,
     });
 
     let cancelled = false;

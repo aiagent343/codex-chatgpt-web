@@ -36,7 +36,7 @@ function runPowerPointHelper(args: string[], helperPath = bundledHelperPath()): 
   const child = Bun.spawnSync([
     powershellExecutable(), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
     "-File", helperPath, ...args,
-  ], { stdout: "pipe", stderr: "pipe", env: { ...process.env } });
+  ], { stdout: "pipe", stderr: "pipe", env: { ...process.env }, windowsHide: true });
   return {
     ok: child.exitCode === 0,
     stdout: child.stdout.toString().trim(),
