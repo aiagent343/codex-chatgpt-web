@@ -1,10 +1,47 @@
 import type { MissionOperationRecord } from "../mission/types";
 import type { PostToolRecoveryCoordinator } from "../mission/post-tool-recovery";
+import type { MissionRepository } from "../mission/repository";
 import { RepairEvidenceAnalyzer, classifyRepairFailure, isSuccessfulRepairVerification,
   sameRepairDiagnostic, type RepairDiagnosticClass, type RepairFailureEvidence,
   type RepairStrategy } from "./repair-evidence-analyzer";
 
 export const AUTONOMOUS_REPAIR_MAX_LEVEL = 3 as const;
+
+export interface AutonomousRepairToolPolicy {
+  sourceOperationId: string;
+  repairLevel: number;
+  prohibitedToolNames: string[];
+}
+
+/**
+ * Return the currently active durable tool boundary for one repair sequence.
+ *
+ * Prompts remain useful guidance for Codex, but they are not an authorization
+ * boundary. Native Browser turns can be handed back to the same Codex thread,
+ * so the dispatch layer must be able to recover this policy from Mission
+ * checkpoints instead of relying on text from the preceding handoff.
+ */
+export function currentAutonomousRepairToolPolicy(
+  repository: Pick<MissionRepository, "listCheckpoints">,
+  missionId: string,
+): AutonomousRepairToolPolicy | null {
+  const state = [...repository.listCheckpoints(missionId)].reverse().map(checkpoint => checkpoint.state)
+    .find((candidate): candidate is Record<string, unknown> => Boolean(candidate
+      && typeof candidate === "object" && !Array.isArray(candidate)
+      && ["AUTONOMOUS_REPAIR_ESCALATED", "AUTONOMOUS_REPAIR_CONVERGED"]
+        .includes(String((candidate as Record<string, unknown>).missionEvent))));
+  if (!state || state.missionEvent === "AUTONOMOUS_REPAIR_CONVERGED") return null;
+  const prohibitedToolNames = Array.isArray(state.prohibitedToolNames)
+    ? [...new Set(state.prohibitedToolNames.filter((value): value is string => typeof value === "string")
+      .map(value => value.trim().toLowerCase()).filter(Boolean))]
+    : [];
+  if (!prohibitedToolNames.length) return null;
+  return {
+    sourceOperationId: typeof state.sourceOperationId === "string" ? state.sourceOperationId : "",
+    repairLevel: Number.isFinite(Number(state.repairLevel)) ? Number(state.repairLevel) : 0,
+    prohibitedToolNames,
+  };
+}
 
 /**
  * A structural tool-use policy that is present before a native Codex turn

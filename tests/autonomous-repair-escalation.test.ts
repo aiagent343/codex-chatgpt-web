@@ -4,11 +4,13 @@ import { encodeCodexAgentLoopHandoff } from "../src/workbench/mission/agent-loop
 import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
 import { MissionRepository } from "../src/workbench/mission/repository";
 import { AutonomousTurnPump } from "../src/workbench/autonomous/turn-pump";
-import { AUTONOMOUS_PATCH_FORMAT_REPAIR_POLICY } from "../src/workbench/autonomous/repair-escalation";
+import { AUTONOMOUS_PATCH_FORMAT_REPAIR_POLICY, currentAutonomousRepairToolPolicy }
+  from "../src/workbench/autonomous/repair-escalation";
 import { RepairEvidenceAnalyzer, classifyRepairDiagnostic, classifyRepairFailure, repairOperationStrategy,
   repairOperationTargetKeys, isSuccessfulRepairVerification,
   sameRepairDiagnostic } from "../src/workbench/autonomous/repair-evidence-analyzer";
 import type { OperationSafetyClass } from "../src/workbench/mission/types";
+import type { CodexParsedRequest } from "../src/types";
 
 function harness() {
   const database = new WorkbenchDatabase(":memory:");
@@ -42,6 +44,17 @@ function decide(value: ReturnType<typeof harness>, operationId: string, ordinal:
   return value.pump.decideAfterCompletedTurn(value.context.mission.id,
     encodeCodexAgentLoopHandoff({ schemaVersion: 1, kind: "COMPLETED_OPERATION_RECONCILIATION",
       missionId: value.context.mission.id, operationIds: [operationId], traceId: `repair-${ordinal}` }));
+}
+
+function parsedForRepair(): CodexParsedRequest {
+  return {
+    modelId: "gpt-5.6-sol", stream: true, options: { reasoning: "high" },
+    context: { messages: [], tools: [{ type: "function", name: "apply_patch", description: "Patch files",
+      parameters: { type: "object", properties: {}, additionalProperties: true } }] },
+    _rawBody: { client_metadata: { "x-codex-turn-metadata": JSON.stringify({
+      thread_id: "thread-repair-escalation", turn_id: "turn-repair-escalation-next",
+    }) }, input: [] },
+  } as unknown as CodexParsedRequest;
 }
 
 const MALFORMED_PATCH = {
@@ -90,6 +103,19 @@ describe("Autonomous repair strategy escalation", () => {
       expect(level2.outcome.prompt).toContain("apply_patch is prohibited");
       expect(level2.outcome.prompt).toContain("use Get-Content");
       expect(level2.outcome.prompt).toContain("whole-file rewrite or a Python file-editing script");
+      expect(currentAutonomousRepairToolPolicy(value.repository, value.context.mission.id)).toEqual({
+        sourceOperationId: second.id, repairLevel: 2, prohibitedToolNames: ["apply_patch"],
+      });
+
+      const operationCountBeforeBoundary = value.repository.listOperations(value.context.mission.id).length;
+      const blocked = value.recovery.prepareToolBatch(parsedForRepair(), [{ callId: "third-patch-blocked",
+        wireName: "apply_patch", freeform: true, arguments: { patch: "*** Begin Patch" } }],
+      "browser-next-handoff")!;
+      expect(blocked.operations).toHaveLength(0);
+      expect(blocked.replayedTerminal.map(operation => operation.id)).toEqual([second.id]);
+      expect(blocked.repairPolicyBoundary).toEqual({ sourceOperationId: second.id, repairLevel: 2,
+        prohibitedToolNames: ["apply_patch"], rejectedToolNames: ["apply_patch"] });
+      expect(value.repository.listOperations(value.context.mission.id)).toHaveLength(operationCountBeforeBoundary);
 
       const read = completeOperation(value, 3, { toolName: "shell_command", safetyClass: "READ_ONLY",
         output: { output: "current file contents", exitCode: 0 } });

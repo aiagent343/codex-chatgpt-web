@@ -11,6 +11,7 @@ import type { KnownFolderResolver } from "../known-folders";
 import { deriveAgentLoopOperationBudget, deriveAgentLoopProgress, type AgentLoopOperationBudgetSnapshot,
   type AgentLoopProgressSnapshot } from "./agent-loop-progress";
 import type { CodexAgentLoopHandoff } from "./agent-loop-handoff";
+import { currentAutonomousRepairToolPolicy } from "../autonomous/repair-escalation";
 
 const MAX_RECOVERY_OUTPUT_CHARS = 2 * 1024 * 1024;
 const MAX_COMPONENT_RECOVERY_OPERATIONS = 3;
@@ -63,6 +64,12 @@ export interface PreparedBatch {
   operations: MissionOperationRecord[];
   replayedCompleted: MissionOperationRecord[];
   replayedTerminal: MissionOperationRecord[];
+  repairPolicyBoundary?: {
+    sourceOperationId: string;
+    repairLevel: number;
+    prohibitedToolNames: string[];
+    rejectedToolNames: string[];
+  };
 }
 
 export interface PersistToolOutputsResult {
@@ -650,6 +657,31 @@ export class PostToolRecoveryCoordinator {
     // durable business-operation ledger or OPERATION_RESOLUTION completion gate.
     if (context.attempt.component.startsWith("mission-verifier")) {
       return { context, operations, replayedCompleted, replayedTerminal };
+    }
+    const repairPolicy = currentAutonomousRepairToolPolicy(this.repository, context.mission.id);
+    const rejectedToolNames = repairPolicy
+      ? [...new Set(requests.filter(request => !isInternalProtocolTool(request.wireName))
+        .map(request => request.wireName.trim().toLowerCase())
+        .filter(toolName => repairPolicy.prohibitedToolNames.includes(toolName)))]
+      : [];
+    if (repairPolicy && rejectedToolNames.length > 0) {
+      const sourceOperation = this.repository.getOperation(repairPolicy.sourceOperationId);
+      if (!sourceOperation || sourceOperation.missionId !== context.mission.id
+        || !isOperationTerminal(sourceOperation.status)) {
+        throw new MissionRuntimeError(
+          "Durable autonomous repair policy has no terminal source operation",
+          "mission_repair_tool_policy_invalid",
+        );
+      }
+      replayedTerminal.push(sourceOperation);
+      if (sourceOperation.status === "COMPLETED") replayedCompleted.push(sourceOperation);
+      return { context, operations, replayedCompleted, replayedTerminal,
+        repairPolicyBoundary: {
+          sourceOperationId: sourceOperation.id,
+          repairLevel: repairPolicy.repairLevel,
+          prohibitedToolNames: repairPolicy.prohibitedToolNames,
+          rejectedToolNames,
+        } };
     }
     const preparedInputs: Array<{ request: BrokerToolRequest; input: Record<string, unknown>;
       canonicalInputHash: string; operationKey: string }> = [];

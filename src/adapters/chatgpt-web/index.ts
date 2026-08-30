@@ -738,6 +738,19 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                   const durableBatch = missionRecovery?.prepareToolBatch(parsed, decision.requests, browserTurnId);
                   if (durableBatch?.replayedTerminal.length && missionRecovery) {
                     const operationIds = durableBatch.replayedTerminal.map(operation => operation.id);
+                    if (durableBatch.repairPolicyBoundary) {
+                      logNativeResponsesDiagnostic("durable_repair_tool_boundary", {
+                        traceId,
+                        browserTurnId,
+                        missionId: durableBatch.context.mission.id,
+                        ...durableBatch.repairPolicyBoundary,
+                        physicalDispatch: false,
+                      });
+                      console.warn(`[chatgpt-web] durable repair tool boundary ${JSON.stringify({
+                        traceId, browserTurnId, missionId: durableBatch.context.mission.id,
+                        ...durableBatch.repairPolicyBoundary, physicalDispatch: false,
+                      })}`);
+                    }
                     const handoff = encodeCodexAgentLoopHandoff({
                       schemaVersion: 1,
                       kind: "COMPLETED_OPERATION_RECONCILIATION",
