@@ -2,7 +2,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const net = require("node:net");
 const path = require("node:path");
-const { spawn } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const { randomBytes } = require("node:crypto");
 const { writePrivateFileAtomic } = require("./atomic-file.cjs");
 const { processRunning } = require("./process-tree.cjs");
@@ -128,6 +128,65 @@ function systemBrowserArguments({ debugPort, profilePath, initialNavigation }) {
   return args;
 }
 
+function quoteWindowsCommandArgument(value) {
+  const argument = String(value);
+  if (!/[\s"]/u.test(argument)) return argument;
+  let result = '"';
+  let backslashes = 0;
+  for (const character of argument) {
+    if (character === "\\") {
+      backslashes += 1;
+      continue;
+    }
+    if (character === '"') {
+      result += `${"\\".repeat((backslashes * 2) + 1)}"`;
+      backslashes = 0;
+      continue;
+    }
+    result += `${"\\".repeat(backslashes)}${character}`;
+    backslashes = 0;
+  }
+  return `${result}${"\\".repeat(backslashes * 2)}"`;
+}
+
+function launchWindowsProcessOutsideJob(executable, args, options = {}) {
+  const spawnSyncProcess = options.spawnSyncProcess || spawnSync;
+  const commandLine = [executable, ...args].map(quoteWindowsCommandArgument).join(" ");
+  const commandLineBase64 = Buffer.from(commandLine, "utf16le").toString("base64");
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    `$commandLine=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('${commandLineBase64}'))`,
+    "$result=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$commandLine} -ErrorAction Stop",
+    "if($null -eq $result -or [int]$result.ReturnValue -ne 0 -or [int]$result.ProcessId -lt 1){throw 'Win32_Process.Create failed'}",
+    "[Console]::Out.Write([string][int]$result.ProcessId)",
+  ].join("\n");
+  const encodedScript = Buffer.from(script, "utf16le").toString("base64");
+  const launched = spawnSyncProcess("powershell.exe", [
+    "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+    "-EncodedCommand", encodedScript,
+  ], {
+    env: options.env || process.env,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+    timeout: 15_000,
+    maxBuffer: 1024 * 1024,
+  });
+  if (launched.error || launched.status !== 0) {
+    const detail = String(launched.stderr || launched.error?.message || "unknown error").trim().slice(0, 500);
+    throw new Error(`Could not launch durable system browser outside the Launcher job: ${detail}`);
+  }
+  const pid = Number(String(launched.stdout || "").trim());
+  if (!Number.isInteger(pid) || pid < 1) {
+    throw new Error("Durable system-browser launcher returned an invalid process id");
+  }
+  return {
+    pid,
+    once() { return this; },
+    unref() {},
+  };
+}
+
 function requestLoopbackCdp(port, pathname, { method = "GET", expectJson = true } = {}) {
   return new Promise((resolve, reject) => {
     const request = http.request({
@@ -194,6 +253,9 @@ class SystemBrowserProcess {
     logger,
     env = process.env,
     spawnProcess = spawn,
+    spawnSyncProcess = spawnSync,
+    platform = process.platform,
+    launchWindowsProcess = launchWindowsProcessOutsideJob,
     findBrowser = findSystemBrowser,
     waitForReady = waitForLoopbackCdp,
     listTargets = listSystemBrowserTargets,
@@ -203,6 +265,9 @@ class SystemBrowserProcess {
     this.logger = logger;
     this.env = env;
     this.spawnProcess = spawnProcess;
+    this.spawnSyncProcess = spawnSyncProcess;
+    this.platform = platform;
+    this.launchWindowsProcess = launchWindowsProcess;
     this.browser = findBrowser({ env });
     this.profilePath = systemBrowserProfilePath(env);
     this.sessionPath = path.join(this.profilePath, SYSTEM_BROWSER_SESSION_FILE);
@@ -225,6 +290,7 @@ class SystemBrowserProcess {
       remoteDebugAddress: this.debugPort ? `127.0.0.1:${this.debugPort}` : null,
       initialNavigationCount: this.initialNavigationCount,
       focusRequestCount: this.focusRequestCount,
+      processIsolation: this.platform === "win32" ? "WMI_OUTSIDE_LAUNCHER_JOB" : "DETACHED_PROCESS_GROUP",
       launched: Boolean(this.debugPort),
     };
   }
@@ -316,15 +382,21 @@ class SystemBrowserProcess {
       profilePath: this.profilePath,
       initialNavigation: true,
     });
-    this.child = this.spawnProcess(this.browser.executable, args, {
-      // The dedicated profile is durable infrastructure, not a Launcher-owned worker.
-      // Keep it outside the Launcher's process lifetime so a packaged update or crash can
-      // reattach to the same CDP session without closing the healthy ChatGPT page.
-      detached: true,
-      env: this.env,
-      stdio: "ignore",
-      windowsHide: false,
-    });
+    // Node's `detached` option creates a process group but does not break a Windows Job.
+    // The desktop host places Launcher children in a kill-on-close Job, so Windows must ask
+    // the WMI service to create durable Chrome outside that Job. Other platforms retain the
+    // detached process-group launch.
+    this.child = this.platform === "win32"
+      ? this.launchWindowsProcess(this.browser.executable, args, {
+        env: this.env,
+        spawnSyncProcess: this.spawnSyncProcess,
+      })
+      : this.spawnProcess(this.browser.executable, args, {
+        detached: true,
+        env: this.env,
+        stdio: "ignore",
+        windowsHide: false,
+      });
     this.child.unref?.();
     this.child.once("error", error => {
       this.logger?.error("system_browser.launch_failed", { message: error instanceof Error ? error.message : String(error) });
@@ -338,7 +410,7 @@ class SystemBrowserProcess {
       profilePath: this.profilePath,
       remoteDebugAddress: `127.0.0.1:${this.debugPort}`,
       initialNavigationCount: this.initialNavigationCount,
-      detached: true,
+      processIsolation: this.platform === "win32" ? "WMI_OUTSIDE_LAUNCHER_JOB" : "DETACHED_PROCESS_GROUP",
     });
     return this.snapshot();
   }
@@ -880,6 +952,8 @@ module.exports = {
   SYSTEM_CHROME_MODE,
   SystemBrowserHost,
   SystemBrowserProcess,
+  launchWindowsProcessOutsideJob,
+  quoteWindowsCommandArgument,
   candidateSystemBrowsers,
   findSystemBrowser,
   waitForLoopbackCdp,

@@ -9,6 +9,7 @@ const {
   SYSTEM_CHROME_MODE,
   SystemBrowserHost,
   SystemBrowserProcess,
+  launchWindowsProcessOutsideJob,
   isChatGptPageTarget,
   findSystemBrowser,
   reserveLoopbackPort,
@@ -47,7 +48,7 @@ test("system browser arguments are visible, loopback-only, persistent, and navig
   assert.equal(focus.includes("--new-window"), false);
 });
 
-test("detached dedicated Chrome survives its Electron creator exit on Windows", {
+test("WMI-launched dedicated Chrome is outside the caller job and survives its Electron creator exit on Windows", {
   skip: process.platform !== "win32",
 }, async context => {
   const browser = findSystemBrowser();
@@ -58,16 +59,17 @@ test("detached dedicated Chrome survives its Electron creator exit on Windows", 
   let browserPid = null;
   try {
     const parentScript = [
-      'const { spawn } = require("node:child_process");',
-      "const [executable, profile, port] = process.argv.slice(-3);",
-      "const child = spawn(executable, [",
+      "const [modulePath, executable, profile, port] = process.argv.slice(-4);",
+      'const { launchWindowsProcessOutsideJob } = require(modulePath);',
+      "const child = launchWindowsProcessOutsideJob(executable, [",
       '  "--headless=new", "--no-first-run", "--disable-background-mode",',
       '  "--remote-debugging-address=127.0.0.1", `--remote-debugging-port=${port}`,',
       '  `--user-data-dir=${profile}`, "about:blank",',
-      "], { detached: true, stdio: \"ignore\", windowsHide: true });",
-      "child.unref(); process.stdout.write(String(child.pid));",
+      "]);",
+      "process.stdout.write(String(child.pid));",
     ].join("\n");
-    const creator = spawn(electron, ["-e", parentScript, browser.executable, profile, String(port)], {
+    const creator = spawn(electron, ["-e", parentScript, require.resolve("../electron/system-browser.cjs"),
+      browser.executable, profile, String(port)], {
       env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
@@ -85,6 +87,24 @@ test("detached dedicated Chrome survives its Electron creator exit on Windows", 
     assert.ok(Number.isInteger(browserPid) && browserPid > 0);
     assert.equal(await waitForLoopbackCdp(port, 12_000), true);
     assert.doesNotThrow(() => process.kill(browserPid, 0));
+    const probeScript = [
+      'Add-Type -TypeDefinition @"',
+      "using System;",
+      "using System.Runtime.InteropServices;",
+      "public static class JobProbe {",
+      '  [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);',
+      '  [DllImport("kernel32.dll", SetLastError=true)] static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);',
+      '  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);',
+      "  public static bool Probe(uint pid) { var handle=OpenProcess(0x1000,false,pid); try { bool result; if(!IsProcessInJob(handle,IntPtr.Zero,out result)) throw new Exception(); return result; } finally { CloseHandle(handle); } }",
+      "}",
+      '"@',
+      `[Console]::Out.Write([JobProbe]::Probe(${browserPid}))`,
+    ].join("\n");
+    const encodedProbe = Buffer.from(probeScript, "utf16le").toString("base64");
+    const probe = spawnSync("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+      "-EncodedCommand", encodedProbe], { encoding: "utf8", windowsHide: true });
+    assert.equal(probe.status, 0, probe.stderr);
+    assert.equal(probe.stdout.trim(), "False");
   } finally {
     if (browserPid) spawnSync("taskkill.exe", ["/PID", String(browserPid), "/T", "/F"], {
       stdio: "ignore", windowsHide: true,
@@ -385,7 +405,8 @@ test("a user focus activates the existing ChatGPT page without spawning a blank 
     env: { LOCALAPPDATA: "C:\\Private" },
     findBrowser: () => ({ family: "chrome", executable: "C:\\Chrome\\chrome.exe" }),
     waitForReady: async () => true,
-    spawnProcess: (executable, args, options) => {
+    platform: "win32",
+    launchWindowsProcess: (executable, args, options) => {
       calls.push({ executable, args, options });
       return child;
     },
@@ -396,11 +417,39 @@ test("a user focus activates the existing ChatGPT page without spawning a blank 
   await processHost.focus();
   assert.equal(calls.length, 1);
   assert.ok(calls[0].args.includes("https://chatgpt.com/"));
-  assert.equal(calls[0].options.detached, true);
-  assert.equal(calls[0].options.windowsHide, false);
+  assert.equal(calls[0].options.env.LOCALAPPDATA, "C:\\Private");
   assert.equal(unrefCount, 1);
   assert.deepEqual(activations, [{ port: processHost.debugPort, id: "chatgpt-tab" }]);
   assert.equal(processHost.snapshot().initialNavigationCount, 1);
+  assert.equal(processHost.snapshot().processIsolation, "WMI_OUTSIDE_LAUNCHER_JOB");
+});
+
+test("Windows durable process launcher uses hidden WMI creation and preserves quoted arguments", () => {
+  const calls = [];
+  const child = launchWindowsProcessOutsideJob("C:\\Program Files\\Chrome\\chrome.exe", [
+    "--user-data-dir=C:\\Private Profile", '--marker=quote"inside',
+  ], {
+    env: { SYSTEMROOT: "C:\\Windows" },
+    spawnSyncProcess: (executable, args, options) => {
+      calls.push({ executable, args, options });
+      return { status: 0, stdout: "43123", stderr: "" };
+    },
+  });
+  assert.equal(child.pid, 43123);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].executable, "powershell.exe");
+  assert.ok(calls[0].args.includes("-WindowStyle"));
+  assert.ok(calls[0].args.includes("Hidden"));
+  assert.equal(calls[0].options.windowsHide, true);
+  const encoded = calls[0].args.at(-1);
+  const script = Buffer.from(encoded, "base64").toString("utf16le");
+  assert.match(script, /Invoke-CimMethod -ClassName Win32_Process/);
+  const commandMatch = /FromBase64String\('([^']+)'\)/.exec(script);
+  assert.ok(commandMatch);
+  const commandLine = Buffer.from(commandMatch[1], "base64").toString("utf16le");
+  assert.match(commandLine, /^"C:\\Program Files\\Chrome\\chrome\.exe"/);
+  assert.match(commandLine, /"--user-data-dir=C:\\Private Profile"/);
+  assert.match(commandLine, /"--marker=quote\\"inside"/);
 });
 
 test("reattaching a browser with only a blank tab opens ChatGPT exactly once", async (context) => {
