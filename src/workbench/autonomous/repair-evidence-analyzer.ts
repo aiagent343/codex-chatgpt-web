@@ -199,16 +199,23 @@ function isReadEvidence(operation: MissionOperationRecord, targetKeys: readonly 
 
 export function isVerificationOperation(operation: MissionOperationRecord): boolean {
   const command = commandFor(operation);
-  return /\b(pytest|unittest|vitest|jest|ctest)\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b/i.test(command);
+  return command.split(/[;&|]+/).some(segment => /^(?:&\s*)?(?:(?:python|py)(?:\.exe)?\s+-m\s+(?:pytest|unittest)\b|(?:pytest|vitest|jest|ctest)(?:\.cmd|\.exe)?\b|(?:npx|bunx)(?:\.cmd|\.exe)?\s+(?:vitest|jest)\b|node(?:\.exe)?\s+--test\b|(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+(?:run\s+)?test\b)/i
+    .test(segment.trim()));
 }
 
 export function isSuccessfulRepairVerification(operation: MissionOperationRecord): boolean {
   const output = repairOperationText(operation);
-  const explicitlyExecutedZeroTests = /\bran\s+0\s+tests?\b|\bno tests (?:ran|were found|collected)\b|\b0\s+tests?\s+passed\b|\btests:\s*0\s+passed\b/i
+  // Exit code zero is not a test oracle: several runners deliberately return
+  // success when no tests are found. Require bounded, framework-neutral
+  // positive evidence that at least one test actually executed. Explicit zero
+  // evidence vetoes stale or concatenated positive output from an earlier run.
+  const explicitZeroTestEvidence = /\bran\s+0\s+tests?\b|\bno\s+tests?\s+(?:ran|found|were found|collected)\b|\bno\s+test\s+files?\s+found\b|\b0\s+(?:tests?\s+)?pass(?:ed)?\b|\btests?:\s*0\s+passed\b|\bout of\s+0\b/i
+    .test(output);
+  const positiveTestCount = /\bran\s+[1-9]\d*\s+tests?\b|\b[1-9]\d*\s+(?:tests?\s+)?passed\b|\b[1-9]\d*\s+pass\b|\bout of\s+[1-9]\d*\b/i
     .test(output);
   return operation.status === "COMPLETED" && isVerificationOperation(operation)
     && !classifyRepairFailure(operation) && (numericExitCode(operation) ?? 0) === 0
-    && !explicitlyExecutedZeroTests;
+    && positiveTestCount && !explicitZeroTestEvidence;
 }
 
 /**

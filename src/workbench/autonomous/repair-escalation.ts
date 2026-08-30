@@ -13,6 +13,29 @@ export interface AutonomousRepairToolPolicy {
   prohibitedToolNames: string[];
 }
 
+function normalizedToolNames(values: readonly unknown[]): string[] {
+  return [...new Set(values.filter((value): value is string => typeof value === "string")
+    .map(value => value.trim().toLowerCase()).filter(Boolean))].sort();
+}
+
+function activeRepairSequenceStates(
+  repository: Pick<MissionRepository, "listCheckpoints">,
+  missionId: string,
+): Record<string, unknown>[] {
+  const states = repository.listCheckpoints(missionId).map(checkpoint => checkpoint.state)
+    .filter((state): state is Record<string, unknown> => Boolean(state
+      && typeof state === "object" && !Array.isArray(state)));
+  let convergenceIndex = -1;
+  for (let index = states.length - 1; index >= 0; index -= 1) {
+    if (states[index]!.missionEvent === "AUTONOMOUS_REPAIR_CONVERGED") {
+      convergenceIndex = index;
+      break;
+    }
+  }
+  return states.slice(convergenceIndex + 1)
+    .filter(state => state.missionEvent === "AUTONOMOUS_REPAIR_ESCALATED");
+}
+
 /**
  * Return the currently active durable tool boundary for one repair sequence.
  *
@@ -25,20 +48,17 @@ export function currentAutonomousRepairToolPolicy(
   repository: Pick<MissionRepository, "listCheckpoints">,
   missionId: string,
 ): AutonomousRepairToolPolicy | null {
-  const state = [...repository.listCheckpoints(missionId)].reverse().map(checkpoint => checkpoint.state)
-    .find((candidate): candidate is Record<string, unknown> => Boolean(candidate
-      && typeof candidate === "object" && !Array.isArray(candidate)
-      && ["AUTONOMOUS_REPAIR_ESCALATED", "AUTONOMOUS_REPAIR_CONVERGED"]
-        .includes(String((candidate as Record<string, unknown>).missionEvent))));
-  if (!state || state.missionEvent === "AUTONOMOUS_REPAIR_CONVERGED") return null;
-  const prohibitedToolNames = Array.isArray(state.prohibitedToolNames)
-    ? [...new Set(state.prohibitedToolNames.filter((value): value is string => typeof value === "string")
-      .map(value => value.trim().toLowerCase()).filter(Boolean))]
-    : [];
+  const states = activeRepairSequenceStates(repository, missionId);
+  const prohibitedToolNames = normalizedToolNames(states.flatMap(state => (
+    Array.isArray(state.prohibitedToolNames) ? state.prohibitedToolNames : []
+  )));
   if (!prohibitedToolNames.length) return null;
+  const source = [...states].reverse().find(state => Array.isArray(state.prohibitedToolNames)
+    && normalizedToolNames(state.prohibitedToolNames).length > 0)!;
   return {
-    sourceOperationId: typeof state.sourceOperationId === "string" ? state.sourceOperationId : "",
-    repairLevel: Number.isFinite(Number(state.repairLevel)) ? Number(state.repairLevel) : 0,
+    sourceOperationId: typeof source.sourceOperationId === "string" ? source.sourceOperationId : "",
+    repairLevel: Math.max(0, ...states.map(state => Number.isFinite(Number(state.repairLevel))
+      ? Number(state.repairLevel) : 0)),
     prohibitedToolNames,
   };
 }
@@ -113,6 +133,7 @@ export type AutonomousRepairEscalationDecision =
     targetKeys: string[];
     sameFailureCount: number;
     sameDiagnosticCount: number;
+    prohibitedToolNames: string[];
     reasonCode: "REPAIR_STRATEGY_ESCALATION_EXHAUSTED";
   };
 
@@ -143,9 +164,11 @@ function escalationPrompt(input: RepairFailureEvidence, level: 1 | 2 | 3, eviden
   sameDiagnosticCount: number;
   fileStateRead: boolean;
   verificationRerun: boolean;
+  prohibitedToolNames?: string[];
 }): string {
   const targetScope = input.targetKeys.length ? input.targetKeys.join(", ") : "unresolved from structural evidence";
   const patchToolProhibited = input.diagnosticClass === "PATCH_FORMAT_ERROR" && evidence.sameFailureCount >= 2;
+  const applyPatchProhibited = normalizedToolNames(evidence.prohibitedToolNames ?? []).includes("apply_patch");
   const header = [
     "Autonomous repair evidence signal (structural control-layer evidence only).",
     `Level: ${level}.`,
@@ -155,10 +178,18 @@ function escalationPrompt(input: RepairFailureEvidence, level: 1 | 2 | 3, eviden
     `Observed failed mechanism: ${input.strategy}.`,
     `Same target + diagnostic + mechanism failures: ${evidence.sameFailureCount}.`,
     `Same target + diagnostic failures across mechanisms: ${evidence.sameDiagnosticCount}.`,
+    ...(evidence.prohibitedToolNames?.length ? [
+      `Cumulative repair-sequence tool policy: ${evidence.prohibitedToolNames.join(", ")} is prohibited until an authoritative AUTONOMOUS_REPAIR_CONVERGED checkpoint is recorded.`,
+      "This boundary persists across diagnostic changes inside the same unresolved repair sequence.",
+    ] : []),
     "The runtime has not interpreted the code or selected a technical solution. Codex remains the only semantic agent.",
   ];
   if (level === 1) return [...header,
-    "Use a patch-level repair once, after accounting for the authoritative Tool Result; do not replay byte-identical tool input.",
+    ...(applyPatchProhibited ? [
+      "Use one non-patch repair mechanism selected by Codex; apply_patch remains prohibited by the cumulative repair-sequence policy.",
+    ] : [
+      "Use a patch-level repair once, after accounting for the authoritative Tool Result; do not replay byte-identical tool input.",
+    ]),
     "After the mutation, reread the affected state and run the relevant test or verification command.",
   ].join("\n");
   if (level === 2) return [...header,
@@ -213,6 +244,7 @@ export class AutonomousRepairEscalationLayer {
   private successfulRepairAfter(missionId: string, sourceOperationId: string): MissionOperationRecord | null {
     const operations = this.recovery.repository.listOperations(missionId);
     const sourceIndex = operations.findIndex(operation => operation.id === sourceOperationId);
+    if (sourceIndex < 0) return null;
     return operations.slice(sourceIndex + 1).find(isSuccessfulRepairVerification) ?? null;
   }
 
@@ -249,6 +281,8 @@ export class AutonomousRepairEscalationLayer {
     if (!latestSupplied) return { action: "NONE" };
     const latestRepairState = this.latestRepairState(missionId);
     const prior = isDurableEscalationState(latestRepairState) ? latestRepairState : undefined;
+    const inheritedProhibitedToolNames = currentAutonomousRepairToolPolicy(repository, missionId)
+      ?.prohibitedToolNames ?? [];
     const currentFailure = [...suppliedOperations].reverse().map(classifyRepairFailure)
       .find((value): value is RepairFailureEvidence => Boolean(value)) ?? null;
     if (currentFailure) {
@@ -274,8 +308,12 @@ export class AutonomousRepairEscalationLayer {
       if (prior && sourceFailure) {
         const evidence = this.evidenceAnalyzer.analyze(operations, sourceFailure);
         const level = Math.max(1, Math.min(AUTONOMOUS_REPAIR_MAX_LEVEL, prior.repairLevel)) as 1 | 2 | 3;
-        const patchRetryAllowed = !(sourceFailure.diagnosticClass === "PATCH_FORMAT_ERROR"
-          && evidence.sameFailureCount >= 2);
+        const prohibitedToolNames = normalizedToolNames([
+          ...inheritedProhibitedToolNames,
+          ...(sourceFailure.diagnosticClass === "PATCH_FORMAT_ERROR" && evidence.sameFailureCount >= 2
+            ? ["apply_patch"] : []),
+        ]);
+        const patchRetryAllowed = !prohibitedToolNames.includes("apply_patch");
         return {
           action: "REMIND", level, sourceOperationId: sourceFailure.operation.id,
           toolName: sourceFailure.operation.toolName, errorClass: sourceFailure.errorClass,
@@ -284,12 +322,13 @@ export class AutonomousRepairEscalationLayer {
           sameDiagnosticCount: evidence.sameDiagnosticCount,
           fileStateRead: evidence.fileStateReadAfterPriorFailure,
           verificationRerun: evidence.verificationRerunAfterPriorFailure,
-          patchRetryAllowed, prohibitedToolNames: patchRetryAllowed ? [] : ["apply_patch"],
+          patchRetryAllowed, prohibitedToolNames,
           prompt: escalationPrompt(sourceFailure, level, {
             sameFailureCount: evidence.sameFailureCount,
             sameDiagnosticCount: evidence.sameDiagnosticCount,
             fileStateRead: evidence.fileStateReadAfterPriorFailure,
             verificationRerun: evidence.verificationRerunAfterPriorFailure,
+            prohibitedToolNames,
           }),
         };
       }
@@ -310,11 +349,13 @@ export class AutonomousRepairEscalationLayer {
     const evidenceCollectionFailure = currentFailure.strategy === "READ_ONLY_INSPECTION"
       || currentFailure.strategy === "TEST_EXECUTION";
     if (priorLevel >= AUTONOMOUS_REPAIR_MAX_LEVEL && !evidenceCollectionFailure) {
+      const prohibitedToolNames = normalizedToolNames(inheritedProhibitedToolNames);
       return { action: "WAITING_USER", level: 4, sourceOperationId: currentFailure.operation.id,
         toolName: currentFailure.operation.toolName, errorClass: currentFailure.errorClass,
         diagnosticClass: currentFailure.diagnosticClass, strategy: currentFailure.strategy,
         targetKeys: currentFailure.targetKeys, sameFailureCount: evidence.sameFailureCount,
         sameDiagnosticCount: evidence.sameDiagnosticCount,
+        prohibitedToolNames,
         reasonCode: "REPAIR_STRATEGY_ESCALATION_EXHAUSTED" };
     }
     // The failure count is durable evidence, even when several tool attempts
@@ -328,8 +369,12 @@ export class AutonomousRepairEscalationLayer {
     const initialLevel = evidence.sameFailureCount >= 2 ? 2 : 1;
     const level = Math.min(AUTONOMOUS_REPAIR_MAX_LEVEL,
       Math.max(priorLevel > 0 ? priorLevel + 1 : initialLevel, patchFailureLevel)) as 1 | 2 | 3;
-    const patchRetryAllowed = !(currentFailure.diagnosticClass === "PATCH_FORMAT_ERROR"
-      && evidence.sameFailureCount >= 2);
+    const prohibitedToolNames = normalizedToolNames([
+      ...inheritedProhibitedToolNames,
+      ...(currentFailure.diagnosticClass === "PATCH_FORMAT_ERROR" && evidence.sameFailureCount >= 2
+        ? ["apply_patch"] : []),
+    ]);
+    const patchRetryAllowed = !prohibitedToolNames.includes("apply_patch");
     return { action: "CONTINUE", level, sourceOperationId: currentFailure.operation.id,
       toolName: currentFailure.operation.toolName, errorClass: currentFailure.errorClass,
       diagnosticClass: currentFailure.diagnosticClass, strategy: currentFailure.strategy,
@@ -338,11 +383,12 @@ export class AutonomousRepairEscalationLayer {
       fileStateRead: evidence.fileStateReadAfterPriorFailure,
       verificationRerun: evidence.verificationRerunAfterPriorFailure,
       patchRetryAllowed,
-      prohibitedToolNames: patchRetryAllowed ? [] : ["apply_patch"],
+      prohibitedToolNames,
       prompt: escalationPrompt(currentFailure, level, {
         sameFailureCount: evidence.sameFailureCount, sameDiagnosticCount: evidence.sameDiagnosticCount,
         fileStateRead: evidence.fileStateReadAfterPriorFailure,
         verificationRerun: evidence.verificationRerunAfterPriorFailure,
+        prohibitedToolNames,
       }) };
   }
 
@@ -420,6 +466,7 @@ export class AutonomousRepairEscalationLayer {
         errorClass: decision.errorClass, diagnosticClass: decision.diagnosticClass,
         repairStrategy: decision.strategy, targetKeys: decision.targetKeys,
         sameFailureCount: decision.sameFailureCount, sameDiagnosticCount: decision.sameDiagnosticCount,
+        prohibitedToolNames: decision.prohibitedToolNames,
         reasonCode: decision.reasonCode, sameThreadRequired: true, semanticDecisionOwner: "CODEX",
       } }, mission.fencingToken);
     if (attempt && ["CREATED", "STARTED", "ACTIVE"].includes(attempt.status)) {

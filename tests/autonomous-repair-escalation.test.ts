@@ -4,10 +4,11 @@ import { encodeCodexAgentLoopHandoff } from "../src/workbench/mission/agent-loop
 import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
 import { MissionRepository } from "../src/workbench/mission/repository";
 import { AutonomousTurnPump } from "../src/workbench/autonomous/turn-pump";
-import { AUTONOMOUS_PATCH_FORMAT_REPAIR_POLICY, currentAutonomousRepairToolPolicy }
+import { AUTONOMOUS_PATCH_FORMAT_REPAIR_POLICY, AutonomousRepairEscalationLayer,
+  currentAutonomousRepairToolPolicy }
   from "../src/workbench/autonomous/repair-escalation";
 import { RepairEvidenceAnalyzer, classifyRepairDiagnostic, classifyRepairFailure, repairOperationStrategy,
-  repairOperationTargetKeys, isSuccessfulRepairVerification,
+  repairOperationTargetKeys, isSuccessfulRepairVerification, isVerificationOperation,
   sameRepairDiagnostic } from "../src/workbench/autonomous/repair-evidence-analyzer";
 import type { OperationSafetyClass } from "../src/workbench/mission/types";
 import type { CodexParsedRequest } from "../src/types";
@@ -346,9 +347,25 @@ describe("Autonomous repair strategy escalation", () => {
         operationInput: { command: "Get-Content calculator.py; python -m unittest -v" },
         output: { exitCode: 0, output: "Ran 0 tests in 0.000s\nOK" } });
       expect(isSuccessfulRepairVerification(zeroTests)).toBe(false);
+      const noTestsFound = completeOperation(value, 4, { toolName: "shell_command", safetyClass: "READ_ONLY",
+        operationInput: { command: "jest --passWithNoTests" },
+        output: { exitCode: 0, output: "No tests found, exiting with code 0" } });
+      expect(isSuccessfulRepairVerification(noTestsFound)).toBe(false);
+      const stalePositiveThenNoTests = completeOperation(value, 5, { toolName: "shell_command",
+        safetyClass: "READ_ONLY", operationInput: { command: "jest --passWithNoTests" },
+        output: { exitCode: 0, output: "Tests: 2 passed, 2 total\nNo tests found, exiting with code 0" } });
+      expect(isSuccessfulRepairVerification(stalePositiveThenNoTests)).toBe(false);
+      const ordinaryReadWithStaleOutput = completeOperation(value, 6, { toolName: "shell_command",
+        safetyClass: "READ_ONLY", operationInput: { command: "Get-Content unittest.log" },
+        output: { exitCode: 0, output: "Ran 2 tests\nOK" } });
+      expect(isVerificationOperation(ordinaryReadWithStaleOutput)).toBe(false);
+      expect(isSuccessfulRepairVerification(ordinaryReadWithStaleOutput)).toBe(false);
       const combined = value.pump.decideAfterCompletedTurn(value.context.mission.id,
         encodeCodexAgentLoopHandoff({ schemaVersion: 1, kind: "COMPLETED_OPERATION_RECONCILIATION",
-          missionId: value.context.mission.id, operationIds: [second.id, zeroTests.id], traceId: "zero-test" }));
+          missionId: value.context.mission.id,
+          operationIds: [second.id, zeroTests.id, noTestsFound.id, stalePositiveThenNoTests.id,
+            ordinaryReadWithStaleOutput.id],
+          traceId: "zero-test" }));
       expect(combined.action).toBe("HANDOFF");
       if (combined.action !== "HANDOFF") throw new Error("handoff missing");
       expect(combined.repairEscalation).toMatchObject({ level: 2, sourceOperationId: second.id,
@@ -358,7 +375,7 @@ describe("Autonomous repair strategy escalation", () => {
     } finally { value.database.close(); }
   });
 
-  test("a new indentation diagnostic starts a new repair sequence instead of exhausting the patch sequence", () => {
+  test("a new diagnostic retains every tool prohibition until the unresolved repair sequence converges", () => {
     const value = harness();
     try {
       for (let ordinal = 1; ordinal <= 3; ordinal += 1) {
@@ -372,8 +389,58 @@ describe("Autonomous repair strategy escalation", () => {
       expect(reset.action).toBe("HANDOFF");
       if (reset.action !== "HANDOFF") throw new Error("handoff missing");
       expect(reset.repairEscalation).toMatchObject({ level: 1, diagnosticClass: "INDENTATION_ERROR",
-        strategy: "TEST_EXECUTION", targetKeys: ["test_calculator.py"] });
+        strategy: "TEST_EXECUTION", targetKeys: ["test_calculator.py"], patchRetryAllowed: false,
+        prohibitedToolNames: ["apply_patch"] });
+      expect(reset.outcome.action === "CONTINUE" ? reset.outcome.prompt : "")
+        .toContain("Cumulative repair-sequence tool policy: apply_patch is prohibited");
+      expect(reset.outcome.action === "CONTINUE" ? reset.outcome.prompt : "")
+        .toContain("persists across diagnostic changes");
+      expect(reset.outcome.action === "CONTINUE" ? reset.outcome.prompt : "")
+        .toContain("Use one non-patch repair mechanism selected by Codex");
+      expect(reset.outcome.action === "CONTINUE" ? reset.outcome.prompt : "")
+        .not.toContain("Use a patch-level repair once");
+      expect(currentAutonomousRepairToolPolicy(value.repository, value.context.mission.id)).toEqual({
+        sourceOperationId: testFailure.id, repairLevel: 3, prohibitedToolNames: ["apply_patch"],
+      });
+
+      const operationCount = value.repository.listOperations(value.context.mission.id).length;
+      const blocked = value.recovery.prepareToolBatch(parsedForRepair(), [{ callId: "cross-diagnostic-patch-blocked",
+        wireName: "apply_patch", freeform: true, arguments: { patch: "*** Begin Patch" } }],
+      "browser-cross-diagnostic-handoff")!;
+      expect(blocked.operations).toHaveLength(0);
+      expect(blocked.replayedTerminal.map(operation => operation.id)).toEqual([testFailure.id]);
+      expect(blocked.repairPolicyBoundary).toEqual({ sourceOperationId: testFailure.id, repairLevel: 3,
+        prohibitedToolNames: ["apply_patch"], rejectedToolNames: ["apply_patch"] });
+      expect(value.repository.listOperations(value.context.mission.id)).toHaveLength(operationCount);
       expect(value.repository.getMission(value.context.mission.id)?.status).not.toBe("WAITING_USER");
+
+      const verified = completeOperation(value, 5, { toolName: "shell_command", safetyClass: "READ_ONLY",
+        operationInput: { command: "python -m unittest test_calculator.py" },
+        output: { exitCode: 0, output: "Ran 2 tests\nOK" } });
+      decide(value, verified.id, 5);
+      expect(currentAutonomousRepairToolPolicy(value.repository, value.context.mission.id)).toBeNull();
+    } finally { value.database.close(); }
+  });
+
+  test("an escalation checkpoint with an unknown source operation cannot reuse older verification", () => {
+    const value = harness();
+    try {
+      const oldVerification = completeOperation(value, 1, { toolName: "shell_command", safetyClass: "READ_ONLY",
+        operationInput: { command: "python -m unittest test_calculator.py" },
+        output: { exitCode: 0, output: "Ran 2 tests\nOK" } });
+      const mission = value.repository.getMission(value.context.mission.id)!;
+      value.repository.checkpoint({ missionId: mission.id, eventType: "MODEL_CONTINUATION", state: {
+        schemaVersion: 1, missionEvent: "AUTONOMOUS_REPAIR_ESCALATED", repairLevel: 2,
+        sourceOperationId: "missing-source-operation", toolName: "apply_patch",
+        errorClass: "PATCH_FORMAT_REJECTED", sameFailureCount: 2,
+        prohibitedToolNames: ["apply_patch"], semanticDecisionOwner: "CODEX",
+      } }, mission.fencingToken);
+
+      const layer = new AutonomousRepairEscalationLayer(value.recovery, new RepairEvidenceAnalyzer());
+      expect(layer.assessCandidateFinal(mission.id)).toEqual({ action: "NONE" });
+      expect(layer.assess(mission.id, [oldVerification.id])).toEqual({ action: "NONE" });
+      expect(value.repository.listCheckpoints(mission.id).some(checkpoint =>
+        (checkpoint.state as Record<string, unknown>)?.missionEvent === "AUTONOMOUS_REPAIR_CONVERGED")).toBe(false);
     } finally { value.database.close(); }
   });
 
