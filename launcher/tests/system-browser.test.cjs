@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const { spawn, spawnSync } = require("node:child_process");
 const {
   ELECTRON_EMBEDDED_MODE,
   SYSTEM_CHROME_MODE,
@@ -44,6 +45,52 @@ test("system browser arguments are visible, loopback-only, persistent, and navig
   const focus = systemBrowserArguments({ ...base, initialNavigation: false });
   assert.equal(focus.some(value => /^https?:/i.test(value)), false);
   assert.equal(focus.includes("--new-window"), false);
+});
+
+test("detached dedicated Chrome survives its Electron creator exit on Windows", {
+  skip: process.platform !== "win32",
+}, async context => {
+  const browser = findSystemBrowser();
+  const electron = path.join(__dirname, "..", "node_modules", "electron", "dist", "electron.exe");
+  if (!browser || !fs.existsSync(electron)) context.skip("Windows Chrome and Electron are required");
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "zlp-chrome-lifecycle-"));
+  const port = await reserveLoopbackPort();
+  let browserPid = null;
+  try {
+    const parentScript = [
+      'const { spawn } = require("node:child_process");',
+      "const [executable, profile, port] = process.argv.slice(-3);",
+      "const child = spawn(executable, [",
+      '  "--headless=new", "--no-first-run", "--disable-background-mode",',
+      '  "--remote-debugging-address=127.0.0.1", `--remote-debugging-port=${port}`,',
+      '  `--user-data-dir=${profile}`, "about:blank",',
+      "], { detached: true, stdio: \"ignore\", windowsHide: true });",
+      "child.unref(); process.stdout.write(String(child.pid));",
+    ].join("\n");
+    const creator = spawn(electron, ["-e", parentScript, browser.executable, profile, String(port)], {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    const stdout = [];
+    const stderr = [];
+    creator.stdout.on("data", chunk => stdout.push(chunk));
+    creator.stderr.on("data", chunk => stderr.push(chunk));
+    const creatorExit = await new Promise((resolve, reject) => {
+      creator.once("error", reject);
+      creator.once("exit", code => resolve(code));
+    });
+    assert.equal(creatorExit, 0, Buffer.concat(stderr).toString("utf8"));
+    browserPid = Number(Buffer.concat(stdout).toString("utf8"));
+    assert.ok(Number.isInteger(browserPid) && browserPid > 0);
+    assert.equal(await waitForLoopbackCdp(port, 12_000), true);
+    assert.doesNotThrow(() => process.kill(browserPid, 0));
+  } finally {
+    if (browserPid) spawnSync("taskkill.exe", ["/PID", String(browserPid), "/T", "/F"], {
+      stdio: "ignore", windowsHide: true,
+    });
+    fs.rmSync(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
 });
 
 test("only real ChatGPT page targets are reused", () => {
@@ -332,7 +379,8 @@ test("system Chrome remains an explicit supported mode beside embedded Electron"
 test("a user focus activates the existing ChatGPT page without spawning a blank tab", async () => {
   const calls = [];
   const activations = [];
-  const child = { once() {} };
+  let unrefCount = 0;
+  const child = { once() {}, unref() { unrefCount += 1; } };
   const processHost = new SystemBrowserProcess({
     env: { LOCALAPPDATA: "C:\\Private" },
     findBrowser: () => ({ family: "chrome", executable: "C:\\Chrome\\chrome.exe" }),
@@ -348,7 +396,9 @@ test("a user focus activates the existing ChatGPT page without spawning a blank 
   await processHost.focus();
   assert.equal(calls.length, 1);
   assert.ok(calls[0].args.includes("https://chatgpt.com/"));
+  assert.equal(calls[0].options.detached, true);
   assert.equal(calls[0].options.windowsHide, false);
+  assert.equal(unrefCount, 1);
   assert.deepEqual(activations, [{ port: processHost.debugPort, id: "chatgpt-tab" }]);
   assert.equal(processHost.snapshot().initialNavigationCount, 1);
 });

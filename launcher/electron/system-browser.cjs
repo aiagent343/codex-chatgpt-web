@@ -317,11 +317,15 @@ class SystemBrowserProcess {
       initialNavigation: true,
     });
     this.child = this.spawnProcess(this.browser.executable, args, {
-      detached: false,
+      // The dedicated profile is durable infrastructure, not a Launcher-owned worker.
+      // Keep it outside the Launcher's process lifetime so a packaged update or crash can
+      // reattach to the same CDP session without closing the healthy ChatGPT page.
+      detached: true,
       env: this.env,
       stdio: "ignore",
       windowsHide: false,
     });
+    this.child.unref?.();
     this.child.once("error", error => {
       this.logger?.error("system_browser.launch_failed", { message: error instanceof Error ? error.message : String(error) });
     });
@@ -334,6 +338,7 @@ class SystemBrowserProcess {
       profilePath: this.profilePath,
       remoteDebugAddress: `127.0.0.1:${this.debugPort}`,
       initialNavigationCount: this.initialNavigationCount,
+      detached: true,
     });
     return this.snapshot();
   }
