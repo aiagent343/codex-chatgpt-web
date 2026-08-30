@@ -167,6 +167,53 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     }
   });
 
+  test("explicit required shell read cannot be completed from an exact final after timeout and empty output", () => {
+    const command = "Start-Sleep -Seconds 18; Get-Content -LiteralPath '.\\oracle.txt'";
+    const marker = "ZLP_INSTALL_9B76E890=73142";
+    const item = fixture(`Use exactly one shell_command tool call to run: ${command}. After the tool succeeds, return exactly: ${marker}`);
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = item.repository.getAcceptanceContract(mission.id)!;
+    contract.requirements = [
+      requirement("REQ_OP", "OPERATION_RESOLUTION"),
+      { ...requirement("REQ_SEMANTIC", "SEMANTIC_COMPLETENESS"), verificationMode: "MODEL_ASSISTED" },
+    ];
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    completedOperation(item, command, 124, "");
+
+    const rejected = item.completion.begin(mission.id, marker, item.root);
+
+    expect(rejected.action).toBe("REPAIR");
+    if (rejected.action === "REPAIR") {
+      expect(rejected.result.requirements).toContainEqual(expect.objectContaining({
+        type: "REQUIRED_TOOL_OPERATION_SUCCESS", status: "FAIL",
+      }));
+      expect(rejected.result.gaps).toContainEqual(expect.objectContaining({
+        requirementType: "REQUIRED_TOOL_OPERATION_SUCCESS",
+        actual: expect.stringContaining("exitCode=124"),
+      }));
+    }
+    expect(item.repository.listCheckpoints(mission.id)).toContainEqual(expect.objectContaining({
+      state: expect.objectContaining({ missionEvent: "MISSION_FALSE_SUCCESS_PREVENTED",
+        mismatchType: "FAILED_REQUIRED_TOOL_OPERATION", published: false }),
+    }));
+
+    completedOperation(item, command, 0, marker);
+    const corrected = item.verifier.verifyDeterministic(mission.id, item.root, marker);
+    expect(corrected.requirements.some(value => value.type === "REQUIRED_TOOL_OPERATION_SUCCESS")).toBe(false);
+    expect(corrected.status).toBe("FAIL_RECOVERABLE");
+    expect(corrected.reasonCode).toBe("model_assisted_pending");
+  });
+
+  test("a negated shell tool mention does not invent a required-tool success gate", () => {
+    const item = fixture("Do not use shell_command; answer from the supplied context only.");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const outcome = item.completion.begin(mission.id, "The supplied context is sufficient.", item.root);
+    expect(outcome.action).toBe("MODEL_VERIFY");
+    if (outcome.action === "MODEL_VERIFY") {
+      expect(outcome.deterministic.requirements.some(value => value.type === "REQUIRED_TOOL_OPERATION_SUCCESS")).toBe(false);
+    }
+  });
+
   test("candidate PASS is deterministically rejected while the latest verification command has a nonzero exit", () => {
     const item = fixture("repair the modules and ensure all unit tests pass");
     const mission = item.repository.getMission(item.context.mission.id)!;

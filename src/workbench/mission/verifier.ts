@@ -57,7 +57,18 @@ function operationOutputText(output: unknown): string {
   if (typeof output === "string") return output;
   if (!output || typeof output !== "object" || Array.isArray(output)) return "";
   const value = (output as Record<string, unknown>).output;
-  return typeof value === "string" ? value : "";
+  return typeof value === "string" ? value : operationOutputText(value);
+}
+
+function operationReportsFailure(output: unknown): boolean {
+  if (Array.isArray(output)) return output.some(operationReportsFailure);
+  if (!output || typeof output !== "object") return false;
+  const record = output as Record<string, unknown>;
+  if (typeof record.success === "boolean" && !record.success) return true;
+  if (typeof record.ok === "boolean" && !record.ok) return true;
+  if (typeof record.status === "string"
+    && /^(?:fail(?:ed|ure)?|error|cancel(?:led|ed)?|timed[_ -]?out|timeout)$/i.test(record.status.trim())) return true;
+  return operationReportsFailure(record.output);
 }
 
 interface FailedVerificationCommand {
@@ -173,6 +184,40 @@ function missionRequiresVerificationSuccess(goal: string): boolean {
   const requiredOutcome = /(?:测试|构建|编译|类型检查|验证)[^。；\r\n]{0,50}(?:必须|需要|应当|应该|直到|全部)?[^。；\r\n]{0,30}(?:通过|成功|完成)|\b(?:tests?|build|typecheck|compilation|verification|checks?)\b[^.\r\n]{0,60}\b(?:must|should|need(?:s)?\s+to|until|all)\b[^.\r\n]{0,40}\b(?:pass|succeed|complete|green)/i
     .test(withoutNegatedRuns);
   return explicitCommand || requiredOutcome;
+}
+
+interface RequiredToolEvidence {
+  toolNames: Set<string>;
+  readBasename: string | null;
+  requiresNonEmptyOutput: boolean;
+}
+
+/**
+ * Only create this deterministic gate when the user explicitly requires a tool or command call.
+ * Incidental diagnostic failures remain available to the semantic verifier, while a stated
+ * "use/call/run this tool" contract cannot be satisfied by prose after that tool failed.
+ */
+function requiredSuccessfulToolEvidence(goal: string): RequiredToolEvidence | null {
+  if (missionExpectsVerificationFailure(goal)) return null;
+  const contractGoal = goal
+    .replace(/\b(?:do\s+not|don't|must\s+not|should\s+not|never|without)\b[^.\r\n]{0,80}\b(?:shell_command|exec_command|command|tool(?:\s+call)?)\b/gi, " ")
+    .replace(/(?:禁止|不得|不要|不能|不允许|无需|无须)[^。；\r\n]{0,40}(?:shell_command|exec_command|工具|命令)/gi, " ");
+  const names = new Set<string>();
+  if (/\bshell_command\b/i.test(contractGoal)) names.add("shell_command");
+  if (/\bexec_command\b/i.test(contractGoal)) names.add("exec_command");
+  const explicitCommand = /\b(?:use|call|invoke|run|execute)\b[^.\r\n]{0,80}\b(?:shell_command|exec_command|command|tool(?:\s+call)?)\b/i.test(contractGoal)
+    || /\b(?:shell_command|exec_command|command|tool(?:\s+call)?)\b[^.\r\n]{0,80}\b(?:must|required|succeed|successfully|run|execute|call)\b/i.test(contractGoal)
+    || /(?:使用|调用|运行|执行)[^。；\r\n]{0,40}(?:shell_command|exec_command|工具|命令)/i.test(contractGoal)
+    || /(?:shell_command|exec_command|工具|命令)[^。；\r\n]{0,40}(?:必须|需要|成功|调用|运行|执行)/i.test(contractGoal);
+  if (!explicitCommand) return null;
+  if (names.size === 0) {
+    names.add("shell_command");
+    names.add("exec_command");
+  }
+  const readBasename = commandReadBasename(contractGoal);
+  return { toolNames: names, readBasename,
+    requiresNonEmptyOutput: Boolean(readBasename)
+      || /\b(?:read|readback|output)\b|读取|读回|输出/i.test(contractGoal) };
 }
 
 function commandReadBasename(command: string): string | null {
@@ -596,6 +641,59 @@ export class MissionVerifier {
       }
     }
 
+    const requiredTool = candidateFinal ? requiredSuccessfulToolEvidence(mission.goal) : null;
+    const matchingRequiredToolOperations = requiredTool ? operations.filter(operation => {
+      if (!requiredTool.toolNames.has(operation.toolName)) return false;
+      if (!requiredTool.readBasename) return true;
+      return commandReadBasename(operationCommand(operation.input))?.toLowerCase()
+        === requiredTool.readBasename.toLowerCase();
+    }) : [];
+    const successfulRequiredToolOperations = requiredTool ? matchingRequiredToolOperations.filter(operation => {
+      if (operation.status !== "COMPLETED" || operationReportsFailure(operation.output)) return false;
+      const exitCode = operationExitCode(operation.output);
+      if ((operation.toolName === "shell_command" || operation.toolName === "exec_command") && exitCode !== 0) return false;
+      return !requiredTool.requiresNonEmptyOutput || operationOutputText(operation.output).trim().length > 0;
+    }) : [];
+    const missingSuccessfulRequiredTool = Boolean(requiredTool && !successfulRequiredToolOperations.length);
+    if (requiredTool && missingSuccessfulRequiredTool) {
+      const candidateHash = sha256(candidateFinal!);
+      const synthetic: AcceptanceRequirement = {
+        requirementId: `REQ_REQUIRED_TOOL_SUCCESS_${candidateHash.slice(0, 12).toUpperCase()}`,
+        description: "An explicitly required tool call must have successful durable ToolOutput before completion",
+        type: "REQUIRED_TOOL_OPERATION_SUCCESS",
+        required: true,
+        verificationMode: "TOOL_EVIDENCE",
+        evidenceRefs: [],
+        status: "FAIL",
+      };
+      const evidenceRefs = matchingRequiredToolOperations.map(operation => `operation:${operation.id}`);
+      const actual = matchingRequiredToolOperations.length
+        ? matchingRequiredToolOperations.map(operation => `${operation.toolName}:${operation.status}:exitCode=${operationExitCode(operation.output) ?? "unknown"}`
+          + `:failure=${operationReportsFailure(operation.output)}:outputBytes=${Buffer.byteLength(operationOutputText(operation.output))}`).join(", ")
+        : "no matching durable tool operation";
+      requirements.push(resultFor(synthetic, "FAIL",
+        "The Mission explicitly requires a successful tool call, but no matching successful durable ToolOutput exists", evidenceRefs));
+      gaps.push({ gapId: `GAP_REQUIRED_TOOL_${gaps.length + 1}_${synthetic.requirementId}`,
+        requirementId: synthetic.requirementId, requirementType: synthetic.type,
+        reason: "Explicitly required tool evidence failed closed",
+        expected: requiredTool.requiresNonEmptyOutput
+          ? "matching tool operation COMPLETED with exitCode=0, no failure status, and non-empty output"
+          : "matching tool operation COMPLETED with exitCode=0 and no failure status",
+        actual,
+        repairInstruction: "Do not claim completion from prose. Obtain successful durable evidence for the explicitly required tool call; do not replay an unsafe or non-idempotent operation without a safe recovery decision." });
+      const alreadyRecorded = this.repository.listCheckpoints(missionId).some(checkpoint => {
+        const state = checkpoint.state as Record<string, unknown> | null;
+        return state?.missionEvent === "MISSION_FALSE_SUCCESS_PREVENTED" && state.candidateFinalHash === candidateHash
+          && state.mismatchType === "FAILED_REQUIRED_TOOL_OPERATION";
+      });
+      if (!alreadyRecorded) {
+        this.repository.checkpoint({ missionId, stepId: mission.currentStepId ?? undefined, eventType: "VERIFY_RESULT",
+          state: { missionEvent: "MISSION_FALSE_SUCCESS_PREVENTED", candidateFinalHash: candidateHash,
+            mismatchType: "FAILED_REQUIRED_TOOL_OPERATION", mismatchCount: 1,
+            matchingOperationIds: matchingRequiredToolOperations.map(operation => operation.id), published: false } }, mission.fencingToken);
+      }
+    }
+
     const incompleteSteps = steps.filter(step => step.id !== mission.currentStepId && step.status !== "COMPLETED");
     if (incompleteSteps.length) {
       const synthetic: AcceptanceRequirement = { requirementId: "REQ_REQUIRED_STEPS", description: "All required prior Steps complete",
@@ -614,7 +712,7 @@ export class MissionVerifier {
       reasonCode: waitingUser ? "user_confirmation_or_unsafe_unknown" : gaps.length ? "deterministic_gaps"
         : modelAssistedPending.length ? "model_assisted_pending" : "deterministic_pass",
       candidateClaimMismatchCount: claimMismatches.length + exactFinalMismatchCount + failedVerificationCommands.length
-        + (missingRequiredVerification ? 1 : 0) };
+        + (missingRequiredVerification ? 1 : 0) + (missingSuccessfulRequiredTool ? 1 : 0) };
   }
 
   createResult(missionId: string, deterministic: DeterministicVerification, candidateFinalHash: string,
