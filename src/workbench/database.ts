@@ -476,6 +476,26 @@ export class WorkbenchDatabase {
     return this.getMessage(id)!;
   }
 
+  appendMessageWithAttachments(
+    conversationId: string,
+    content: string,
+    attachmentIds: string[],
+    metadata: Record<string, unknown>,
+  ): MessageRecord {
+    const append = this.sqlite.transaction(() => {
+      const message = this.appendMessage(conversationId, "USER", content, { role: "user", metadata });
+      const updatedAt = now();
+      for (const attachmentId of attachmentIds) {
+        const changed = this.sqlite.query(`UPDATE attachments SET message_id=?,updated_at=?
+          WHERE id=? AND conversation_id=? AND message_id IS NULL AND status='ready'`)
+          .run(message.id, updatedAt, attachmentId, conversationId).changes;
+        if (changed !== 1) throw new Error("Attachment binding was rejected by durable state");
+      }
+      return message;
+    });
+    return append();
+  }
+
   getMessage(id: string): MessageRecord | null {
     const row = this.sqlite.query("SELECT * FROM messages WHERE id = ?").get(id) as MessageRow | null;
     return row ? messageFromRow(row) : null;

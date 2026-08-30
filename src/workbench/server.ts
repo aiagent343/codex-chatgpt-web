@@ -190,6 +190,7 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
     options.autonomousEngineerMode ?? autonomousEngineerModeEnabled());
   const manager = options.manager ?? new ConversationManager(database, runner, logger, artifacts, postToolRecovery,
     missionRecoveryCoordinator, autonomousMode);
+  manager.installAttachmentService(attachments);
   const missionRecovery = missionRecoveryCoordinator.scan();
   logger.write("info", "mission.recovery_scan_completed", {
     instanceId: missionRecovery.instanceId,
@@ -373,7 +374,14 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
               admission.code ?? "chatgpt_browser_not_ready",
             );
           }
-          const result = await manager.submitTurn(turnConversationId, typeof body.prompt === "string" ? body.prompt : "");
+          const attachmentIds = Array.isArray(body.attachmentIds)
+            && body.attachmentIds.every(value => typeof value === "string") ? body.attachmentIds : [];
+          if (body.attachmentIds !== undefined && (!Array.isArray(body.attachmentIds)
+            || !body.attachmentIds.every(value => typeof value === "string"))) {
+            throw new WorkbenchError("attachmentIds must be an array of strings", 400, "invalid_attachment_selection");
+          }
+          const result = await manager.submitTurn(turnConversationId,
+            typeof body.prompt === "string" ? body.prompt : "", attachmentIds);
           return json({ runId: result.runId, userMessage: publicMessage(result.userMessage) }, 202);
         }
         const attachmentConversationId = requestConversationId(url.pathname, "attachments");

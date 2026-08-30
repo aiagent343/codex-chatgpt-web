@@ -20,6 +20,7 @@ import { KnownFolderResolutionError, resolveWindowsKnownFolderAsync } from "./kn
 import { parseCodexAgentLoopHandoff } from "./mission/agent-loop-handoff";
 import { AutonomousModeController } from "./autonomous/controller";
 import type { AutonomousTurnDecision } from "./autonomous/controller";
+import type { AttachmentService } from "./attachments";
 import { AutonomousTurnPump, type AutonomousContinuationInput } from "./autonomous/turn-pump";
 import type { AutonomousVerificationCoordinator } from "./autonomous/verification-coordinator";
 import { MissionRecoveryController } from "./autonomous/recovery-controller";
@@ -167,6 +168,7 @@ export class ConversationManager {
   private readonly modelRouter: ModelRouter | null;
   private readonly missionTurnPump: AutonomousTurnPump | null;
   private readonly pendingCapacityRetries = new Map<string, PendingCapacityRetry>();
+  private attachmentService: AttachmentService | null = null;
 
   constructor(
     readonly database: WorkbenchDatabase,
@@ -191,6 +193,11 @@ export class ConversationManager {
       ? new ModelRouter(missionRecovery, this.failureDiagnostics) : null;
     this.missionTurnPump = autonomousMode?.turnPump
       ?? (missionRecovery ? new AutonomousTurnPump(missionRecovery) : null);
+  }
+
+  installAttachmentService(service: AttachmentService): void {
+    if (service.database !== this.database) throw new Error("Attachment service must share the Workbench database");
+    this.attachmentService = service;
   }
 
   activeTurnCount(): number {
@@ -397,7 +404,8 @@ export class ConversationManager {
     };
   }
 
-  async submitTurn(conversationId: string, rawPrompt: string): Promise<{ runId: string; userMessage: MessageRecord }> {
+  async submitTurn(conversationId: string, rawPrompt: string, attachmentIds: string[] = []):
+    Promise<{ runId: string; userMessage: MessageRecord }> {
     let conversation = this.requireConversation(conversationId);
     if (conversation.status === "read_only" || (conversation.imported && !conversation.resumable)) {
       throw new WorkbenchError("This imported transcript cannot be resumed by Codex CLI", 409, "transcript_read_only");
@@ -410,6 +418,10 @@ export class ConversationManager {
       throw new WorkbenchError(`Prompt must contain 1 to ${MAX_PROMPT_CHARS} characters`, 400, "invalid_prompt");
     }
     if (conversation.archived) throw new WorkbenchError("Unarchive this conversation before continuing", 409, "archived");
+    if (attachmentIds.length > 0 && !this.attachmentService) {
+      throw new WorkbenchError("Attachment service is unavailable", 503, "attachment_service_unavailable");
+    }
+    const preparedAttachments = this.attachmentService?.prepareForTurn(conversationId, attachmentIds) ?? null;
 
     const firstUserTurn = !this.database.listMessages(conversationId).some(message => message.eventType === "USER");
     const promptWorkspace = firstUserTurn ? explicitWorkspaceDirectory(prompt) : null;
@@ -465,7 +477,19 @@ export class ConversationManager {
       });
     }
 
-    const userMessage = this.database.appendMessage(conversationId, "USER", prompt, { role: "user" });
+    const attachmentMetadata = preparedAttachments?.records.map(record => ({
+      id: record.id,
+      filename: record.filename,
+      mimeType: record.mimeType,
+      sizeBytes: record.sizeBytes,
+      sha256: record.sha256,
+      status: record.status,
+    })) ?? [];
+    const userMessage = attachmentMetadata.length > 0
+      ? this.database.appendMessageWithAttachments(conversationId, prompt, attachmentIds, {
+        attachments: attachmentMetadata,
+      })
+      : this.database.appendMessage(conversationId, "USER", prompt, { role: "user" });
     this.publish(userMessage);
     if (conversation.title === "New conversation") {
       this.database.updateConversation(conversationId, { title: deterministicTitle(prompt) });
@@ -520,9 +544,12 @@ export class ConversationManager {
       ...(missionContext ? { missionId: missionContext.mission.id, attemptId: missionContext.attempt.id } : {}) };
     this.database.updateConversation(conversationId, { status: "running", lastTurnAt: new Date().toISOString() });
     this.logger.write("info", "turn.started", { conversationId, runId, resumed: Boolean(conversation.codexThreadId) });
-    const initialPrompt = missionContext && this.autonomousMode?.enabled
+    const baseInitialPrompt = missionContext && this.autonomousMode?.enabled
       ? this.autonomousMode.initialTurnPrompt(missionContext.mission.id, prompt)
       : prompt;
+    const initialPrompt = preparedAttachments
+      ? `${baseInitialPrompt}\n\n${preparedAttachments.promptContext}`
+      : baseInitialPrompt;
     void this.executeTurn(this.database.getConversation(conversationId)!, initialPrompt, runId, controller, artifact);
     return { runId, userMessage };
   }

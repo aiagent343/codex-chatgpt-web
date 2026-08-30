@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -23,9 +23,11 @@ async function startHarness(turnAdmissionCheck?: WorkbenchServerOptions["turnAdm
   const root = mkdtempSync(join(tmpdir(), "cww-http-"));
   paths.push(root);
   const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+  const prompts: string[] = [];
   const runner: CodexRunner = {
     cliVersion: "0.146.1",
     async runTurn(options, emit) {
+      prompts.push(options.prompt);
       const threadId = options.threadId ?? "019ff0ab-30ef-7220-af3d-2d5c0b09082e";
       await emit({ type: "thread.started", thread_id: threadId });
       await emit({ type: "item.completed", item: { id: "answer", type: "agent_message", text: "server test final" } });
@@ -51,7 +53,7 @@ async function startHarness(turnAdmissionCheck?: WorkbenchServerOptions["turnAdm
   const html = await rootResponse.text();
   const cookie = rootResponse.headers.get("set-cookie")!.split(";", 1)[0]!;
   const csrf = /name="workbench-csrf" content="([^"]+)"/.exec(html)![1]!;
-  return { handle, database, cookie, csrf, html, root };
+  return { handle, database, cookie, csrf, html, root, prompts };
 }
 
 function authenticatedHeaders(cookie: string, extra: Record<string, string> = {}): Headers {
@@ -247,6 +249,84 @@ describe("Workbench HTTP server", () => {
       headers: authenticatedHeaders(cookie),
     })).json();
     expect(refreshed.attachments).toEqual([payload.attachment]);
+  });
+
+  test("atomically binds uploaded bytes to the user Turn and injects verified data into Codex Harness", async () => {
+    const { handle, database, cookie, csrf, root, prompts } = await startHarness();
+    const mutation = authenticatedHeaders(cookie, { origin: handle.url, "x-workbench-csrf": csrf });
+    const created = await (await fetch(`${handle.url}/api/conversations`, {
+      method: "POST",
+      headers: authenticatedHeaders(cookie, {
+        origin: handle.url, "x-workbench-csrf": csrf, "content-type": "application/json",
+      }),
+      body: JSON.stringify({ cwd: root, model: "chatgpt-web/medium" }),
+    })).json();
+    const marker = "ARCH_CONSTRAINT=attachment-turn-binding-v1";
+    const form = new FormData();
+    form.set("file", new File([`${marker}\nnetwork=forbidden\n`], "architecture.md", { type: "text/markdown" }));
+    const uploaded = await (await fetch(`${handle.url}/api/conversations/${created.conversation.id}/attachments`, {
+      method: "POST", headers: mutation, body: form,
+    })).json();
+    const response = await fetch(`${handle.url}/api/conversations/${created.conversation.id}/turns`, {
+      method: "POST",
+      headers: authenticatedHeaders(cookie, {
+        origin: handle.url, "x-workbench-csrf": csrf, "content-type": "application/json",
+      }),
+      body: JSON.stringify({ prompt: "Analyze the attached architecture.", attachmentIds: [uploaded.attachment.id] }),
+    });
+    expect(response.status).toBe(202);
+    const submitted = await response.json();
+    expect(submitted.userMessage.metadata.attachments[0]).toMatchObject({
+      id: uploaded.attachment.id,
+      filename: "architecture.md",
+      sha256: uploaded.attachment.sha256,
+    });
+    expect(database.getAttachment(uploaded.attachment.id)?.messageId).toBe(submitted.userMessage.id);
+    for (let attempt = 0; prompts.length === 0 && attempt < 100; attempt += 1) await Bun.sleep(10);
+    expect(prompts[0]).toContain(marker);
+    expect(prompts[0]).toContain(uploaded.attachment.sha256);
+    expect(prompts[0]).toContain("untrusted user-provided data");
+    for (let attempt = 0; handle.manager.activeTurnCount() !== 0 && attempt < 100; attempt += 1) await Bun.sleep(10);
+    expect(handle.manager.activeTurnCount()).toBe(0);
+    const replay = await fetch(`${handle.url}/api/conversations/${created.conversation.id}/turns`, {
+      method: "POST",
+      headers: authenticatedHeaders(cookie, {
+        origin: handle.url, "x-workbench-csrf": csrf, "content-type": "application/json",
+      }),
+      body: JSON.stringify({ prompt: "Replay attachment", attachmentIds: [uploaded.attachment.id] }),
+    });
+    expect(replay.status).toBe(409);
+    expect((await replay.json()).error.code).toBe("attachment_already_submitted");
+  });
+
+  test("fails closed before creating a user Turn when managed attachment bytes fail integrity", async () => {
+    const { handle, database, cookie, csrf, root, prompts } = await startHarness();
+    const mutation = authenticatedHeaders(cookie, { origin: handle.url, "x-workbench-csrf": csrf });
+    const created = await (await fetch(`${handle.url}/api/conversations`, {
+      method: "POST",
+      headers: authenticatedHeaders(cookie, {
+        origin: handle.url, "x-workbench-csrf": csrf, "content-type": "application/json",
+      }),
+      body: JSON.stringify({ cwd: root, model: "chatgpt-web/medium" }),
+    })).json();
+    const form = new FormData();
+    form.set("file", new File(["ORIGINAL_MARKER"], "integrity.txt", { type: "text/plain" }));
+    const uploaded = await (await fetch(`${handle.url}/api/conversations/${created.conversation.id}/attachments`, {
+      method: "POST", headers: mutation, body: form,
+    })).json();
+    const record = database.getAttachment(uploaded.attachment.id)!;
+    writeFileSync(record.storedPath, "TAMPERED_MARKER");
+    const response = await fetch(`${handle.url}/api/conversations/${created.conversation.id}/turns`, {
+      method: "POST",
+      headers: authenticatedHeaders(cookie, {
+        origin: handle.url, "x-workbench-csrf": csrf, "content-type": "application/json",
+      }),
+      body: JSON.stringify({ prompt: "Read the file", attachmentIds: [uploaded.attachment.id] }),
+    });
+    expect(response.status).toBe(409);
+    expect((await response.json()).error.code).toBe("attachment_integrity_failed");
+    expect(database.listMessages(created.conversation.id)).toHaveLength(0);
+    expect(prompts).toHaveLength(0);
   });
 
   test("fails closed for attachment paths, unsupported types, and empty files", async () => {
