@@ -34,6 +34,7 @@ const FAILURE_LADDER: Record<MissionFailureDomain, RecoveryLadderStep> = {
   GENERATION_TRANSIENT: { level: 1, action: "SAFE_RESUME", component: "browser-page" },
   PROMPT_INTEGRITY_FAILURE: { level: 2, action: "RECREATE_BROWSER", component: "browser-page" },
   CONTEXT_WINDOW_EXHAUSTED: { level: 6, action: "TERMINAL", component: "codex-child" },
+  NATIVE_TOOL_PREFLIGHT_FAILURE: { level: 6, action: "WAITING_USER", component: "codex-child" },
 };
 
 export function recoveryLadderStep(domain: MissionFailureDomain): RecoveryLadderStep {
@@ -86,6 +87,9 @@ export function classifyMissionFailure(error: unknown): MissionFailureDomain {
   const code = typeof value?.code === "string" ? value.code : "";
   const message = typeof value?.message === "string" ? value.message : String(error ?? "");
   const text = `${code} ${message}`;
+  if (/native_tool_relay_pre_dispatch_(?:validator_rejected|validator_unavailable)|PowerShell (?:pre-dispatch validation|syntax validation).*(?:timed out|unavailable)/i.test(text)) {
+    return "NATIVE_TOOL_PREFLIGHT_FAILURE";
+  }
   if (/ran out of room in the model'?s context window|context window exhausted/i.test(text)) return "CONTEXT_WINDOW_EXHAUSTED";
   if (/chatgpt_browser_navigation_timeout|BROWSER_NAVIGATION_TIMEOUT|page\.goto.*ERR_CONNECTION_TIMED_OUT|ERR_CONNECTION_TIMED_OUT.*temporary-chat/i.test(text)) return "BROWSER_NAVIGATION_TIMEOUT";
   if (/chatgpt_network_unreachable|ENOTFOUND|ERR_NAME_NOT_RESOLVED|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED|ERR_TUNNEL_CONNECTION_FAILED/i.test(text)) return "CHATGPT_NETWORK_UNREACHABLE";

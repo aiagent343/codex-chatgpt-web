@@ -269,6 +269,17 @@ export function summarizeNativeVisibleText(text: string): JsonRecord {
 export function summarizeNativeDecisionError(error: unknown): JsonRecord {
   const name = error instanceof Error ? error.name : typeof error;
   const message = error instanceof Error ? error.message : String(error);
+  const record = error && typeof error === "object" ? error as Record<string, unknown> : {};
+  const metadata = record.metadata && typeof record.metadata === "object"
+    ? record.metadata as Record<string, unknown> : {};
+  const safeCode = typeof record.code === "string" && /^[a-z0-9_]{1,96}$/.test(record.code)
+    ? record.code : undefined;
+  const safeReason = typeof metadata.reason === "string" && /^parser_[a-z_]{1,64}$/.test(metadata.reason)
+    ? metadata.reason : typeof record.reason === "string" && /^parser_[a-z_]{1,64}$/.test(record.reason)
+      ? record.reason : undefined;
+  const commandSha256 = typeof metadata.commandSha256 === "string" && /^[a-f0-9]{64}$/.test(metadata.commandSha256)
+    ? metadata.commandSha256 : typeof record.commandSha256 === "string" && /^[a-f0-9]{64}$/.test(record.commandSha256)
+      ? record.commandSha256 : undefined;
   const lower = message.toLowerCase();
   const category = lower.includes("malformed envelope")
     ? "malformed_envelope"
@@ -286,6 +297,9 @@ export function summarizeNativeDecisionError(error: unknown): JsonRecord {
   return {
     errorName: name,
     category,
+    ...(safeCode ? { errorCode: safeCode } : {}),
+    ...(safeReason ? { reason: safeReason } : {}),
+    ...(commandSha256 ? { commandSha256 } : {}),
     messageChars: message.length,
     messageFingerprint: fingerprint(message),
   };

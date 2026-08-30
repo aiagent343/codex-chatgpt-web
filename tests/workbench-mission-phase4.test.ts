@@ -66,6 +66,9 @@ describe("Mission Runtime Phase 4 process recovery", () => {
       .toBe("PROMPT_INTEGRITY_FAILURE");
     expect(classifyMissionFailure(new Error("ChatGPT login expired; sign in again"))).toBe("AUTH_SESSION_INVALID");
     expect(classifyMissionFailure(new Error("ChatGPT composer was not ready"))).toBe("COMPOSER_NOT_READY");
+    expect(classifyMissionFailure(new Error(
+      "stream disconnected before completion: [native_tool_relay_pre_dispatch_validator_rejected] no tool was dispatched",
+    ))).toBe("NATIVE_TOOL_PREFLIGHT_FAILURE");
     const first = componentRecoveryBackoffMs("CODEX_CHILD_CRASH", 1, "mission");
     expect(first).toBe(componentRecoveryBackoffMs("CODEX_CHILD_CRASH", 1, "mission"));
     expect(componentRecoveryBackoffMs("CODEX_CHILD_CRASH", 30, "mission")).toBeLessThanOrEqual(33_000);

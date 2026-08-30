@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { ChatGptWebAdapterError } from "../src/adapters/chatgpt-web/adapter-error";
 import {
   NativeToolRelayPreDispatchError,
+  PowerShellSyntaxValidatorUnavailableError,
   validatePowerShellToolSyntax,
 } from "../src/adapters/chatgpt-web/powershell-syntax";
 import type { BrokerToolRequest } from "../src/adapters/chatgpt-web/turn-broker";
@@ -54,7 +55,7 @@ for (const [name, thrown, expectedReason] of [
         runParser: () => { throw thrown; },
       });
     } catch (error) { caught = error; }
-    expect(caught).toBeInstanceOf(ChatGptWebAdapterError);
+    expect(caught).toBeInstanceOf(PowerShellSyntaxValidatorUnavailableError);
     const evidence = captured(caught);
     expect(evidence).toMatchObject({
       code: "powershell_syntax_validator_unavailable",
@@ -65,11 +66,11 @@ for (const [name, thrown, expectedReason] of [
   });
 }
 
-for (const [name, result] of [
-  ["abnormal exit", { status: 1, stdout: '{"count":0}', stderr: secretCommand }],
-  ["malformed output", { status: 0, stdout: "not-json-" + secretCommand, stderr: "" }],
-  ["extra JSON fields", { status: 0, stdout: '{"count":0,"command":"DO_NOT_LEAK_7f924d"}', stderr: "" }],
-  ["oversized returned output", { status: 0, stdout: "x".repeat(65 * 1024), stderr: secretCommand }],
+for (const [name, result, reason] of [
+  ["abnormal exit", { status: 1, stdout: '{"count":0}', stderr: secretCommand }, "parser_abnormal_exit"],
+  ["malformed output", { status: 0, stdout: "not-json-" + secretCommand, stderr: "" }, "parser_malformed_output"],
+  ["extra JSON fields", { status: 0, stdout: '{"count":0,"command":"DO_NOT_LEAK_7f924d"}', stderr: "" }, "parser_malformed_output"],
+  ["oversized returned output", { status: 0, stdout: "x".repeat(65 * 1024), stderr: secretCommand }, "parser_output_limit"],
 ] as const) {
   test(`${name} is untrusted and fails closed without command disclosure`, () => {
     let caught: unknown;
@@ -79,11 +80,11 @@ for (const [name, result] of [
         runParser: () => result,
       });
     } catch (error) { caught = error; }
-    expect(caught).toBeInstanceOf(ChatGptWebAdapterError);
+    expect(caught).toBeInstanceOf(PowerShellSyntaxValidatorUnavailableError);
     const evidence = captured(caught);
     expect(evidence).toMatchObject({
       code: "powershell_syntax_validator_unavailable",
-      metadata: { toolDispatched: false, commandSha256 },
+      metadata: { toolDispatched: false, commandSha256, reason },
     });
     expect(evidence.serialized).not.toContain(secretCommand);
     expect(evidence.serialized).not.toContain("DO_NOT_LEAK_7f924d");

@@ -73,6 +73,9 @@ describe("Mission failure diagnostics", () => {
       message: "Browser ChatGPT is not ready.",
     })).toBe("MODEL_AUTH_ERROR");
     expect(classifyMissionError(new Error("stream disconnected: ERR_CONNECTION_CLOSED"))).toBe("NETWORK_ERROR");
+    expect(classifyMissionError(new Error(
+      "stream disconnected before completion: [native_tool_relay_pre_dispatch_validator_rejected] PowerShell pre-dispatch validation timed out repeatedly",
+    ))).toBe("TOOL_EXECUTION_ERROR");
     expect(classifyMissionError(new Error("page.goto timed out after 10000ms"))).toBe("TIMEOUT_ERROR");
     expect(classifyMissionError(new Error("command exited with code 1"))).toBe("TOOL_EXECUTION_ERROR");
     expect(classifyMissionError(new Error("UnauthorizedAccessException: Access is denied"))).toBe("FILE_PERMISSION_ERROR");

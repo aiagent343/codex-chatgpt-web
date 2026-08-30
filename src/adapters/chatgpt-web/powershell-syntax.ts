@@ -25,6 +25,14 @@ interface PowerShellParserResult {
   offset?: number;
 }
 
+export type PowerShellSyntaxValidatorFailureReason =
+  | "parser_timeout"
+  | "parser_output_limit"
+  | "parser_unavailable"
+  | "parser_process_error"
+  | "parser_abnormal_exit"
+  | "parser_malformed_output";
+
 export interface PowerShellSyntaxValidationOptions {
   platform?: NodeJS.Platform;
   runParser?: (command: string) => CommandResult;
@@ -46,6 +54,47 @@ export class NativeToolRelayPreDispatchError extends Error {
     this.errorCount = result.count;
     this.offset = Number.isInteger(result.offset) ? result.offset! : -1;
     this.commandSha256 = createHash("sha256").update(command).digest("hex");
+  }
+}
+
+/** A fail-closed parser failure with command-free, stable diagnostics. */
+export class PowerShellSyntaxValidatorUnavailableError extends ChatGptWebAdapterError {
+  readonly reason: PowerShellSyntaxValidatorFailureReason;
+  readonly toolName: string;
+  readonly commandSha256: string;
+
+  constructor(input: {
+    reason: PowerShellSyntaxValidatorFailureReason;
+    toolName: string;
+    commandSha256: string;
+    parserStatus?: number;
+    parserOutputWithinLimit?: boolean;
+    parserOutputTrusted?: boolean;
+  }) {
+    super(
+      input.reason === "parser_timeout"
+        ? "PowerShell syntax validation timed out before dispatch; no tool was dispatched"
+        : "PowerShell syntax validation was unavailable; no tool was dispatched",
+      {
+        status: input.reason === "parser_timeout" ? 504 : 503,
+        errorType: "server_error",
+        code: "powershell_syntax_validator_unavailable",
+        retryable: false,
+        metadata: {
+          toolName: input.toolName,
+          toolDispatched: false,
+          commandSha256: input.commandSha256,
+          reason: input.reason,
+          parserStatus: input.parserStatus,
+          parserOutputWithinLimit: input.parserOutputWithinLimit,
+          parserOutputTrusted: input.parserOutputTrusted,
+        },
+      },
+    );
+    this.name = "PowerShellSyntaxValidatorUnavailableError";
+    this.reason = input.reason;
+    this.toolName = input.toolName;
+    this.commandSha256 = input.commandSha256;
   }
 }
 
@@ -89,7 +138,7 @@ function runPowerShellParser(command: string): CommandResult {
   });
 }
 
-function parserFailureReason(error: unknown): string {
+function parserFailureReason(error: unknown): PowerShellSyntaxValidatorFailureReason {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
   if (code === "ETIMEDOUT") return "parser_timeout";
   if (code === "ENOBUFS" || code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return "parser_output_limit";
@@ -121,21 +170,11 @@ export function validatePowerShellToolSyntax(
     try {
       result = parser(command);
     } catch (error) {
-      throw new ChatGptWebAdapterError(
-        "PowerShell syntax validation was unavailable; no tool was dispatched",
-        {
-          status: 503,
-          errorType: "server_error",
-          code: "powershell_syntax_validator_unavailable",
-          retryable: false,
-          metadata: {
-            toolName: request.wireName,
-            toolDispatched: false,
-            commandSha256,
-            reason: parserFailureReason(error),
-          },
-        },
-      );
+      throw new PowerShellSyntaxValidatorUnavailableError({
+        reason: parserFailureReason(error),
+        toolName: request.wireName,
+        commandSha256,
+      });
     }
 
     const outputWithinLimit = Buffer.byteLength(result.stdout, "utf8") <= POWERSHELL_PARSER_MAX_OUTPUT_BYTES;
@@ -144,22 +183,15 @@ export function validatePowerShellToolSyntax(
     if (result.status === 2 && parsedResult && parsedResult.count > 0) {
       throw new NativeToolRelayPreDispatchError(request.wireName, parsedResult, command);
     }
-    throw new ChatGptWebAdapterError(
-      "PowerShell syntax validation returned an untrusted result; no tool was dispatched",
-      {
-        status: 503,
-        errorType: "server_error",
-        code: "powershell_syntax_validator_unavailable",
-        retryable: false,
-        metadata: {
-          toolName: request.wireName,
-          toolDispatched: false,
-          commandSha256,
-          parserStatus: result.status,
-          parserOutputWithinLimit: outputWithinLimit,
-          parserOutputTrusted: parsedResult !== null,
-        },
-      },
-    );
+    throw new PowerShellSyntaxValidatorUnavailableError({
+      reason: !outputWithinLimit ? "parser_output_limit"
+        : result.status !== 0 && result.status !== 2 ? "parser_abnormal_exit"
+          : "parser_malformed_output",
+      toolName: request.wireName,
+      commandSha256,
+      parserStatus: result.status,
+      parserOutputWithinLimit: outputWithinLimit,
+      parserOutputTrusted: parsedResult !== null,
+    });
   }
 }

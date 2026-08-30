@@ -39,7 +39,11 @@ import { classifyPostToolRecoveryError, postToolRecoveryCoordinator,
   type PreparedBatch } from "../../workbench/mission/post-tool-recovery";
 import { encodeCodexAgentLoopHandoff } from "../../workbench/mission/agent-loop-handoff";
 import { takePhase3PostToolFault } from "./phase3-fault-injection";
-import { NativeToolRelayPreDispatchError, validatePowerShellToolSyntax } from "./powershell-syntax";
+import {
+  NativeToolRelayPreDispatchError,
+  PowerShellSyntaxValidatorUnavailableError,
+  validatePowerShellToolSyntax,
+} from "./powershell-syntax";
 
 function brokerSocketPath(provider: CodexProviderConfig): string {
   const configured = provider.chatgptWeb?.brokerSocketPath?.trim();
@@ -190,6 +194,10 @@ export const chatGptNativeRelayRuns = new ChatGptNativeRelayRuns<NativeRelayRunR
 export const NATIVE_TOOL_RELAY_MAX_REGENERATIONS = 2;
 export const NATIVE_RELAY_TRANSIENT_MAX_RECOVERIES = 2;
 
+export interface ChatGptWebAdapterOptions {
+  validatePowerShellSyntax?: typeof validatePowerShellToolSyntax;
+}
+
 export function isChatGptTransientGenerationError(error: unknown): error is ChatGptWebAdapterError {
   return error instanceof ChatGptWebAdapterError
     && error.status === 502
@@ -210,7 +218,10 @@ function logNativeRelayState(event: NativeRelayStateEvent): void {
   logNativeResponsesDiagnostic("state", { ...event } as Record<string, unknown>);
 }
 
-export function createChatGptWebAdapter(provider: CodexProviderConfig): ProviderAdapter {
+export function createChatGptWebAdapter(
+  provider: CodexProviderConfig,
+  options: ChatGptWebAdapterOptions = {},
+): ProviderAdapter {
   const worker = ChatGptBrowserWorker.forProvider(provider);
   const broker = TurnBroker.forSocket(brokerSocketPath(provider));
   const timeoutMs = provider.chatgptWeb?.turnTimeoutMs;
@@ -421,7 +432,7 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
             }
             const maxAttempts = NATIVE_TOOL_RELAY_MAX_REGENERATIONS + 1;
             let correctionReason: "active_tool_capability_denied" | "patch_format_retry_exhausted"
-              | "powershell_syntax_invalid" | undefined;
+              | "powershell_syntax_invalid" | "powershell_syntax_validator_timeout" | undefined;
             for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
               const retryAttempt = attempt - 1;
               const baseBrowserTurnId = retryAttempt === 0
@@ -441,6 +452,10 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                 : correctionReason === "powershell_syntax_invalid"
                   ? compileNativeRelayPowerShellSyntaxCorrectionPrompt(
                     parsed, turnCapabilities, relayNonce, retryAttempt,
+                  )
+                : correctionReason === "powershell_syntax_validator_timeout"
+                  ? compileNativeRelayPowerShellSyntaxCorrectionPrompt(
+                    parsed, turnCapabilities, relayNonce, retryAttempt, "validator_timeout",
                   )
                 : compileNativeRelayRegenerationPrompt(parsed, turnCapabilities, relayNonce, retryAttempt);
               let rawAnswer: string | undefined;
@@ -689,7 +704,7 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                 );
                 if (decision.type === "tool_calls") {
                   validateBatchTools(parsed, decision.requests);
-                  validatePowerShellToolSyntax(parsed, decision.requests);
+                  (options.validatePowerShellSyntax ?? validatePowerShellToolSyntax)(parsed, decision.requests);
                   const patchFailureCallIds = nativePatchFormatFailureCallIds(parsed._rawBody, identity.turnId);
                   const requestsPatch = decision.requests.some(request => request.wireName.toLowerCase() === "apply_patch");
                   if (requestsPatch && patchFailureCallIds.length >= 2) {
@@ -798,10 +813,48 @@ export function createChatGptWebAdapter(provider: CodexProviderConfig): Provider
                   },
                 );
                 if (!(error instanceof NativeToolRelayFrameError)
-                  && !(error instanceof NativeToolRelayPreDispatchError)) {
+                  && !(error instanceof NativeToolRelayPreDispatchError)
+                  && !(error instanceof PowerShellSyntaxValidatorUnavailableError)) {
                   relayState.fatal(error instanceof ChatGptWebAdapterError
                     ? error.code : error instanceof Error ? error.name : "native_relay_parse_error");
                   throw error;
+                }
+
+                if (error instanceof PowerShellSyntaxValidatorUnavailableError) {
+                  const rejection = {
+                    traceId,
+                    browserTurnId,
+                    attempt,
+                    retryAttempt,
+                    maxAttempts,
+                    reason: error.reason,
+                    toolName: error.toolName,
+                    commandSha256: error.commandSha256,
+                    toolDispatched: false,
+                  };
+                  logNativeResponsesDiagnostic("pre_dispatch_validator_rejection", rejection);
+                  console.warn(`[chatgpt-web] native relay parser unavailable before dispatch ${JSON.stringify(rejection)}`);
+                  if (error.reason === "parser_timeout" && attempt < maxAttempts) {
+                    correctionReason = "powershell_syntax_validator_timeout";
+                    relayState.abandoned("powershell_syntax_validator_timeout");
+                    continue;
+                  }
+                  const candidateRejected = error.reason === "parser_timeout";
+                  const code = candidateRejected
+                    ? "native_tool_relay_pre_dispatch_validator_rejected"
+                    : "native_tool_relay_pre_dispatch_validator_unavailable";
+                  relayState.fatal(code);
+                  throw new ChatGptWebAdapterError(
+                    `[${code}] PowerShell pre-dispatch validation ${candidateRejected ? "timed out repeatedly" : "was unavailable"}`
+                    + ` after ${attempt} completed candidate attempt${attempt === 1 ? "" : "s"}; no tool was dispatched`,
+                    {
+                      status: candidateRejected ? 422 : error.status,
+                      errorType: candidateRejected ? "invalid_request_error" : error.errorType,
+                      code,
+                      retryable: false,
+                      metadata: { ...rejection, attempts: attempt },
+                    },
+                  );
                 }
 
                 if (error instanceof NativeToolRelayPreDispatchError) {

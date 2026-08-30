@@ -5,6 +5,7 @@ import { chatGptNativeRelayRuns, createChatGptWebAdapter } from "../src/adapters
 import { CHATGPT_WEB_MODEL_ID } from "../src/adapters/chatgpt-web/model";
 import { encodeNativeToolRelayFrame, type NativeRelayFrameSemantic } from "../src/adapters/chatgpt-web/native-relay-frame";
 import { nativeRelayFinalDeniesActiveToolCapability } from "../src/adapters/chatgpt-web/native-tool-decision";
+import { PowerShellSyntaxValidatorUnavailableError } from "../src/adapters/chatgpt-web/powershell-syntax";
 import { parseRequest } from "../src/responses/parser";
 import type { AdapterEvent, CodexParsedRequest, CodexProviderConfig } from "../src/types";
 
@@ -339,6 +340,94 @@ windowsPowerShellTest("repeated invalid PowerShell fails closed without tool dis
       status: 422,
       retryable: false,
       metadata: { attempts: 3, toolDispatched: false },
+    });
+  } finally {
+    chatGptNativeRelayRuns.clear();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+test("candidate-specific PowerShell parser timeout regenerates before one tool dispatch", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-powershell-timeout-correction-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  const prompts: string[] = [];
+  let validationRuns = 0;
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    const prepared = await turn.prepare();
+    try {
+      prompts.push(prepared.text);
+      return frameForPrompt(prepared.text, {
+        decision: "tool_call",
+        calls: [{ name: "shell_command", arguments: { command: "Get-Date" } }],
+      });
+    } finally { prepared.release(); }
+  };
+  const request = nativeRelayRequest();
+  request.context.tools![0] = {
+    name: "shell_command", description: "PowerShell", parameters: { type: "object" },
+  };
+  const events: AdapterEvent[] = [];
+  try {
+    await createChatGptWebAdapter(provider, {
+      validatePowerShellSyntax: () => {
+        validationRuns += 1;
+        if (validationRuns === 1) throw new PowerShellSyntaxValidatorUnavailableError({
+          reason: "parser_timeout", toolName: "shell_command", commandSha256: "a".repeat(64),
+        });
+      },
+    }).runTurn!(request, { headers: new Headers() }, event => events.push(event));
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("could not be safely parsed within the Harness validation deadline");
+    expect(events.filter(event => event.type === "tool_call_start")).toHaveLength(1);
+    expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "tool_use", endTurn: false });
+  } finally {
+    chatGptNativeRelayRuns.clear();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+for (const [name, reason, expectedBrowserTurns, expectedCode] of [
+  ["repeated parser timeout", "parser_timeout", 3, "native_tool_relay_pre_dispatch_validator_rejected"],
+  ["missing parser", "parser_unavailable", 1, "native_tool_relay_pre_dispatch_validator_unavailable"],
+] as const) test(`${name} stops without tool dispatch or component retry`, async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-powershell-validator-stop-${name}-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let browserStarts = 0;
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    browserStarts += 1;
+    const prepared = await turn.prepare();
+    try {
+      return frameForPrompt(prepared.text, {
+        decision: "tool_call", calls: [{ name: "shell_command", arguments: { command: "Get-Date" } }],
+      });
+    } finally { prepared.release(); }
+  };
+  const request = nativeRelayRequest();
+  request.context.tools![0] = {
+    name: "shell_command", description: "PowerShell", parameters: { type: "object" },
+  };
+  const events: AdapterEvent[] = [];
+  try {
+    await createChatGptWebAdapter(provider, {
+      validatePowerShellSyntax: () => { throw new PowerShellSyntaxValidatorUnavailableError({
+        reason, toolName: "shell_command", commandSha256: "b".repeat(64),
+      }); },
+    }).runTurn!(request, { headers: new Headers() }, event => events.push(event));
+    expect(browserStarts).toBe(expectedBrowserTurns);
+    expect(events.filter(event => event.type === "tool_call_start")).toHaveLength(0);
+    expect(events.find(event => event.type === "error")).toMatchObject({
+      code: expectedCode, retryable: false,
+      metadata: { attempts: expectedBrowserTurns, reason, toolDispatched: false },
     });
   } finally {
     chatGptNativeRelayRuns.clear();

@@ -148,13 +148,51 @@ export function formatVerificationGap(value: VerificationGap): string {
   return `- ${value.requirementId} ${value.requirementType ?? "UNKNOWN"}${target}: ${value.reason ?? value.actual}; actual=${value.actual}`;
 }
 
-export function isFatalNativeRelayEnvelopeFailure(error: unknown): boolean {
+interface FatalNativeRelaySafetyBoundary {
+  failureCode: "native_tool_relay_unsafe_to_execute"
+    | "native_tool_relay_pre_dispatch_validator_rejected"
+    | "native_tool_relay_pre_dispatch_validator_unavailable";
+  failureClass: "MODEL_STALL" | "NATIVE_TOOL_PREFLIGHT_FAILURE";
+  reasonCode: "NATIVE_TOOL_ARGUMENTS_AMBIGUOUS"
+    | "NATIVE_TOOL_PREFLIGHT_REJECTED"
+    | "NATIVE_TOOL_PREFLIGHT_UNAVAILABLE";
+  userMessage: string;
+}
+
+export function classifyFatalNativeRelaySafetyBoundary(
+  error: unknown,
+): FatalNativeRelaySafetyBoundary | null {
   const value = error as { code?: unknown; message?: unknown };
   const code = typeof value?.code === "string" ? value.code : "";
   const message = typeof value?.message === "string" ? value.message : String(error ?? "");
-  return code === "native_tool_relay_invalid_envelope"
+  const text = `${code} ${message}`;
+  if (/native_tool_relay_pre_dispatch_validator_rejected/i.test(text)) return {
+    failureCode: "native_tool_relay_pre_dispatch_validator_rejected",
+    failureClass: "NATIVE_TOOL_PREFLIGHT_FAILURE",
+    reasonCode: "NATIVE_TOOL_PREFLIGHT_REJECTED",
+    userMessage: "The model command could not pass bounded pre-dispatch validation. No tool was executed; user direction is required.",
+  };
+  if (/native_tool_relay_pre_dispatch_validator_unavailable|PowerShell syntax validation was unavailable/i.test(text)) return {
+    failureCode: "native_tool_relay_pre_dispatch_validator_unavailable",
+    failureClass: "NATIVE_TOOL_PREFLIGHT_FAILURE",
+    reasonCode: "NATIVE_TOOL_PREFLIGHT_UNAVAILABLE",
+    userMessage: "The local command validator was unavailable. No tool was executed or replayed; user direction is required.",
+  };
+  if (code === "native_tool_relay_invalid_envelope"
     || code === "native_tool_relay_unsafe_to_execute"
-    || /native_tool_relay_(?:invalid_envelope|unsafe_to_execute)|native tool relay remained (?:malformed|ambiguous)/i.test(message);
+    || /native_tool_relay_(?:invalid_envelope|unsafe_to_execute)|native tool relay remained (?:malformed|ambiguous)/i.test(message)) {
+    return {
+      failureCode: "native_tool_relay_unsafe_to_execute",
+      failureClass: "MODEL_STALL",
+      reasonCode: "NATIVE_TOOL_ARGUMENTS_AMBIGUOUS",
+      userMessage: "The model tool envelope remained ambiguous after bounded recovery. No tool was executed; user direction is required.",
+    };
+  }
+  return null;
+}
+
+export function isFatalNativeRelayEnvelopeFailure(error: unknown): boolean {
+  return classifyFatalNativeRelaySafetyBoundary(error) !== null;
 }
 
 export class ConversationManager {
@@ -1315,18 +1353,20 @@ export class ConversationManager {
           });
         }
       }
-      const fatalNativeRelayEnvelope = isFatalNativeRelayEnvelopeFailure(error);
-      if (fatalNativeRelayEnvelope) {
-        this.logger.write("error", "turn.native_relay_invalid_envelope", {
+      const nativeRelaySafetyBoundary = classifyFatalNativeRelaySafetyBoundary(error);
+      if (nativeRelaySafetyBoundary) {
+        this.logger.write("error", "turn.native_relay_safety_boundary", {
           conversationId: conversation.id,
           runId,
           ...(activeMissionId ? { missionId: activeMissionId } : {}),
+          failureCode: nativeRelaySafetyBoundary.failureCode,
+          reasonCode: nativeRelaySafetyBoundary.reasonCode,
           recoveryScheduled: false,
           duplicateExecutionAllowed: false,
           message: content,
         });
       }
-      if (fatalNativeRelayEnvelope && activeMissionId && this.missionRecovery) {
+      if (nativeRelaySafetyBoundary && activeMissionId && this.missionRecovery) {
         const repository = this.missionRecovery.repository;
         this.missionRecovery.failSafeInFlightOperations(activeMissionId);
         let mission = repository.getMission(activeMissionId);
@@ -1338,8 +1378,8 @@ export class ConversationManager {
           : repository.listAttempts(activeMissionId).at(-1);
         if (mission && attempt && ["CREATED", "STARTED", "ACTIVE"].includes(attempt.status)) {
           repository.markAttemptFailure(attempt.id, "FAILED_RECOVERABLE", mission.fencingToken, {
-            failureClass: "MODEL_STALL",
-            failureCode: "native_tool_relay_unsafe_to_execute",
+            failureClass: nativeRelaySafetyBoundary.failureClass,
+            failureCode: nativeRelaySafetyBoundary.failureCode,
             failureSummary: content,
           });
         }
@@ -1349,7 +1389,7 @@ export class ConversationManager {
             eventType: "MODEL_CONTINUATION", state: {
               schemaVersion: 1,
               missionEvent: "NATIVE_TOOL_RELAY_WAITING_USER",
-              reasonCode: "NATIVE_TOOL_ARGUMENTS_AMBIGUOUS",
+              reasonCode: nativeRelaySafetyBoundary.reasonCode,
               toolDispatched: false,
               componentRecoveryScheduled: false,
             } }, mission.fencingToken);
@@ -1363,21 +1403,22 @@ export class ConversationManager {
         }
         this.database.updateConversation(conversation.id, { status: "idle" });
         this.publishStatus(conversation.id,
-          "The model tool envelope remained ambiguous after bounded recovery. No tool was executed; user direction is required.",
+          nativeRelaySafetyBoundary.userMessage,
           "native_relay_waiting_user", {
             missionId: activeMissionId, runId,
-            reasonCode: "NATIVE_TOOL_ARGUMENTS_AMBIGUOUS",
+            reasonCode: nativeRelaySafetyBoundary.reasonCode,
             duplicateExecutionAllowed: false,
           });
         this.logger.write("warn", "turn.native_relay_waiting_user", {
           conversationId: conversation.id, runId, missionId: activeMissionId,
-          reasonCode: "NATIVE_TOOL_ARGUMENTS_AMBIGUOUS",
+          failureCode: nativeRelaySafetyBoundary.failureCode,
+          reasonCode: nativeRelaySafetyBoundary.reasonCode,
           componentRecoveryScheduled: false,
           toolDispatched: false,
         });
         return;
       }
-      if (!fatalNativeRelayEnvelope && activeMissionId && this.missionRecovery && this.processRecovery) {
+      if (!nativeRelaySafetyBoundary && activeMissionId && this.missionRecovery && this.processRecovery) {
         try {
           if (this.active?.runId === runId) this.active = null;
           this.missionRecovery.markActiveAttemptFailure(activeMissionId, failureDomain, content);
@@ -1407,8 +1448,9 @@ export class ConversationManager {
       if (artifact && this.artifacts) this.artifacts.failIfPending(artifact, content);
       this.database.updateConversation(conversation.id, { status: "error" });
       const message = this.database.appendMessage(conversation.id, "ERROR", content, {
-        role: "system",
-        metadata: { code: fatalNativeRelayEnvelope ? "native_tool_relay_invalid_envelope" : "codex_turn_failed", runId },
+        role: "system", metadata: {
+          code: nativeRelaySafetyBoundary?.failureCode ?? "codex_turn_failed", runId,
+        },
       });
       this.publish(message);
       this.logger.write("error", "turn.failed", { conversationId: conversation.id, runId, message: content });

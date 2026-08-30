@@ -380,16 +380,22 @@ export function compileNativeRelayPowerShellSyntaxCorrectionPrompt(
   capabilities: ChatGptWebCapabilities,
   nativeRelayNonce: string,
   retryAttempt: number,
+  cause: "invalid_syntax" | "validator_timeout" = "invalid_syntax",
 ): CompiledChatGptWebPrompt {
   if (!Number.isInteger(retryAttempt) || retryAttempt < 1) {
     throw new Error("Native relay PowerShell correction attempt must be a positive integer");
   }
   const compiled = compileChatGptWebPrompt(parsed, capabilities, undefined, true, nativeRelayNonce);
+  const rejection = cause === "validator_timeout"
+    ? "could not be safely parsed within the Harness validation deadline"
+    : "was rejected by the Windows PowerShell parser";
   const instruction = [
     "<native_relay_powershell_syntax_correction>",
-    `Pre-dispatch correction attempt ${retryAttempt}. The preceding shell_command candidate was rejected by the Windows PowerShell parser before any Operation or Tool Call was dispatched.`,
+    `Pre-dispatch correction attempt ${retryAttempt}. The preceding shell_command candidate ${rejection} before any Operation or Tool Call was dispatched.`,
     "Regenerate the entire native tool decision from the same complete Codex task context and obey the active tool schema and the user's exact-call constraints.",
-    "If selecting shell_command, produce syntactically valid PowerShell and do not add wrapper brackets, quotes, code fences, prose, or any characters not required by the command itself.",
+    cause === "validator_timeout"
+      ? "If selecting shell_command, produce a simpler, bounded, syntactically valid PowerShell command that preserves the requested result and exact-call constraints."
+      : "If selecting shell_command, produce syntactically valid PowerShell and do not add wrapper brackets, quotes, code fences, prose, or any characters not required by the command itself.",
     `Use only the new nonce ${nativeRelayNonce} printed in this prompt and return exactly one complete framed envelope.`,
     "Do not claim that the rejected candidate ran; it produced no Tool Result and changed no task state.",
     "</native_relay_powershell_syntax_correction>",

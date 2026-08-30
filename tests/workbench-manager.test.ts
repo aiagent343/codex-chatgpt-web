@@ -772,6 +772,55 @@ describe("ConversationManager", () => {
     database.close();
   });
 
+  test("a wrapped native preflight failure waits safely without Provider component recovery", async () => {
+    const path = mkdtempSync(join(tmpdir(), "cww-manager-native-preflight-"));
+    temporaryDirectories.push(path);
+    const database = new WorkbenchDatabase(join(path, "workbench.sqlite"));
+    const repository = new MissionRepository(database);
+    const postTool = new PostToolRecoveryCoordinator(repository, { instanceId: "manager-native-preflight" });
+    const processRecovery = new MissionRecoveryCoordinator(repository,
+      new MissionJournalFlusher(database, join(path, "mission.jsonl")), {
+        instanceId: "manager-native-preflight", sleep: async () => {},
+      });
+    const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b0908de";
+    let physicalTurns = 0;
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn(_options, emit) {
+      physicalTurns += 1;
+      await emit({ type: "thread.started", thread_id: threadId });
+      await emit({ type: "error", message: "stream disconnected before completion: [native_tool_relay_pre_dispatch_validator_rejected] PowerShell pre-dispatch validation timed out repeatedly after 3 completed candidate attempts; no tool was dispatched" });
+      return { exitCode: 1, threadId, stderr: "preflight rejected", cancelled: false };
+    } };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(path, "workbench.log")),
+      undefined, postTool, processRecovery);
+    const conversation = manager.createConversation({ cwd: path, model: "chatgpt-web/high" });
+
+    await manager.submitTurn(conversation.id, "Read one isolated fixture.");
+    await waitFor(() => manager.activeTurnCount() === 0, 5_000);
+
+    const mission = repository.latestMissionForConversation(conversation.id)!;
+    expect(physicalTurns).toBe(1);
+    expect(mission.status).toBe("WAITING_USER");
+    expect(mission.recoveryCount).toBe(0);
+    expect(repository.listOperations(mission.id)).toHaveLength(0);
+    expect(repository.listAttempts(mission.id).at(-1)).toMatchObject({
+      status: "FAILED_RECOVERABLE",
+      failureClass: "NATIVE_TOOL_PREFLIGHT_FAILURE",
+      failureCode: "native_tool_relay_pre_dispatch_validator_rejected",
+    });
+    expect(repository.listRecoveryEvents(mission.id)
+      .filter(event => event.eventType.startsWith("COMPONENT_RESTART"))).toHaveLength(0);
+    const preflightCheckpoint = repository.listCheckpoints(mission.id).find(checkpoint => {
+      const state = checkpoint.state as Record<string, unknown>;
+      return state.missionEvent === "NATIVE_TOOL_RELAY_WAITING_USER";
+    });
+    expect(preflightCheckpoint?.state).toMatchObject({
+      reasonCode: "NATIVE_TOOL_PREFLIGHT_REJECTED",
+      toolDispatched: false,
+      componentRecoveryScheduled: false,
+    });
+    database.close();
+  });
+
   test("namespaces reset CLI item ids across multiple resumed turns", async () => {
     const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b09082e";
     const toolTurn = (output: string): Script => async (_options, emit) => {

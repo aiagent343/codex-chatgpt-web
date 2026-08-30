@@ -145,6 +145,9 @@ export function normalizeModelProviderFailure(error: unknown, fallback: {
 export function classifyMissionError(error: unknown): MissionErrorType {
   const { code, message } = normalizeModelProviderFailure(error);
   const text = `${code} ${message}`;
+  if (/native_tool_relay_pre_dispatch_(?:validator_rejected|validator_unavailable)|PowerShell (?:pre-dispatch validation|syntax validation).*(?:timed out|unavailable)/i.test(text)) {
+    return "TOOL_EXECUTION_ERROR";
+  }
   if (/selected model is at capacity|external_model_capacity|server_overloaded|model[_ -]?(?:at[_ -]?)?capacity|capacity limit/i.test(text)) {
     return "MODEL_CAPACITY_ERROR";
   }
