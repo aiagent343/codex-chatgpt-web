@@ -234,6 +234,56 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     expect(result.requirements.some(value => value.type === "VERIFICATION_COMMAND_SUCCESS")).toBe(false);
   });
 
+  test("Mission-required unittest failure is rejected even when the candidate avoids an explicit passed claim", () => {
+    const item = fixture("运行 python -m unittest -v，直到四项测试全部通过");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = item.repository.getAcceptanceContract(mission.id)!;
+    contract.requirements = [requirement("REQ_OP", "OPERATION_RESOLUTION")];
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    completedOperation(item, "python -m unittest -v", 1,
+      "IndentationError: expected an indented block\nFAILED (errors=1)");
+
+    const result = item.verifier.verifyDeterministic(mission.id, item.root,
+      "Completed the required readback confirmation. No further changes are required.");
+
+    expect(result.status).toBe("FAIL_RECOVERABLE");
+    expect(result.requirements).toContainEqual(expect.objectContaining({
+      type: "VERIFICATION_COMMAND_SUCCESS", status: "FAIL",
+    }));
+  });
+
+  test("Mission-required deterministic verification fails closed when no test command was run", () => {
+    const item = fixture("运行 python -m unittest -v，直到四项测试全部通过");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = item.repository.getAcceptanceContract(mission.id)!;
+    contract.requirements = [requirement("REQ_OP", "OPERATION_RESOLUTION")];
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+
+    const result = item.verifier.verifyDeterministic(mission.id, item.root, "Readback completed.");
+
+    expect(result.status).toBe("FAIL_RECOVERABLE");
+    expect(result.gaps).toContainEqual(expect.objectContaining({
+      requirementType: "VERIFICATION_COMMAND_SUCCESS", actual: "no durable verification command",
+    }));
+  });
+
+  test("verified final wording cannot hide the latest failed verification command", () => {
+    const item = fixture("repair the modules");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = item.repository.getAcceptanceContract(mission.id)!;
+    contract.requirements = [requirement("REQ_OP", "OPERATION_RESOLUTION")];
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    completedOperation(item, "python -m unittest -v", 1, "FAILED (errors=1)");
+
+    const result = item.verifier.verifyDeterministic(mission.id, item.root,
+      "The final state is verified and no further changes are required.");
+
+    expect(result.status).toBe("FAIL_RECOVERABLE");
+    expect(result.requirements).toContainEqual(expect.objectContaining({
+      type: "VERIFICATION_COMMAND_SUCCESS", status: "FAIL",
+    }));
+  });
+
   test("an explicitly expected failing-test Mission may report successful reproduction without requiring exit zero", () => {
     const item = fixture("reproduce the expected failing test and capture its diagnostic");
     const mission = item.repository.getMission(item.context.mission.id)!;
@@ -479,6 +529,16 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     const missionId = randomUUID(); const root = process.cwd(); const createdAt = "2026-08-12T00:00:00.000Z";
     expect(createAcceptanceContract({ missionId, originalUserRequest: "create result.txt", cwd: root, createdAt }))
       .toEqual(createAcceptanceContract({ missionId, originalUserRequest: "create result.txt", cwd: root, createdAt }));
+  });
+
+  test("contract captures adjacent Chinese-delimited source targets without swallowing separators", () => {
+    const root = process.cwd();
+    const contract = createAcceptanceContract({ missionId: randomUUID(), cwd: root,
+      originalUserRequest: "在当前隔离目录创建 calculator.py、test_calculator.py 和 README.md，并读回三个文件" });
+    const relativeTargets = contract.requirements.filter(value => value.type === "FILE_EXISTS")
+      .map(value => value.expected?.relativePath).sort();
+    expect(relativeTargets).toEqual(["README.md", "calculator.py", "test_calculator.py"]);
+    expect(contract.requirements.filter(value => value.type === "READBACK_CONFIRMED")).toHaveLength(3);
   });
 
   test("explicit exact final output becomes a deterministic byte-exact requirement", () => {

@@ -195,7 +195,10 @@ function pathOccurrenceMode(goal: string, index: number, length: number): "PRESE
 
 function explicitFileRequirements(goal: string, cwd: string, requirements: AcceptanceRequirement[], targets: AcceptanceTarget[],
   knownFolder: KnownFolderResolver): void {
-  const pathMatches = [...goal.matchAll(/(?:^|[\s“”"'`：:])([A-Za-z]:[\\/][^\r\n“”"'`，。,;；]+?\.[A-Za-z0-9]{1,8}|[\w\-.\u4e00-\u9fff]+\.(?:txt|json|csv|md|pptx|zip))(?:[\s“”"'`，。,;；]|$)/g)];
+  // Keep the trailing delimiter as a look-ahead so adjacent targets such as
+  // `a.py、b.py 和 README.md` are all discoverable. Consuming the delimiter
+  // made every following filename lose the boundary required by the next match.
+  const pathMatches = [...goal.matchAll(/(?:^|[\s“”"'`：:、])([A-Za-z]:[\\/][^\r\n“”"'`，。,;；、]+?\.[A-Za-z0-9]{1,16}|[\w\-.\u4e00-\u9fff]+\.[A-Za-z0-9]{1,16})(?=[\s“”"'`，。,;；、]|$)/g)];
   const exact = exactContent(goal);
   for (const match of pathMatches) {
     const raw = match[1]!.trim();
