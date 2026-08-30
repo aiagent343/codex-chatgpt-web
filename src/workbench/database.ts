@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import type {
   ConversationRecord,
   ConversationStatus,
+  AttachmentRecord,
   ArtifactRecord,
   MessageRecord,
   SessionLinkRecord,
@@ -66,6 +67,21 @@ interface ArtifactRow {
   status: "generating" | "ready" | "failed";
   backend: string | null;
   slide_count: number | null;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface AttachmentRow {
+  id: string;
+  conversation_id: string;
+  message_id: string | null;
+  filename: string;
+  stored_path: string;
+  mime_type: string;
+  size_bytes: number;
+  sha256: string;
+  status: "ready" | "failed";
   error: string | null;
   created_at: string;
   updated_at: string;
@@ -154,12 +170,28 @@ CREATE TABLE IF NOT EXISTS artifacts (
   updated_at TEXT NOT NULL,
   UNIQUE(conversation_id, turn_id, id)
 );
+CREATE TABLE IF NOT EXISTS attachments (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+  filename TEXT NOT NULL,
+  stored_path TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+  sha256 TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('ready','failed')),
+  error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(conversation_id, id)
+);
 CREATE INDEX IF NOT EXISTS idx_conversations_updated ON conversations(archived, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_conversations_status ON conversations(status);
 CREATE INDEX IF NOT EXISTS idx_messages_conversation_seq ON messages(conversation_id, seq);
 CREATE INDEX IF NOT EXISTS idx_tool_calls_conversation ON tool_calls(conversation_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_session_links_thread ON session_links(codex_thread_id);
 CREATE INDEX IF NOT EXISTS idx_artifacts_conversation ON artifacts(conversation_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_attachments_conversation ON attachments(conversation_id, created_at);
 `;
 
 function now(): string {
@@ -215,6 +247,23 @@ function artifactFromRow(row: ArtifactRow): ArtifactRecord {
     status: row.status,
     backend: row.backend,
     slideCount: row.slide_count,
+    error: row.error,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function attachmentFromRow(row: AttachmentRow): AttachmentRecord {
+  return {
+    id: row.id,
+    conversationId: row.conversation_id,
+    messageId: row.message_id,
+    filename: row.filename,
+    storedPath: row.stored_path,
+    mimeType: row.mime_type,
+    sizeBytes: row.size_bytes,
+    sha256: row.sha256,
+    status: row.status,
     error: row.error,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -562,6 +611,42 @@ export class WorkbenchDatabase {
     const rows = this.sqlite.query("SELECT * FROM artifacts WHERE conversation_id = ? ORDER BY created_at ASC")
       .all(conversationId) as ArtifactRow[];
     return rows.map(artifactFromRow);
+  }
+
+  createAttachment(input: {
+    id: string;
+    conversationId: string;
+    messageId?: string | null;
+    filename: string;
+    storedPath: string;
+    mimeType: string;
+    sizeBytes: number;
+    sha256: string;
+    status?: "ready" | "failed";
+    error?: string | null;
+    createdAt?: string;
+  }): AttachmentRecord {
+    const createdAt = input.createdAt ?? now();
+    this.sqlite.query(`
+      INSERT INTO attachments(
+        id, conversation_id, message_id, filename, stored_path, mime_type, size_bytes,
+        sha256, status, error, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(input.id, input.conversationId, input.messageId ?? null, input.filename, input.storedPath,
+      input.mimeType, input.sizeBytes, input.sha256, input.status ?? "ready", input.error ?? null,
+      createdAt, createdAt);
+    return this.getAttachment(input.id)!;
+  }
+
+  getAttachment(id: string): AttachmentRecord | null {
+    const row = this.sqlite.query("SELECT * FROM attachments WHERE id = ?").get(id) as AttachmentRow | null;
+    return row ? attachmentFromRow(row) : null;
+  }
+
+  listAttachments(conversationId: string): AttachmentRecord[] {
+    const rows = this.sqlite.query("SELECT * FROM attachments WHERE conversation_id = ? ORDER BY created_at ASC")
+      .all(conversationId) as AttachmentRow[];
+    return rows.map(attachmentFromRow);
   }
 
   startToolCall(input: {

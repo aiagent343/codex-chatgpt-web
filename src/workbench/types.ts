@@ -86,6 +86,23 @@ export interface PublicArtifactRecord extends Omit<ArtifactRecord, "absolutePath
   exists: boolean;
 }
 
+export interface AttachmentRecord {
+  id: string;
+  conversationId: string;
+  messageId: string | null;
+  filename: string;
+  storedPath: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  status: "ready" | "failed";
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type PublicAttachmentRecord = Omit<AttachmentRecord, "storedPath">;
+
 export interface WorkbenchHealth {
   status: "ok" | "degraded";
   service: "codex-web-workbench";

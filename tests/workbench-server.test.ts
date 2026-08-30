@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { WorkbenchDatabase } from "../src/workbench/database";
@@ -208,6 +209,78 @@ describe("Workbench HTTP server", () => {
     expect(relative.status).toBe(201);
     const relativePayload = await relative.json();
     expect(relativePayload.cwdResolution).toMatchObject({ fallbackUsed: true });
+  });
+
+  test("uploads a text attachment into durable conversation-owned storage without leaking its path", async () => {
+    const { handle, database, cookie, csrf, root } = await startHarness();
+    const mutation = authenticatedHeaders(cookie, { origin: handle.url, "x-workbench-csrf": csrf });
+    const created = await (await fetch(`${handle.url}/api/conversations`, {
+      method: "POST",
+      headers: authenticatedHeaders(cookie, {
+        origin: handle.url, "x-workbench-csrf": csrf, "content-type": "application/json",
+      }),
+      body: JSON.stringify({ cwd: root, model: "chatgpt-web/medium" }),
+    })).json();
+    const bytes = new TextEncoder().encode("ARCH_MARKER=upload-foundation-v1\nconstraint=local-only\n");
+    const form = new FormData();
+    form.set("file", new File([bytes], "architecture.md", { type: "text/markdown" }));
+    const response = await fetch(`${handle.url}/api/conversations/${created.conversation.id}/attachments`, {
+      method: "POST", headers: mutation, body: form,
+    });
+    expect(response.status).toBe(201);
+    const payload = await response.json();
+    expect(payload.attachment).toMatchObject({
+      conversationId: created.conversation.id,
+      filename: "architecture.md",
+      mimeType: "text/markdown",
+      sizeBytes: bytes.byteLength,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+      status: "ready",
+    });
+    expect(payload.attachment.storedPath).toBeUndefined();
+    const stored = database.listAttachments(created.conversation.id);
+    expect(stored).toHaveLength(1);
+    expect(stored[0]!.storedPath.startsWith(join(root, "attachments", created.conversation.id))).toBe(true);
+    expect(existsSync(stored[0]!.storedPath)).toBe(true);
+    expect(new TextDecoder().decode(handle.attachments.requireStored(stored[0]!))).toContain("upload-foundation-v1");
+    const refreshed = await (await fetch(`${handle.url}/api/conversations/${created.conversation.id}`, {
+      headers: authenticatedHeaders(cookie),
+    })).json();
+    expect(refreshed.attachments).toEqual([payload.attachment]);
+  });
+
+  test("fails closed for attachment paths, unsupported types, and empty files", async () => {
+    const { handle, cookie, csrf, root } = await startHarness();
+    const headers = authenticatedHeaders(cookie, {
+      origin: handle.url, "x-workbench-csrf": csrf, "content-type": "application/json",
+    });
+    const created = await (await fetch(`${handle.url}/api/conversations`, {
+      method: "POST", headers, body: JSON.stringify({ cwd: root, model: "chatgpt-web/medium" }),
+    })).json();
+    expect(() => handle.attachments.store({
+      conversationId: created.conversation.id,
+      filename: "../escape.md",
+      bytes: new TextEncoder().encode("blocked"),
+    })).toThrow("must not contain a path");
+    expect(() => handle.attachments.store({
+      conversationId: created.conversation.id,
+      filename: "architecture.md:payload.txt",
+      bytes: new TextEncoder().encode("blocked"),
+    })).toThrow("filename is invalid");
+    const mutation = authenticatedHeaders(cookie, { origin: handle.url, "x-workbench-csrf": csrf });
+    for (const [filename, contents, expectedCode] of [
+      ["payload.exe", "not executable", "unsupported_attachment_type"],
+      ["empty.txt", "", "attachment_empty"],
+    ] as const) {
+      const form = new FormData();
+      form.set("file", new File([contents], filename, { type: "application/octet-stream" }));
+      const response = await fetch(`${handle.url}/api/conversations/${created.conversation.id}/attachments`, {
+        method: "POST", headers: mutation, body: form,
+      });
+      expect(response.status).toBe(filename.endsWith(".exe") ? 415 : 400);
+      expect((await response.json()).error.code).toBe(expectedCode);
+    }
+    expect(handle.database.listAttachments(created.conversation.id)).toHaveLength(0);
   });
 
   test("exposes durable Mission state over conversation API and SSE without leaking it across conversations", async () => {

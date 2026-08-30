@@ -19,6 +19,7 @@ import { installPostToolRecoveryCoordinator, phase3RuntimeInstanceId, PostToolRe
 import { existingAbsoluteDirectory, resolveNewConversationCwd } from "./cwd";
 import { resolveWindowsKnownFolderAsync } from "./known-folders";
 import { AutonomousModeController, autonomousEngineerModeEnabled } from "./autonomous/controller";
+import { AttachmentError, AttachmentService, MAX_ATTACHMENT_BYTES } from "./attachments";
 
 const MAX_JSON_BODY_BYTES = 128 * 1024;
 const SESSION_COOKIE = "cww_session";
@@ -37,6 +38,7 @@ export interface WorkbenchServerOptions {
   logger?: WorkbenchLogger;
   runner?: CodexRunner;
   artifactService?: ArtifactService;
+  attachmentService?: AttachmentService;
   defaultCwd?: string;
   homeDirectory?: string;
   autonomousEngineerMode?: boolean;
@@ -58,6 +60,7 @@ export interface WorkbenchServerHandle {
   readonly database: WorkbenchDatabase;
   readonly manager: ConversationManager;
   readonly artifacts: ArtifactService;
+  readonly attachments: AttachmentService;
   health(): WorkbenchHealth;
   stop(): Promise<void>;
 }
@@ -175,6 +178,7 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
   });
   const runner = options.runner ?? new ProcessCodexRunner({ codexHome: options.codexHome ?? isolatedCodexHome() });
   const artifacts = options.artifactService ?? new ArtifactService(database, join(dataDir, "artifacts"));
+  const attachments = options.attachmentService ?? new AttachmentService(database, join(dataDir, "attachments"));
   const missionRepository = new MissionRepository(database);
   const postToolRecovery = new PostToolRecoveryCoordinator(missionRepository);
   installPostToolRecoveryCoordinator(postToolRecovery);
@@ -337,7 +341,8 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
           if (!conversation) throw new WorkbenchError("Conversation not found", 404, "not_found");
           return json({ conversation, mission: manager.missionState(conversationId),
             cwdExists: existingAbsoluteDirectory(conversation.cwd) !== null,
-            messages: database.listMessages(conversationId), artifacts: artifacts.listPublic(conversationId) });
+            messages: database.listMessages(conversationId), artifacts: artifacts.listPublic(conversationId),
+            attachments: attachments.listPublic(conversationId) });
         }
         if (conversationId && req.method === "PATCH") {
           const body = await readJsonBody(req);
@@ -370,6 +375,26 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
           }
           const result = await manager.submitTurn(turnConversationId, typeof body.prompt === "string" ? body.prompt : "");
           return json({ runId: result.runId, userMessage: publicMessage(result.userMessage) }, 202);
+        }
+        const attachmentConversationId = requestConversationId(url.pathname, "attachments");
+        if (attachmentConversationId && req.method === "POST") {
+          if (!database.getConversation(attachmentConversationId)) {
+            throw new WorkbenchError("Conversation not found", 404, "not_found");
+          }
+          const declared = Number(req.headers.get("content-length") ?? "0");
+          if (Number.isFinite(declared) && declared > MAX_ATTACHMENT_BYTES + 256 * 1024) {
+            throw new WorkbenchError("Attachment is too large", 413, "attachment_too_large");
+          }
+          const form = await req.formData();
+          const file = form.get("file");
+          if (!(file instanceof File)) throw new WorkbenchError("A file field is required", 400, "attachment_required");
+          const record = attachments.store({
+            conversationId: attachmentConversationId,
+            filename: file.name,
+            mimeType: file.type,
+            bytes: new Uint8Array(await file.arrayBuffer()),
+          });
+          return json({ attachment: attachments.listPublic(attachmentConversationId).find(item => item.id === record.id) }, 201);
         }
         const stopConversationId = requestConversationId(url.pathname, "stop");
         if (stopConversationId && req.method === "POST") {
@@ -452,8 +477,8 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
         }
         return new Response("Not found", { status: 404, headers: securityHeaders("text/plain; charset=utf-8") });
       } catch (error) {
-        const status = error instanceof WorkbenchError ? error.status : 500;
-        const code = error instanceof WorkbenchError ? error.code : "internal_error";
+        const status = error instanceof WorkbenchError || error instanceof AttachmentError ? error.status : 500;
+        const code = error instanceof WorkbenchError || error instanceof AttachmentError ? error.code : "internal_error";
         const message = error instanceof Error ? error.message : String(error);
         logger.write(status >= 500 ? "error" : "warn", "http.request_failed", {
           method: req.method,
@@ -463,7 +488,7 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
           message,
         });
         return json({ error: { code, message: error instanceof WorkbenchError
-          ? message : status >= 500 ? "Workbench encountered an internal error." : message,
+          || error instanceof AttachmentError ? message : status >= 500 ? "Workbench encountered an internal error." : message,
           ...(error instanceof WorkbenchError && error.details ? { details: error.details } : {}) } }, status);
       }
     },
@@ -509,6 +534,7 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
     database,
     manager,
     artifacts,
+    attachments,
     health,
     async stop() {
       if (stopped) return;
