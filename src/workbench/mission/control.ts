@@ -48,10 +48,14 @@ function requirementLabel(type: string, polarity: string | undefined): string {
 
 function acceptanceProgress(repository: MissionRepository, mission: MissionRecord): MissionAcceptanceProgress {
   const contract = repository.getAcceptanceContract(mission.id);
+  const verification = repository.latestVerificationResult(mission.id);
+  const verifiedRequirements = verification && verification.contractVersion === contract?.contractVersion
+    ? new Map(verification.requirements.map(value => [value.requirementId, value]))
+    : new Map();
   const requirements = (contract?.requirements ?? []).filter(value => value.required !== false).map(value => ({
     id: value.requirementId,
     label: requirementLabel(value.type, value.polarity),
-    status: value.status,
+    status: verifiedRequirements.get(value.requirementId)?.status ?? value.status,
     polarity: value.polarity ?? null,
   }));
   return {

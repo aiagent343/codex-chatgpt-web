@@ -8,6 +8,7 @@ import { MissionRecoveryCoordinator } from "../src/workbench/mission/recovery";
 import { missionPublicState, missionResumePhase, missionUiStatus } from "../src/workbench/mission/control";
 import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
 import { MissionRepository } from "../src/workbench/mission/repository";
+import type { VerificationResult } from "../src/workbench/mission/acceptance";
 import type { BrokerToolRequest } from "../src/adapters/chatgpt-web/turn-broker";
 import type { CodexParsedRequest } from "../src/types";
 
@@ -142,6 +143,43 @@ describe("Mission Runtime Phase 6 durable control and UI", () => {
     expect(new Date(after.lastSemanticProgressAt).getTime()).toBe(new Date(before.lastSemanticProgressAt).getTime());
     expect(after.acceptance.total).toBeGreaterThan(0);
     expect(after.acceptance).toEqual(before.acceptance);
+  });
+
+  test("completed UI projects the latest durable verifier result instead of stale contract status", () => {
+    const item = fixture("Return the verified answer");
+    item.runtime.beginVerification(item.context.mission.id, "verified answer");
+    const contract = item.repository.getAcceptanceContract(item.context.mission.id)!;
+    const candidate = item.repository.latestCandidateFinal(item.context.mission.id)!;
+    expect(contract.requirements.some(value => value.status === "PENDING")).toBe(true);
+    const result: VerificationResult = {
+      verificationId: "phase6-verification-pass",
+      missionId: item.context.mission.id,
+      checkedAt: new Date().toISOString(),
+      contractVersion: contract.contractVersion,
+      status: "PASS",
+      requirements: contract.requirements.map(value => ({
+        ...value,
+        status: "PASS",
+        evidenceRefs: [`evidence:${value.requirementId}`],
+        reason: "independent verifier passed",
+      })),
+      evidence: [],
+      gaps: [],
+      reasonCode: "verified",
+      recommendedNextAction: "COMPLETE",
+      candidateFinalHash: candidate.hash,
+      repairAttempt: 0,
+    };
+    item.runtime.verificationPassed(item.context.mission.id, result);
+
+    const completed = missionPublicState(item.repository, item.repository.getMission(item.context.mission.id)!);
+    expect(completed.status).toBe("COMPLETED");
+    expect(completed.acceptance.satisfied).toBe(completed.acceptance.total);
+    expect(completed.acceptance.requirements.every(value => value.status === "PASS")).toBe(true);
+
+    const reopened = new MissionRepository(item.database);
+    expect(missionPublicState(reopened, reopened.getMission(item.context.mission.id)!).acceptance)
+      .toEqual(completed.acceptance);
   });
 
   test("public UI reads are pure and never mutate Mission state", () => {
