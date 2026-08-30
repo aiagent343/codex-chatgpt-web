@@ -277,15 +277,79 @@ function pathIdentity(path: string): string {
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
-function successfulReadbackOperation(operations: ReturnType<MissionRepository["listOperations"]>, path: string) {
-  const expectedPath = pathIdentity(path);
+interface CommandReadOperand {
+  value: string;
+  readIndex: number;
+}
+
+function unquoteCommandOperand(value: string): string {
+  const trimmed = value.trim();
+  return ((trimmed.startsWith("\"") && trimmed.endsWith("\""))
+    || (trimmed.startsWith("'") && trimmed.endsWith("'"))) ? trimmed.slice(1, -1) : trimmed;
+}
+
+/**
+ * Resolve only conservative, ordered PowerShell literal bindings used by a recognized read primitive.
+ * This intentionally does not evaluate expressions, interpolation, environment variables, or commands.
+ */
+function commandReadOperands(command: string): CommandReadOperand[] {
+  const assignments: Array<{ name: string; value: string; index: number }> = [];
+  for (const match of command.matchAll(/\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)')/g)) {
+    assignments.push({ name: match[1]!.toLowerCase(), value: match[2] ?? match[3] ?? "", index: match.index });
+  }
+  const reads: Array<{ operand: string; index: number }> = [];
+  const patterns = [
+    /\b(?:Get-Content|gc)\b[^;\r\n|]*?-(?:LiteralPath|Path)\s+(\$[A-Za-z_][A-Za-z0-9_]*|"[^"\r\n]*"|'[^'\r\n]*'|[^\s;|]+)/gi,
+    /\b(?:Get-Content|gc)\b\s+(\$[A-Za-z_][A-Za-z0-9_]*|"[^"\r\n]*"|'[^'\r\n]*'|[^\s;|]+)/gi,
+    /\b(?:ReadAllBytes|ReadAllText)\s*\(\s*(\$[A-Za-z_][A-Za-z0-9_]*|"[^"\r\n]*"|'[^'\r\n]*'|[^)\s;]+)\s*\)/gi,
+    /\btype\s+(\$[A-Za-z_][A-Za-z0-9_]*|"[^"\r\n]*"|'[^'\r\n]*'|[^\s;|]+)/gi,
+  ];
+  for (const pattern of patterns) {
+    for (const match of command.matchAll(pattern)) {
+      const operand = match[1] ?? "";
+      if (operand.startsWith("-")) continue;
+      reads.push({ operand, index: match.index });
+    }
+  }
+  const resolved: CommandReadOperand[] = [];
+  for (const read of reads) {
+    if (!read.operand.startsWith("$")) {
+      resolved.push({ value: unquoteCommandOperand(read.operand), readIndex: read.index });
+      continue;
+    }
+    const name = read.operand.slice(1).toLowerCase();
+    const binding = assignments.filter(value => value.name === name && value.index < read.index).at(-1);
+    if (binding) resolved.push({ value: binding.value, readIndex: read.index });
+  }
+  return [...new Map(resolved.map(value => [`${value.readIndex}:${value.value}`, value])).values()];
+}
+
+function canonicalRelativeIdentity(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed || /[*?]/.test(trimmed) || /^(?:[A-Za-z]:[\\/]|[\\/]{2}|[\\/])/.test(trimmed)) return null;
+  const segments = pathIdentity(trimmed).replace(/^\.\\+/, "").split("\\").filter(segment => segment && segment !== ".");
+  if (segments.length === 0 || segments.includes("..")) return null;
+  return segments.join("\\");
+}
+
+function readOperandTargetsPath(operand: string, path: string, relativePath?: string): boolean {
+  const trimmed = operand.trim();
+  if (!trimmed || /[*?]/.test(trimmed)) return false;
+  if (/^(?:[A-Za-z]:[\\/]|[\\/]{2}|[\\/])/.test(trimmed)) return pathIdentity(trimmed) === pathIdentity(path);
+  const actualRelative = canonicalRelativeIdentity(trimmed);
+  const expectedRelative = relativePath ? canonicalRelativeIdentity(relativePath) : null;
+  return Boolean(actualRelative && expectedRelative && actualRelative === expectedRelative);
+}
+
+function successfulReadbackOperation(operations: ReturnType<MissionRepository["listOperations"]>, path: string,
+  relativePath?: string) {
   const filename = path.split(/[\\/]/).at(-1)?.toLowerCase() ?? "";
   return operations.find(operation => {
     if (operation.status !== "COMPLETED" || operationExitCode(operation.output) !== 0) return false;
     const command = operationCommand(operation.input);
     if (/^\s*node(?:\.exe)?\b/i.test(command)) return false;
     if (!/\b(?:ReadAllBytes|ReadAllText|Get-Content|gc\s+-(?:LiteralPath|Path)|type\s+)/i.test(command)) return false;
-    if (pathIdentity(command).includes(expectedPath)) return true;
+    if (commandReadOperands(command).some(operand => readOperandTargetsPath(operand.value, path, relativePath))) return true;
     const knownFolderBinding = filename && command.toLowerCase().includes(filename)
       && /GetFolderPath\s*\(\s*(?:['"]?Desktop['"]?|\[Environment\+SpecialFolder\]::Desktop)\s*\)/i.test(command);
     if (knownFolderBinding) return true;
@@ -446,7 +510,7 @@ export class MissionVerifier {
           current = resultFor(requirement, "FAIL", "Required file is missing");
           gaps.push(gap(gaps.length + 1, requirement, `${path} exists`, "missing"));
         } else if (requirement.type === "READBACK_CONFIRMED") {
-          const operation = successfulReadbackOperation(operations, path);
+          const operation = successfulReadbackOperation(operations, path, target?.relativePath);
           if (!operation) {
             current = resultFor(requirement, "FAIL", "No successful durable read operation targets the canonical file");
             gaps.push(gap(gaps.length + 1, requirement, `successful read operation for ${path}`, "no matching successful ToolOutput"));

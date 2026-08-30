@@ -821,6 +821,38 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
       .find(value => value.type === "READBACK_CONFIRMED")?.status).toBe("PASS");
   });
 
+  test("READBACK conservatively resolves CWD-relative literals and ordered PowerShell variable bindings", () => {
+    const makeItem = (filename: string) => {
+      const item = fixture("placeholder"); const mission = item.repository.getMission(item.context.mission.id)!;
+      const contract = createAcceptanceContract({ missionId: mission.id,
+        originalUserRequest: `创建 ${filename}，内容必须完全等于 OK，必须重新读取`, cwd: item.root });
+      item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+      writeFileSync(join(item.root, filename), "OK");
+      return item;
+    };
+    const status = (item: ReturnType<typeof fixture>) => item.verifier.verifyDeterministic(item.context.mission.id, item.root)
+      .requirements.find(value => value.type === "READBACK_CONFIRMED")?.status;
+
+    const direct = makeItem("direct-relative.txt");
+    completedOperation(direct, "Get-Content -LiteralPath '.\\direct-relative.txt'", 0, "OK");
+    expect(status(direct)).toBe("PASS");
+
+    const variable = makeItem("variable-relative.txt");
+    completedOperation(variable,
+      "$p='.\\variable-relative.txt'; Get-Content -LiteralPath $p; (Get-Item -LiteralPath $p).Length", 0, "OK\n2");
+    expect(status(variable)).toBe("PASS");
+
+    const reassigned = makeItem("reassigned-relative.txt");
+    completedOperation(reassigned,
+      "$p='.\\reassigned-relative.txt'; $p='.\\other.txt'; Get-Content -LiteralPath $p", 0, "OTHER");
+    expect(status(reassigned)).toBe("FAIL");
+
+    const assignedAfterRead = makeItem("late-relative.txt");
+    completedOperation(assignedAfterRead,
+      "Get-Content -LiteralPath $p; $p='.\\late-relative.txt'", 0, "UNRELATED");
+    expect(status(assignedAfterRead)).toBe("FAIL");
+  });
+
   test("every required deterministic requirement type has a closure evaluator", () => {
     expect(MISSION_VERIFIER_CLOSURE_TYPES).toEqual(DETERMINISTIC_REQUIREMENT_TYPES);
     const contract = deterministicContract(randomUUID(), "unsupported", [requirement("REQ_DEAD", "DEAD_REQUIREMENT")]);
