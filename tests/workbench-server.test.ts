@@ -249,6 +249,29 @@ describe("Workbench HTTP server", () => {
       headers: authenticatedHeaders(cookie),
     })).json();
     expect(refreshed.attachments).toEqual([payload.attachment]);
+    const removed = await fetch(`${handle.url}/api/conversations/${created.conversation.id}/attachments/${payload.attachment.id}`, {
+      method: "DELETE", headers: mutation,
+    });
+    expect(removed.status).toBe(204);
+    expect(database.listAttachments(created.conversation.id)).toHaveLength(0);
+    expect(existsSync(stored[0]!.storedPath)).toBe(false);
+  });
+
+  test("Workbench composer exposes real upload, drag/drop, retry, durable cards, and Turn attachment binding", () => {
+    const html = readFileSync(join(import.meta.dir, "..", "src", "workbench", "web", "index.html"), "utf8");
+    const app = readFileSync(join(import.meta.dir, "..", "src", "workbench", "web", "app.js"), "utf8");
+    expect(html).toContain('id="attachment-input"');
+    expect(html).toContain('id="composer-attachments"');
+    expect(html).toContain('id="add-attachment"');
+    expect(app).toContain("new XMLHttpRequest()");
+    expect(app).toContain('form.set("file", item.file, item.filename)');
+    expect(app).toContain('xhr.upload.addEventListener("progress"');
+    expect(app).toContain('eventName === "drop"');
+    expect(app).toContain('action.textContent = "重试"');
+    expect(app).toContain("payload.attachments");
+    expect(app).toContain("message.metadata.attachments.map(persistedAttachmentCard)");
+    expect(app).toContain("JSON.stringify({ prompt, attachmentIds })");
+    expect(app).toContain('/attachments/${item.id}`');
   });
 
   test("atomically binds uploaded bytes to the user Turn and injects verified data into Codex Harness", async () => {
@@ -282,6 +305,11 @@ describe("Workbench HTTP server", () => {
       sha256: uploaded.attachment.sha256,
     });
     expect(database.getAttachment(uploaded.attachment.id)?.messageId).toBe(submitted.userMessage.id);
+    const removeSubmitted = await fetch(`${handle.url}/api/conversations/${created.conversation.id}/attachments/${uploaded.attachment.id}`, {
+      method: "DELETE", headers: mutation,
+    });
+    expect(removeSubmitted.status).toBe(409);
+    expect((await removeSubmitted.json()).error.code).toBe("attachment_already_submitted");
     for (let attempt = 0; prompts.length === 0 && attempt < 100; attempt += 1) await Bun.sleep(10);
     expect(prompts[0]).toContain(marker);
     expect(prompts[0]).toContain(uploaded.attachment.sha256);

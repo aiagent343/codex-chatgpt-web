@@ -669,6 +669,11 @@ export class WorkbenchDatabase {
     return rows.map(attachmentFromRow);
   }
 
+  deleteUnsubmittedAttachment(id: string, conversationId: string): boolean {
+    return this.sqlite.query(`DELETE FROM attachments
+      WHERE id = ? AND conversation_id = ? AND message_id IS NULL`).run(id, conversationId).changes === 1;
+  }
+
   startToolCall(input: {
     conversationId: string;
     codexItemId: string;

@@ -19,6 +19,7 @@
 }
 
 * { box-sizing: border-box; }
+.visually-hidden { position: absolute !important; width: 1px !important; height: 1px !important; overflow: hidden !important; clip: rect(0 0 0 0) !important; white-space: nowrap !important; }
 html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); }
 button, input, select, textarea { font: inherit; }
 button { color: inherit; }
@@ -133,6 +134,13 @@ button { color: inherit; }
 .tool-pending { padding: 8px 12px 11px; border-top: 1px solid var(--line); color: var(--faint); font-size: 11px; }
 .message.error .message-body, .message.system .message-body { padding: 11px 13px; border: 1px solid #513238; border-radius: 9px; background: #24171a; color: #ffb4b4; font-size: 12px; }
 .message.system .message-body { border-color: var(--line); background: var(--panel); color: var(--muted); }
+.message-attachments { display: grid; gap: 7px; margin-top: 10px; }
+.message-attachment { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 9px 10px; border: 1px solid var(--line-strong); border-radius: 9px; background: #14181e; }
+.attachment-icon { display: grid; place-items: center; width: 34px; height: 34px; flex: none; border-radius: 8px; background: var(--accent-bg); color: var(--accent); font: 700 8px ui-monospace, SFMono-Regular, Consolas, monospace; }
+.attachment-detail { min-width: 0; flex: 1; }
+.attachment-detail strong, .attachment-detail small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attachment-detail strong { color: var(--text); font-size: 11px; }
+.attachment-detail small { margin-top: 3px; color: var(--muted); font-size: 9px; }
 
 .artifact-card {
   display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 14px;
@@ -161,9 +169,20 @@ button { color: inherit; }
 .composer-wrap { position: absolute; z-index: 4; right: 0; bottom: 0; left: 0; padding: 24px max(28px, calc((100% - 920px) / 2)) 18px; background: linear-gradient(0deg, var(--bg) 68%, rgba(13,15,18,0)); pointer-events: none; }
 .composer { padding: 10px 11px 9px 15px; border: 1px solid var(--line-strong); border-radius: 14px; background: #161a20; box-shadow: 0 18px 55px rgba(0,0,0,.4); pointer-events: auto; }
 .composer:focus-within { border-color: #53636f; box-shadow: 0 18px 55px rgba(0,0,0,.45), 0 0 0 3px rgba(139,213,202,.05); }
+.composer.drag-active { border-color: var(--accent); background: #172321; box-shadow: 0 18px 55px rgba(0,0,0,.45), 0 0 0 3px rgba(139,213,202,.12); }
+.composer-attachments { display: grid; gap: 7px; max-height: 170px; margin: 0 0 9px; overflow-y: auto; }
+.composer-attachment { position: relative; display: flex; align-items: center; gap: 8px; overflow: hidden; padding: 8px 9px; border: 1px solid var(--line); border-radius: 9px; background: #11151a; }
+.composer-attachment.failed { border-color: #613b41; }
+.attachment-action, .attachment-button { border: 1px solid var(--line); border-radius: 7px; background: var(--panel-3); color: var(--muted); font-size: 10px; cursor: pointer; }
+.attachment-action { flex: none; padding: 5px 8px; }
+.attachment-button { height: 28px; padding: 0 9px; }
+.attachment-action:hover, .attachment-button:hover { border-color: var(--line-strong); color: var(--text); }
+.attachment-action:disabled, .attachment-button:disabled { opacity: .4; cursor: not-allowed; }
+.attachment-progress { position: absolute; right: 0; bottom: 0; left: 0; height: 2px; background: linear-gradient(90deg, var(--accent) var(--progress), transparent var(--progress)); }
 .composer textarea { display: block; width: 100%; max-height: 180px; resize: none; border: 0; outline: 0; padding: 3px 2px 8px; background: transparent; color: var(--text); line-height: 1.55; }
 .composer textarea::placeholder { color: var(--faint); }
 .composer-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.composer-tools { display: flex; align-items: center; gap: 9px; }
 .composer-hint { color: var(--faint); font-size: 10px; }
 .composer-actions { display: flex; align-items: center; gap: 7px; }
 .send-button { display: grid; place-items: center; width: 32px; height: 32px; background: var(--text); color: #101318; font-size: 18px; font-weight: 700; }

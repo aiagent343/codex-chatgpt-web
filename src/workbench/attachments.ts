@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { basename, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import type { WorkbenchDatabase } from "./database";
 import type { AttachmentRecord, PublicAttachmentRecord } from "./types";
 
@@ -88,6 +88,39 @@ export class AttachmentService {
 
   listPublic(conversationId: string): PublicAttachmentRecord[] {
     return this.database.listAttachments(conversationId).map(({ storedPath: _storedPath, ...record }) => record);
+  }
+
+  removeUnsubmitted(conversationId: string, attachmentId: string): void {
+    const record = this.database.getAttachment(attachmentId);
+    if (!record || record.conversationId !== conversationId) {
+      throw new AttachmentError("Attachment not found in this conversation.", 404, "attachment_not_found");
+    }
+    if (record.messageId) {
+      throw new AttachmentError("Submitted attachments cannot be removed.", 409, "attachment_already_submitted");
+    }
+    const directory = dirname(resolve(record.storedPath));
+    const expectedDirectory = resolve(join(this.root, conversationId, attachmentId));
+    const relativeDirectory = relative(this.root, directory);
+    if (directory !== expectedDirectory || !relativeDirectory || relativeDirectory.startsWith("..") || isAbsolute(relativeDirectory)) {
+      throw new AttachmentError("Attachment storage boundary check failed.", 500, "attachment_storage_boundary");
+    }
+    const tombstone = `${directory}.deleting-${randomUUID()}`;
+    let moved = false;
+    try {
+      if (existsSync(directory)) {
+        renameSync(directory, tombstone);
+        moved = true;
+      }
+      if (!this.database.deleteUnsubmittedAttachment(attachmentId, conversationId)) {
+        throw new AttachmentError("Attachment could not be removed.", 409, "attachment_remove_rejected");
+      }
+      if (moved) rmSync(tombstone, { recursive: true, force: true });
+    } catch (error) {
+      if (moved && existsSync(tombstone) && !existsSync(directory)) {
+        try { renameSync(tombstone, directory); } catch {}
+      }
+      throw error;
+    }
   }
 
   prepareForTurn(conversationId: string, attachmentIds: string[]): PreparedTurnAttachments | null {

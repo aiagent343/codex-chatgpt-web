@@ -149,6 +149,12 @@ function requestArtifactIds(pathname: string, action: "download" | "open" | "rev
   return { conversationId: match[1]!, artifactId: match[2]! };
 }
 
+function requestAttachmentIds(pathname: string): { conversationId: string; attachmentId: string } | null {
+  const match = /^\/api\/conversations\/([^/]+)\/attachments\/([^/]+)$/.exec(pathname);
+  if (!match || !UUID_PATTERN.test(match[1]!) || !UUID_PATTERN.test(match[2]!)) return null;
+  return { conversationId: match[1]!, attachmentId: match[2]! };
+}
+
 export function launchWorkbench(options: WorkbenchServerOptions = {}): WorkbenchServerHandle {
   const host = options.host ?? WORKBENCH_HOST;
   if (host !== WORKBENCH_HOST) throw new Error("Workbench must bind to 127.0.0.1");
@@ -403,6 +409,11 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
             bytes: new Uint8Array(await file.arrayBuffer()),
           });
           return json({ attachment: attachments.listPublic(attachmentConversationId).find(item => item.id === record.id) }, 201);
+        }
+        const attachmentIds = requestAttachmentIds(url.pathname);
+        if (attachmentIds && req.method === "DELETE") {
+          attachments.removeUnsubmitted(attachmentIds.conversationId, attachmentIds.attachmentId);
+          return new Response(null, { status: 204, headers: securityHeaders() });
         }
         const stopConversationId = requestConversationId(url.pathname, "stop");
         if (stopConversationId && req.method === "POST") {

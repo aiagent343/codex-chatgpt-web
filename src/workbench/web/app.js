@@ -9,6 +9,8 @@ const state = {
   current: null,
   messages: [],
   artifacts: [],
+  attachments: [],
+  pendingAttachments: [],
   mission: null,
   archived: false,
   query: "",
@@ -39,6 +41,13 @@ function formatText(value) {
   const fenced = escaped.replace(/```[^\n]*\n([\s\S]*?)```/g, "<pre><code>$1</code></pre>");
   const inline = fenced.replace(/`([^`\n]+)`/g, "<code>$1</code>");
   return inline.split(/\n{2,}/).map((part) => part.startsWith("<pre>") ? part : `<p>${part.replaceAll("\n", "<br>")}</p>`).join("");
+}
+
+function formatBytes(value) {
+  if (!Number.isFinite(value)) return "";
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+  return `${(value / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function relativeTime(value) {
@@ -125,6 +134,25 @@ function showToast(message, error = false) {
   toast.className = `toast show${error ? " error" : ""}`;
   clearTimeout(state.toastTimer);
   state.toastTimer = setTimeout(() => { toast.className = "toast"; }, 3_500);
+}
+
+function persistedAttachmentCard(attachment) {
+  const card = document.createElement("div");
+  card.className = "message-attachment";
+  const icon = document.createElement("span");
+  icon.className = "attachment-icon";
+  icon.textContent = "FILE";
+  const detail = document.createElement("span");
+  detail.className = "attachment-detail";
+  const name = document.createElement("strong");
+  name.textContent = attachment.filename || "附件";
+  const meta = document.createElement("small");
+  const hash = attachment.sha256 ? `SHA-256 ${attachment.sha256.slice(0, 12)}…` : "";
+  meta.textContent = [formatBytes(attachment.sizeBytes), hash, attachment.status === "ready" ? "内容已验证" : attachment.status]
+    .filter(Boolean).join(" · ");
+  detail.append(name, meta);
+  card.append(icon, detail);
+  return card;
 }
 
 function renderConversationList() {
@@ -281,6 +309,13 @@ function messageElement(message, toolOutputs) {
     return null;
   } else {
     body.innerHTML = formatText(message.content);
+    if (message.eventType === "USER" && Array.isArray(message.metadata?.attachments)
+      && message.metadata.attachments.length > 0) {
+      const attachments = document.createElement("div");
+      attachments.className = "message-attachments";
+      attachments.replaceChildren(...message.metadata.attachments.map(persistedAttachmentCard));
+      body.append(attachments);
+    }
   }
   article.append(label, body);
   return article;
@@ -332,10 +367,36 @@ function renderCurrent() {
   byId("stop-turn").classList.toggle("hidden", !active);
   byId("send-turn").disabled = active || !current || current.status === "read_only";
   byId("prompt").disabled = !current || current.status === "read_only";
+  byId("add-attachment").disabled = active || current?.status === "read_only";
   byId("archive-conversation").title = current?.archived ? "取消归档" : "归档";
   renderConversationList();
   renderMission();
   renderTimeline();
+  renderComposerAttachments();
+}
+
+function abortPendingUploads() {
+  for (const item of state.pendingAttachments) item.xhr?.abort();
+}
+
+function hydrateAttachments(records, conversationId, preserveTransient = false) {
+  state.attachments = records || [];
+  const transient = preserveTransient
+    ? state.pendingAttachments.filter(item => item.conversationId === conversationId
+      && ["queued", "uploading", "failed"].includes(item.status))
+    : [];
+  const durable = state.attachments.filter(item => !item.messageId).map(attachment => ({
+    localId: `server:${attachment.id}`,
+    conversationId,
+    id: attachment.id,
+    filename: attachment.filename,
+    sizeBytes: attachment.sizeBytes,
+    sha256: attachment.sha256,
+    status: "ready",
+    progress: 100,
+  }));
+  state.pendingAttachments = [...transient, ...durable.filter(item =>
+    !transient.some(existing => existing.id && existing.id === item.id))];
 }
 
 async function loadConversations(selectFirst = false) {
@@ -348,11 +409,14 @@ async function loadConversations(selectFirst = false) {
 }
 
 async function openConversation(id) {
+  const switching = Boolean(state.current?.id && state.current.id !== id);
+  if (switching) abortPendingUploads();
   closeStream();
   const payload = await api(`/api/conversations/${id}`);
   state.current = payload.conversation;
   state.messages = payload.messages;
   state.artifacts = payload.artifacts || [];
+  hydrateAttachments(payload.attachments, id, !switching);
   state.mission = payload.mission || null;
   state.cwdExplicitlyEdited = false;
   renderCurrent();
@@ -394,6 +458,7 @@ async function refreshCurrent(id) {
   state.current = payload.conversation;
   state.messages = payload.messages;
   state.artifacts = payload.artifacts || [];
+  hydrateAttachments(payload.attachments, id, true);
   state.mission = payload.mission || null;
   renderCurrent();
   await loadConversations();
@@ -438,13 +503,26 @@ async function sendTurn(promptOverride) {
   const input = byId("prompt");
   const prompt = (promptOverride ?? input.value).trim();
   if (!prompt) return;
+  if (state.pendingAttachments.some(item => item.status === "queued" || item.status === "uploading")) {
+    showToast("请等待附件上传完成。", true);
+    return;
+  }
+  if (state.pendingAttachments.some(item => item.status === "failed")) {
+    showToast("请重试或移除上传失败的附件。", true);
+    return;
+  }
   try {
     let conversation = await ensureConversation();
     conversation = await persistPendingCwdBeforeTurn(conversation);
     input.value = "";
     resizeComposer();
-    const payload = await api(`/api/conversations/${conversation.id}/turns`, { method: "POST", body: JSON.stringify({ prompt }) });
+    const attachmentIds = state.pendingAttachments.filter(item => item.status === "ready").map(item => item.id);
+    const payload = await api(`/api/conversations/${conversation.id}/turns`, {
+      method: "POST", body: JSON.stringify({ prompt, attachmentIds }),
+    });
     if (!state.messages.some((message) => message.id === payload.userMessage.id)) state.messages.push(payload.userMessage);
+    state.pendingAttachments = [];
+    byId("attachment-input").value = "";
     state.current.status = "running";
     renderCurrent();
     await loadConversations();
@@ -453,6 +531,137 @@ async function sendTurn(promptOverride) {
     resizeComposer();
     showToast(error.message, true);
   }
+}
+
+function uploadAttachment(item) {
+  return new Promise((resolve) => {
+    if (!item.file || !state.pendingAttachments.includes(item)) return resolve();
+    item.status = "uploading";
+    item.progress = 0;
+    item.error = "";
+    const xhr = new XMLHttpRequest();
+    item.xhr = xhr;
+    xhr.open("POST", `/api/conversations/${item.conversationId}/attachments`);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader("x-workbench-csrf", csrf);
+    xhr.upload.addEventListener("progress", (event) => {
+      if (!event.lengthComputable) return;
+      item.progress = Math.min(99, Math.round((event.loaded / event.total) * 100));
+      renderComposerAttachments();
+    });
+    const finish = (status, error = "") => {
+      item.xhr = null;
+      item.status = status;
+      item.error = error;
+      renderComposerAttachments();
+      resolve();
+    };
+    xhr.addEventListener("load", () => {
+      let payload = {};
+      try { payload = JSON.parse(xhr.responseText || "{}"); } catch {}
+      if (xhr.status < 200 || xhr.status >= 300 || !payload.attachment) {
+        finish("failed", payload.error?.message || `上传失败 (${xhr.status || "网络错误"})`);
+        return;
+      }
+      Object.assign(item, payload.attachment, { progress: 100 });
+      finish("ready");
+    });
+    xhr.addEventListener("error", () => finish("failed", "网络连接中断，附件未完成上传。"));
+    xhr.addEventListener("abort", () => finish("failed", "上传已取消；可重试或移除。"));
+    const form = new FormData();
+    form.set("file", item.file, item.filename);
+    xhr.send(form);
+    renderComposerAttachments();
+  });
+}
+
+async function queueAttachments(fileList) {
+  const files = [...fileList];
+  if (files.length === 0) return;
+  const available = Math.max(0, 10 - state.pendingAttachments.length);
+  if (available === 0) return showToast("每个 Turn 最多添加 10 个附件。", true);
+  if (files.length > available) showToast(`只添加前 ${available} 个附件；每个 Turn 最多 10 个。`, true);
+  try {
+    const conversation = await ensureConversation();
+    const queued = files.slice(0, available).map((file, index) => ({
+      localId: `${Date.now()}-${index}-${Math.random().toString(16).slice(2)}`,
+      conversationId: conversation.id,
+      file,
+      filename: file.name,
+      sizeBytes: file.size,
+      status: "queued",
+      progress: 0,
+      error: "",
+      xhr: null,
+    }));
+    state.pendingAttachments.push(...queued);
+    renderComposerAttachments();
+    for (const item of queued) await uploadAttachment(item);
+  } catch (error) {
+    showToast(error.message, true);
+  } finally {
+    byId("attachment-input").value = "";
+  }
+}
+
+async function removePendingAttachment(item) {
+  if (item.status === "uploading") {
+    item.xhr?.abort();
+    return;
+  }
+  try {
+    if (item.id) await api(`/api/conversations/${item.conversationId}/attachments/${item.id}`, { method: "DELETE" });
+    state.pendingAttachments = state.pendingAttachments.filter(candidate => candidate !== item);
+    state.attachments = state.attachments.filter(candidate => candidate.id !== item.id);
+    renderComposerAttachments();
+  } catch (error) { showToast(error.message, true); }
+}
+
+function renderComposerAttachments() {
+  const container = byId("composer-attachments");
+  container.classList.toggle("hidden", state.pendingAttachments.length === 0);
+  container.replaceChildren(...state.pendingAttachments.map(item => {
+    const card = document.createElement("div");
+    card.className = `composer-attachment ${item.status}`;
+    const detail = document.createElement("div");
+    detail.className = "attachment-detail";
+    const name = document.createElement("strong");
+    name.textContent = item.filename;
+    const meta = document.createElement("small");
+    const status = item.status === "queued" ? "等待上传" : item.status === "uploading" ? `上传 ${item.progress}%`
+      : item.status === "ready" ? `就绪${item.sha256 ? ` · SHA-256 ${item.sha256.slice(0, 10)}…` : ""}`
+        : item.error || "上传失败";
+    meta.textContent = `${formatBytes(item.sizeBytes)} · ${status}`;
+    detail.append(name, meta);
+    const action = document.createElement("button");
+    action.type = "button";
+    action.className = "attachment-action";
+    if (item.status === "failed" && item.file) {
+      action.textContent = "重试";
+      action.addEventListener("click", () => void uploadAttachment(item));
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "attachment-action";
+      remove.textContent = "移除";
+      remove.addEventListener("click", () => void removePendingAttachment(item));
+      card.append(detail, action, remove);
+    } else {
+      action.textContent = item.status === "uploading" ? "取消" : "移除";
+      action.addEventListener("click", () => void removePendingAttachment(item));
+      card.append(detail, action);
+    }
+    if (item.status === "uploading") {
+      const progress = document.createElement("span");
+      progress.className = "attachment-progress";
+      progress.style.setProperty("--progress", `${item.progress}%`);
+      card.append(progress);
+    }
+    return card;
+  }));
+  const current = state.current;
+  const active = ["running", "stopping"].includes(current?.status);
+  const blocked = state.pendingAttachments.some(item => item.status !== "ready");
+  byId("send-turn").disabled = active || !current || current.status === "read_only" || blocked;
 }
 
 async function saveSettings() {
@@ -514,6 +723,21 @@ async function init() {
 
 byId("new-conversation").addEventListener("click", () => createConversation().catch((error) => showToast(error.message, true)));
 byId("composer").addEventListener("submit", (event) => { event.preventDefault(); void sendTurn(); });
+byId("add-attachment").addEventListener("click", () => byId("attachment-input").click());
+byId("attachment-input").addEventListener("change", (event) => void queueAttachments(event.target.files));
+for (const eventName of ["dragenter", "dragover"]) {
+  byId("composer").addEventListener(eventName, (event) => {
+    event.preventDefault();
+    if (!byId("add-attachment").disabled) byId("composer").classList.add("drag-active");
+  });
+}
+for (const eventName of ["dragleave", "drop"]) {
+  byId("composer").addEventListener(eventName, (event) => {
+    event.preventDefault();
+    byId("composer").classList.remove("drag-active");
+    if (eventName === "drop" && !byId("add-attachment").disabled) void queueAttachments(event.dataTransfer.files);
+  });
+}
 byId("prompt").addEventListener("input", resizeComposer);
 byId("prompt").addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); void sendTurn(); }
@@ -578,14 +802,16 @@ byId("archive-conversation").addEventListener("click", async () => {
   if (!state.current) return;
   try {
     await api(`/api/conversations/${state.current.id}`, { method: "PATCH", body: JSON.stringify({ archived: !state.current.archived }) });
-    closeStream(); state.current = null; state.messages = []; state.artifacts = []; state.mission = null; renderCurrent(); await loadConversations(true);
+    abortPendingUploads(); closeStream(); state.current = null; state.messages = []; state.artifacts = [];
+    state.attachments = []; state.pendingAttachments = []; state.mission = null; renderCurrent(); await loadConversations(true);
   } catch (error) { showToast(error.message, true); }
 });
 byId("delete-conversation").addEventListener("click", async () => {
   if (!state.current || !window.confirm(`删除“${state.current.title}”？这会删除本地历史副本，但不会删除 Codex rollout。`)) return;
   try {
     await api(`/api/conversations/${state.current.id}`, { method: "DELETE", body: "{}" });
-    closeStream(); state.current = null; state.messages = []; state.artifacts = []; state.mission = null; renderCurrent(); await loadConversations(true);
+    abortPendingUploads(); closeStream(); state.current = null; state.messages = []; state.artifacts = [];
+    state.attachments = []; state.pendingAttachments = []; state.mission = null; renderCurrent(); await loadConversations(true);
   } catch (error) { showToast(error.message, true); }
 });
 let searchTimer;
@@ -596,7 +822,8 @@ byId("search").addEventListener("input", (event) => {
 });
 byId("archive-toggle").addEventListener("click", async () => {
   state.archived = !state.archived;
-  state.current = null; state.messages = []; state.artifacts = []; state.mission = null; closeStream();
+  abortPendingUploads(); state.current = null; state.messages = []; state.artifacts = [];
+  state.attachments = []; state.pendingAttachments = []; state.mission = null; closeStream();
   byId("list-label").textContent = state.archived ? "已归档" : "最近";
   byId("archive-toggle").textContent = state.archived ? "最近" : "已归档";
   renderCurrent(); await loadConversations(true);
@@ -610,7 +837,7 @@ byId("import-history").addEventListener("click", async () => {
 });
 byId("open-sidebar").addEventListener("click", () => document.querySelector(".sidebar").classList.add("open"));
 byId("sidebar-toggle").addEventListener("click", () => document.querySelector(".sidebar").classList.remove("open"));
-window.addEventListener("beforeunload", closeStream);
+window.addEventListener("beforeunload", () => { abortPendingUploads(); closeStream(); });
 setInterval(() => { if (state.mission) renderMission(); }, 1_000);
 
 void init();

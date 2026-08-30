@@ -128,9 +128,15 @@
 
         <section class="composer-wrap">
           <form id="composer" class="composer">
+            <input id="attachment-input" class="visually-hidden" type="file" multiple
+              accept=".txt,.md,.json,.yaml,.yml,.toml,.csv,.js,.jsx,.ts,.tsx,.mjs,.cjs,.py,.rs,.go,.java,.kt,.kts,.cs,.cpp,.c,.h,.hpp,.html,.css,.scss,.sql,.sh,.ps1,.bat,.cmd,.xml">
+            <div id="composer-attachments" class="composer-attachments hidden" aria-live="polite"></div>
             <textarea id="prompt" rows="1" maxlength="65536" placeholder="让智罗盘AI处理这个目录…"></textarea>
             <div class="composer-footer">
-              <span class="composer-hint">Enter 发送 · Shift+Enter 换行</span>
+              <div class="composer-tools">
+                <button id="add-attachment" class="attachment-button" type="button" aria-label="添加文件">＋ 文件</button>
+                <span class="composer-hint">Enter 发送 · Shift+Enter 换行</span>
+              </div>
               <div class="composer-actions">
                 <button id="stop-turn" class="stop-button hidden" type="button">■ 停止</button>
                 <button id="send-turn" class="send-button" type="submit" aria-label="发送消息">↑</button>
