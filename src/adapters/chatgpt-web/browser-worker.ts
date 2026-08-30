@@ -204,22 +204,46 @@ export async function assertAuthenticatedChatGptWebPage(page: Page): Promise<voi
   }
 }
 
-const CHATGPT_SECURITY_CHALLENGE_URL = /(?:challenges\.cloudflare\.com|\/cdn-cgi\/challenge|\/challenge-platform\/)/i;
-const CHATGPT_SECURITY_CHALLENGE_TEXT = /(?:verify you are human|security check|checking your browser|just a moment|请验证您是真人|安全检查|正在验证)/i;
-const CHATGPT_SUSPICIOUS_ACCOUNT_TEXT = /(?:suspicious activity|someone else (?:may be|seems to be) using your ChatGPT account|检测到可疑活动|其他人似乎正在使用你的\s*ChatGPT\s*账户)/i;
+const CHATGPT_SECURITY_CHALLENGE_URL = /(?:challenges\.cloudflare\.com|\/cdn-cgi\/challenge|\/challenge-platform\/|\/(?:mfa|2fa|captcha)(?:\/|$)|\/auth(?:entication)?\/challenge(?:\/|$))/i;
+const CHATGPT_SECURITY_CHALLENGE_TEXT = /(?:verify you are human|security check|checking your browser|just a moment|captcha|multi[- ]factor authentication|two[- ]factor authentication|\b2fa\b|\bmfa\b|security key|passkey|verification code|authentication code|请验证您是真人|安全检查|正在验证|验证码|多重身份验证|双重身份验证|双因素验证|安全密钥|通行密钥)/i;
+const CHATGPT_SECURITY_CHALLENGE_SURFACE = 'form, [role="dialog"], [role="alertdialog"]';
+const CHATGPT_SECURITY_CHALLENGE_FRAME = 'iframe[src*="challenges.cloudflare.com"], iframe[src*="captcha" i], iframe[title*="captcha" i], iframe[title*="security challenge" i]';
 
-/** Fail closed before navigation or submission when ChatGPT requires human account/security action. */
+async function anyVisibleLocator(locator: Locator): Promise<boolean> {
+  const count = await locator.count().catch(() => 0);
+  for (let index = 0; index < count; index += 1) {
+    if (await locator.nth(index).isVisible().catch(() => false)) return true;
+  }
+  return false;
+}
+
+async function hasVisibleChatGptSecurityChallengeSurface(page: Page): Promise<boolean> {
+  const candidates = page.locator(CHATGPT_SECURITY_CHALLENGE_SURFACE)
+    .filter({ hasText: CHATGPT_SECURITY_CHALLENGE_TEXT });
+  const count = await candidates.count().catch(() => 0);
+  for (let index = 0; index < count; index += 1) {
+    const candidate = candidates.nth(index);
+    if (!await candidate.isVisible().catch(() => false)) continue;
+    // The normal ChatGPT composer is itself inside a form. Prompt text that discusses
+    // CAPTCHA/MFA must not turn that usable composer form into a security challenge.
+    if (await anyVisibleLocator(candidate.locator(CHATGPT_COMPOSER_SELECTOR))) continue;
+    return true;
+  }
+  return false;
+}
+
+/** Fail closed before navigation or submission only when ChatGPT requires interactive human verification. */
 export async function throwIfChatGptSecurityChallenge(page: Page): Promise<void> {
   const url = page.url();
   const text = await page.locator("body").innerText({ timeout: 2_000 }).catch(() => "");
-  const suspiciousAccountBanner = await page.locator("aside")
-    .filter({ hasText: CHATGPT_SUSPICIOUS_ACCOUNT_TEXT })
-    .last()
-    .isVisible()
-    .catch(() => false);
+  const composerVisible = await anyVisibleLocator(page.locator(CHATGPT_COMPOSER_SELECTOR));
+  const challengeSurfaceVisible = await hasVisibleChatGptSecurityChallengeSurface(page);
+  const challengeFrameVisible = await anyVisibleLocator(page.locator(CHATGPT_SECURITY_CHALLENGE_FRAME));
+  const fullPageChallenge = CHATGPT_SECURITY_CHALLENGE_TEXT.test(text) && !composerVisible;
   if (!CHATGPT_SECURITY_CHALLENGE_URL.test(url)
-    && !CHATGPT_SECURITY_CHALLENGE_TEXT.test(text)
-    && !suspiciousAccountBanner) return;
+    && !fullPageChallenge
+    && !challengeSurfaceVisible
+    && !challengeFrameVisible) return;
   throw new ChatGptWebAdapterError(
     "AUTOMATION_TRIGGERED_SECURITY_CHALLENGE",
     {
@@ -2470,6 +2494,7 @@ export class ChatGptBrowserWorker {
   private async verifyConnectorExclusive(): Promise<string> {
     const page = await this.ensurePage();
     if (page.url() !== CHATGPT_TEMPORARY_CHAT_URL) {
+      await throwIfChatGptSecurityChallenge(page);
       await page.goto(CHATGPT_TEMPORARY_CHAT_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
     }
     try {
@@ -2559,6 +2584,7 @@ export class ChatGptBrowserWorker {
     turn: BrowserTurn,
     diagnostics: ChatGptBrowserDiagnostics,
   ): Promise<ChatGptWebModelMode> {
+    await throwIfChatGptSecurityChallenge(page);
     await page.goto(CHATGPT_TEMPORARY_CHAT_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
     await diagnostics.capture(page, "transport-fallback-navigation-complete");
     await this.activeComposer(page);
@@ -3081,6 +3107,7 @@ export class ChatGptBrowserWorker {
         await settleChatGptUi();
         await diagnostics.capture(page, "send-ready");
         await throwIfChatGptSessionFailureAlert(page);
+        await throwIfChatGptSecurityChallenge(page);
         readiness.transition("turn_ready");
         readiness.assertTurnReady();
         await sendButton.press("Enter");

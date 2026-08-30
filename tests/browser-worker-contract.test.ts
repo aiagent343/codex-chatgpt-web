@@ -40,22 +40,52 @@ test("real turns reject signed-out evidence, wait for composer hydration, then v
   expect(workerSource).not.toMatch(/authentication is required\|signed out\|no visible composer/);
 });
 
-test("security and suspicious-account challenges fail closed without navigation or retry", async () => {
-  const page = (url: string, text: string, suspiciousBanner = false) => ({
+test("interactive security challenges fail closed while advisory account warnings remain usable", async () => {
+  type VisibilityNode = { visible: boolean; containsComposer?: boolean };
+  const locator = (nodes: VisibilityNode[]) => ({
+    count: async () => nodes.length,
+    nth: (index: number) => {
+      const node = nodes[index] ?? { visible: false };
+      return {
+        isVisible: async () => node.visible,
+        locator: (selector: string) => locator(
+          selector.includes("prompt-textarea") && node.containsComposer
+            ? [{ visible: true }]
+            : [],
+        ),
+      };
+    },
+    filter: () => locator(nodes),
+  });
+  const page = (url: string, text: string, options: {
+    composerNodes?: VisibilityNode[];
+    challengeSurfaceNodes?: VisibilityNode[];
+    challengeFrameNodes?: VisibilityNode[];
+  } = {}) => ({
     url: () => url,
-    locator: (selector: string) => selector === "body"
-      ? { innerText: async () => text }
-      : {
-          filter: () => ({
-            last: () => ({ isVisible: async () => suspiciousBanner }),
-          }),
-        },
+    locator: (selector: string) => {
+      if (selector === "body") return { innerText: async () => text };
+      const nodes = selector.includes("prompt-textarea")
+        ? options.composerNodes ?? [{ visible: true }]
+        : selector.startsWith("iframe")
+          ? options.challengeFrameNodes ?? []
+          : options.challengeSurfaceNodes ?? [];
+      return locator(nodes);
+    },
   }) as unknown as Page;
 
   for (const challenged of [
-    page("https://chatgpt.com/?temporary-chat=true", "检测到可疑活动\n其他人似乎正在使用你的 ChatGPT 账户", true),
-    page("https://chatgpt.com/?temporary-chat=true", "Suspicious activity: someone else may be using your ChatGPT account", true),
     page("https://challenges.cloudflare.com/turnstile", "Just a moment"),
+    page("https://chatgpt.com/?temporary-chat=true", "请验证您是真人后继续", { composerNodes: [] }),
+    page("https://chatgpt.com/?temporary-chat=true", "Enter your MFA verification code", {
+      challengeSurfaceNodes: [{ visible: true }, { visible: false }],
+    }),
+    page("https://chatgpt.com/?temporary-chat=true", "Use your security key", {
+      challengeSurfaceNodes: [{ visible: true }],
+    }),
+    page("https://chatgpt.com/?temporary-chat=true", "", {
+      challengeFrameNodes: [{ visible: true }, { visible: false }],
+    }),
   ]) {
     await expect(throwIfChatGptSecurityChallenge(challenged)).rejects.toMatchObject({
       name: "ChatGptWebAdapterError",
@@ -68,7 +98,15 @@ test("security and suspicious-account challenges fail closed without navigation 
     page("https://chatgpt.com/?temporary-chat=true", "正常的临时聊天页面"),
   )).resolves.toBeUndefined();
   await expect(throwIfChatGptSecurityChallenge(
-    page("https://chatgpt.com/?temporary-chat=true", "用户消息中只是讨论 suspicious activity", false),
+    page("https://chatgpt.com/?temporary-chat=true", "用户消息中只是讨论 suspicious activity"),
+  )).resolves.toBeUndefined();
+  await expect(throwIfChatGptSecurityChallenge(
+    page("https://chatgpt.com/?temporary-chat=true", "检测到可疑活动\n其他人似乎正在使用你的 ChatGPT 账户"),
+  )).resolves.toBeUndefined();
+  await expect(throwIfChatGptSecurityChallenge(
+    page("https://chatgpt.com/?temporary-chat=true", "用户消息中讨论 CAPTCHA、MFA、security key 和 verification code", {
+      challengeSurfaceNodes: [{ visible: true, containsComposer: true }],
+    }),
   )).resolves.toBeUndefined();
 
   const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
@@ -78,6 +116,22 @@ test("security and suspicious-account challenges fail closed without navigation 
   expect(acquired).toBeGreaterThan(-1);
   expect(challenge).toBeGreaterThan(acquired);
   expect(challenge).toBeLessThan(navigation);
+
+  const connector = workerSource.slice(
+    workerSource.indexOf("private async verifyConnectorExclusive"),
+    workerSource.indexOf("private async verifyManualAuthReadinessExclusive"),
+  );
+  expect(connector.indexOf("throwIfChatGptSecurityChallenge(page)")).toBeLessThan(connector.indexOf("page.goto("));
+  const fallback = workerSource.slice(
+    workerSource.indexOf("private async resetTransportSurface"),
+    workerSource.indexOf("private async attachTransportPlan"),
+  );
+  expect(fallback.indexOf("throwIfChatGptSecurityChallenge(page)")).toBeLessThan(fallback.indexOf("page.goto("));
+  const sendStage = workerSource.slice(
+    workerSource.indexOf('this.runStage(turn.traceId, "send"'),
+    workerSource.indexOf("this.waitForSubmissionAccepted", workerSource.indexOf('this.runStage(turn.traceId, "send"')),
+  );
+  expect(sendStage.indexOf("throwIfChatGptSecurityChallenge(page)")).toBeLessThan(sendStage.indexOf('sendButton.press("Enter")'));
 });
 
 test("completed prompts activate the scoped semantic send control", () => {
