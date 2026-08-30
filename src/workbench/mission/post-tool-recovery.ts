@@ -108,6 +108,51 @@ function commandText(request: BrokerToolRequest): string {
   return typeof input.command === "string" ? input.command : typeof input.input === "string" ? input.input : "";
 }
 
+function powerShellLexicalCode(value: string, unwrapOuterCommandQuote = false): string {
+  let source = value.trim();
+  const outerQuote = source[0];
+  if (unwrapOuterCommandQuote && (outerQuote === "\"" || outerQuote === "'") && source.at(-1) === outerQuote) {
+    source = source.slice(1, -1);
+  }
+  let quote: "\"" | "'" | null = null;
+  let result = "";
+  for (let index = 0; index < source.length; index += 1) {
+    const character = source[index]!;
+    if (quote) {
+      if (quote === "\"" && character === "`" && index + 1 < source.length) {
+        result += "  "; index += 1; continue;
+      }
+      if (character === quote) {
+        if (quote === "'" && source[index + 1] === "'") {
+          result += "  "; index += 1; continue;
+        }
+        quote = null;
+      }
+      result += " ";
+      continue;
+    }
+    if (character === "\"" || character === "'") {
+      quote = character;
+      result += " ";
+      continue;
+    }
+    result += character;
+  }
+  return result;
+}
+
+function commandPositionPowerShellCommands(value: string, unwrapOuterCommandQuote = false): string[] {
+  const lexical = powerShellLexicalCode(value, unwrapOuterCommandQuote);
+  const commands: string[] = [];
+  for (const match of lexical.matchAll(/\b([A-Za-z]+-[A-Za-z][A-Za-z0-9-]*)\b/g)) {
+    const prefix = lexical.slice(0, match.index).trimEnd();
+    if (!prefix || /[;|&({}=]\s*$/.test(prefix) || /\b(?:return|throw)\s*$/i.test(prefix)) {
+      commands.push(match[1]!.toLowerCase());
+    }
+  }
+  return commands;
+}
+
 function pathIdentity(value: string): string {
   const normalized = value.replaceAll("/", "\\").replace(/\\+$/, "");
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
@@ -162,15 +207,17 @@ export function classifyOperationSafety(request: BrokerToolRequest): OperationSa
   if (/^(view_image|request_user_input|read_mcp_resource|list_mcp_|get_goal)$/i.test(name)) return "READ_ONLY";
   if (!/shell|exec|command|powershell|apply_patch|write/i.test(name)) return "NON_IDEMPOTENT_SIDE_EFFECT";
   if (/apply_patch|write/i.test(name)) return "VERIFIABLE_SIDE_EFFECT";
-  if (/\b(set-content|out-file|add-content|new-item|copy-item|move-item|remove-item|writealltext|writeallbytes|write-text|git\s+commit|pptx|artifact)\b/i.test(command)) {
-    return "VERIFIABLE_SIDE_EFFECT";
-  }
   const commandFlag = /\s-(?:command|c)\s+/i.exec(command);
-  const shellPayload = commandFlag && /(?:^|[\\/])(pwsh|powershell)(?:\.exe)?["']?\s/i.test(command.slice(0, commandFlag.index + 1))
+  const wrappedPowerShell = Boolean(commandFlag
+    && /(?:^|[\\/])(pwsh|powershell)(?:\.exe)?["']?\s/i.test(command.slice(0, commandFlag.index + 1)));
+  const shellPayload = commandFlag && wrappedPowerShell
     ? command.slice(commandFlag.index + commandFlag[0].length).trim()
     : command;
-  const powershellCommands = [...shellPayload.matchAll(/\b([A-Za-z]+-[A-Za-z][A-Za-z0-9-]*)\b/g)]
-    .map(match => match[1]!.toLowerCase());
+  const lexicalShellPayload = powerShellLexicalCode(shellPayload, wrappedPowerShell);
+  if (/\b(set-content|out-file|add-content|new-item|copy-item|move-item|remove-item|writealltext|writeallbytes|write-text|git\s+commit|pptx|artifact)\b/i.test(lexicalShellPayload)) {
+    return "VERIFIABLE_SIDE_EFFECT";
+  }
+  const powershellCommands = commandPositionPowerShellCommands(shellPayload, wrappedPowerShell);
   const readOnlyPowerShell = powershellCommands.length > 0 && powershellCommands.every(token => (
     /^(get|select|where|format|measure|compare|test|resolve|convertfrom|convertto)-/.test(token)
     || /^(out-string|write-output|write-host|write-information|write-verbose|write-debug|foreach-object|sort-object|group-object|join-path|split-path)$/.test(token)

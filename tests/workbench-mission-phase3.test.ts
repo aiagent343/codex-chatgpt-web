@@ -355,6 +355,14 @@ describe("Mission Runtime Phase 3 durable operations", () => {
     expect(classifyOperationSafety(request("$root='F:\\\\work'; $file=Join-Path $root 'main.py'; "
       + "$origin=Split-Path -Parent $file; Get-ChildItem -LiteralPath $origin | ForEach-Object { Write-Output $_.FullName }")))
       .toBe("READ_ONLY");
+    expect(classifyOperationSafety(request("$p='.\\attachment-l1-beta.md'; Get-Content -LiteralPath $p; "
+      + "(Get-Item -LiteralPath $p).Length; (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash")))
+      .toBe("READ_ONLY");
+    expect(classifyOperationSafety(request("Get-Content -LiteralPath .\\attachment-l1-beta.md"))).toBe("READ_ONLY");
+    expect(classifyOperationSafety(request("Write-Output 'Remove-Item is attachment data'; "
+      + "Get-Content -LiteralPath '.\\read-only-file.md'"))).toBe("READ_ONLY");
+    expect(classifyOperationSafety(request("'attachment-l1-beta.md'; Remove-Item -LiteralPath '.\\real-target.md'")))
+      .toBe("VERIFIABLE_SIDE_EFFECT");
     const wrappedMutation = String.raw`"C:\Users\PC\.cache\codex\pwsh.exe" -NoProfile -Command "Get-Content x.txt; Remove-Item x.txt"`;
     expect(classifyOperationSafety(request(wrappedMutation))).toBe("VERIFIABLE_SIDE_EFFECT");
     const wrappedUnknown = String.raw`"C:\Users\PC\.cache\codex\pwsh.exe" -NoProfile -Command "Get-Content x.txt; Invoke-Expression $value"`;
