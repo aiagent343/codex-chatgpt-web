@@ -206,6 +206,31 @@ export async function assertAuthenticatedChatGptWebPage(page: Page): Promise<voi
 
 const CHATGPT_SECURITY_CHALLENGE_URL = /(?:challenges\.cloudflare\.com|\/cdn-cgi\/challenge|\/challenge-platform\/)/i;
 const CHATGPT_SECURITY_CHALLENGE_TEXT = /(?:verify you are human|security check|checking your browser|just a moment|请验证您是真人|安全检查|正在验证)/i;
+const CHATGPT_SUSPICIOUS_ACCOUNT_TEXT = /(?:suspicious activity|someone else (?:may be|seems to be) using your ChatGPT account|检测到可疑活动|其他人似乎正在使用你的\s*ChatGPT\s*账户)/i;
+
+/** Fail closed before navigation or submission when ChatGPT requires human account/security action. */
+export async function throwIfChatGptSecurityChallenge(page: Page): Promise<void> {
+  const url = page.url();
+  const text = await page.locator("body").innerText({ timeout: 2_000 }).catch(() => "");
+  const suspiciousAccountBanner = await page.locator("aside")
+    .filter({ hasText: CHATGPT_SUSPICIOUS_ACCOUNT_TEXT })
+    .last()
+    .isVisible()
+    .catch(() => false);
+  if (!CHATGPT_SECURITY_CHALLENGE_URL.test(url)
+    && !CHATGPT_SECURITY_CHALLENGE_TEXT.test(text)
+    && !suspiciousAccountBanner) return;
+  throw new ChatGptWebAdapterError(
+    "AUTOMATION_TRIGGERED_SECURITY_CHALLENGE",
+    {
+      status: 403,
+      errorType: "authentication_error",
+      code: "chatgpt_security_challenge",
+      retryable: false,
+      metadata: { phase: "security_challenge" },
+    },
+  );
+}
 
 export interface ChatGptManualAuthReadiness {
   authenticated: true;
@@ -2460,11 +2485,8 @@ export class ChatGptBrowserWorker {
 
   private async verifyManualAuthReadinessExclusive(): Promise<ChatGptManualAuthReadiness> {
     const page = await this.ensurePage();
+    await throwIfChatGptSecurityChallenge(page);
     const url = page.url();
-    const challengeText = await page.locator("body").innerText({ timeout: 2_000 }).catch(() => "");
-    if (CHATGPT_SECURITY_CHALLENGE_URL.test(url) || CHATGPT_SECURITY_CHALLENGE_TEXT.test(challengeText)) {
-      throw new Error("AUTOMATION_TRIGGERED_SECURITY_CHALLENGE");
-    }
     if (!url.startsWith("https://chatgpt.com/")) {
       throw new Error(`ChatGPT manual-auth readiness is on an unexpected page (${url})`);
     }
@@ -2481,11 +2503,8 @@ export class ChatGptBrowserWorker {
       throw new Error("ChatGPT manual-auth readiness did not expose a model selector");
     }
     const subscriptionMetadataTransient = await chatGptSessionFailureAlert(page).isVisible().catch(() => false);
+    await throwIfChatGptSecurityChallenge(page);
     const finalUrl = page.url();
-    const finalText = await page.locator("body").innerText({ timeout: 2_000 }).catch(() => "");
-    if (CHATGPT_SECURITY_CHALLENGE_URL.test(finalUrl) || CHATGPT_SECURITY_CHALLENGE_TEXT.test(finalText)) {
-      throw new Error("AUTOMATION_TRIGGERED_SECURITY_CHALLENGE");
-    }
     return {
       authenticated: true,
       composerReady: true,
@@ -2901,6 +2920,9 @@ export class ChatGptBrowserWorker {
       diagnosticPage = page;
       readiness.transition("browser_ready");
       await diagnostics.capture(page, "browser-page-acquired");
+      // Preserve human security challenges exactly as found. In particular, do not navigate the
+      // dedicated page away before the operator can inspect or resolve the account warning.
+      await throwIfChatGptSecurityChallenge(page);
       let transportPlan = createLosslessTransportPlan(
         prepared.text,
         turn.traceId,
@@ -2952,6 +2974,7 @@ export class ChatGptBrowserWorker {
             // signed-out evidence before waiting on the editor so an expired login cannot enter
             // the browser/component recovery ladder as a retryable composer hydration failure.
             await assertNoVisibleChatGptAccountEntry(page);
+            await throwIfChatGptSecurityChallenge(page);
             await this.activeComposer(page);
             await assertAuthenticatedChatGptWebPage(page);
           } catch (error) {
@@ -2966,6 +2989,7 @@ export class ChatGptBrowserWorker {
       await this.runStage(turn.traceId, "session_verification", browserStageTimeouts.sessionVerification, async () => {
         try {
           await throwIfChatGptSessionFailureAlert(page);
+          await throwIfChatGptSecurityChallenge(page);
           await assertAuthenticatedChatGptWebPage(page);
           await assertTemporaryChatPage(page);
         } catch (error) {

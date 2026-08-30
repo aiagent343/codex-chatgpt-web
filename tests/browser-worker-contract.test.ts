@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import type { Page } from "playwright-core";
 import { ChatGptWebAdapterError } from "../src/adapters/chatgpt-web/adapter-error";
-import { CHATGPT_BROWSER_NODE_FAILOVER_LIMIT, CHATGPT_BROWSER_SESSION_RECOVERY_LIMIT, CHATGPT_EMPTY_RESPONSE_ERROR, CHATGPT_PROMPT_INSERT_CHUNK_CHARS, ChatGptBrowserTurnReadiness, ChatGptBrowserWorker, ChatGptTurnActivityTracker, ChatGptTurnDomHealthTracker, ChatGptVisibleTraceTracker, MAX_CHATGPT_BROWSER_TABS, assertChatGptWebInputWithinContextWindow, browserDiagnosticCheckpoint, chatGptSubmissionEvidence, classifyChatGptBrowserSessionFailure, isChatGptAdvancedViewToggleSignals, isChatGptBrowserTransportFailureMessage, isRetryableChatGptBrowserNodeAvailabilityError, isRetryableChatGptEmptyResponse, isChatGptTraceControl, redactChatGptUiDiagnostic, resolveBrowserConfig, resolveChatGptToolConfirmation, runChatGptBrowserTurnWithEmptyResponseRetry, runChatGptBrowserTurnWithLosslessTransportFallback, runChatGptBrowserTurnWithNodeFailoverRetry, runChatGptBrowserTurnWithSessionRecovery, selectChatGptBrowserRecoveryStrategy, throwIfChatGptPromptTooLongAlert, throwIfChatGptRateLimitDialog, throwIfChatGptSessionFailureAlert, throwIfChatGptTerminalErrorAlert } from "../src/adapters/chatgpt-web/browser-worker";
+import { CHATGPT_BROWSER_NODE_FAILOVER_LIMIT, CHATGPT_BROWSER_SESSION_RECOVERY_LIMIT, CHATGPT_EMPTY_RESPONSE_ERROR, CHATGPT_PROMPT_INSERT_CHUNK_CHARS, ChatGptBrowserTurnReadiness, ChatGptBrowserWorker, ChatGptTurnActivityTracker, ChatGptTurnDomHealthTracker, ChatGptVisibleTraceTracker, MAX_CHATGPT_BROWSER_TABS, assertChatGptWebInputWithinContextWindow, browserDiagnosticCheckpoint, chatGptSubmissionEvidence, classifyChatGptBrowserSessionFailure, isChatGptAdvancedViewToggleSignals, isChatGptBrowserTransportFailureMessage, isRetryableChatGptBrowserNodeAvailabilityError, isRetryableChatGptEmptyResponse, isChatGptTraceControl, redactChatGptUiDiagnostic, resolveBrowserConfig, resolveChatGptToolConfirmation, runChatGptBrowserTurnWithEmptyResponseRetry, runChatGptBrowserTurnWithLosslessTransportFallback, runChatGptBrowserTurnWithNodeFailoverRetry, runChatGptBrowserTurnWithSessionRecovery, selectChatGptBrowserRecoveryStrategy, throwIfChatGptPromptTooLongAlert, throwIfChatGptRateLimitDialog, throwIfChatGptSecurityChallenge, throwIfChatGptSessionFailureAlert, throwIfChatGptTerminalErrorAlert } from "../src/adapters/chatgpt-web/browser-worker";
 import { defaultChromeExecutable } from "../src/config";
 
 test("Codex context uses the owned CDP composer transport, never the operating-system clipboard", () => {
@@ -38,6 +38,46 @@ test("real turns reject signed-out evidence, wait for composer hydration, then v
     turnComposerStage.indexOf("assertAuthenticatedChatGptWebPage(page)"),
   );
   expect(workerSource).not.toMatch(/authentication is required\|signed out\|no visible composer/);
+});
+
+test("security and suspicious-account challenges fail closed without navigation or retry", async () => {
+  const page = (url: string, text: string, suspiciousBanner = false) => ({
+    url: () => url,
+    locator: (selector: string) => selector === "body"
+      ? { innerText: async () => text }
+      : {
+          filter: () => ({
+            last: () => ({ isVisible: async () => suspiciousBanner }),
+          }),
+        },
+  }) as unknown as Page;
+
+  for (const challenged of [
+    page("https://chatgpt.com/?temporary-chat=true", "检测到可疑活动\n其他人似乎正在使用你的 ChatGPT 账户", true),
+    page("https://chatgpt.com/?temporary-chat=true", "Suspicious activity: someone else may be using your ChatGPT account", true),
+    page("https://challenges.cloudflare.com/turnstile", "Just a moment"),
+  ]) {
+    await expect(throwIfChatGptSecurityChallenge(challenged)).rejects.toMatchObject({
+      name: "ChatGptWebAdapterError",
+      status: 403,
+      code: "chatgpt_security_challenge",
+      retryable: false,
+    });
+  }
+  await expect(throwIfChatGptSecurityChallenge(
+    page("https://chatgpt.com/?temporary-chat=true", "正常的临时聊天页面"),
+  )).resolves.toBeUndefined();
+  await expect(throwIfChatGptSecurityChallenge(
+    page("https://chatgpt.com/?temporary-chat=true", "用户消息中只是讨论 suspicious activity", false),
+  )).resolves.toBeUndefined();
+
+  const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
+  const acquired = workerSource.indexOf('diagnostics.capture(page, "browser-page-acquired")');
+  const challenge = workerSource.indexOf("await throwIfChatGptSecurityChallenge(page);", acquired);
+  const navigation = workerSource.indexOf('page.goto(CHATGPT_TEMPORARY_CHAT_URL', acquired);
+  expect(acquired).toBeGreaterThan(-1);
+  expect(challenge).toBeGreaterThan(acquired);
+  expect(challenge).toBeLessThan(navigation);
 });
 
 test("completed prompts activate the scoped semantic send control", () => {
