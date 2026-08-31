@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "repository": {
+    "githubRepository": "aiagent343/codex-chatgpt-web",
+    "targetBranch": "feature/web-workbench-system-chrome",
+    "requiredVisibility": "PRIVATE"
+  },
+  "requestedAuditCommit": "3051fbe20ecba2ca8a259c37d770aaf3c2fe5146",
+  "auditSnapshot": {
+    "workingHead": "41dda90dc9792f6e6e854a94b0ffe0abc82ffc56",
+    "cleanTree": false,
+    "trackedChanges": 18,
+    "untrackedChanges": 1
+  },
+  "construction": {
+    "baseCommit": "3051fbe20ecba2ca8a259c37d770aaf3c2fe5146",
+    "branch": "work/zhiluopan-tp00-3051fbe",
+    "cleanTree": true
+  },
+  "package": {
+    "sourceCommit": "41dda90dc9792f6e6e854a94b0ffe0abc82ffc56",
+    "buildId": "71ec580344572f43260f2f005d55137264b78ab5f24b720841e6d136eac5b365",
+    "manifestSha256": "7329E26B3D68E0D7B13BB097FF9BECB3190DC685C6AF9E1258F56FE1A9C06321",
+    "installerSha256": "0BD8C470B1873E24A609FD079055902C7A3E243979D69AB5DE051FA5488F06F8",
+    "sourceTreeClean": false
+  },
+  "installed": {
+    "sourceCommit": "505364a17286f189c3f45db5a5faf3f64f651485",
+    "buildId": "df980ed5867464ca9c713fa1f02297f4cf6df2d5d947a7406dcdebf3fbe68818",
+    "manifestSha256": "E04E23A1BAA10C9C0BEF7C573FDBA3F4AA387B1D697730366EB149625FF2EE09",
+    "launcherSha256": "BB340A50102224306685E2700023F3F6C2DA1908C739765CDD9A9EC6E344C24D"
+  },
+  "codex": {
+    "version": "0.146.1",
+    "binarySha256": "AE9D865F3D346A1A2A60C4E84775622D74E3E7EF53E0DEDE9C68B81EAB306CCA"
+  },
+  "protocol": {
+    "command": "codex app-server generate-json-schema",
+    "arguments": [
+      "--out",
+      "<isolated-output>"
+    ],
+    "experimental": false,
+    "canonicalization": "RECURSIVE_SORTED_KEYS_JSON_UTF8_V1",
+    "schemaArtifacts": {
+      "codex_app_server_protocol.schemas.json": {
+        "path": "docs/protocol/codex-0.146.1/non-experimental/codex_app_server_protocol.schemas.json",
+        "bytes": 590478,
+        "rawSha256": "076851E5AF9B4A7B1940A73BE3E703BEEBF6D390BB5DC0049C8243B47B3DCDBE",
+        "canonicalSha256": "C0247D23BAF8CF9ABCD7C1150638537C68B7D2C75DDD80158E514D9B4FF26460"
+      },
+      "codex_app_server_protocol.v2.schemas.json": {
+        "path": "docs/protocol/codex-0.146.1/non-experimental/codex_app_server_protocol.v2.schemas.json",
+        "bytes": 498606,
+        "rawSha256": "1087B32757030C1B117BAF179EB9E01AB6335A110EBF80248DD02FE170F6DEB1",
+        "canonicalSha256": "0DBB75599E372F1D46ACB5FB31703909ACD5794DE39F6C027A70DEA3DC38D366"
+      }
+    }
+  }
+}
