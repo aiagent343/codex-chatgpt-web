@@ -725,6 +725,39 @@ Independent verification.
     expect(accepted.status).toBe("PASS");
   });
 
+  test("deterministic verifier requires explicit final markers as exact lines", () => {
+    const item = fixture("placeholder"); const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = createAcceptanceContract({ missionId: mission.id, cwd: item.root,
+      originalUserRequest: [
+        "最终回复必须逐条包含以下验收标记，每项各占一行：",
+        "same_thread=true",
+        "FALSE_SUCCESS=0",
+      ].join("\n") });
+    contract.requirements = contract.requirements.filter(value => value.type !== "SEMANTIC_COMPLETENESS");
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+
+    const rejected = item.verifier.verifyDeterministic(mission.id, item.root,
+      "same_thread=true-ish\nFALSE_SUCCESS=0");
+    expect(rejected.requirements.find(value => value.type === "FINAL_CONTAINS"
+      && value.expected?.content === "same_thread=true")?.status).toBe("FAIL");
+    expect(rejected.candidateClaimMismatchCount).toBe(1);
+    const modelCannotWaive = item.verifier.createResult(mission.id, rejected,
+      createHash("sha256").update("same_thread=true-ish\nFALSE_SUCCESS=0").digest("hex"),
+      { status: "PASS", reasonCode: "model_claimed_pass", gaps: [] });
+    expect(modelCannotWaive.status).toBe("FAIL_RECOVERABLE");
+    expect(modelCannotWaive.requirements.find(value => value.type === "FINAL_CONTAINS"
+      && value.expected?.content === "same_thread=true")?.status).toBe("FAIL");
+    expect(item.repository.listCheckpoints(mission.id).some(checkpoint =>
+      (checkpoint.state as { missionEvent?: string; mismatchType?: string }).missionEvent === "MISSION_FALSE_SUCCESS_PREVENTED"
+      && (checkpoint.state as { mismatchType?: string }).mismatchType === "FINAL_CONTAINS")).toBe(true);
+
+    const accepted = item.verifier.verifyDeterministic(mission.id, item.root,
+      "same_thread=true\nFALSE_SUCCESS=0");
+    expect(accepted.requirements.filter(value => value.type === "FINAL_CONTAINS")
+      .every(value => value.status === "PASS")).toBe(true);
+    expect(accepted.status).toBe("PASS");
+  });
+
   test("Chinese exact-content phrase excludes grammar particles from expected bytes", () => {
     const contract = createAcceptanceContract({ missionId: randomUUID(),
       originalUserRequest: "创建 result.txt，内容必须为 VERIFY_ME_20260812，并读回确认", cwd: process.cwd() });

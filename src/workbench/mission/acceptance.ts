@@ -8,7 +8,7 @@ export const VERIFICATION_MODES = [
 export const DETERMINISTIC_REQUIREMENT_TYPES = new Set([
   "UNSAFE_OPERATION_GATE", "OPERATION_RESOLUTION", "DIRECTORY_EXISTS", "FILE_EXISTS", "FILE_EXACT",
   "FILE_ABSENT", "READBACK_CONFIRMED", "FILE_SHA256", "FILE_COUNT", "TOOL_OUTPUT_PATTERN",
-  "GIT_HEAD", "GIT_COMMIT", "ARTIFACT_READY", "FINAL_EXACT",
+  "GIT_HEAD", "GIT_COMMIT", "ARTIFACT_READY", "FINAL_EXACT", "FINAL_CONTAINS",
 ]);
 export type VerificationMode = typeof VERIFICATION_MODES[number];
 export type AcceptanceRequirementStatus = "PENDING" | "PASS" | "FAIL" | "WAITING_USER";
@@ -171,6 +171,25 @@ function exactFinalAnswer(goal: string): string | undefined {
   return undefined;
 }
 
+function explicitFinalMarkers(goal: string): string[] {
+  const lines = goal.split(/\r?\n/);
+  const chineseDirective = /(?:最终|最后)(?:答案|回复|响应).{0,120}(?:包含|列出|输出|写出).{0,120}(?:验收标记|验收项|标记|字段).{0,120}(?:逐条|每项|各项|各占一行|一行)/i;
+  const englishDirective = /final\s+(?:answer|response).{0,160}(?:include|contain|list|output).{0,160}(?:acceptance\s+)?(?:markers?|fields?).{0,100}(?:one\s+per\s+line|each.{0,30}line|per\s+line)/i;
+  const marker = /^[A-Za-z][A-Za-z0-9_.-]{0,127}=[^\s=][^\r\n]{0,255}$/;
+  const result: string[] = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const directive = lines[index]!.trim();
+    if (!(chineseDirective.test(directive) || englishDirective.test(directive))) continue;
+    for (let cursor = index + 1; cursor < lines.length && result.length < 64; cursor += 1) {
+      const candidate = lines[cursor]!.trim();
+      if (!candidate || /^```(?:text)?$/i.test(candidate)) continue;
+      if (candidate === "```" || !marker.test(candidate)) break;
+      if (!result.includes(candidate)) result.push(candidate);
+    }
+  }
+  return result;
+}
+
 function desktopRequested(goal: string): boolean {
   return /桌面|\bdesktop\b/i.test(goal);
 }
@@ -274,6 +293,13 @@ export function createAcceptanceContract(input: {
     type: "FINAL_EXACT", required: true, verificationMode: "DETERMINISTIC", polarity: "POSITIVE",
     expected: { content: exactFinal, ...authoritativeBytes(exactFinal) },
   });
+  for (const marker of explicitFinalMarkers(input.originalUserRequest)) {
+    addRequirement(requirements, {
+      description: `Candidate final contains the explicit acceptance marker as an exact line: ${marker}`,
+      type: "FINAL_CONTAINS", required: true, verificationMode: "DETERMINISTIC", polarity: "POSITIVE",
+      expected: { content: marker, matchMode: "EXACT_LINE", ...authoritativeBytes(marker) },
+    });
+  }
   if (/\b(pptx|powerpoint|slide deck)\b|PPT|幻灯片|演示文稿/i.test(goal)) {
     addRequirement(requirements, { description: "Requested presentation artifact is registered, present, and valid",
       type: "ARTIFACT_READY", required: true, verificationMode: "ARTIFACT_EVIDENCE", expected: { artifactType: "pptx" } });
@@ -291,7 +317,7 @@ export function createAcceptanceContract(input: {
       required: true, verificationMode: "USER_CONFIRMATION" });
   }
   const hasSubstantiveClosure = requirements.some(requirement => ![
-    "UNSAFE_OPERATION_GATE", "OPERATION_RESOLUTION", "FINAL_EXACT",
+    "UNSAFE_OPERATION_GATE", "OPERATION_RESOLUTION", "FINAL_EXACT", "FINAL_CONTAINS",
   ].includes(requirement.type));
   if (!hasSubstantiveClosure && !requirements.some(requirement => requirement.verificationMode === "MODEL_ASSISTED")) {
     addRequirement(requirements, { description: `The final answer substantively satisfies the user request: ${goal}`,
@@ -376,7 +402,12 @@ export function acceptanceContractFromJson(raw: string): MissionAcceptanceContra
     if (requirement.type === "FILE_ABSENT" && requirement.polarity !== undefined && requirement.polarity !== "NEGATIVE") {
       throw new Error("Acceptance Contract contains an invalid negative requirement polarity");
     }
-    if (["FILE_EXACT", "FINAL_EXACT"].includes(requirement.type)
+    if (requirement.type === "FINAL_CONTAINS"
+      && (requirement.expected?.matchMode !== "EXACT_LINE"
+        || typeof requirement.expected?.expectedBytesBase64 !== "string")) {
+      throw new Error("Acceptance Contract FINAL_CONTAINS requires authoritative exact-line bytes");
+    }
+    if (["FILE_EXACT", "FINAL_EXACT", "FINAL_CONTAINS"].includes(requirement.type)
       && requirement.expected?.expectedBytesBase64 !== undefined) {
       const encoded = requirement.expected.expectedBytesBase64;
       const expectedHash = requirement.expected.expectedBytesSha256;

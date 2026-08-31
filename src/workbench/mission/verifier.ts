@@ -14,7 +14,7 @@ export const PHASE5_VERIFICATION_REPAIR_BUDGET = 3;
 export const MISSION_VERIFIER_CLOSURE_TYPES = new Set([
   "UNSAFE_OPERATION_GATE", "OPERATION_RESOLUTION", "DIRECTORY_EXISTS", "FILE_EXISTS", "FILE_EXACT",
   "FILE_ABSENT", "READBACK_CONFIRMED", "FILE_SHA256", "FILE_COUNT", "TOOL_OUTPUT_PATTERN",
-  "GIT_HEAD", "GIT_COMMIT", "ARTIFACT_READY", "FINAL_EXACT",
+  "GIT_HEAD", "GIT_COMMIT", "ARTIFACT_READY", "FINAL_EXACT", "FINAL_CONTAINS",
 ]);
 
 function sha256(value: string | Uint8Array): string { return createHash("sha256").update(value).digest("hex"); }
@@ -451,7 +451,7 @@ export class MissionVerifier {
     const gaps: VerificationGap[] = [];
     const modelAssistedPending: AcceptanceRequirement[] = [];
     let waitingUser = false;
-    let exactFinalMismatchCount = 0;
+    let explicitFinalMismatchCount = 0;
 
     for (const requirement of contract.requirements) {
       const evidenceRefs: string[] = [];
@@ -484,7 +484,7 @@ export class MissionVerifier {
           actualLength: actual.byteLength, ...(expected ? { expectedLength: expected.byteLength,
             expectedSha256: sha256(expected) } : {}) });
         if (!exact) {
-          exactFinalMismatchCount += 1;
+          explicitFinalMismatchCount += 1;
           current = resultFor(requirement, "FAIL", "Candidate final does not exactly match the explicit output contract", [id]);
           gaps.push(gap(gaps.length + 1, requirement,
             JSON.stringify(expected?.toString("utf8") ?? "missing authoritative expected bytes"),
@@ -501,6 +501,36 @@ export class MissionVerifier {
                 actualHash: sha256(actual), published: false } }, mission.fencingToken);
           }
         } else current = resultFor(requirement, "PASS", "Candidate final byte-exact output contract passed", [id]);
+      } else if (requirement.type === "FINAL_CONTAINS") {
+        const expected = expectedBytes(requirement);
+        const expectedLine = expected?.toString("utf8");
+        const actual = candidateFinal ?? "";
+        const exactLine = expectedLine !== undefined && actual.split(/\r?\n/).includes(expectedLine);
+        const id = `candidate_final_contains:${requirement.requirementId}:${sha256(actual)}`;
+        evidence.push({ evidenceId: id, kind: "CANDIDATE_FINAL_CONTAINS", requirementId: requirement.requirementId,
+          summary: `candidate final; lines=${actual.split(/\r?\n/).length}; exactLine=${exactLine}`,
+          sha256: sha256(actual), exact: exactLine, actualLength: Buffer.byteLength(actual),
+          ...(expected ? { expectedLength: expected.byteLength, expectedSha256: sha256(expected) } : {}) });
+        if (!exactLine) {
+          explicitFinalMismatchCount += 1;
+          current = resultFor(requirement, "FAIL", "Candidate final is missing an explicitly required exact-line marker", [id]);
+          gaps.push(gap(gaps.length + 1, requirement,
+            JSON.stringify(expectedLine ?? "missing authoritative expected bytes"), JSON.stringify(actual)));
+          const candidateHash = sha256(actual);
+          const alreadyRecorded = this.repository.listCheckpoints(missionId).some(checkpoint => {
+            const state = checkpoint.state as Record<string, unknown> | null;
+            return state?.missionEvent === "MISSION_FALSE_SUCCESS_PREVENTED"
+              && state.candidateFinalHash === candidateHash && state.mismatchType === "FINAL_CONTAINS"
+              && state.requirementId === requirement.requirementId;
+          });
+          if (!alreadyRecorded) {
+            this.repository.checkpoint({ missionId, stepId: mission.currentStepId ?? undefined, eventType: "VERIFY_RESULT",
+              state: { missionEvent: "MISSION_FALSE_SUCCESS_PREVENTED", candidateFinalHash: candidateHash,
+                requirementId: requirement.requirementId, mismatchCount: 1, mismatchType: "FINAL_CONTAINS",
+                expectedHash: expected ? sha256(expected) : null, actualHash: sha256(actual), published: false } },
+              mission.fencingToken);
+          }
+        } else current = resultFor(requirement, "PASS", "Candidate final exact-line marker is present", [id]);
       } else if (requirement.type === "DIRECTORY_EXISTS") {
         const path = String(requirement.expected?.path ?? "");
         if (!path || !existsSync(path) || !statSync(path).isDirectory()) {
@@ -808,7 +838,7 @@ export class MissionVerifier {
     return { contract: durableContract, requirements, evidence, gaps, modelAssistedPending, status,
       reasonCode: waitingUser ? "user_confirmation_or_unsafe_unknown" : gaps.length ? "deterministic_gaps"
         : modelAssistedPending.length ? "model_assisted_pending" : "deterministic_pass",
-      candidateClaimMismatchCount: claimMismatches.length + exactFinalMismatchCount + failedVerificationCommands.length
+      candidateClaimMismatchCount: claimMismatches.length + explicitFinalMismatchCount + failedVerificationCommands.length
         + (missingRequiredVerification ? 1 : 0) + (missingSuccessfulRequiredTool ? 1 : 0) };
   }
 
