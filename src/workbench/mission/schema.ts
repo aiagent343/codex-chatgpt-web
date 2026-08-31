@@ -1,4 +1,4 @@
-export const MISSION_SCHEMA_VERSION = 8;
+export const MISSION_SCHEMA_VERSION = 9;
 
 export const MISSION_SCHEMA = `
 CREATE TABLE IF NOT EXISTS missions (
@@ -111,6 +111,49 @@ CREATE TABLE IF NOT EXISTS dispatch_attempts (
   version INTEGER NOT NULL DEFAULT 1,
   UNIQUE(thread_id, acceptance_lineage_id, work_turn_ordinal, dispatch_key)
 );
+CREATE TABLE IF NOT EXISTS dispatch_delivery_observations (
+  id TEXT PRIMARY KEY,
+  dispatch_attempt_id TEXT NOT NULL REFERENCES dispatch_attempts(id) ON DELETE RESTRICT,
+  source TEXT NOT NULL CHECK (source = 'AUTHORITATIVE_TRANSPORT_JOURNAL'),
+  disposition TEXT NOT NULL CHECK (disposition IN ('PROVEN_NEVER_DELIVERED','UNKNOWN')),
+  observed_thread_id TEXT NOT NULL,
+  observed_acceptance_lineage_id TEXT NOT NULL,
+  proof_digest TEXT NOT NULL,
+  reconciliation_decision_id TEXT UNIQUE
+    REFERENCES dispatch_reconciliation_decisions(id) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED,
+  reconciliation_decided_at TEXT,
+  recorded_at TEXT NOT NULL,
+  CHECK (
+    (reconciliation_decision_id IS NULL AND reconciliation_decided_at IS NULL)
+    OR (reconciliation_decision_id IS NOT NULL AND reconciliation_decided_at IS NOT NULL)
+  )
+);
+CREATE TABLE IF NOT EXISTS dispatch_reconciliation_decisions (
+  id TEXT PRIMARY KEY,
+  dispatch_attempt_id TEXT NOT NULL UNIQUE REFERENCES dispatch_attempts(id) ON DELETE RESTRICT,
+  observation_id TEXT NOT NULL UNIQUE REFERENCES dispatch_delivery_observations(id) ON DELETE RESTRICT,
+  disposition TEXT NOT NULL CHECK (disposition IN ('PROVEN_NEVER_DELIVERED','UNKNOWN')),
+  action TEXT NOT NULL CHECK (action IN ('RETRY_SAFE','WAITING_USER')),
+  evidence_digest TEXT NOT NULL,
+  decided_at TEXT NOT NULL,
+  CHECK (
+    (disposition = 'PROVEN_NEVER_DELIVERED' AND action = 'RETRY_SAFE')
+    OR (disposition = 'UNKNOWN' AND action = 'WAITING_USER')
+  )
+);
+CREATE TRIGGER IF NOT EXISTS trg_dispatch_delivery_observation_immutable
+BEFORE UPDATE ON dispatch_delivery_observations
+WHEN EXISTS (
+  SELECT 1 FROM dispatch_reconciliation_decisions WHERE observation_id = OLD.id
+)
+BEGIN
+  SELECT RAISE(ABORT, 'committed dispatch delivery observation is immutable');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_dispatch_reconciliation_decision_immutable
+BEFORE UPDATE ON dispatch_reconciliation_decisions
+BEGIN
+  SELECT RAISE(ABORT, 'dispatch reconciliation decision is immutable');
+END;
 CREATE TABLE IF NOT EXISTS work_turn_sequences (
   id TEXT PRIMARY KEY,
   workflow_run_id TEXT NOT NULL UNIQUE,
@@ -268,6 +311,10 @@ CREATE INDEX IF NOT EXISTS idx_mission_attempts_status ON mission_attempts(missi
 CREATE INDEX IF NOT EXISTS idx_mission_operations_status ON mission_operations(mission_id, status);
 CREATE INDEX IF NOT EXISTS idx_dispatch_attempts_thread ON dispatch_attempts(thread_id, work_turn_ordinal, created_at);
 CREATE INDEX IF NOT EXISTS idx_dispatch_attempts_state ON dispatch_attempts(state, updated_at);
+CREATE INDEX IF NOT EXISTS idx_dispatch_delivery_observations_attempt
+  ON dispatch_delivery_observations(dispatch_attempt_id, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_dispatch_reconciliation_decisions_attempt
+  ON dispatch_reconciliation_decisions(dispatch_attempt_id, decided_at);
 CREATE INDEX IF NOT EXISTS idx_sequenced_work_turns_sequence ON sequenced_work_turns(sequence_id, ordinal);
 CREATE INDEX IF NOT EXISTS idx_sequence_internal_turns_sequence ON sequence_internal_turns(sequence_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_round_one_completion_authority_sequence
