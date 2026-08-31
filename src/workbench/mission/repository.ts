@@ -17,6 +17,7 @@ import {
   type MissionOperationRecord,
   type MissionOperationStatus,
   type MissionRecord,
+  type MissionThreadLeaseRecord,
   type MissionStatus,
   type MissionStepRecord,
   type MissionStepStatus,
@@ -90,6 +91,11 @@ function missionFromRow(row: any): MissionRecord {
     createdAt: row.created_at, startedAt: row.started_at, updatedAt: row.updated_at,
     completedAt: row.completed_at, version: row.version };
 }
+function threadLeaseFromRow(row: any): MissionThreadLeaseRecord {
+  return { threadId: row.thread_id, missionId: row.mission_id, ownerInstanceId: row.owner_instance_id,
+    leaseEpoch: row.lease_epoch, fenceToken: row.fence_token, leaseExpiresAt: row.lease_expires_at,
+    createdAt: row.created_at, updatedAt: row.updated_at, version: row.version };
+}
 function stepFromRow(row: any): MissionStepRecord {
   return { id: row.id, missionId: row.mission_id, ordinal: row.ordinal, kind: row.kind,
     title: row.title, objective: row.objective, status: row.status,
@@ -134,6 +140,62 @@ export class MissionRepository {
   getMission(id: string): MissionRecord | null {
     const row = this.database.sqlite.query("SELECT * FROM missions WHERE id = ?").get(id) as any;
     return row ? missionFromRow(row) : null;
+  }
+  getThreadLease(threadId: string): MissionThreadLeaseRecord | null {
+    const row = this.database.sqlite.query("SELECT * FROM mission_thread_leases WHERE thread_id=?").get(threadId) as any;
+    return row ? threadLeaseFromRow(row) : null;
+  }
+  private knownThreadIdForMission(mission: MissionRecord): string | null {
+    const linkedThreadId = this.database.getSessionLink(mission.conversationId)?.codexThreadId ?? null;
+    const attempt = this.database.sqlite.query(`SELECT codex_thread_id FROM mission_attempts
+      WHERE mission_id=? AND codex_thread_id IS NOT NULL ORDER BY attempt_no DESC LIMIT 1`)
+      .get(mission.id) as { codex_thread_id: string } | null;
+    const attemptedThreadId = attempt?.codex_thread_id ?? null;
+    if (linkedThreadId && attemptedThreadId && linkedThreadId !== attemptedThreadId) {
+      throw new MissionRuntimeError("Mission has conflicting durable Codex thread identities", "thread_lease_conflict");
+    }
+    return linkedThreadId ?? attemptedThreadId;
+  }
+  private findThreadLeaseForMission(mission: MissionRecord): MissionThreadLeaseRecord | null {
+    const ownedRow = this.database.sqlite.query("SELECT * FROM mission_thread_leases WHERE mission_id=?")
+      .get(mission.id) as any;
+    const threadId = this.knownThreadIdForMission(mission);
+    if (ownedRow) {
+      const owned = threadLeaseFromRow(ownedRow);
+      if (threadId && owned.threadId !== threadId) {
+        throw new MissionRuntimeError("Mission lease disagrees with its durable Codex thread", "thread_lease_conflict");
+      }
+      return owned;
+    }
+    return threadId ? this.getThreadLease(threadId) : null;
+  }
+  private bindMissionThreadLease(missionId: string, threadId: string, expectedFencingToken: number,
+    timestamp: string): void {
+    const mission = this.requireMission(missionId);
+    if (mission.fencingToken !== expectedFencingToken || mission.ownerInstanceId === null
+      || mission.leaseExpiresAt === null) {
+      throw new MissionRuntimeError("Mission cannot bind a thread without a live fenced owner", "fencing_conflict");
+    }
+    const owned = this.database.sqlite.query("SELECT * FROM mission_thread_leases WHERE mission_id=?")
+      .get(missionId) as any;
+    if (owned && owned.thread_id !== threadId) {
+      throw new MissionRuntimeError("Mission is already fenced to another Codex thread", "thread_lease_conflict");
+    }
+    const existing = this.getThreadLease(threadId);
+    if (existing) {
+      if (existing.missionId !== missionId || existing.ownerInstanceId !== mission.ownerInstanceId
+        || existing.fenceToken !== expectedFencingToken) {
+        throw new MissionRuntimeError("Codex thread is fenced to another Mission writer", "thread_lease_conflict");
+      }
+      this.database.sqlite.query(`UPDATE mission_thread_leases SET lease_expires_at=?,updated_at=?,version=version+1
+        WHERE thread_id=? AND mission_id=? AND owner_instance_id=? AND fence_token=?`)
+        .run(mission.leaseExpiresAt, timestamp, threadId, missionId, mission.ownerInstanceId, expectedFencingToken);
+      return;
+    }
+    this.database.sqlite.query(`INSERT INTO mission_thread_leases(
+      thread_id,mission_id,owner_instance_id,lease_epoch,fence_token,lease_expires_at,created_at,updated_at
+    ) VALUES(?,?,?,?,?,?,?,?)`).run(threadId, missionId, mission.ownerInstanceId, 1, expectedFencingToken,
+      mission.leaseExpiresAt, timestamp, timestamp);
   }
   listMissionsForConversation(conversationId: string): MissionRecord[] {
     return (this.database.sqlite.query("SELECT * FROM missions WHERE conversation_id=? ORDER BY created_at")
@@ -194,6 +256,14 @@ export class MissionRepository {
     const timestamp = now();
     this.database.sqlite.transaction(() => {
       this.assertFence(missionId, expectedFencingToken);
+      const threadLease = this.findThreadLeaseForMission(mission);
+      if (threadLease) {
+        const threadChanged = this.database.sqlite.query(`UPDATE mission_thread_leases SET mission_id=NULL,
+          owner_instance_id=NULL,lease_expires_at=NULL,updated_at=?,version=version+1
+          WHERE thread_id=? AND mission_id=? AND owner_instance_id=? AND fence_token=?`)
+          .run(timestamp, threadLease.threadId, missionId, mission.ownerInstanceId, expectedFencingToken).changes;
+        if (!threadChanged) throw new MissionRuntimeError("Mission thread pause was fenced", "fencing_conflict");
+      }
       this.database.sqlite.query(`UPDATE mission_controls SET pause_requested=0,paused=1,paused_at=?,updated_at=?,version=version+1
         WHERE mission_id=? AND pause_requested=1`).run(timestamp, timestamp, missionId);
       this.database.sqlite.query(`UPDATE mission_attempts SET status='INTERRUPTED',ended_at=?,last_progress_at=?,version=version+1
@@ -654,13 +724,17 @@ export class MissionRepository {
     const current = attemptFromRow(this.database.sqlite.query("SELECT * FROM mission_attempts WHERE id=?").get(id));
     this.database.sqlite.transaction(() => {
       this.assertFence(current.missionId, expectedFencingToken);
+      const timestamp = now();
+      if (fields.codexThreadId) {
+        this.bindMissionThreadLease(current.missionId, fields.codexThreadId, expectedFencingToken, timestamp);
+      }
       this.database.sqlite.query(`UPDATE mission_attempts SET
         codex_thread_id=COALESCE(?,codex_thread_id),codex_turn_id=COALESCE(?,codex_turn_id),
         request_id=COALESCE(?,request_id),response_id=COALESCE(?,response_id),
         trace_id=COALESCE(?,trace_id),browser_turn_id=COALESCE(?,browser_turn_id),
         last_progress_at=?,version=version+1 WHERE id=?`).run(
         fields.codexThreadId ?? null, fields.codexTurnId ?? null, fields.requestId ?? null,
-        fields.responseId ?? null, fields.traceId ?? null, fields.browserTurnId ?? null, now(), id);
+        fields.responseId ?? null, fields.traceId ?? null, fields.browserTurnId ?? null, timestamp, id);
     })();
     return attemptFromRow(this.database.sqlite.query("SELECT * FROM mission_attempts WHERE id=?").get(id));
   }
@@ -741,6 +815,43 @@ export class MissionRepository {
     const expires = new Date(at.getTime() + leaseMs).toISOString();
     return this.database.sqlite.transaction(() => {
       const current = this.requireMission(missionId);
+      const knownThreadId = this.knownThreadIdForMission(current);
+      const knownThreadLease = this.findThreadLeaseForMission(current);
+      const threadId = knownThreadLease?.threadId ?? knownThreadId;
+      if (threadId) {
+        const threadLease = knownThreadLease ?? this.getThreadLease(threadId);
+        const leasedMission = threadLease?.missionId ? this.getMission(threadLease.missionId) : null;
+        const terminalLease = leasedMission !== null
+          && ["COMPLETED", "FAILED_TERMINAL", "CANCELLED"].includes(leasedMission.status);
+        const live = threadLease?.leaseExpiresAt !== null && threadLease?.leaseExpiresAt !== undefined
+          && threadLease.leaseExpiresAt > at.toISOString() && threadLease.ownerInstanceId !== null && !terminalLease;
+        if (live && (threadLease.missionId !== missionId || threadLease.ownerInstanceId !== instanceId)) {
+          throw new MissionRuntimeError("Codex thread lease is held by another live Mission writer", "thread_lease_conflict");
+        }
+        const newGeneration = !threadLease || !live || threadLease.missionId !== missionId
+          || threadLease.ownerInstanceId !== instanceId;
+        const nextEpoch = threadLease ? threadLease.leaseEpoch + (newGeneration ? 1 : 0) : 1;
+        const priorFence = Math.max(threadLease?.fenceToken ?? 0, current.fencingToken);
+        const nextFence = newGeneration ? priorFence + 1 : threadLease!.fenceToken;
+        if (threadLease?.missionId && threadLease.missionId !== missionId) {
+          this.database.sqlite.query(`UPDATE missions SET owner_instance_id=NULL,lease_expires_at=NULL,
+            fencing_token=CASE WHEN fencing_token<? THEN ? ELSE fencing_token END,updated_at=?,version=version+1
+            WHERE id=?`).run(nextFence, nextFence, at.toISOString(), threadLease.missionId);
+        }
+        this.database.sqlite.query(`INSERT INTO mission_thread_leases(
+          thread_id,mission_id,owner_instance_id,lease_epoch,fence_token,lease_expires_at,created_at,updated_at
+        ) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(thread_id) DO UPDATE SET
+          mission_id=excluded.mission_id,owner_instance_id=excluded.owner_instance_id,
+          lease_epoch=excluded.lease_epoch,fence_token=excluded.fence_token,
+          lease_expires_at=excluded.lease_expires_at,updated_at=excluded.updated_at,
+          version=mission_thread_leases.version+1`).run(threadId, missionId, instanceId, nextEpoch, nextFence,
+          expires, at.toISOString(), at.toISOString());
+        const changed = this.database.sqlite.query(`UPDATE missions SET owner_instance_id=?,lease_expires_at=?,
+          fencing_token=?,updated_at=?,version=version+1 WHERE id=? AND fencing_token=?`)
+          .run(instanceId, expires, nextFence, at.toISOString(), missionId, current.fencingToken).changes;
+        if (!changed) throw new MissionRuntimeError("Mission thread lease acquisition was fenced", "fencing_conflict");
+        return this.requireMission(missionId);
+      }
       const live = current.leaseExpiresAt !== null && current.leaseExpiresAt > at.toISOString();
       if (live && current.ownerInstanceId !== instanceId) {
         throw new MissionRuntimeError("Mission lease is held by another live owner", "lease_conflict");
@@ -761,6 +872,22 @@ export class MissionRepository {
   renewMissionLease(missionId: string, instanceId: string, expectedFencingToken: number, leaseMs: number, at = new Date()): MissionRecord {
     if (leaseMs <= 0 || !Number.isFinite(leaseMs)) throw new MissionRuntimeError("Lease duration must be positive", "invalid_lease");
     const expires = new Date(at.getTime() + leaseMs).toISOString();
+    const mission = this.requireMission(missionId);
+    const threadLease = this.findThreadLeaseForMission(mission);
+    if (threadLease) {
+      return this.database.sqlite.transaction(() => {
+        const threadChanged = this.database.sqlite.query(`UPDATE mission_thread_leases SET lease_expires_at=?,updated_at=?,
+          version=version+1 WHERE thread_id=? AND mission_id=? AND owner_instance_id=? AND fence_token=?
+          AND lease_expires_at>?`).run(expires, at.toISOString(), threadLease.threadId, missionId, instanceId,
+          expectedFencingToken, at.toISOString()).changes;
+        if (!threadChanged) throw new MissionRuntimeError("Mission thread lease renewal was fenced or expired", "fencing_conflict");
+        const missionChanged = this.database.sqlite.query(`UPDATE missions SET lease_expires_at=?,updated_at=?,version=version+1
+          WHERE id=? AND owner_instance_id=? AND fencing_token=? AND lease_expires_at>?`)
+          .run(expires, at.toISOString(), missionId, instanceId, expectedFencingToken, at.toISOString()).changes;
+        if (!missionChanged) throw new MissionRuntimeError("Mission lease renewal was fenced or expired", "fencing_conflict");
+        return this.requireMission(missionId);
+      })();
+    }
     const changed = this.database.sqlite.query(`UPDATE missions SET lease_expires_at=?,updated_at=?,version=version+1
       WHERE id=? AND owner_instance_id=? AND fencing_token=? AND lease_expires_at>?`)
       .run(expires, at.toISOString(), missionId, instanceId, expectedFencingToken, at.toISOString()).changes;
@@ -769,6 +896,23 @@ export class MissionRepository {
   }
 
   releaseMissionLease(missionId: string, instanceId: string, expectedFencingToken: number): MissionRecord {
+    const mission = this.requireMission(missionId);
+    const threadLease = this.findThreadLeaseForMission(mission);
+    if (threadLease) {
+      return this.database.sqlite.transaction(() => {
+        const timestamp = now();
+        const threadChanged = this.database.sqlite.query(`UPDATE mission_thread_leases SET mission_id=NULL,
+          owner_instance_id=NULL,lease_expires_at=NULL,updated_at=?,version=version+1
+          WHERE thread_id=? AND mission_id=? AND owner_instance_id=? AND fence_token=?`)
+          .run(timestamp, threadLease.threadId, missionId, instanceId, expectedFencingToken).changes;
+        if (!threadChanged) throw new MissionRuntimeError("Mission thread lease release was fenced", "fencing_conflict");
+        const missionChanged = this.database.sqlite.query(`UPDATE missions SET owner_instance_id=NULL,lease_expires_at=NULL,
+          updated_at=?,version=version+1 WHERE id=? AND owner_instance_id=? AND fencing_token=?`)
+          .run(timestamp, missionId, instanceId, expectedFencingToken).changes;
+        if (!missionChanged) throw new MissionRuntimeError("Mission lease release was fenced", "fencing_conflict");
+        return this.requireMission(missionId);
+      })();
+    }
     const changed = this.database.sqlite.query(`UPDATE missions SET owner_instance_id=NULL,lease_expires_at=NULL,
       updated_at=?,version=version+1 WHERE id=? AND owner_instance_id=? AND fencing_token=?`)
       .run(now(), missionId, instanceId, expectedFencingToken).changes;
@@ -863,6 +1007,11 @@ export class MissionRepository {
   private assertFence(missionId: string, expected: number): MissionRecord {
     const mission = this.requireMission(missionId);
     if (mission.fencingToken !== expected) throw new MissionRuntimeError("Stale Mission owner fencing token", "fencing_conflict");
+    const threadLease = this.findThreadLeaseForMission(mission);
+    if (threadLease && (threadLease.missionId !== missionId || threadLease.fenceToken !== expected
+      || threadLease.ownerInstanceId !== mission.ownerInstanceId)) {
+      throw new MissionRuntimeError("Stale Mission owner fencing token", "fencing_conflict");
+    }
     return mission;
   }
   private mutateWithCheckpoint(missionId: string, expectedFencingToken: number, eventType: MissionCheckpointEvent,

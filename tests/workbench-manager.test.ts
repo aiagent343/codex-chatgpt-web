@@ -873,7 +873,7 @@ describe("ConversationManager", () => {
     database.close();
   });
 
-  test("stop converges every active durable Mission in the conversation", async () => {
+  test("stop converges the thread-fenced Mission and rejects a second live writer", async () => {
     const path = mkdtempSync(join(tmpdir(), "cww-manager-stop-mission-"));
     temporaryDirectories.push(path);
     const database = new WorkbenchDatabase(join(path, "workbench.sqlite"));
@@ -888,13 +888,15 @@ describe("ConversationManager", () => {
       undefined, missionRecovery);
     const conversation = manager.createConversation({ cwd: path });
     await manager.submitTurn(conversation.id, "hold until stopped");
-    await waitFor(() => repository.listMissionsForConversation(conversation.id).length === 1);
-    missionRecovery.createTurnMission({ conversationId: conversation.id, title: "orphan", goal: "stale active Mission" });
+    await waitFor(() => Boolean(database.getSessionLink(conversation.id)?.codexThreadId));
+    const second = repository.createMission({ conversationId: conversation.id, title: "orphan",
+      goal: "second live writer" });
+    expect(() => repository.acquireMissionLease(second.id, "manager-stop", 60_000))
+      .toThrow("Codex thread lease is held by another live Mission writer");
     expect(manager.stopTurn(conversation.id)).toBe(true);
     await waitFor(() => manager.activeTurnCount() === 0);
-    expect(repository.listMissionsForConversation(conversation.id).map(value => value.status)).toEqual([
-      "CANCELLED", "CANCELLED",
-    ]);
+    expect(repository.listMissionsForConversation(conversation.id).map(value => value.status)).toEqual(["CANCELLED", "QUEUED"]);
+    expect(repository.getMission(second.id)).toMatchObject({ ownerInstanceId: null, fencingToken: 0 });
     expect(repository.recoveryHealth().activeMissions).toBe(0);
     database.close();
   });

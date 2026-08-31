@@ -279,14 +279,17 @@ describe("Mission Runtime Phase 6 durable control and UI", () => {
   test("resume reconciles legacy tool_search but preserves the same Mission and thread", () => {
     const item = fixture();
     const mission = item.repository.getMission(item.context.mission.id)!;
-    item.repository.requestPause(mission.id, mission.fencingToken, "RUNNING");
-    item.repository.commitPause(mission.id, mission.fencingToken);
-    // Simulate a row admitted by an older runtime after the durable pause checkpoint.
     const search = item.repository.prepareOperation({ missionId: mission.id, stepId: item.context.step.id,
       attemptId: item.context.attempt.id, operationKey: "search-before-pause", toolName: "tool_search",
       safetyClass: "NON_IDEMPOTENT_SIDE_EFFECT", operationInput: { query: "Completion Verifier" } }, mission.fencingToken);
-    item.repository.transitionOperation(search.id, "DISPATCHING", mission.fencingToken);
-    item.repository.transitionOperation(search.id, "DISPATCHED", mission.fencingToken);
+    item.repository.requestPause(mission.id, mission.fencingToken, "RUNNING");
+    item.repository.commitPause(mission.id, mission.fencingToken);
+    // Simulate a legacy database row written by a pre-fencing runtime.  Current
+    // Repository APIs must reject this post-pause stale writer instead.
+    item.database.sqlite.query(`UPDATE mission_operations SET status='DISPATCHED',dispatch_started_at=?,updated_at=?
+      WHERE id=?`).run(new Date().toISOString(), new Date().toISOString(), search.id);
+    expect(() => item.repository.transitionOperation(search.id, "COMPLETED", mission.fencingToken))
+      .toThrow("Stale Mission owner fencing token");
     const resumed = item.repository.resumePausedMission(mission.id, "resume-owner", 60_000);
     expect(resumed.mission.id).toBe(mission.id);
     expect(item.repository.listAttempts(mission.id)[0]?.codexThreadId).toBe("thread-phase6");

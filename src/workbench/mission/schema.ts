@@ -1,4 +1,4 @@
-export const MISSION_SCHEMA_VERSION = 4;
+export const MISSION_SCHEMA_VERSION = 5;
 
 export const MISSION_SCHEMA = `
 CREATE TABLE IF NOT EXISTS missions (
@@ -18,6 +18,17 @@ CREATE TABLE IF NOT EXISTS missions (
   started_at TEXT,
   updated_at TEXT NOT NULL,
   completed_at TEXT,
+  version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS mission_thread_leases (
+  thread_id TEXT PRIMARY KEY,
+  mission_id TEXT UNIQUE REFERENCES missions(id) ON DELETE SET NULL,
+  owner_instance_id TEXT,
+  lease_epoch INTEGER NOT NULL DEFAULT 0 CHECK (lease_epoch >= 0),
+  fence_token INTEGER NOT NULL DEFAULT 0 CHECK (fence_token >= 0),
+  lease_expires_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
   version INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS mission_steps (
@@ -138,6 +149,7 @@ CREATE TABLE IF NOT EXISTS mission_controls (
 );
 CREATE INDEX IF NOT EXISTS idx_missions_recovery ON missions(status, lease_expires_at);
 CREATE INDEX IF NOT EXISTS idx_missions_conversation ON missions(conversation_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_mission_thread_leases_owner ON mission_thread_leases(owner_instance_id, lease_expires_at);
 CREATE INDEX IF NOT EXISTS idx_mission_steps_status ON mission_steps(mission_id, status, ordinal);
 CREATE INDEX IF NOT EXISTS idx_mission_attempts_status ON mission_attempts(mission_id, status);
 CREATE INDEX IF NOT EXISTS idx_mission_operations_status ON mission_operations(mission_id, status);

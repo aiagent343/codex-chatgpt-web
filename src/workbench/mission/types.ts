@@ -99,6 +99,18 @@ export interface MissionRecord {
   version: number;
 }
 
+export interface MissionThreadLeaseRecord {
+  threadId: string;
+  missionId: string | null;
+  ownerInstanceId: string | null;
+  leaseEpoch: number;
+  fenceToken: number;
+  leaseExpiresAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  version: number;
+}
+
 export interface MissionControlRecord {
   missionId: string;
   pauseRequested: boolean;

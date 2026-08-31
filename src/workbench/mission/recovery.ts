@@ -309,12 +309,11 @@ export class MissionRecoveryCoordinator {
       this.repository.transitionStep(step.id, "FAILED", fencingToken);
     }
     const current = this.repository.getMission(missionId)!;
+    this.repository.recordRecoveryEvent(missionId, current.fencingToken, eventType, plan,
+      { stepId: current.currentStepId ?? undefined });
     if (["RUNNING", "RECOVERING", "VERIFYING"].includes(current.status)) {
       this.repository.transitionMission(missionId, "FAILED_TERMINAL", fencingToken);
     }
-    const terminal = this.repository.getMission(missionId)!;
-    this.repository.recordRecoveryEvent(missionId, terminal.fencingToken, eventType, plan,
-      { stepId: terminal.currentStepId ?? undefined });
   }
 
   private requireOwnedMission(missionId: string): MissionRecord {
