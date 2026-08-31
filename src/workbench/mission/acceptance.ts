@@ -64,6 +64,9 @@ export interface VerificationEvidence {
   kind: string;
   sourceId?: string;
   summary: string;
+  /** False when durable output contains an authoritative failure signal despite a nominally successful status. */
+  trusted?: boolean;
+  failureSignal?: string;
   sha256?: string;
   requirementId?: string;
   path?: string;

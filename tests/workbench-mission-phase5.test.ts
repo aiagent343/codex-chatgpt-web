@@ -168,6 +168,47 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     expect(item.verifier.verifyDeterministic(mission.id, item.root).status).toBe("PASS");
   });
 
+  test("PowerShell ErrorRecord output fails closed even when the durable exit code is zero", () => {
+    const item = fixture("Use shell_command exactly once to read architecture.json and report non-empty output.");
+    const failed = completedOperation(item, "Get-Content -LiteralPath '.\\architecture.json'", 0, [
+      "InvalidOperation:",
+      "Line |",
+      "  1 | ForEach-Object { $($.Name) }",
+      "    | The property 'Name' cannot be found on this object.",
+      "CategoryInfo : InvalidOperation: (:) [], RuntimeException",
+      "FullyQualifiedErrorId : PropertyNotFoundStrict",
+    ].join("\n"));
+    const rejected = item.verifier.verifyDeterministic(item.context.mission.id, item.root, "Read completed successfully.");
+    expect(rejected.status).toBe("FAIL_RECOVERABLE");
+    expect(rejected.evidence.find(value => value.sourceId === failed.id)).toMatchObject({
+      trusted: false,
+      failureSignal: expect.any(String),
+    });
+    expect(rejected.requirements.some(value => value.type === "REQUIRED_TOOL_OPERATION_SUCCESS"
+      && value.status === "FAIL")).toBe(true);
+  });
+
+  test("an untrusted repair operation does not reset model-assisted no-progress detection", () => {
+    const item = fixture("Explain the architecture evidence completely.");
+    const firstPending = item.completion.begin(item.context.mission.id, "candidate", item.root);
+    expect(firstPending.action).toBe("MODEL_VERIFY");
+    if (firstPending.action !== "MODEL_VERIFY") throw new Error("independent verifier was not routed");
+    const firstRepair = item.completion.finishModel(item.context.mission.id, firstPending,
+      { status: "FAIL_RECOVERABLE", reasonCode: "independent_evidence_rejected",
+        gaps: ["path existence was not proven"] });
+    expect(firstRepair.action).toBe("REPAIR");
+    completedOperation(item, "Get-Item -LiteralPath '.\\missing.json'", 0,
+      "Get-Item : Cannot find path '.\\missing.json' because it does not exist.\nFullyQualifiedErrorId : PathNotFound");
+    const secondPending = item.completion.begin(item.context.mission.id, "candidate", item.root);
+    expect(secondPending.action).toBe("MODEL_VERIFY");
+    if (secondPending.action !== "MODEL_VERIFY") throw new Error("independent verifier was not routed");
+    const terminal = item.completion.finishModel(item.context.mission.id, secondPending,
+      { status: "FAIL_RECOVERABLE", reasonCode: "independent_evidence_rejected",
+        gaps: ["path existence was not proven"] });
+    expect(terminal.action).toBe("TERMINAL");
+    if (terminal.action === "TERMINAL") expect(terminal.result.reasonCode).toBe("verification_no_progress");
+  });
+
   test("completed tool failure reaches semantic verification instead of operation gap repair", () => {
     const item = fixture("diagnose and fix the project");
     const mission = item.repository.getMission(item.context.mission.id)!;

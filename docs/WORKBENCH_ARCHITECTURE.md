@@ -1,5 +1,11 @@
 # Codex Web Workbench
 
+> 长期目标架构、正式差距和施工顺序现以
+> [智罗盘 AI 目标架构](./ZHILUOPAN_TARGET_ARCHITECTURE.md)、
+> [施工方案](./ZHILUOPAN_CONSTRUCTION_PLAN.md) 与
+> [Codex/OpenAI 对齐矩阵](./CODEX_OPENAI_ALIGNMENT_MATRIX.md) 为准。
+> 本文继续记录当前已实现的 Workbench 结构，不能单独视为目标完成状态。
+
 Codex Web Workbench is the local conversation and history surface for the isolated WebGPT Codex CLI. It is deliberately not a second Provider and does not automate ChatGPT DOM state.
 
 ## Runtime boundary

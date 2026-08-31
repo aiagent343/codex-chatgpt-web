@@ -525,9 +525,14 @@ export class PostToolRecoveryCoordinator {
     let activeAttempt = this.repository.transitionAttempt(attempt.id, "ACTIVE", mission.fencingToken);
     if (previousAttempt?.codexThreadId) activeAttempt = this.repository.bindAttemptRuntime(activeAttempt.id,
       mission.fencingToken, { codexThreadId: previousAttempt.codexThreadId });
-    const completedEvidence = this.repository.listOperations(missionId).filter(value => value.status === "COMPLETED").map(value => ({
-      operationId: value.id, toolName: value.toolName, inputHash: value.canonicalInputHash, outputHash: value.outputHash,
-    }));
+    const verificationEvidence = new Map(result.evidence.filter(value => value.kind === "TOOL_OPERATION" && value.sourceId)
+      .map(value => [value.sourceId!, value]));
+    const completedEvidence = this.repository.listOperations(missionId).filter(value => value.status === "COMPLETED").map(value => {
+      const evidence = verificationEvidence.get(value.id);
+      return { operationId: value.id, toolName: value.toolName, inputHash: value.canonicalInputHash,
+        outputHash: value.outputHash, trustedForVerification: evidence?.trusted !== false,
+        ...(evidence?.failureSignal ? { failureSignal: evidence.failureSignal } : {}) };
+    });
     const contract = this.repository.getAcceptanceContract(missionId)!;
     const gapRequirementIds = new Set(result.gaps.map(value => value.requirementId));
     const gapTargetIds = new Set(contract.requirements.filter(value => gapRequirementIds.has(value.requirementId))
@@ -558,6 +563,7 @@ export class PostToolRecoveryCoordinator {
         "The envelope contains only authoritative acceptance facts, observed evidence, and safety boundaries. Canonical targets and allowed write targets are immutable constraints.",
         "Use the normal Codex agent loop to decide whether and how to satisfy the gaps. The Runtime has not selected a command, API, path-discovery method, tool, or implementation strategy.",
         "Exact completed operation identities remain protected from physical redispatch by the operation ledger.",
+        "A completedEvidence entry with trustedForVerification=false is retained for audit and replay protection, but cannot satisfy a gap. Obtain new trustworthy authoritative evidence when the gap requires evidence; changing prose or repeating another failed command is not progress.",
         "When the goal is satisfied, provide a complete corrected final answer.",
         `<verification_gap_repair>${JSON.stringify(envelope)}</verification_gap_repair>`,
       ].join("\n"), };

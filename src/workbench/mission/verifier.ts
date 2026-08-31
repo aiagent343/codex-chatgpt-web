@@ -61,10 +61,22 @@ function operationOutputText(output: unknown): string {
   return typeof value === "string" ? value : operationOutputText(value);
 }
 
+/**
+ * Strong, shell-agnostic failure markers that cannot be overridden by a trailing exit code 0.
+ * PowerShell writes many non-terminating errors while leaving $LASTEXITCODE/its host status at 0;
+ * those ErrorRecord markers must therefore fail closed as completion evidence.
+ */
+function durableToolFailureSignal(output: string): string | null {
+  const match = /(?:Traceback \(most recent call last\):|\b(?:Indentation|Syntax|Compilation)Error:|^FAILED(?:\s*\([^\r\n)]*(?:failures|errors)=\d+[^\r\n)]*\))?|^ERRORS?!?\b|\b[1-9]\d*\s+failed\b|\btests?\s+failed\b|npm ERR!|\bELIFECYCLE\b|\berror TS\d+:|\b(?:ParserError|CommandNotFoundException|ParameterBinding(?:Exception|ValidationException|ArgumentTransformationException)|PropertyNotFoundException|RuntimeException|InvalidOperationException|ItemNotFoundException)\b|(?:^|\r?\n)(?:ParserError|InvalidOperation|ObjectNotFound|WriteError|OperationStopped)\s*:|\b(?:CategoryInfo|FullyQualifiedErrorId)\s*:|\bAt line:\d+\s+char:\d+)/im.exec(output);
+  return match?.[0]?.trim() ?? null;
+}
+
 function operationReportsFailure(output: unknown): boolean {
   if (Array.isArray(output)) return output.some(operationReportsFailure);
+  if (typeof output === "string") return durableToolFailureSignal(output) !== null;
   if (!output || typeof output !== "object") return false;
   const record = output as Record<string, unknown>;
+  if (typeof record.exitCode === "number" && record.exitCode !== 0) return true;
   if (typeof record.success === "boolean" && !record.success) return true;
   if (typeof record.ok === "boolean" && !record.ok) return true;
   if (typeof record.status === "string"
@@ -112,8 +124,7 @@ function verificationCommandKeys(command: string): Array<{ key: string; command:
  * markers as authoritative instead of allowing the final fragment to mask them.
  */
 function verificationFailureSignal(output: string): string | null {
-  const match = /(?:Traceback \(most recent call last\):|\b(?:Indentation|Syntax|Compilation)Error:|^FAILED(?:\s*\([^\r\n)]*(?:failures|errors)=\d+[^\r\n)]*\))?|^ERRORS?!?\b|\b\d+\s+failed\b|\btests?\s+failed\b|npm ERR!|\bELIFECYCLE\b|\berror TS\d+:)/im.exec(output);
-  return match?.[0] ?? null;
+  return durableToolFailureSignal(output);
 }
 
 function latestVerificationCommands(
@@ -419,13 +430,23 @@ export class MissionVerifier {
       path: workspace,
       summary: `Durable conversation working directory: ${workspace}`,
     };
-    const evidence: VerificationEvidence[] = [workspaceEvidence, ...operations.map(operation => ({
-      evidenceId: `operation:${operation.id}`, kind: "TOOL_OPERATION", sourceId: operation.id,
-      summary: `${operation.toolName} ${operation.status}; exitCode=${operationExitCode(operation.output) ?? "unknown"}; `
-        + `safety=${operation.safetyClass}; `
-        + `input=${bounded(operation.input)}; output=${bounded(operation.output)}`,
-      ...(operation.outputHash ? { sha256: operation.outputHash } : {}),
-    }))];
+    const evidence: VerificationEvidence[] = [workspaceEvidence, ...operations.map(operation => {
+      const exitCode = operationExitCode(operation.output);
+      const failureSignal = durableToolFailureSignal(operationOutputText(operation.output));
+      const shellExitFailed = (operation.toolName === "shell_command" || operation.toolName === "exec_command")
+        && exitCode !== 0;
+      const trusted = operation.status === "COMPLETED" && !shellExitFailed
+        && !operationReportsFailure(operation.output);
+      return {
+        evidenceId: `operation:${operation.id}`, kind: "TOOL_OPERATION", sourceId: operation.id,
+        summary: `${operation.toolName} ${operation.status}; exitCode=${exitCode ?? "unknown"}; trusted=${trusted}; `
+          + `failureSignal=${failureSignal ?? "none"}; safety=${operation.safetyClass}; `
+          + `input=${bounded(operation.input)}; output=${bounded(operation.output)}`,
+        trusted,
+        ...(failureSignal ? { failureSignal } : {}),
+        ...(operation.outputHash ? { sha256: operation.outputHash } : {}),
+      };
+    })];
     const requirements: VerificationRequirementResult[] = [];
     const gaps: VerificationGap[] = [];
     const modelAssistedPending: AcceptanceRequirement[] = [];

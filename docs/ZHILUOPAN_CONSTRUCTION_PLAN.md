@@ -1,0 +1,212 @@
+# 智罗盘 AI 施工方案
+
+状态：`ACTIVE — P0 VERIFIED_CANDIDATE_PACKAGE_INSTALL_PENDING`
+基线日期：2026-08-31
+目标架构：[ZHILUOPAN_TARGET_ARCHITECTURE.md](./ZHILUOPAN_TARGET_ARCHITECTURE.md)
+
+## 1. 施工原则
+
+1. 每轮先检查并恢复正式版 A/B/C、AUTH_READY、SQLite、outbox 和无干扰门，再推进一个可验证步骤。
+2. 一次只解决一个有证据的问题；先记录复现、预期行为和验收契约，再做最小通用修复。
+3. 有用户 Mission、有效 lease、不可重放 Operation、构建或安装时只读监测，不创建并发工程任务。
+4. `exec resume` 是当前已验证正式路径；App Server 通过适配层和影子验证渐进接入，不进行高风险整体替换。
+5. 未经 targeted/full tests、typecheck、build/package/smoke、回滚和正式回归的能力不计完成。
+6. 每个交付必须同时有确定性 oracle 和独立 high verifier；`FALSE_SUCCESS=0`。
+7. 每个阶段都要更新对齐矩阵、能力百分比、风险和乐观/最可能/保守工期。
+
+## 2. 当前基线
+
+截至 2026-08-31：
+
+- 仓库 HEAD：`ead6e29ae85656bc62ae76c5658a2904f4886d56`。
+- 正式安装 sourceCommit：`505364a17286f189c3f45db5a5faf3f64f651485`，因此仓库中的 Markdown 架构文档生成能力尚未计入正式完成度。
+- Provider/Workbench 正式端口为 17841/17842；专用 Browser ChatGPT 路由已具有真实 L2 多工具评测证据。
+- 当前 Harness 使用 Codex CLI `0.146.1` 的 `exec --json` / `exec resume`。
+- App Server `0.146.1` schema 已生成并散列，但尚未接入运行时。
+- 输入附件已有文本类纵向能力和 L2 证据；Office/PDF/ZIP 摄取仍不完整。
+- 输出产物正式版已有 PPTX 路径；Markdown 架构文档路径只存在于待安装仓库版本。
+- 最近一次独立验证 fixture 被 `PPTX` 字样污染，正确地以 `FAILED_TERMINAL` 结束；没有出现错误成功，但暴露了产物意图识别过宽问题。
+- 架构基线独立 high 审查 Mission `c3467dd2-b497-4a36-9302-d72bc94ce200` 在同一 thread 完成 6 对只读工具调用后以 `FAILED_TERMINAL` 结束。路径补证命令将 `$_` 变为 `$`，PowerShell 输出错误但退出码为 0；verifier 连续拒绝旧证据并耗尽有界 repair budget。`FALSE_SUCCESS=0`，但 P0 不能宣告完成。
+- 修正 fixture 对 `documents` 对象形状的说明后，正式 high Mission `d41ab41e-2485-4ebf-a600-63726a0c6925` 在 thread `01a05532-c2f6-78a0-8b84-75190f269056` 完成 5/5 工具对；失败的 `$_` 命令没有重复派发，同一 repair sequence 改用命名变量补齐三个路径 `True`。最终 independent verifier PASS、Mission COMPLETED、重复 Operation=0、写操作=0、`FALSE_SUCCESS=0`。
+
+## 3. 阶段与验收门
+
+### P0 — 架构与协议基线固化
+
+状态：`VERIFIED_CANDIDATE_PACKAGE_INSTALL_PENDING`
+
+交付：
+
+- 目标架构、施工方案、Codex/OpenAI 对齐矩阵。
+- 机器可检查的不可变架构契约。
+- Codex CLI/App Server 版本、schema 哈希和协议面清单。
+- 当前正式版与仓库版的明确区分。
+
+退出门：文档链接和 JSON 契约通过测试；`git diff --check`、targeted test、full test 和 typecheck 通过；独立 high 审查必须以有效路径证据 PASS；形成单一聚焦本地 commit。
+
+候选修复已实现：高置信 PowerShell ErrorRecord 即使伴随退出码 0 也会成为不可信验证证据；repair envelope 明示其只用于审计和防重放，不能满足 gap；model-assisted no-progress 只接受可信的新证据。当前证据为 targeted 77/77、full 1037/1037、根与 Launcher typecheck PASS、runtime build PASS，以及上述全新正式 fixture 的 independent high PASS。剩余退出门是从唯一聚焦 commit 生成 package、packaged smoke、正式安装和安装后缺陷回归；完成前仍不计入正式部署百分比。
+
+### P1 — Markdown 架构文档最小纵向链路
+
+状态：`NEXT`
+
+范围：
+
+1. 修复产物意图识别：示例、历史证据或“不要 PPTX”不能触发 PPTX；显式目标格式优先且只能选择一个规范类型。
+2. 用户请求架构文档时，由 Harness 生成 Markdown 语义内容。
+3. Artifact Service 做结构验证、规范化文件名、原子写入、SHA-256/MIME/bytes 登记。
+4. Artifact 关联 Conversation/Thread/Mission/Turn/Attempt/Operation 和 Verification。
+5. 工作台从 SQLite 展示卡片并按 registry ID 下载；刷新/bootstrap 后状态一致。
+6. 用全新隔离 fixture 验证，不复用被污染的 PPTX prompt。
+
+退出门：正式 17842 请求一次用户输入；`provider=browser_chatgpt`；远程 OpenAI API 调用 0；同一 thread；生成/登记/验证 Operation 不重复；下载字节哈希一致；架构章节 oracle 全过；独立 high verifier PASS；Mission COMPLETED；`FALSE_SUCCESS=0`。
+
+### P2 — 通用 Artifact Ledger 与 lineage
+
+状态：`PLANNED`
+
+范围：
+
+- 将 PPTX/Markdown 的专用字段提升为通用 Artifact 模型。
+- 补齐 managed storage id、generator/parser version、source attachment ids、verification status、download disposition 和 lineage。
+- 文件与数据库事务编排、孤儿扫描、并发覆盖和部分写入恢复。
+- 下载重新校验、Content-Disposition 清洗、移除与保留策略。
+- 生成中/验证中/ready/failed/removed 状态事件与 UI 投影。
+
+退出门：重启、刷新、SSE 重连后 registry 与字节一致；孤儿数 0；越界读取 0；重复 Operation 0。
+
+### P3 — App Server 只读影子适配器
+
+状态：`PLANNED`
+
+范围：
+
+- 实现 initialize/initialized 生命周期和 version-pinned schema 解码。
+- 影子读取 thread/list/read、turn/item/status、model/list 和 fs/watch。
+- 将 App Server 事件归一为当前内部事件，但不驱动副作用。
+- 对同一隔离任务比较 `exec --json` 与 App Server 的 thread/turn/item/tool/diff/plan 完整性。
+
+退出门：影子层不改变正式任务；事件丢失/重排/重复均为 0；schema 不匹配 fail closed；`exec resume` 回滚路径保持绿色。
+
+### P4 — App Server 受控执行、审批与恢复
+
+状态：`PLANNED`
+
+范围：
+
+- thread start/resume/fork/goal/compact/rollback。
+- turn start/steer/interrupt 和 completed 权威终态。
+- command/file/permission/MCP/user-input 反向请求映射到持久 Approval。
+- 断线重连、历史分页、同 thread 恢复、Operation Ledger 去重。
+- sandbox/approval policy 的工作台配置与可审计展示。
+
+退出门：代表性任务在断开/reconnect/checkpoint 后同 thread 完成；审批不越界；已完成 Operation 不重放；unknown 非幂等副作用进入 WAITING_USER。
+
+### P5 — DOCX 与 PDF 输入/输出和预览
+
+状态：`PLANNED`
+
+范围：
+
+- 安全解析 DOCX/PDF，保留段落、页码、标题和表格来源。
+- 由同一 Markdown/结构化文档模型生成 DOCX 与 PDF。
+- DOCX/PDF 独立打开、解析和逐页渲染验证。
+- 架构图保存可审计图源和渲染结果。
+- 页面预览、下载和修订回路。
+
+退出门：格式可独立解析/渲染；内容 oracle 与页级视觉 QA 通过；宏、损坏包、扩展名/MIME 不符和越界全部 fail closed。
+
+### P6 — XLSX、PPTX 与 ZIP/代码包
+
+状态：`PLANNED`
+
+范围：
+
+- XLSX：安全公式策略、工作表/单元格来源、结构和计算结果验证。
+- PPTX：统一现有生成器到通用 Artifact Ledger，增加幻灯片级预览与 lineage。
+- ZIP：只接受/生成隔离源码包；防 traversal、绝对路径、链接、深目录和压缩炸弹。
+- 多文件代码生成、测试、diff、回归和可下载包。
+
+退出门：每种格式均有上传、生成、下载、刷新重建、安全失败和独立 verifier fixture。
+
+### P7 — Codex 式工作台信息架构
+
+状态：`PLANNED`
+
+范围：
+
+- 左侧 Projects/Conversations/Missions/附件与产物状态。
+- 中央 commentary/final、计划、reasoning、工具结果、终端、diff/review、附件/产物卡。
+- 右侧 Step/Attempt/lease/checkpoint/recovery/ledger/approval/oracle/verifier/lineage。
+- Composer 上传、生成格式选择、停止/恢复/重试、后台与等待用户状态。
+- 断线/刷新后完全从 SQLite 重建。
+
+退出门：不存在虚假按钮；后台 API/DOM 验证每个状态均可重建；可访问性、窄屏和长内容行为通过。
+
+### P8 — L3 到 L8 恢复、复杂度与长期 soak
+
+状态：`PLANNED`
+
+范围：
+
+- L3 安全失败后同 thread 自主纠错。
+- L4 多 Turn、Goal、Checkpoint、暂停/恢复。
+- L5 长上下文、compaction、断开/重连和 transient fixture。
+- L6 跨附件/文件约束推理和多个 oracle。
+- L7 临时 git/ZIP 多文件修改、测试、diff 与回归。
+- L8 长时架构文档、实现、构建包、报告和恢复验证。
+
+每级至少三个不同 fixture 连续 PASS，且至少一个上传 fixture 和一个生成产物 fixture；任何产品缺陷、重复 Operation 或 `FALSE_SUCCESS` 立即停级。
+
+## 4. 每轮标准作业
+
+```text
+1. 正式版健康/认证/SQLite/活动门
+2. 读取上一 checkpoint、维修记录和矩阵
+3. 选择一个最高优先级证据缺口
+4. 写复现、预期行为、验收契约
+5. 最小通用实现
+6. git diff --check
+7. targeted tests
+8. full tests
+9. root + launcher typecheck
+10. build -> package -> packaged smoke（运行时受影响时）
+11. 回滚包 + active=0 + hidden install
+12. A/B/C/SQLite/outbox/window/buildId/sourceCommit 复验
+13. 全新隔离正式 Mission + oracle + independent verifier
+14. 更新矩阵、施工状态、维护事件与下一步
+```
+
+长命令必须记录命令、PID、日志、HEAD 和 checkpoint；下一轮接续，不能重复启动相同构建。
+
+## 5. 完成定义
+
+“完整”仅指对官方公开且选定范围内的行为完成高保真兼容。必须同时满足：
+
+- App Server 目标协议的选定 thread/turn/item/approval/fs/model 面完成版本化对齐。
+- Browser ChatGPT 始终只是 Provider；Harness 唯一语义 Agent。
+- 长期 Mission 在 checkpoint、compaction、断开和进程恢复后同 thread 继续。
+- 上传与生成附件覆盖 MD/TXT/JSON/CSV、DOCX/PDF、XLSX/PPTX、ZIP/代码包。
+- 工作台可实时且重连后准确重建计划、工具、diff、审批、附件、产物和验证。
+- Operation 重复数 0；错误成功 0；无未登记文件；下载哈希一致。
+- L1-L8 持久化 eval 与长期 soak 达标。
+- 所有正式能力均有安装版回归证据和安全回滚。
+
+## 6. 工期估算
+
+以下是从当前基线起、单机持续维护且没有长期认证挑战的工程估算，不是承诺：
+
+| 里程碑 | 乐观 | 最可能 | 保守 | 主要前提 |
+|---|---:|---:|---:|---|
+| P1 Markdown 架构文档正式纵向闭环 | 2 天 | 3–5 天 | 1–2 周 | 修复意图污染，正式 verifier 可稳定运行 |
+| P1–P4 可用的 Codex 式核心 | 3 周 | 4–7 周 | 8–10 周 | App Server schema 稳定，审批/恢复无重大缺陷 |
+| P1–P7 公开行为高保真产品 | 8 周 | 10–16 周 | 20–24 周 | Office/PDF 渲染安全、UI 和安装链路顺利 |
+| P8 L8 与长期 soak | 再 2 周 | 再 4–8 周 | 再 12 周 | 无认证挑战、无新的 FALSE_SUCCESS 类缺陷 |
+
+风险最高的变量是 ChatGPT 网页认证/DOM 变化、Codex schema 变化、Office/PDF 渲染安全、Windows 隐藏生命周期和复杂恢复中的未知副作用。任何风险都不能通过减少 verifier、回滚或正式安装门来换取工期。
+
+## 7. 下一三个有界步骤
+
+1. 形成唯一聚焦 commit，从该 HEAD 完成 package 与 packaged smoke，确认 manifest sourceCommit/buildId 可追溯。
+2. 在 active=0、无不可重放 Operation、回滚包与 maintenance.lock 门满足后隐藏安装；复测 A/B/C、AUTH_READY、SQLite/outbox、窗口门与 PowerShell ErrorRecord fail-closed 回归。只向再次确认为 private 的 GitHub origin 推送通过全部门的 commit。
+3. 为“显式输出格式优先”补充失败复现，修复 `PPTX` 示例污染；再用全新 Markdown fixture 完成生成、下载、刷新与 verifier 闭环。

@@ -14,8 +14,16 @@ export type CompletionGateOutcome =
 function sha256(value: string): string { return createHash("sha256").update(value).digest("hex"); }
 
 function verificationProgressFingerprint(result: VerificationResult): string {
-  return sha256(JSON.stringify({ gaps: result.gaps.map(value => ({ requirementId: value.requirementId,
-    expected: value.expected, actual: value.actual })), evidence: result.evidence.map(value => value.evidenceId).sort() }));
+  const modelAssistedIds = new Set(result.requirements.filter(value => value.verificationMode === "MODEL_ASSISTED")
+    .map(value => value.requirementId));
+  return sha256(JSON.stringify({
+    gaps: result.gaps.map(value => ({ requirementId: value.requirementId, expected: value.expected,
+      ...(!modelAssistedIds.has(value.requirementId) && value.requirementType !== "SEMANTIC_COMPLETENESS"
+        ? { actual: value.actual } : {}) })),
+    // A fresh failed command is ledger history, not verification progress. Only trustworthy
+    // evidence can justify another bounded model-assisted repair round.
+    evidence: result.evidence.filter(value => value.trusted !== false).map(value => value.evidenceId).sort(),
+  }));
 }
 
 export class MissionCompletionCoordinator {
