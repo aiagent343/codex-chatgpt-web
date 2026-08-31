@@ -1,4 +1,4 @@
-export const MISSION_SCHEMA_VERSION = 6;
+export const MISSION_SCHEMA_VERSION = 7;
 
 export const MISSION_SCHEMA = `
 CREATE TABLE IF NOT EXISTS missions (
@@ -111,6 +111,35 @@ CREATE TABLE IF NOT EXISTS dispatch_attempts (
   version INTEGER NOT NULL DEFAULT 1,
   UNIQUE(thread_id, acceptance_lineage_id, work_turn_ordinal, dispatch_key)
 );
+CREATE TABLE IF NOT EXISTS work_turn_sequences (
+  id TEXT PRIMARY KEY,
+  workflow_run_id TEXT NOT NULL UNIQUE,
+  thread_id TEXT NOT NULL,
+  acceptance_lineage_id TEXT NOT NULL,
+  external_human_submit_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS sequenced_work_turns (
+  id TEXT PRIMARY KEY,
+  sequence_id TEXT NOT NULL REFERENCES work_turn_sequences(id) ON DELETE CASCADE,
+  ordinal INTEGER NOT NULL CHECK (ordinal IN (1,2)),
+  origin TEXT NOT NULL CHECK (origin IN ('EXTERNAL_HUMAN','AUTOMATIC_CONTINUATION')),
+  dispatch_attempt_id TEXT NOT NULL UNIQUE REFERENCES dispatch_attempts(id) ON DELETE RESTRICT,
+  created_at TEXT NOT NULL,
+  UNIQUE(sequence_id, ordinal),
+  CHECK ((ordinal = 1 AND origin = 'EXTERNAL_HUMAN')
+    OR (ordinal = 2 AND origin = 'AUTOMATIC_CONTINUATION'))
+);
+CREATE TABLE IF NOT EXISTS sequence_internal_turns (
+  id TEXT PRIMARY KEY,
+  sequence_id TEXT NOT NULL REFERENCES work_turn_sequences(id) ON DELETE CASCADE,
+  turn_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('PLAN','VERIFICATION','REPAIR','RECOVERY')),
+  created_at TEXT NOT NULL,
+  UNIQUE(sequence_id, turn_id)
+);
 CREATE TABLE IF NOT EXISTS mission_checkpoints (
   id TEXT PRIMARY KEY,
   sequence INTEGER NOT NULL UNIQUE,
@@ -171,6 +200,8 @@ CREATE INDEX IF NOT EXISTS idx_mission_attempts_status ON mission_attempts(missi
 CREATE INDEX IF NOT EXISTS idx_mission_operations_status ON mission_operations(mission_id, status);
 CREATE INDEX IF NOT EXISTS idx_dispatch_attempts_thread ON dispatch_attempts(thread_id, work_turn_ordinal, created_at);
 CREATE INDEX IF NOT EXISTS idx_dispatch_attempts_state ON dispatch_attempts(state, updated_at);
+CREATE INDEX IF NOT EXISTS idx_sequenced_work_turns_sequence ON sequenced_work_turns(sequence_id, ordinal);
+CREATE INDEX IF NOT EXISTS idx_sequence_internal_turns_sequence ON sequence_internal_turns(sequence_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_mission_checkpoints_mission ON mission_checkpoints(mission_id, sequence);
 CREATE INDEX IF NOT EXISTS idx_mission_recovery_events_mission ON mission_recovery_events(mission_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_mission_journal_pending ON mission_journal_outbox(flushed_at, sequence);
