@@ -1,4 +1,4 @@
-export const MISSION_SCHEMA_VERSION = 5;
+export const MISSION_SCHEMA_VERSION = 6;
 
 export const MISSION_SCHEMA = `
 CREATE TABLE IF NOT EXISTS missions (
@@ -95,6 +95,22 @@ CREATE TABLE IF NOT EXISTS mission_operations (
   version INTEGER NOT NULL DEFAULT 1,
   UNIQUE(mission_id, operation_key)
 );
+CREATE TABLE IF NOT EXISTS dispatch_attempts (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL,
+  acceptance_lineage_id TEXT NOT NULL,
+  work_turn_ordinal INTEGER NOT NULL CHECK (work_turn_ordinal > 0),
+  dispatch_key TEXT NOT NULL,
+  transport TEXT NOT NULL CHECK (transport IN ('exec_json','exec_resume')),
+  payload_digest TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('PREPARED','DISPATCHING','ACKNOWLEDGED','AMBIGUOUS','TERMINAL','SETTLED')),
+  evidence_json TEXT NOT NULL DEFAULT 'null',
+  transition_history_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  UNIQUE(thread_id, acceptance_lineage_id, work_turn_ordinal, dispatch_key)
+);
 CREATE TABLE IF NOT EXISTS mission_checkpoints (
   id TEXT PRIMARY KEY,
   sequence INTEGER NOT NULL UNIQUE,
@@ -153,6 +169,8 @@ CREATE INDEX IF NOT EXISTS idx_mission_thread_leases_owner ON mission_thread_lea
 CREATE INDEX IF NOT EXISTS idx_mission_steps_status ON mission_steps(mission_id, status, ordinal);
 CREATE INDEX IF NOT EXISTS idx_mission_attempts_status ON mission_attempts(mission_id, status);
 CREATE INDEX IF NOT EXISTS idx_mission_operations_status ON mission_operations(mission_id, status);
+CREATE INDEX IF NOT EXISTS idx_dispatch_attempts_thread ON dispatch_attempts(thread_id, work_turn_ordinal, created_at);
+CREATE INDEX IF NOT EXISTS idx_dispatch_attempts_state ON dispatch_attempts(state, updated_at);
 CREATE INDEX IF NOT EXISTS idx_mission_checkpoints_mission ON mission_checkpoints(mission_id, sequence);
 CREATE INDEX IF NOT EXISTS idx_mission_recovery_events_mission ON mission_recovery_events(mission_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_mission_journal_pending ON mission_journal_outbox(flushed_at, sequence);
