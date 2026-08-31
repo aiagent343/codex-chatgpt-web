@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WorkbenchDatabase } from "../src/workbench/database";
 import { DispatchAttemptStore } from "../src/workbench/runtime/dispatch-attempt";
 import { SequencedWorkTurnStore } from "../src/workbench/runtime/sequenced-work-turns";
+import { StableCompletionBarrierStore } from "../src/workbench/runtime/stable-completion-barrier";
 
 const roots: string[] = [];
 
@@ -15,7 +17,8 @@ function fixture() {
   const database = new WorkbenchDatabase(path);
   const store = new SequencedWorkTurnStore(database.sqlite);
   const dispatches = new DispatchAttemptStore(database.sqlite);
-  return { path, database, store, dispatches };
+  const barriers = new StableCompletionBarrierStore(database.sqlite);
+  return { path, database, store, dispatches, barriers };
 }
 
 function dispatch(item: ReturnType<typeof fixture>, ordinal: 1 | 2,
@@ -29,6 +32,25 @@ function dispatch(item: ReturnType<typeof fixture>, ordinal: 1 | 2,
     payloadDigest: String(ordinal).repeat(64),
   });
   return item.dispatches.transition(prepared.id, "DISPATCHING");
+}
+
+function commitRoundOneBarrier(item: ReturnType<typeof fixture>, sequenceId: string,
+  threadId: string, acceptanceLineageId: string, dispatchAttemptId: string) {
+  item.dispatches.transition(dispatchAttemptId, "ACKNOWLEDGED");
+  item.dispatches.transition(dispatchAttemptId, "TERMINAL");
+  item.dispatches.transition(dispatchAttemptId, "SETTLED");
+  const authorityEvidenceId = randomUUID();
+  item.database.sqlite.query(`
+    INSERT INTO round_one_completion_authority(
+      id, sequence_id, round_one_dispatch_attempt_id, source, expected_thread_id, observed_thread_id,
+      acceptance_lineage_id, harness_terminal, work_turn_terminal, final_agent_message_durable,
+      items_terminal, operations_terminal, unknown_operation_count, pending_approval_count,
+      pending_user_input_count, stream_drained, provider_in_flight_count, sqlite_committed,
+      checkpoint_committed, outbox_committed, deterministic_oracle_status, recorded_at
+    ) VALUES (?, ?, ?, 'CANONICAL_RUNTIME_AGGREGATE', ?, ?, ?, 1, 1, 1, 1, 1, 0, 0, 0, 1, 0, 1, 1, 1, 'PASS', ?)
+  `).run(authorityEvidenceId, sequenceId, dispatchAttemptId, threadId, threadId, acceptanceLineageId,
+    new Date().toISOString());
+  item.barriers.commitRoundOne({ sequenceId, roundOneDispatchAttemptId: dispatchAttemptId, authorityEvidenceId });
 }
 
 afterEach(() => {
@@ -55,6 +77,7 @@ describe("TP-06 two sequenced WORK Turns", () => {
     item.store.recordInternalTurn(sequence.id, { turnId: "verify-1", kind: "VERIFICATION" });
     item.store.recordInternalTurn(sequence.id, { turnId: "repair-1", kind: "REPAIR" });
     item.store.recordInternalTurn(sequence.id, { turnId: "recovery-1", kind: "RECOVERY" });
+    commitRoundOneBarrier(item, sequence.id, sequence.threadId, sequence.acceptanceLineageId, round1.id);
     const round2 = dispatch(item, 2, sequence.threadId, sequence.acceptanceLineageId);
     item.store.recordWorkTurnDispatch(sequence.id, {
       ordinal: 2,
@@ -133,6 +156,7 @@ describe("TP-06 two sequenced WORK Turns", () => {
       origin: "EXTERNAL_HUMAN",
       dispatchAttemptId: round1.id,
     });
+    commitRoundOneBarrier(item, sequence.id, sequence.threadId, sequence.acceptanceLineageId, round1.id);
     const wrongRound2 = item.dispatches.prepare({
       threadId: sequence.threadId,
       acceptanceLineageId: sequence.acceptanceLineageId,

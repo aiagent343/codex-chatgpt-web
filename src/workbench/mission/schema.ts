@@ -1,4 +1,4 @@
-export const MISSION_SCHEMA_VERSION = 7;
+export const MISSION_SCHEMA_VERSION = 8;
 
 export const MISSION_SCHEMA = `
 CREATE TABLE IF NOT EXISTS missions (
@@ -140,6 +140,74 @@ CREATE TABLE IF NOT EXISTS sequence_internal_turns (
   created_at TEXT NOT NULL,
   UNIQUE(sequence_id, turn_id)
 );
+CREATE TABLE IF NOT EXISTS round_one_completion_authority (
+  id TEXT PRIMARY KEY,
+  sequence_id TEXT NOT NULL REFERENCES work_turn_sequences(id) ON DELETE CASCADE,
+  round_one_dispatch_attempt_id TEXT NOT NULL REFERENCES dispatch_attempts(id) ON DELETE RESTRICT,
+  source TEXT NOT NULL CHECK (source = 'CANONICAL_RUNTIME_AGGREGATE'),
+  expected_thread_id TEXT NOT NULL,
+  observed_thread_id TEXT NOT NULL,
+  acceptance_lineage_id TEXT NOT NULL,
+  harness_terminal INTEGER NOT NULL CHECK (harness_terminal IN (0,1)),
+  work_turn_terminal INTEGER NOT NULL CHECK (work_turn_terminal IN (0,1)),
+  final_agent_message_durable INTEGER NOT NULL CHECK (final_agent_message_durable IN (0,1)),
+  items_terminal INTEGER NOT NULL CHECK (items_terminal IN (0,1)),
+  operations_terminal INTEGER NOT NULL CHECK (operations_terminal IN (0,1)),
+  unknown_operation_count INTEGER NOT NULL CHECK (unknown_operation_count >= 0),
+  pending_approval_count INTEGER NOT NULL CHECK (pending_approval_count >= 0),
+  pending_user_input_count INTEGER NOT NULL CHECK (pending_user_input_count >= 0),
+  stream_drained INTEGER NOT NULL CHECK (stream_drained IN (0,1)),
+  provider_in_flight_count INTEGER NOT NULL CHECK (provider_in_flight_count >= 0),
+  sqlite_committed INTEGER NOT NULL CHECK (sqlite_committed IN (0,1)),
+  checkpoint_committed INTEGER NOT NULL CHECK (checkpoint_committed IN (0,1)),
+  outbox_committed INTEGER NOT NULL CHECK (outbox_committed IN (0,1)),
+  deterministic_oracle_status TEXT NOT NULL CHECK (deterministic_oracle_status IN ('PASS','FAIL')),
+  barrier_snapshot_id TEXT UNIQUE,
+  barrier_committed_at TEXT,
+  recorded_at TEXT NOT NULL,
+  CHECK (
+    (barrier_snapshot_id IS NULL AND barrier_committed_at IS NULL)
+    OR (barrier_snapshot_id IS NOT NULL AND barrier_committed_at IS NOT NULL)
+  )
+);
+CREATE TABLE IF NOT EXISTS turn_barrier_snapshots (
+  id TEXT PRIMARY KEY,
+  sequence_id TEXT NOT NULL UNIQUE REFERENCES work_turn_sequences(id) ON DELETE CASCADE,
+  round_one_dispatch_attempt_id TEXT NOT NULL UNIQUE REFERENCES dispatch_attempts(id) ON DELETE RESTRICT,
+  authority_evidence_id TEXT NOT NULL UNIQUE REFERENCES round_one_completion_authority(id) ON DELETE RESTRICT,
+  expected_thread_id TEXT NOT NULL,
+  observed_thread_id TEXT NOT NULL,
+  acceptance_lineage_id TEXT NOT NULL,
+  harness_terminal INTEGER NOT NULL CHECK (harness_terminal = 1),
+  work_turn_terminal INTEGER NOT NULL CHECK (work_turn_terminal = 1),
+  final_agent_message_durable INTEGER NOT NULL CHECK (final_agent_message_durable = 1),
+  items_terminal INTEGER NOT NULL CHECK (items_terminal = 1),
+  operations_terminal INTEGER NOT NULL CHECK (operations_terminal = 1),
+  unknown_operation_count INTEGER NOT NULL CHECK (unknown_operation_count = 0),
+  pending_approval_count INTEGER NOT NULL CHECK (pending_approval_count = 0),
+  pending_user_input_count INTEGER NOT NULL CHECK (pending_user_input_count = 0),
+  stream_drained INTEGER NOT NULL CHECK (stream_drained = 1),
+  provider_in_flight_count INTEGER NOT NULL CHECK (provider_in_flight_count = 0),
+  sqlite_committed INTEGER NOT NULL CHECK (sqlite_committed = 1),
+  checkpoint_committed INTEGER NOT NULL CHECK (checkpoint_committed = 1),
+  outbox_committed INTEGER NOT NULL CHECK (outbox_committed = 1),
+  deterministic_oracle_status TEXT NOT NULL CHECK (deterministic_oracle_status = 'PASS'),
+  evidence_digest TEXT NOT NULL,
+  committed_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS trg_round_one_completion_authority_immutable
+BEFORE UPDATE ON round_one_completion_authority
+WHEN EXISTS (
+  SELECT 1 FROM turn_barrier_snapshots WHERE authority_evidence_id = OLD.id
+)
+BEGIN
+  SELECT RAISE(ABORT, 'committed turn barrier authority evidence is immutable');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_turn_barrier_snapshots_immutable
+BEFORE UPDATE ON turn_barrier_snapshots
+BEGIN
+  SELECT RAISE(ABORT, 'committed turn barrier snapshot is immutable');
+END;
 CREATE TABLE IF NOT EXISTS mission_checkpoints (
   id TEXT PRIMARY KEY,
   sequence INTEGER NOT NULL UNIQUE,
@@ -202,6 +270,9 @@ CREATE INDEX IF NOT EXISTS idx_dispatch_attempts_thread ON dispatch_attempts(thr
 CREATE INDEX IF NOT EXISTS idx_dispatch_attempts_state ON dispatch_attempts(state, updated_at);
 CREATE INDEX IF NOT EXISTS idx_sequenced_work_turns_sequence ON sequenced_work_turns(sequence_id, ordinal);
 CREATE INDEX IF NOT EXISTS idx_sequence_internal_turns_sequence ON sequence_internal_turns(sequence_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_round_one_completion_authority_sequence
+  ON round_one_completion_authority(sequence_id, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_turn_barrier_snapshots_sequence ON turn_barrier_snapshots(sequence_id, committed_at);
 CREATE INDEX IF NOT EXISTS idx_mission_checkpoints_mission ON mission_checkpoints(mission_id, sequence);
 CREATE INDEX IF NOT EXISTS idx_mission_recovery_events_mission ON mission_recovery_events(mission_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_mission_journal_pending ON mission_journal_outbox(flushed_at, sequence);

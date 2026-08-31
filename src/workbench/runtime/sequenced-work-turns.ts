@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
+import { StableCompletionBarrierStore } from "./stable-completion-barrier";
 
 export type WorkTurnOrigin = "EXTERNAL_HUMAN" | "AUTOMATIC_CONTINUATION";
 export type InternalTurnKind = "PLAN" | "VERIFICATION" | "REPAIR" | "RECOVERY";
@@ -162,6 +163,9 @@ export class SequencedWorkTurnStore {
       }
       if (input.ordinal === 2 && !this.findWorkTurn(sequenceId, 1)) {
         throw new Error("Round 2 requires Round 1 dispatch first");
+      }
+      if (input.ordinal === 2) {
+        new StableCompletionBarrierStore(this.sqlite).assertRoundTwoReady(sequenceId);
       }
 
       const existing = this.findWorkTurn(sequenceId, input.ordinal);
