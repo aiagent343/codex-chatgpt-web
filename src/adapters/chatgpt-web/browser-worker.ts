@@ -5,7 +5,11 @@ import { chromium, type Browser, type BrowserContext, type Locator, type Page, t
 import { atomicWriteFile, defaultChromeExecutable, expandUserPath, getConfigDir } from "../../config";
 import type { CodexProviderConfig } from "../../types";
 import { parseDataUrl } from "../image";
-import { ChatGptMarkdownBuffer, type ChatGptMarkdownSegment } from "./markdown";
+import {
+  chatGptProtocolTextFromDom,
+  ChatGptMarkdownBuffer,
+  type ChatGptMarkdownSegment,
+} from "./markdown";
 import {
   chatGptModelLabelsMatch,
   chatGptEffortLabelsMatch,
@@ -3267,7 +3271,7 @@ export class ChatGptBrowserWorker {
               break;
             }
             if (turn.responseTextMode === "protocol-text") {
-              finalText = snapshot.protocolText;
+              finalText = chatGptProtocolTextFromDom(snapshot.protocolText, snapshot.fullHtml);
               break;
             }
             const final = markdownBuffer.finish();

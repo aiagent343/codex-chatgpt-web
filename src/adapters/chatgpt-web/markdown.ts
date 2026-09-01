@@ -41,6 +41,45 @@ export function chatGptHtmlToMarkdown(html: string): string {
   return html.trim() ? turndown.turndown(html).trim() : "";
 }
 
+const NATIVE_RELAY_FINAL_DECISION_MARKER = "[[[DECISION_FINAL]]]";
+const NATIVE_RELAY_PROTOCOL_MARKER = /\[\[\[[A-Z0-9_]+(?::[a-f0-9]{32})?\]\]\]/g;
+const NATIVE_RELAY_FINAL_ENVELOPE = /^\s*\[\[\[JDCLOUD_NATIVE_RELAY_V4_BEGIN:[a-f0-9]{32}\]\]\]\s*\[\[\[DECISION_FINAL\]\]\]/;
+
+/**
+ * Keeps native tool-call frames byte-for-byte lossless while restoring Markdown structure inside
+ * a rendered DECISION_FINAL frame. ChatGPT's DOM textContent intentionally drops presentation
+ * markup, so a semantic heading such as `<h2>Scope</h2>` otherwise reaches Codex as plain text.
+ * Protocol markers are protected before Turndown runs because its normal escaping would make the
+ * nonce-framed envelope unparsable.
+ */
+export function chatGptProtocolTextFromDom(protocolText: string, html: string): string {
+  if (!NATIVE_RELAY_FINAL_ENVELOPE.test(protocolText)) return protocolText;
+
+  const markers = [...new Set(protocolText.match(NATIVE_RELAY_PROTOCOL_MARKER) ?? [])];
+  if (!markers.includes(NATIVE_RELAY_FINAL_DECISION_MARKER)) return protocolText;
+
+  let placeholderPrefix = "JDCLOUDNATIVERELAYMARKERPLACEHOLDER";
+  while (html.includes(placeholderPrefix) || protocolText.includes(placeholderPrefix)) {
+    placeholderPrefix += "X";
+  }
+  let protectedHtml = html;
+  const protectedMarkers = markers.map((relayMarker, index) => {
+    const placeholder = `${placeholderPrefix}${index}TOKEN`;
+    protectedHtml = protectedHtml.replaceAll(relayMarker, placeholder);
+    return { relayMarker, placeholder };
+  });
+
+  let markdown = chatGptHtmlToMarkdown(protectedHtml);
+  for (const { relayMarker, placeholder } of protectedMarkers) {
+    markdown = markdown.replaceAll(placeholder, relayMarker);
+  }
+  const missingMarker = markers.find(relayMarker => !markdown.includes(relayMarker));
+  if (missingMarker) {
+    throw new Error(`ChatGPT DECISION_FINAL Markdown serialization lost protocol marker ${missingMarker}`);
+  }
+  return markdown;
+}
+
 export interface ChatGptMarkdownSegment {
   key: string;
   html: string;

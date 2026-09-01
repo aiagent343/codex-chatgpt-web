@@ -32,7 +32,9 @@ test("native Responses machine decisions use lossless DOM text instead of render
   expect(workerSource).toContain(
     'if (turn.responseTextMode === "protocol-text") {',
   );
-  expect(workerSource).toContain("finalText = snapshot.protocolText;");
+  expect(workerSource).toContain(
+    "finalText = chatGptProtocolTextFromDom(snapshot.protocolText, snapshot.fullHtml);",
+  );
   expect(adapterSource).toContain('responseTextMode: "protocol-text",');
 });
 

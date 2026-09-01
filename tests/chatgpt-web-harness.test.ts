@@ -9,9 +9,16 @@ import { ChatGptCompletionTracker, chatGptImageFilePayloads, chatGptPromptFilePa
 import { ChatGptBrowserWorker, type BrowserTurn } from "../src/adapters/chatgpt-web/browser-worker";
 import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity } from "../src/adapters/chatgpt-web/environment";
 import { createChatGptWebAdapter } from "../src/adapters/chatgpt-web/index";
-import { chatGptHtmlToMarkdown, ChatGptMarkdownBuffer } from "../src/adapters/chatgpt-web/markdown";
+import {
+  chatGptHtmlToMarkdown,
+  chatGptProtocolTextFromDom,
+  ChatGptMarkdownBuffer,
+} from "../src/adapters/chatgpt-web/markdown";
 import { CHATGPT_WEB_MODEL_ID, resolveChatGptWebModelMode } from "../src/adapters/chatgpt-web/model";
-import { encodeNativeToolRelayFrame } from "../src/adapters/chatgpt-web/native-relay-frame";
+import {
+  encodeNativeToolRelayFrame,
+  parseNativeToolRelayFrame,
+} from "../src/adapters/chatgpt-web/native-relay-frame";
 import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt, withoutSupersededModelSwitchContracts } from "../src/adapters/chatgpt-web/prompt";
 import { ChatGptTextFeed, ChatGptTraceFeed, ChatGptTurnSessions, chatGptCompactionSourceExecutionKey, chatGptTurnExecutionKey } from "../src/adapters/chatgpt-web/turn-execution";
 import { callTurnBroker, TurnBroker, type BrokerToolResult } from "../src/adapters/chatgpt-web/turn-broker";
@@ -789,6 +796,50 @@ describe("ChatGPT outer-native harness v3", () => {
       delta: "\n- beta",
       markdown: "## Format Probe\n\n**bold**\n\n- alpha\n- beta",
     });
+  });
+
+  test("restores semantic Markdown in final relay frames without rewriting tool-call protocol text", () => {
+    const nonce = "0123456789abcdef0123456789abcdef";
+    const begin = `[[[JDCLOUD_NATIVE_RELAY_V4_BEGIN:${nonce}]]]`;
+    const finalBegin = `[[[FINAL_BEGIN:${nonce}]]]`;
+    const finalEnd = `[[[FINAL_END:${nonce}]]]`;
+    const end = `[[[JDCLOUD_NATIVE_RELAY_V4_END:${nonce}]]]`;
+    const protocolText = [
+      `${begin}[[[DECISION_FINAL]]]${finalBegin}# TP-12 Explicit Markdown Architecture`,
+      "Scope",
+      "Scope body.",
+      "Components",
+      "Components body.",
+      "Data Flow",
+      "Flow body.",
+      "Security",
+      "Security body.",
+      "Reliability",
+      "Reliability body.",
+      "Verification",
+      `Verification body.${finalEnd}${end}`,
+    ].join("\n");
+    const html = [
+      `<p>${begin}[[[DECISION_FINAL]]]${finalBegin}# TP-12 Explicit Markdown Architecture</p>`,
+      "<h2>Scope</h2><p>Scope body.</p>",
+      "<h2>Components</h2><p>Components body.</p>",
+      "<h2>Data Flow</h2><p>Flow body.</p>",
+      "<h2>Security</h2><p>Security body.</p>",
+      "<h2>Reliability</h2><p>Reliability body.</p>",
+      `<h2>Verification</h2><p>Verification body.${finalEnd}${end}</p>`,
+    ].join("");
+
+    const reconstructed = chatGptProtocolTextFromDom(protocolText, html);
+    expect(reconstructed).toContain("# TP-12 Explicit Markdown Architecture");
+    expect(reconstructed.match(/^## /gm)).toHaveLength(6);
+    expect(reconstructed).not.toContain("\\[\\[\\[");
+    expect(parseNativeToolRelayFrame(reconstructed, nonce, parsed())).toMatchObject({
+      type: "final",
+      content: expect.stringContaining("## Verification"),
+    });
+
+    const rawToolFrame = `${begin}[[[DECISION_TOOL_CALL]]]raw [[[DECISION_FINAL]]] $() _ \\ \" text${end}`;
+    expect(chatGptProtocolTextFromDom(rawToolFrame, "<p>mutated</p>")).toBe(rawToolFrame);
   });
 
   test("buffers citation hydration, tolerates later markup-only rewrites, and rejects text rewrites", () => {
