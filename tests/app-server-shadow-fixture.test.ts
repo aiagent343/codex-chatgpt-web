@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   auditTp14ReadOnlyExecBaseline,
+  auditTp14ThreadReadIdentityBinding,
+  buildTp14ThreadReadShadowEvidence,
   verifyAppServerShadowCoverageFixture,
 } from "../src/workbench/app-server-shadow-fixture";
 
@@ -58,6 +60,88 @@ describe("App Server exec JSON/shadow coverage fixture", () => {
       { type: "item.completed", item: { id: "message-1", type: "agent_message", text: "TP14_EXEC_JSON_BASELINE_OK:R2" } },
       { type: "turn.completed" },
     ], "TP14_EXEC_JSON_BASELINE_OK:R2")).toThrow("unexpected error item");
+  });
+
+  test("binds the exec baseline to one inert App Server thread/read projection", () => {
+    const execEvents = [
+      { type: "thread.started", thread_id: "019fee52-5ff3-75a2-be85-44821b9c1c62" },
+      { type: "turn.started" },
+      { type: "item.completed", item: { id: "message-1", type: "agent_message", text: "TP14_EXEC_JSON_BASELINE_OK:R2" } },
+      { type: "turn.completed" },
+    ];
+    const thread = {
+      id: "019fee52-5ff3-75a2-be85-44821b9c1c62",
+      sessionId: "019fee52-5ff3-75a2-be85-44821b9c1c62",
+      cwd: "C:\\fixtures",
+      cliVersion: "0.146.1",
+      modelProvider: "chatgpt_web_http",
+      preview: "TP-14 isolated read-only transport baseline",
+      source: "exec",
+      status: "idle" as const,
+      ephemeral: false,
+      createdAt: 1_700_000_000,
+      updatedAt: 1_700_000_001,
+      turnCount: 1,
+      turns: [{
+        id: "turn-1",
+        status: "completed" as const,
+        itemCount: 2,
+        items: [
+          { id: "user-1", type: "userMessage", text: null },
+          { id: "message-1", type: "agentMessage", text: "TP14_EXEC_JSON_BASELINE_OK:R2" },
+        ],
+        toolItems: 0,
+        diffItems: 0,
+        planItems: 0,
+      }],
+    } as const;
+
+    expect(auditTp14ThreadReadIdentityBinding(
+      execEvents,
+      thread,
+      "TP14_EXEC_JSON_BASELINE_OK:R2",
+    )).toMatchObject({
+      threadId: "019fee52-5ff3-75a2-be85-44821b9c1c62",
+      sessionId: "019fee52-5ff3-75a2-be85-44821b9c1c62",
+      source: "exec",
+      threadStatus: "idle",
+      turnCount: 1,
+      completedTurns: 1,
+      itemCount: 2,
+      agentMessages: 1,
+      toolItems: 0,
+      diffItems: 0,
+      planItems: 0,
+      identityBound: true,
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+      mayCompleteMission: false,
+    });
+    expect(buildTp14ThreadReadShadowEvidence(thread)).toEqual([
+      expect.objectContaining({ method: "thread/started", observedNotification: false }),
+      expect.objectContaining({ method: "turn/started", turnId: "turn-1", observedNotification: false }),
+      expect.objectContaining({ method: "item/started", itemId: "user-1", observedNotification: false }),
+      expect.objectContaining({ method: "item/completed", itemId: "user-1", observedNotification: false }),
+      expect.objectContaining({ method: "item/started", itemId: "message-1", observedNotification: false }),
+      expect.objectContaining({ method: "item/completed", itemId: "message-1", observedNotification: false }),
+      expect.objectContaining({ method: "turn/completed", turnId: "turn-1", observedNotification: false }),
+    ]);
+
+    expect(() => auditTp14ThreadReadIdentityBinding(
+      execEvents,
+      { ...thread, id: "019fee52-5ff3-75a2-be85-44821b9c1c63" },
+      "TP14_EXEC_JSON_BASELINE_OK:R2",
+    )).toThrow("thread identity mismatch");
+    expect(auditTp14ThreadReadIdentityBinding(
+      execEvents,
+      { ...thread, status: "notLoaded" },
+      "TP14_EXEC_JSON_BASELINE_OK:R2",
+    )).toMatchObject({ threadStatus: "notLoaded", identityBound: true });
+    expect(() => auditTp14ThreadReadIdentityBinding(
+      execEvents,
+      { ...thread, turns: [{ ...thread.turns[0]!, toolItems: 1 }] },
+      "TP14_EXEC_JSON_BASELINE_OK:R2",
+    )).toThrow("side-effect-capable item");
   });
 
   test("accepts complete inert thread/turn/item/tool/diff/plan coverage", async () => {

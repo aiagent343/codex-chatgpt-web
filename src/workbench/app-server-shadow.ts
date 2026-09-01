@@ -169,6 +169,30 @@ export interface AppServerThreadProjection {
   readonly createdAt: number;
   readonly updatedAt: number;
   readonly turnCount: number;
+  readonly turns: readonly AppServerTurnProjection[];
+}
+
+export type AppServerThreadItemType =
+  | "userMessage" | "hookPrompt" | "agentMessage" | "plan" | "reasoning"
+  | "commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall"
+  | "collabAgentToolCall" | "subAgentActivity" | "webSearch" | "imageView"
+  | "sleep" | "imageGeneration" | "enteredReviewMode" | "exitedReviewMode"
+  | "contextCompaction";
+
+export interface AppServerThreadItemProjection {
+  readonly id: string;
+  readonly type: AppServerThreadItemType;
+  readonly text: string | null;
+}
+
+export interface AppServerTurnProjection {
+  readonly id: string;
+  readonly status: "completed" | "interrupted" | "failed" | "inProgress";
+  readonly itemCount: number;
+  readonly items: readonly AppServerThreadItemProjection[];
+  readonly toolItems: number;
+  readonly diffItems: number;
+  readonly planItems: number;
 }
 
 export interface AppServerModelProjection {
@@ -419,6 +443,16 @@ const CANONICAL_LIFECYCLE_NOTIFICATION_SET: ReadonlySet<ShadowNotificationMethod
 ]);
 const APP_SERVER_TOOL_ITEM_TYPE_SET: ReadonlySet<string> = new Set([
   "commandExecution", "mcpToolCall", "dynamicToolCall",
+]);
+const APP_SERVER_THREAD_ITEM_TYPE_SET: ReadonlySet<string> = new Set([
+  "userMessage", "hookPrompt", "agentMessage", "plan", "reasoning", "commandExecution",
+  "fileChange", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall", "subAgentActivity",
+  "webSearch", "imageView", "sleep", "imageGeneration", "enteredReviewMode",
+  "exitedReviewMode", "contextCompaction",
+]);
+const APP_SERVER_SIDE_EFFECT_ITEM_TYPE_SET: ReadonlySet<string> = new Set([
+  "commandExecution", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall",
+  "subAgentActivity", "webSearch", "imageView", "sleep", "imageGeneration",
 ]);
 const COMMAND_EXECUTION_STATUS_SET: ReadonlySet<string> = new Set([
   "inProgress", "completed", "failed", "declined",
@@ -769,14 +803,35 @@ function projectTokenUsageBreakdown(
 function projectThread(value: unknown): AppServerThreadProjection {
   if (!isRecord(value)) throw new Error("thread must be an object");
   const status = projectPinnedThreadStatus(value.status);
-  const turns = arrayField(value, "turns");
-  for (const turn of turns) {
+  const turns = arrayField(value, "turns").map(turn => {
     if (!isRecord(turn)) throw new Error("turn must be an object");
-    stringField(turn, "id", true);
-    arrayField(turn, "items");
+    const id = stringField(turn, "id", true);
+    const items = arrayField(turn, "items").map(item => {
+      if (!isRecord(item)) throw new Error("thread item must be an object");
+      const itemId = stringField(item, "id", true);
+      const itemType = stringField(item, "type", true);
+      if (!APP_SERVER_THREAD_ITEM_TYPE_SET.has(itemType)) {
+        throw new Error("thread item type is not supported by the pinned schema");
+      }
+      const text = itemType === "agentMessage" ? stringField(item, "text") : null;
+      return Object.freeze({
+        id: itemId,
+        type: itemType as AppServerThreadItemType,
+        text,
+      });
+    });
     const turnStatus = stringField(turn, "status", true);
     if (!TURN_STATUS_SET.has(turnStatus)) throw new Error("turn status is not supported by the pinned schema");
-  }
+    return Object.freeze({
+      id,
+      status: turnStatus as AppServerTurnProjection["status"],
+      itemCount: items.length,
+      items: Object.freeze(items),
+      toolItems: items.filter(item => APP_SERVER_SIDE_EFFECT_ITEM_TYPE_SET.has(item.type)).length,
+      diffItems: items.filter(item => item.type === "fileChange").length,
+      planItems: items.filter(item => item.type === "plan").length,
+    });
+  });
   return Object.freeze({
     id: stringField(value, "id", true),
     sessionId: stringField(value, "sessionId", true),
@@ -790,6 +845,7 @@ function projectThread(value: unknown): AppServerThreadProjection {
     createdAt: integerField(value, "createdAt"),
     updatedAt: integerField(value, "updatedAt"),
     turnCount: turns.length,
+    turns: Object.freeze(turns),
   });
 }
 

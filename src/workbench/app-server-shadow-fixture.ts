@@ -4,6 +4,7 @@ import {
   APP_SERVER_SHADOW_NOTIFICATION_METHODS,
   compareAppServerShadowCoverage,
   type AppServerShadowCoverage,
+  type AppServerThreadProjection,
 } from "./app-server-shadow";
 import type { CodexJsonEvent } from "./types";
 
@@ -42,6 +43,37 @@ export interface Tp14ReadOnlyExecBaselineAudit {
   readonly finalText: string;
   readonly settled: true;
   readonly sideEffectsObserved: false;
+}
+
+export interface Tp14ThreadReadIdentityBindingAudit {
+  readonly threadId: string;
+  readonly sessionId: string;
+  readonly source: "exec";
+  readonly threadStatus: "notLoaded" | "idle";
+  readonly turnCount: 1;
+  readonly completedTurns: 1;
+  readonly itemCount: number;
+  readonly agentMessages: 1;
+  readonly toolItems: 0;
+  readonly diffItems: 0;
+  readonly planItems: 0;
+  readonly finalText: string;
+  readonly identityBound: true;
+  readonly shadowOnly: true;
+  readonly mayDriveSideEffects: false;
+  readonly mayCompleteMission: false;
+}
+
+export interface Tp14ThreadReadShadowEvidenceEvent {
+  readonly method: "thread/started" | "turn/started" | "item/started" | "item/completed" | "turn/completed";
+  readonly evidenceKind: "thread_read_projection";
+  readonly observedNotification: false;
+  readonly threadId: string;
+  readonly turnId?: string;
+  readonly itemId?: string;
+  readonly shadowOnly: true;
+  readonly mayDriveSideEffects: false;
+  readonly mayCompleteMission: false;
 }
 
 interface InertShadowFixtureEvent {
@@ -114,6 +146,86 @@ export function auditTp14ReadOnlyExecBaseline(
     settled: true as const,
     sideEffectsObserved: false as const,
   });
+}
+
+export function auditTp14ThreadReadIdentityBinding(
+  execEvents: readonly CodexJsonEvent[],
+  thread: AppServerThreadProjection,
+  expectedFinalText: string,
+): Tp14ThreadReadIdentityBindingAudit {
+  const exec = auditTp14ReadOnlyExecBaseline(execEvents, expectedFinalText);
+  if (thread.id !== exec.threadId) throw new Error("TP-14 App Server thread/read thread identity mismatch");
+  if (thread.cliVersion !== "0.146.1" || thread.source !== "exec"
+    || (thread.status !== "idle" && thread.status !== "notLoaded")) {
+    throw new Error("TP-14 App Server thread/read provenance mismatch");
+  }
+  if (thread.turnCount !== 1 || thread.turns.length !== 1) {
+    throw new Error("TP-14 App Server thread/read must contain exactly one turn");
+  }
+  const turn = thread.turns[0]!;
+  if (turn.status !== "completed") {
+    throw new Error("TP-14 App Server thread/read turn is not completed");
+  }
+  if (turn.toolItems !== 0 || turn.diffItems !== 0 || turn.planItems !== 0) {
+    throw new Error("TP-14 App Server thread/read observed a side-effect-capable item");
+  }
+  const agentMessages = turn.items.filter(item => item.type === "agentMessage");
+  if (agentMessages.length !== 1 || agentMessages[0]?.text !== expectedFinalText) {
+    throw new Error("TP-14 App Server thread/read final agent message mismatch");
+  }
+  return Object.freeze({
+    threadId: thread.id,
+    sessionId: thread.sessionId,
+    source: "exec" as const,
+    threadStatus: thread.status,
+    turnCount: 1 as const,
+    completedTurns: 1 as const,
+    itemCount: turn.itemCount,
+    agentMessages: 1 as const,
+    toolItems: 0 as const,
+    diffItems: 0 as const,
+    planItems: 0 as const,
+    finalText: expectedFinalText,
+    identityBound: true as const,
+    shadowOnly: true as const,
+    mayDriveSideEffects: false as const,
+    mayCompleteMission: false as const,
+  });
+}
+
+export function buildTp14ThreadReadShadowEvidence(
+  thread: AppServerThreadProjection,
+): readonly Tp14ThreadReadShadowEvidenceEvent[] {
+  const common = Object.freeze({
+    evidenceKind: "thread_read_projection" as const,
+    observedNotification: false as const,
+    threadId: thread.id,
+    shadowOnly: true as const,
+    mayDriveSideEffects: false as const,
+    mayCompleteMission: false as const,
+  });
+  const evidence: Tp14ThreadReadShadowEvidenceEvent[] = [
+    Object.freeze({ ...common, method: "thread/started" as const }),
+  ];
+  for (const turn of thread.turns) {
+    evidence.push(Object.freeze({ ...common, method: "turn/started" as const, turnId: turn.id }));
+    for (const item of turn.items) {
+      evidence.push(Object.freeze({
+        ...common,
+        method: "item/started" as const,
+        turnId: turn.id,
+        itemId: item.id,
+      }));
+      evidence.push(Object.freeze({
+        ...common,
+        method: "item/completed" as const,
+        turnId: turn.id,
+        itemId: item.id,
+      }));
+    }
+    evidence.push(Object.freeze({ ...common, method: "turn/completed" as const, turnId: turn.id }));
+  }
+  return Object.freeze(evidence);
 }
 
 export async function verifyAppServerShadowCoverageFixture(
