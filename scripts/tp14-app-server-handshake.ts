@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openPinnedAppServerReadOnlyShadow } from "../src/workbench/app-server-stdio";
@@ -11,8 +11,12 @@ const RESPONSE_TIMEOUT_MS = 5_000;
 const codexExe = requiredArgument("--codex-exe");
 const schemaRoot = join(import.meta.dir, "..", "docs", "protocol", "codex-0.146.1", "non-experimental");
 const isolatedCodexHome = await mkdtemp(join(tmpdir(), "zhiluopan-tp14-codex-home-"));
+const isolatedFixtureRoot = await mkdtemp(join(tmpdir(), "zhiluopan-tp14-fs-shadow-"));
+const fixtureFile = join(isolatedFixtureRoot, "shadow.txt");
+const fixtureBytes = Buffer.from("TP14_APP_SERVER_FS_SHADOW\n", "utf8");
 
 try {
+  await writeFile(fixtureFile, fixtureBytes, { flag: "wx" });
   const executableBytes = await readFile(codexExe);
   const executableSha256 = createHash("sha256").update(executableBytes).digest("hex").toUpperCase();
   if (executableSha256 !== PINNED_CODEX_SHA256) {
@@ -45,33 +49,64 @@ try {
     v2SchemaPath: join(schemaRoot, "codex_app_server_protocol.v2.schemas.json"),
   });
 
-  let normalizedResponse: ReturnType<typeof opened.handshake.acceptReadOnlyResponse> | null = null;
   let notificationCount = 0;
   try {
-    await opened.transport.send(opened.handshake.readOnlyRequest(2, "thread/list", {
-      limit: 1,
-      useStateDbOnly: true,
-    }));
-    const deadline = Date.now() + RESPONSE_TIMEOUT_MS;
-    while (!normalizedResponse && Date.now() < deadline) {
-      const remainingMs = Math.max(1, deadline - Date.now());
-      const message = await opened.transport.receive(remainingMs);
-      if (isResponseFor(message, 2)) {
-        normalizedResponse = opened.handshake.acceptReadOnlyResponse(message);
-      } else {
+    const requestReadOnly = async (id: number, method: string, params: Record<string, unknown>) => {
+      await opened.transport.send(opened.handshake.readOnlyRequest(id, method, params));
+      const deadline = Date.now() + RESPONSE_TIMEOUT_MS;
+      while (Date.now() < deadline) {
+        const remainingMs = Math.max(1, deadline - Date.now());
+        const message = await opened.transport.receive(remainingMs);
+        if (isResponseFor(message, id)) {
+          const normalized = opened.handshake.acceptReadOnlyResponse(message);
+          if (!normalized.ok) throw new Error(`App Server ${method} failed: ${JSON.stringify(normalized.error)}`);
+          return normalized;
+        }
         opened.handshake.observeServerMessage(message);
         notificationCount += 1;
       }
-    }
-    if (!normalizedResponse) throw new Error("App Server thread/list response did not arrive within the bounded fixture");
-    if (!normalizedResponse.ok) throw new Error(`App Server thread/list failed: ${JSON.stringify(normalizedResponse.error)}`);
-    const result = normalizedResponse.result;
-    if (result.kind !== "thread_list") {
+      throw new Error(`App Server ${method} response did not arrive within the bounded fixture`);
+    };
+
+    const threadList = await requestReadOnly(2, "thread/list", {
+      limit: 1,
+      useStateDbOnly: true,
+    });
+    if (threadList.result.kind !== "thread_list") {
       throw new Error("App Server thread/list result does not match the pinned response shape");
     }
 
+    const fileRead = await requestReadOnly(3, "fs/readFile", { path: fixtureFile });
+    if (fileRead.result.kind !== "fs_read_file"
+      || fileRead.result.sha256 !== createHash("sha256").update(fixtureBytes).digest("hex")
+      || fileRead.result.byteLength !== fixtureBytes.byteLength) {
+      throw new Error("App Server fs/readFile projection does not match the isolated fixture bytes");
+    }
+
+    const metadata = await requestReadOnly(4, "fs/getMetadata", { path: fixtureFile });
+    if (metadata.result.kind !== "fs_metadata" || !metadata.result.isFile
+      || metadata.result.isDirectory || metadata.result.isSymlink) {
+      throw new Error("App Server fs/getMetadata projection does not match the isolated fixture");
+    }
+
+    const directory = await requestReadOnly(5, "fs/readDirectory", { path: isolatedFixtureRoot });
+    if (directory.result.kind !== "fs_directory"
+      || !directory.result.entries.some(entry => entry.fileName === "shadow.txt" && entry.isFile)) {
+      throw new Error("App Server fs/readDirectory projection omitted the isolated fixture entry");
+    }
+
+    const watchId = "tp14-isolated-shadow-watch";
+    const watch = await requestReadOnly(6, "fs/watch", { path: isolatedFixtureRoot, watchId });
+    if (watch.result.kind !== "fs_watch" || !watch.result.path) {
+      throw new Error("App Server fs/watch projection does not match the pinned response shape");
+    }
+    const unwatch = await requestReadOnly(7, "fs/unwatch", { watchId });
+    if (unwatch.result.kind !== "fs_unwatch") {
+      throw new Error("App Server fs/unwatch projection does not match the pinned response shape");
+    }
+
     const integrity = opened.handshake.integrity;
-    if (integrity.pendingResponses !== 0 || integrity.settledResponses !== 1
+    if (integrity.pendingResponses !== 0 || integrity.settledResponses !== 6
       || integrity.duplicates !== 0 || integrity.reordered !== 0
       || integrity.activeTurns !== 0 || integrity.activeItems !== 0) {
       throw new Error(`App Server shadow integrity failed: ${JSON.stringify(integrity)}`);
@@ -83,8 +118,12 @@ try {
       codexVersion: version,
       codexSha256: executableSha256,
       handshakeState: opened.handshake.state,
-      method: normalizedResponse.method,
-      returnedThreads: result.threads.length,
+      returnedThreads: threadList.result.threads.length,
+      readOnlyMethodsVerified: [
+        "thread/list", "fs/readFile", "fs/getMetadata", "fs/readDirectory", "fs/watch", "fs/unwatch",
+      ],
+      fixtureBytes: fixtureBytes.byteLength,
+      fixtureSha256: fileRead.result.sha256,
       notificationCount,
       integrity,
       turnsCreated: 0,
@@ -95,7 +134,10 @@ try {
     await opened.transport.stop();
   }
 } finally {
-  await rm(isolatedCodexHome, { recursive: true, force: true });
+  await Promise.all([
+    rm(isolatedCodexHome, { recursive: true, force: true }),
+    rm(isolatedFixtureRoot, { recursive: true, force: true }),
+  ]);
 }
 
 function requiredArgument(name: string): string {

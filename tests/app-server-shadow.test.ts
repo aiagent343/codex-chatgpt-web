@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -238,6 +239,96 @@ describe("App Server read-only shadow handshake", () => {
       result: { data: [{ ...validModel(), supportedReasoningEfforts: [{}] }] },
     })).toThrow("model/list response decode failed");
     expect(models.state).toBe("FAILED_CLOSED");
+  });
+
+  test("decodes bounded filesystem reads and metadata as inert projections", () => {
+    const encoded = Buffer.from("shadow-bytes", "utf8").toString("base64");
+    const readFile = initializedHandshake();
+    readFile.readOnlyRequest(90, "fs/readFile", { path: "C:\\fixtures\\source.txt" });
+    expect(readFile.acceptReadOnlyResponse({ id: 90, result: { dataBase64: encoded } })).toMatchObject({
+      ok: true,
+      result: {
+        kind: "fs_read_file",
+        dataBase64: encoded,
+        byteLength: 12,
+        sha256: createHash("sha256").update("shadow-bytes").digest("hex"),
+      },
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+    });
+
+    const metadata = initializedHandshake();
+    metadata.readOnlyRequest(91, "fs/getMetadata", { path: "C:\\fixtures\\source.txt" });
+    expect(metadata.acceptReadOnlyResponse({
+      id: 91,
+      result: { createdAtMs: 100, modifiedAtMs: 200, isDirectory: false, isFile: true, isSymlink: false },
+    })).toMatchObject({
+      ok: true,
+      result: {
+        kind: "fs_metadata",
+        createdAtMs: 100,
+        modifiedAtMs: 200,
+        isDirectory: false,
+        isFile: true,
+        isSymlink: false,
+      },
+    });
+  });
+
+  test("decodes direct directory entries plus watch lifecycle responses", () => {
+    const directory = initializedHandshake();
+    directory.readOnlyRequest(92, "fs/readDirectory", { path: "C:\\fixtures" });
+    expect(directory.acceptReadOnlyResponse({
+      id: 92,
+      result: { entries: [
+        { fileName: "source.txt", isDirectory: false, isFile: true },
+        { fileName: "nested", isDirectory: true, isFile: false },
+      ] },
+    })).toMatchObject({
+      ok: true,
+      result: {
+        kind: "fs_directory",
+        entries: [
+          { fileName: "source.txt", isDirectory: false, isFile: true },
+          { fileName: "nested", isDirectory: true, isFile: false },
+        ],
+      },
+    });
+
+    const watch = initializedHandshake();
+    watch.readOnlyRequest(93, "fs/watch", { path: "C:\\fixtures", watchId: "watch-1" });
+    expect(watch.acceptReadOnlyResponse({ id: 93, result: { path: "C:\\fixtures" } })).toMatchObject({
+      ok: true,
+      result: { kind: "fs_watch", path: "C:\\fixtures" },
+    });
+
+    const unwatch = initializedHandshake();
+    unwatch.readOnlyRequest(94, "fs/unwatch", { watchId: "watch-1" });
+    expect(unwatch.acceptReadOnlyResponse({ id: 94, result: {} })).toMatchObject({
+      ok: true,
+      result: { kind: "fs_unwatch" },
+    });
+  });
+
+  test("fails closed on non-canonical, oversized, or escaping filesystem payloads", () => {
+    const invalidBase64 = initializedHandshake();
+    invalidBase64.readOnlyRequest(95, "fs/readFile", { path: "C:\\fixtures\\source.txt" });
+    expect(() => invalidBase64.acceptReadOnlyResponse({ id: 95, result: { dataBase64: "not base64" } }))
+      .toThrow("fs/readFile response decode failed");
+
+    const oversized = initializedHandshake();
+    oversized.readOnlyRequest(96, "fs/readFile", { path: "C:\\fixtures\\large.bin" });
+    expect(() => oversized.acceptReadOnlyResponse({
+      id: 96,
+      result: { dataBase64: "A".repeat(12 * 1024 * 1024) },
+    })).toThrow("fs/readFile response decode failed");
+
+    const escapingEntry = initializedHandshake();
+    escapingEntry.readOnlyRequest(97, "fs/readDirectory", { path: "C:\\fixtures" });
+    expect(() => escapingEntry.acceptReadOnlyResponse({
+      id: 97,
+      result: { entries: [{ fileName: "..\\escape", isDirectory: false, isFile: true }] },
+    })).toThrow("fs/readDirectory response decode failed");
   });
 
   test("fails closed on an unmatched read-only response", () => {

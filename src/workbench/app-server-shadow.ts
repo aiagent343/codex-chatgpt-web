@@ -119,6 +119,14 @@ export interface AppServerModelProjection {
   readonly supportedReasoningEfforts: readonly string[];
 }
 
+export interface AppServerFsDirectoryEntryProjection {
+  readonly fileName: string;
+  readonly isDirectory: boolean;
+  readonly isFile: boolean;
+}
+
+export const MAX_APP_SERVER_SHADOW_FILE_BYTES = 8 * 1024 * 1024;
+
 export type AppServerShadowProjectedResult =
   | Readonly<{
     kind: "thread_list";
@@ -131,7 +139,24 @@ export type AppServerShadowProjectedResult =
     kind: "model_list";
     models: readonly AppServerModelProjection[];
     nextCursor: string | null;
-  }>;
+  }>
+  | Readonly<{
+    kind: "fs_read_file";
+    dataBase64: string;
+    byteLength: number;
+    sha256: string;
+  }>
+  | Readonly<{
+    kind: "fs_metadata";
+    createdAtMs: number;
+    modifiedAtMs: number;
+    isDirectory: boolean;
+    isFile: boolean;
+    isSymlink: boolean;
+  }>
+  | Readonly<{ kind: "fs_directory"; entries: readonly AppServerFsDirectoryEntryProjection[] }>
+  | Readonly<{ kind: "fs_watch"; path: string }>
+  | Readonly<{ kind: "fs_unwatch" }>;
 
 const READ_ONLY_METHOD_SET: ReadonlySet<string> = new Set(APP_SERVER_SHADOW_READ_ONLY_METHODS);
 const NOTIFICATION_METHOD_SET: ReadonlySet<string> = new Set(APP_SERVER_SHADOW_NOTIFICATION_METHODS);
@@ -262,6 +287,35 @@ function projectModel(value: unknown): AppServerModelProjection {
   });
 }
 
+function projectReadFile(value: Record<string, unknown>): Extract<AppServerShadowProjectedResult, { kind: "fs_read_file" }> {
+  const dataBase64 = stringField(value, "dataBase64");
+  const maxEncodedLength = Math.ceil(MAX_APP_SERVER_SHADOW_FILE_BYTES / 3) * 4;
+  if (dataBase64.length > maxEncodedLength) throw new Error("dataBase64 exceeds the bounded shadow file limit");
+  const bytes = Buffer.from(dataBase64, "base64");
+  if (bytes.toString("base64") !== dataBase64) throw new Error("dataBase64 must be canonical base64");
+  if (bytes.byteLength > MAX_APP_SERVER_SHADOW_FILE_BYTES) throw new Error("decoded file exceeds the bounded shadow file limit");
+  return Object.freeze({
+    kind: "fs_read_file",
+    dataBase64,
+    byteLength: bytes.byteLength,
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+  });
+}
+
+function projectDirectoryEntry(value: unknown): AppServerFsDirectoryEntryProjection {
+  if (!isRecord(value)) throw new Error("directory entry must be an object");
+  const fileName = stringField(value, "fileName", true);
+  if (fileName === "." || fileName === ".." || fileName.includes("/") || fileName.includes("\\")
+    || fileName.includes("\0")) {
+    throw new Error("fileName must be a direct child name");
+  }
+  return Object.freeze({
+    fileName,
+    isDirectory: booleanField(value, "isDirectory"),
+    isFile: booleanField(value, "isFile"),
+  });
+}
+
 function decodeReadOnlyResult(method: ReadOnlyShadowMethod, value: unknown): AppServerShadowProjectedResult {
   if (!isRecord(value)) throw new Error("result must be an object");
   if (method === "thread/list") {
@@ -282,6 +336,27 @@ function decodeReadOnlyResult(method: ReadOnlyShadowMethod, value: unknown): App
       nextCursor: nullableCursor(value, "nextCursor"),
     });
   }
+  if (method === "fs/readFile") return projectReadFile(value);
+  if (method === "fs/getMetadata") {
+    return Object.freeze({
+      kind: "fs_metadata",
+      createdAtMs: integerField(value, "createdAtMs"),
+      modifiedAtMs: integerField(value, "modifiedAtMs"),
+      isDirectory: booleanField(value, "isDirectory"),
+      isFile: booleanField(value, "isFile"),
+      isSymlink: booleanField(value, "isSymlink"),
+    });
+  }
+  if (method === "fs/readDirectory") {
+    return Object.freeze({
+      kind: "fs_directory",
+      entries: Object.freeze(arrayField(value, "entries").map(projectDirectoryEntry)),
+    });
+  }
+  if (method === "fs/watch") {
+    return Object.freeze({ kind: "fs_watch", path: stringField(value, "path", true) });
+  }
+  if (method === "fs/unwatch") return Object.freeze({ kind: "fs_unwatch" });
   throw new Error(`fixed response decoder is not installed for ${method}`);
 }
 
