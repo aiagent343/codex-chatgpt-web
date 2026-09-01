@@ -840,6 +840,22 @@ describe("ChatGPT outer-native harness v3", () => {
 
     const rawToolFrame = `${begin}[[[DECISION_TOOL_CALL]]]raw [[[DECISION_FINAL]]] $() _ \\ \" text${end}`;
     expect(chatGptProtocolTextFromDom(rawToolFrame, "<p>mutated</p>")).toBe(rawToolFrame);
+
+    const verifierNonce = "fedcba9876543210fedcba9876543210";
+    const verifierContent = [
+      `<ZLP_VERIFY nonce="${verifierNonce}">`,
+      "<RESULT>PASS</RESULT>",
+      "<REASON_CODE>artifact_contract_satisfied</REASON_CODE>",
+      "<GAPS>NONE</GAPS>",
+      `</ZLP_VERIFY nonce="${verifierNonce}">`,
+    ].join("\n");
+    const verifierFrame = `${begin}[[[DECISION_FINAL]]]${finalBegin}${verifierContent}${finalEnd}${end}`;
+    const verifierHtml = `<p>${begin}[[[DECISION_FINAL]]]${finalBegin}${verifierContent}${finalEnd}${end}</p>`;
+    expect(chatGptProtocolTextFromDom(verifierFrame, verifierHtml)).toBe(verifierFrame);
+    expect(parseNativeToolRelayFrame(verifierFrame, nonce, parsed())).toMatchObject({
+      type: "final",
+      content: verifierContent,
+    });
   });
 
   test("buffers citation hydration, tolerates later markup-only rewrites, and rejects text rewrites", () => {

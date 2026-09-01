@@ -44,6 +44,7 @@ export function chatGptHtmlToMarkdown(html: string): string {
 const NATIVE_RELAY_FINAL_DECISION_MARKER = "[[[DECISION_FINAL]]]";
 const NATIVE_RELAY_PROTOCOL_MARKER = /\[\[\[[A-Z0-9_]+(?::[a-f0-9]{32})?\]\]\]/g;
 const NATIVE_RELAY_FINAL_ENVELOPE = /^\s*\[\[\[JDCLOUD_NATIVE_RELAY_V4_BEGIN:[a-f0-9]{32}\]\]\]\s*\[\[\[DECISION_FINAL\]\]\]/;
+const NATIVE_RELAY_VERIFIER_FINAL_ENVELOPE = /^\s*\[\[\[JDCLOUD_NATIVE_RELAY_V4_BEGIN:[a-f0-9]{32}\]\]\]\s*\[\[\[DECISION_FINAL\]\]\]\s*\[\[\[FINAL_BEGIN:[a-f0-9]{32}\]\]\]\s*<ZLP_VERIFY\s+nonce="[a-f0-9]{32}">/;
 
 /**
  * Keeps native tool-call frames byte-for-byte lossless while restoring Markdown structure inside
@@ -54,6 +55,9 @@ const NATIVE_RELAY_FINAL_ENVELOPE = /^\s*\[\[\[JDCLOUD_NATIVE_RELAY_V4_BEGIN:[a-
  */
 export function chatGptProtocolTextFromDom(protocolText: string, html: string): string {
   if (!NATIVE_RELAY_FINAL_ENVELOPE.test(protocolText)) return protocolText;
+  // The completion verifier's inner envelope is itself a byte-exact machine protocol, not
+  // user-facing Markdown. Turndown would escape identifiers such as ZLP_VERIFY and REASON_CODE.
+  if (NATIVE_RELAY_VERIFIER_FINAL_ENVELOPE.test(protocolText)) return protocolText;
 
   const markers = [...new Set(protocolText.match(NATIVE_RELAY_PROTOCOL_MARKER) ?? [])];
   if (!markers.includes(NATIVE_RELAY_FINAL_DECISION_MARKER)) return protocolText;
