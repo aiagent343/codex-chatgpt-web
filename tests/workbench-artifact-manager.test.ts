@@ -53,12 +53,7 @@ describe("Workbench PPTX integration", () => {
     const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
     const artifacts = new ArtifactService(database, join(root, "artifacts"));
     const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b09082e";
-    const runner: CodexRunner = {
-      cliVersion: "0.146.1",
-      async runTurn(options, emit) {
-        expect(options.artifactType).toBe("markdown");
-        await emit({ type: "thread.started", thread_id: threadId });
-        await emit({ type: "item.completed", item: { id: "architecture", type: "agent_message", text: `# 可恢复 Agent 架构
+    const markdown = `# 可恢复 Agent 架构
 
 ## 目标与范围
 Codex Harness 是唯一语义 Agent。
@@ -77,7 +72,13 @@ Harness 独占授权，网页模型不能越权。
 
 ## 测试与验收
 oracle 与 independent verifier 共同闭环。
-` } });
+`;
+    const runner: CodexRunner = {
+      cliVersion: "0.146.1",
+      async runTurn(options, emit) {
+        expect(options.artifactType).toBe("markdown");
+        await emit({ type: "thread.started", thread_id: threadId });
+        await emit({ type: "item.completed", item: { id: "architecture", type: "agent_message", text: markdown } });
         return { exitCode: 0, threadId, stderr: "", cancelled: false };
       },
     };
@@ -89,7 +90,7 @@ oracle 与 independent verifier 共同闭环。
       type: "markdown", status: "ready", backend: "deterministic-markdown", slideCount: null,
     });
     expect(database.listMessages(owner.id).find(message => message.eventType === "ASSISTANT")?.content)
-      .toContain("Markdown 架构文档已生成");
+      .toBe(markdown);
     database.close();
   });
 

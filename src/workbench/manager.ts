@@ -1164,7 +1164,12 @@ export class ConversationManager {
           const framedPlan = activeMissionId ? this.autonomousMode?.isFramedPlan(activeMissionId, assistantText) : false;
           if (!framedPlan && artifact && this.artifacts) {
             const completion = await this.artifacts.finishFromAssistant(artifact, assistantText);
-            assistantText = completion.displayText || `产物已生成：${completion.record.filename}`;
+            // A Markdown artifact is also the requested final output contract. Keep its original
+            // semantic bytes for Mission verification and publication; the short display marker is
+            // only appropriate for binary artifacts such as PPTX.
+            if (artifact.type !== "markdown") {
+              assistantText = completion.displayText || `产物已生成：${completion.record.filename}`;
+            }
             this.logger.write("info", "artifact.completed", {
               conversationId: conversation.id,
               runId,
