@@ -7,10 +7,10 @@ import type { CodexJsonEvent } from "../src/workbench/types";
 
 const PINNED_CODEX_VERSION = "codex-cli 0.146.1";
 const PINNED_CODEX_SHA256 = "AE9D865F3D346A1A2A60C4E84775622D74E3E7EF53E0DEDE9C68B81EAB306CCA";
-const EXPECTED_FINAL_TEXT = "TP14_TOOL_DIFF_PLAN_OK:A6F9286-R1";
+const EXPECTED_FINAL_TEXT = "TP14_TOOL_DIFF_PLAN_OK:02ADD85-R1";
 const EXPECTED_FILE_NAME = "TP14_SHADOW_FIXTURE.txt";
 const EXPECTED_FILE_BYTES = Buffer.from(
-  "TP14_TOOL_DIFF_PLAN_FIXTURE\nSOURCE=A6F9286\nSCOPE=ISOLATED_WORKSPACE\n",
+  "TP14_TOOL_DIFF_PLAN_FIXTURE\nSOURCE=02ADD85\nSCOPE=ISOLATED_WORKSPACE\n",
   "utf8",
 );
 const TURN_TIMEOUT_MS = 16 * 60_000;
@@ -54,7 +54,7 @@ try {
 1. Use update_plan to create and then complete a short two-step plan.
 2. Use apply_patch to create exactly one file named ${EXPECTED_FILE_NAME} with these exact UTF-8 bytes:
 TP14_TOOL_DIFF_PLAN_FIXTURE
-SOURCE=A6F9286
+SOURCE=02ADD85
 SCOPE=ISOLATED_WORKSPACE
 3. Run exactly one read-only shell command to calculate that file's SHA-256. Do not modify any other file, do not browse, and do not access anything outside the current workspace.
 4. After the plan is completed, return exactly this single line and no explanation:
