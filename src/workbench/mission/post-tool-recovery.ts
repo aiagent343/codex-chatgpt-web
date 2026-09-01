@@ -556,6 +556,7 @@ export class PostToolRecoveryCoordinator {
         bytesBase64: value.expected!.expectedBytesBase64, sha256: value.expected!.expectedBytesSha256,
         byteLength: value.expected!.expectedByteLength, source: value.expected!.expectedBytesSource }));
     const envelope = { schemaVersion: 2, missionId, attemptId: activeAttempt.id,
+      originalGoal: mission.goal,
       contractId: contract.contractId, contractVersion: contract.contractVersion, canonicalTargets,
       allowedWriteTargets, authoritativeExpectedBytes,
       gaps: result.gaps, completedEvidence, repairAttempt: result.repairAttempt + 1 };
@@ -569,7 +570,8 @@ export class PostToolRecoveryCoordinator {
         "Use the normal Codex agent loop to decide whether and how to satisfy the gaps. The Runtime has not selected a command, API, path-discovery method, tool, or implementation strategy.",
         "Exact completed operation identities remain protected from physical redispatch by the operation ledger.",
         "A completedEvidence entry with trustedForVerification=false is retained for audit and replay protection, but cannot satisfy a gap. Obtain new trustworthy authoritative evidence when the gap requires evidence; changing prose or repeating another failed command is not progress.",
-        "When the goal is satisfied, provide a complete corrected final answer.",
+        "The authoritative original user goal is preserved in envelope.originalGoal. Re-read it before answering.",
+        "When the goal is satisfied, provide a complete corrected final answer that satisfies the full original output contract. Do not return only a delta, confirmation, completion marker, or description of the repair.",
         `<verification_gap_repair>${JSON.stringify(envelope)}</verification_gap_repair>`,
       ].join("\n"), };
   }

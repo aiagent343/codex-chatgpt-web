@@ -1521,7 +1521,8 @@ Deterministic and independent verification.
     const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(root, "workbench.log")),
       undefined, recovery);
     const conversation = manager.createConversation({ cwd: root, model: "chatgpt-web/high" });
-    await manager.submitTurn(conversation.id, "创建 result.txt，内容必须 VERIFY_ME_20260812");
+    const originalGoal = "创建 result.txt，内容必须 VERIFY_ME_20260812";
+    await manager.submitTurn(conversation.id, originalGoal);
     const started = Date.now();
     while (manager.activeTurnCount() > 0) {
       if (Date.now() - started > 3_000) throw new Error("Phase 5 manager repair timed out");
@@ -1530,6 +1531,10 @@ Deterministic and independent verification.
     const messages = database.listMessages(conversation.id);
     expect(calls).toBe(3);
     expect(prompts[1]).toContain("result.txt");
+    expect(prompts[1]).toContain("full original output contract");
+    const repairEnvelope = /<verification_gap_repair>(.+)<\/verification_gap_repair>/s.exec(prompts[1]!)?.[1];
+    expect(repairEnvelope).toBeTruthy();
+    expect(JSON.parse(repairEnvelope!).originalGoal).toBe(originalGoal);
     expect(messages.filter(value => value.eventType === "ASSISTANT").map(value => value.content))
       .toEqual(["已创建并核对 result.txt，内容为 VERIFY_ME_20260812。"]);
     expect(messages.some(value => value.metadata.code === "mission_gap_repair")).toBe(true);
