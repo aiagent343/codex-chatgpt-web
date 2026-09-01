@@ -68,6 +68,24 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (isRecord(value)) {
+    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+function requiredString(record: Record<string, unknown>, key: string): string | null {
+  const value = record[key];
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function nestedId(record: Record<string, unknown>, key: string): string | null {
+  const nested = record[key];
+  return isRecord(nested) ? requiredString(nested, "id") : null;
+}
+
 export function assertPinnedAppServerProtocol(
   observed: AppServerProtocolIdentity,
 ): AppServerProtocolIdentity {
@@ -85,6 +103,13 @@ export class AppServerShadowHandshake {
   private handshakeState: AppServerShadowHandshakeState = "READY_TO_INITIALIZE";
   private initializeRequestId: RequestId | null = null;
   private observationOrdinal = 0;
+  private readonly pendingReadRequests = new Map<RequestId, ReadOnlyShadowMethod>();
+  private readonly settledReadRequests = new Set<RequestId>();
+  private readonly seenNotificationKeys = new Set<string>();
+  private readonly activeTurnKeys = new Set<string>();
+  private readonly activeItemKeys = new Set<string>();
+  private duplicateCount = 0;
+  private reorderedCount = 0;
 
   constructor(protocol: AppServerProtocolIdentity) {
     assertPinnedAppServerProtocol(protocol);
@@ -92,6 +117,17 @@ export class AppServerShadowHandshake {
 
   get state(): AppServerShadowHandshakeState {
     return this.handshakeState;
+  }
+
+  get integrity() {
+    return Object.freeze({
+      pendingResponses: this.pendingReadRequests.size,
+      settledResponses: this.settledReadRequests.size,
+      duplicates: this.duplicateCount,
+      reordered: this.reorderedCount,
+      activeTurns: this.activeTurnKeys.size,
+      activeItems: this.activeItemKeys.size,
+    });
   }
 
   initialize(id: RequestId) {
@@ -153,7 +189,49 @@ export class AppServerShadowHandshake {
     if (!isRecord(params)) {
       return this.fail("App Server read-only request params must be an object");
     }
-    return { id, method: method as ReadOnlyShadowMethod, params };
+    if (this.pendingReadRequests.has(id) || this.settledReadRequests.has(id)) {
+      this.duplicateCount += 1;
+      return this.fail(`App Server duplicate read-only request id: ${String(id)}`);
+    }
+    const readOnlyMethod = method as ReadOnlyShadowMethod;
+    this.pendingReadRequests.set(id, readOnlyMethod);
+    return { id, method: readOnlyMethod, params };
+  }
+
+  acceptReadOnlyResponse(message: unknown) {
+    if (this.handshakeState !== "INITIALIZED_READ_ONLY") {
+      return this.fail("App Server read-only response arrived before initialization");
+    }
+    if (!isRecord(message) || (typeof message.id !== "string" && typeof message.id !== "number")) {
+      return this.fail("App Server read-only response does not match the pinned schema");
+    }
+    const id = message.id;
+    if (this.settledReadRequests.has(id)) {
+      this.duplicateCount += 1;
+      return this.fail(`App Server duplicate read-only response: ${String(id)}`);
+    }
+    const method = this.pendingReadRequests.get(id);
+    if (!method) {
+      this.reorderedCount += 1;
+      return this.fail(`App Server unmatched read-only response: ${String(id)}`);
+    }
+    const hasResult = Object.prototype.hasOwnProperty.call(message, "result");
+    const hasError = Object.prototype.hasOwnProperty.call(message, "error");
+    if (hasResult === hasError || (hasError && !isRecord(message.error))) {
+      return this.fail("App Server read-only response has an invalid result/error shape");
+    }
+    this.pendingReadRequests.delete(id);
+    this.settledReadRequests.add(id);
+    const common = {
+      source: "codex_app_server_shadow" as const,
+      requestId: id,
+      method,
+      shadowOnly: true as const,
+      mayDriveSideEffects: false as const,
+    };
+    return hasResult
+      ? Object.freeze({ ...common, ok: true as const, result: message.result })
+      : Object.freeze({ ...common, ok: false as const, error: message.error });
   }
 
   observeServerMessage(message: unknown) {
@@ -169,6 +247,13 @@ export class AppServerShadowHandshake {
     if (!NOTIFICATION_METHOD_SET.has(message.method)) {
       return this.fail(`App Server notification is not supported by the pinned shadow: ${message.method}`);
     }
+    const notificationKey = canonicalJson(message);
+    if (this.seenNotificationKeys.has(notificationKey)) {
+      this.duplicateCount += 1;
+      return this.fail(`App Server duplicate App Server notification: ${message.method}`);
+    }
+    this.seenNotificationKeys.add(notificationKey);
+    this.trackLifecycle(message.method as ShadowNotificationMethod, message.params);
     this.observationOrdinal += 1;
     return Object.freeze({
       source: "codex_app_server_shadow" as const,
@@ -178,6 +263,48 @@ export class AppServerShadowHandshake {
       shadowOnly: true as const,
       mayDriveSideEffects: false as const,
     });
+  }
+
+  private trackLifecycle(method: ShadowNotificationMethod, params: Record<string, unknown>): void {
+    if (method === "turn/started" || method === "turn/completed") {
+      const threadId = requiredString(params, "threadId");
+      const turnId = nestedId(params, "turn");
+      if (!threadId || !turnId) return this.reordered(`App Server out-of-order ${method}: missing identity`);
+      const turnKey = `${threadId}\u0000${turnId}`;
+      if (method === "turn/started") {
+        if (this.activeTurnKeys.has(turnKey)) return this.reordered(`App Server out-of-order turn/started: ${turnId}`);
+        this.activeTurnKeys.add(turnKey);
+        return;
+      }
+      if (!this.activeTurnKeys.has(turnKey)) return this.reordered(`App Server out-of-order turn/completed: ${turnId}`);
+      const activeItemPrefix = `${turnKey}\u0000`;
+      if ([...this.activeItemKeys].some(key => key.startsWith(activeItemPrefix))) {
+        return this.reordered(`App Server out-of-order turn/completed with active items: ${turnId}`);
+      }
+      this.activeTurnKeys.delete(turnKey);
+      return;
+    }
+    if (method === "item/started" || method === "item/completed") {
+      const threadId = requiredString(params, "threadId");
+      const turnId = requiredString(params, "turnId");
+      const itemId = nestedId(params, "item");
+      if (!threadId || !turnId || !itemId) return this.reordered(`App Server out-of-order ${method}: missing identity`);
+      const turnKey = `${threadId}\u0000${turnId}`;
+      const itemKey = `${turnKey}\u0000${itemId}`;
+      if (!this.activeTurnKeys.has(turnKey)) return this.reordered(`App Server out-of-order ${method}: inactive turn ${turnId}`);
+      if (method === "item/started") {
+        if (this.activeItemKeys.has(itemKey)) return this.reordered(`App Server out-of-order item/started: ${itemId}`);
+        this.activeItemKeys.add(itemKey);
+        return;
+      }
+      if (!this.activeItemKeys.has(itemKey)) return this.reordered(`App Server out-of-order item/completed: ${itemId}`);
+      this.activeItemKeys.delete(itemKey);
+    }
+  }
+
+  private reordered(message: string): never {
+    this.reorderedCount += 1;
+    return this.fail(message);
   }
 
   private fail(message: string): never {

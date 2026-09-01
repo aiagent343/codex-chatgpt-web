@@ -107,9 +107,9 @@ describe("App Server read-only shadow handshake", () => {
       mayDriveSideEffects: false,
     });
     expect(handshake.observeServerMessage({
-      method: "item/completed",
-      params: { threadId: "thread-1", turnId: "turn-1", item: { id: "item-1", type: "agentMessage" } },
-    })).toMatchObject({ ordinal: 2, method: "item/completed", shadowOnly: true, mayDriveSideEffects: false });
+      method: "turn/plan/updated",
+      params: { threadId: "thread-1", turnId: "turn-1", plan: [] },
+    })).toMatchObject({ ordinal: 2, method: "turn/plan/updated", shadowOnly: true, mayDriveSideEffects: false });
   });
 
   test("fails closed instead of answering App Server approval or tool requests", () => {
@@ -121,6 +121,80 @@ describe("App Server read-only shadow handshake", () => {
     })).toThrow("server request is forbidden");
     expect(handshake.state).toBe("FAILED_CLOSED");
     expect(handshake.sideEffectsAllowed).toBe(false);
+  });
+
+  test("correlates each read-only response exactly once", () => {
+    const handshake = initializedHandshake();
+    handshake.readOnlyRequest(70, "thread/list", { limit: 5 });
+    expect(handshake.acceptReadOnlyResponse({ id: 70, result: { data: [], nextCursor: null } })).toEqual({
+      source: "codex_app_server_shadow",
+      requestId: 70,
+      method: "thread/list",
+      ok: true,
+      result: { data: [], nextCursor: null },
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+    });
+    expect(handshake.integrity).toMatchObject({ pendingResponses: 0, settledResponses: 1, duplicates: 0, reordered: 0 });
+    expect(() => handshake.acceptReadOnlyResponse({ id: 70, result: { data: [] } }))
+      .toThrow("duplicate read-only response");
+    expect(handshake.state).toBe("FAILED_CLOSED");
+  });
+
+  test("fails closed on an unmatched read-only response", () => {
+    const handshake = initializedHandshake();
+    expect(() => handshake.acceptReadOnlyResponse({ id: 999, result: {} }))
+      .toThrow("unmatched read-only response");
+    expect(handshake.integrity.reordered).toBe(1);
+    expect(handshake.state).toBe("FAILED_CLOSED");
+  });
+
+  test("accepts ordered turn/item lifecycles with zero duplicate or reorder evidence", () => {
+    const handshake = initializedHandshake();
+    handshake.observeServerMessage({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } },
+    });
+    handshake.observeServerMessage({
+      method: "item/started",
+      params: { threadId: "thread-1", turnId: "turn-1", item: { id: "item-1", type: "agentMessage" } },
+    });
+    handshake.observeServerMessage({
+      method: "item/completed",
+      params: { threadId: "thread-1", turnId: "turn-1", item: { id: "item-1", type: "agentMessage" } },
+    });
+    expect(handshake.observeServerMessage({
+      method: "turn/completed",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "completed" } },
+    })).toMatchObject({ ordinal: 4, method: "turn/completed" });
+    expect(handshake.integrity).toEqual({
+      pendingResponses: 0,
+      settledResponses: 0,
+      duplicates: 0,
+      reordered: 0,
+      activeTurns: 0,
+      activeItems: 0,
+    });
+  });
+
+  test("detects duplicate and out-of-order lifecycle notifications", () => {
+    const duplicate = initializedHandshake();
+    const started = {
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } },
+    };
+    duplicate.observeServerMessage(started);
+    expect(() => duplicate.observeServerMessage(started)).toThrow("duplicate App Server notification");
+    expect(duplicate.integrity.duplicates).toBe(1);
+    expect(duplicate.state).toBe("FAILED_CLOSED");
+
+    const reordered = initializedHandshake();
+    expect(() => reordered.observeServerMessage({
+      method: "item/completed",
+      params: { threadId: "thread-1", turnId: "turn-1", item: { id: "item-1", type: "agentMessage" } },
+    })).toThrow("out-of-order item/completed");
+    expect(reordered.integrity.reordered).toBe(1);
+    expect(reordered.state).toBe("FAILED_CLOSED");
   });
 });
 
