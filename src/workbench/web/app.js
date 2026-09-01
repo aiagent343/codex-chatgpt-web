@@ -304,7 +304,7 @@ function messageElement(message, toolOutputs) {
   } else if (message.eventType === "ARTIFACT") {
     const artifact = message.metadata;
     const card = document.createElement("section");
-    card.className = `artifact-card ${artifact.status}${artifact.exists ? "" : " missing"}`;
+    card.className = `artifact-card ${artifact.status}${artifact.status === "ready" && !artifact.exists ? " missing" : ""}`;
     const icon = document.createElement("div");
     icon.className = "artifact-icon";
     icon.textContent = artifact.type === "markdown" ? "MD" : "PPTX";
@@ -320,6 +320,8 @@ function messageElement(message, toolOutputs) {
     const sha = artifact.sha256 ? `SHA-256 ${artifact.sha256.slice(0, 12)}…` : "";
     meta.textContent = artifact.status === "generating"
       ? (artifact.type === "markdown" ? "正在生成可下载架构文档…" : "正在生成可编辑演示文稿…")
+      : artifact.status === "verifying" ? "正在验证产物…"
+        : artifact.status === "removed" ? "文件已移除；登记与哈希保留供审计"
       : artifact.status === "failed" ? (artifact.error || "生成失败")
         : artifact.exists ? [slides, size, sha].filter(Boolean).join(" · ") : "文件已被移动或删除";
     detail.append(name, meta);
@@ -351,6 +353,19 @@ function messageElement(message, toolOutputs) {
       try { await api(`/api/conversations/${artifact.conversationId}/artifacts/${artifact.id}/reveal`, { method: "POST", body: "{}" }); }
       catch (error) { showToast(error.message, true); void refreshCurrent(artifact.conversationId); }
     }));
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "artifact-action";
+    remove.textContent = "移除文件";
+    remove.disabled = !["ready", "failed"].includes(artifact.status);
+    remove.addEventListener("click", async () => {
+      try {
+        await api(`/api/conversations/${artifact.conversationId}/artifacts/${artifact.id}`, { method: "DELETE" });
+        showToast("文件已移除，登记记录保留");
+        void refreshCurrent(artifact.conversationId);
+      } catch (error) { showToast(error.message, true); void refreshCurrent(artifact.conversationId); }
+    });
+    actions.append(remove);
     card.append(icon, detail, actions);
     body.append(card);
   } else if (message.eventType === "TOOL_OUTPUT") {

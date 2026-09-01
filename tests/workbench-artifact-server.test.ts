@@ -30,6 +30,7 @@ describe("Workbench artifact HTTP API", () => {
     const rootResponse = await fetch(handle.url);
     const html = await rootResponse.text();
     const cookie = rootResponse.headers.get("set-cookie")!.split(";", 1)[0]!;
+    const csrf = /name="workbench-csrf" content="([^"]+)"/.exec(html)![1]!;
     const owner = database.createConversation({ cwd: process.cwd(), model: "chatgpt-web/medium", effort: "high" });
     const other = database.createConversation({ cwd: process.cwd(), model: "chatgpt-web/medium", effort: "high" });
     const turnId = crypto.randomUUID();
@@ -94,6 +95,23 @@ Checkpoint 支持同线程恢复。
       `inline; filename*=UTF-8''${encodeURIComponent("报告Injected_architecture.md")}`,
     );
     expect(await markdownDownload.text()).toContain("# 下载测试架构");
+    const markdownHash = database.getArtifact(markdownPrepared.artifactId)!.sha256;
+    const removed = await fetch(
+      `${handle.url}/api/conversations/${owner.id}/artifacts/${markdownPrepared.artifactId}`,
+      { method: "DELETE", headers: new Headers({ cookie, origin: handle.url, "x-workbench-csrf": csrf }) },
+    );
+    expect(removed.status).toBe(204);
+    expect(database.getArtifact(markdownPrepared.artifactId)).toMatchObject({
+      status: "removed",
+      sha256: markdownHash,
+    });
+    expect(existsSync(markdown.record.absolutePath)).toBe(false);
+    expect((await fetch(
+      `${handle.url}/api/conversations/${owner.id}/artifacts/${markdownPrepared.artifactId}/download`, { headers },
+    )).status).toBe(410);
+    const app = await (await fetch(`${handle.url}/assets/app.js`)).text();
+    expect(app).toContain("文件已移除；登记与哈希保留供审计");
+    expect(app).toContain('method: "DELETE"');
     expect((await fetch(`${handle.url}/api/conversations/${other.id}/artifacts/${prepared.artifactId}/download`, { headers })).status).toBe(404);
     expect((await fetch(`${handle.url}/api/artifacts/download?path=${encodeURIComponent(output)}`, { headers })).status).toBe(404);
     expect(html).toContain("workbench-csrf");

@@ -148,6 +148,7 @@ button { color: inherit; }
 }
 .artifact-card.generating { border-color: var(--line-strong); }
 .artifact-card.failed, .artifact-card.missing { border-color: #513238; background: #211719; }
+.artifact-card.removed { border-style: dashed; opacity: .82; }
 .artifact-icon {
   display: grid; place-items: center; width: 46px; height: 46px; border-radius: 10px;
   color: #10201e; background: var(--accent); font: 800 10px/1 ui-monospace, SFMono-Regular, Consolas, monospace;

@@ -360,6 +360,21 @@ export class ArtifactService {
     return record;
   }
 
+  remove(conversationId: string, artifactId: string): ArtifactRecord {
+    const record = this.requireOwned(conversationId, artifactId);
+    if (record.status === "removed") return record;
+    if (record.status === "generating" || record.status === "verifying") {
+      throw new Error("Active artifact generation cannot be removed");
+    }
+    try { unlinkSync(record.absolutePath); }
+    catch (error) {
+      if (existsSync(record.absolutePath)) throw error;
+    }
+    const removed = this.database.updateArtifact(record.id, { status: "removed", error: null });
+    if (!removed) throw new Error("Artifact registry row disappeared during removal");
+    return removed;
+  }
+
   requireById(artifactId: string): ArtifactRecord {
     const record = this.database.getArtifact(artifactId);
     if (!record) throw new Error("Artifact not found");

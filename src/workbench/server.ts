@@ -169,6 +169,12 @@ function requestArtifactIds(pathname: string, action: "download" | "open" | "rev
   return { conversationId: match[1]!, artifactId: match[2]! };
 }
 
+function requestOwnedArtifactIds(pathname: string): { conversationId: string; artifactId: string } | null {
+  const match = /^\/api\/conversations\/([^/]+)\/artifacts\/([^/]+)$/.exec(pathname);
+  if (!match || !UUID_PATTERN.test(match[1]!) || !UUID_PATTERN.test(match[2]!)) return null;
+  return { conversationId: match[1]!, artifactId: match[2]! };
+}
+
 function requestAttachmentIds(pathname: string): { conversationId: string; attachmentId: string } | null {
   const match = /^\/api\/conversations\/([^/]+)\/attachments\/([^/]+)$/.exec(pathname);
   if (!match || !UUID_PATTERN.test(match[1]!) || !UUID_PATTERN.test(match[2]!)) return null;
@@ -531,6 +537,19 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
         const attachmentIds = requestAttachmentIds(url.pathname);
         if (attachmentIds && req.method === "DELETE") {
           attachments.removeUnsubmitted(attachmentIds.conversationId, attachmentIds.attachmentId);
+          return new Response(null, { status: 204, headers: securityHeaders() });
+        }
+        const ownedArtifactIds = requestOwnedArtifactIds(url.pathname);
+        if (ownedArtifactIds && req.method === "DELETE") {
+          try { artifacts.remove(ownedArtifactIds.conversationId, ownedArtifactIds.artifactId); }
+          catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            if (message.includes("not found")) throw new WorkbenchError("Artifact not found", 404, "artifact_not_found");
+            if (message.includes("cannot be removed")) {
+              throw new WorkbenchError(message, 409, "artifact_active");
+            }
+            throw error;
+          }
           return new Response(null, { status: 204, headers: securityHeaders() });
         }
         const stopConversationId = requestConversationId(url.pathname, "stop");
