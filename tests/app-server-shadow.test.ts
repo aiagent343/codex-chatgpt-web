@@ -73,4 +73,68 @@ describe("App Server read-only shadow handshake", () => {
     })).toThrow("App Server version mismatch");
     expect(wrongVersion.state).toBe("FAILED_CLOSED");
   });
+
+  test("allows only the pinned read-only request surface after initialization", () => {
+    const handshake = initializedHandshake();
+    expect(handshake.readOnlyRequest(51, "thread/list", { limit: 20 })).toEqual({
+      id: 51,
+      method: "thread/list",
+      params: { limit: 20 },
+    });
+    expect(handshake.readOnlyRequest(52, "thread/read", { threadId: "thread-1", includeTurns: true }))
+      .toMatchObject({ id: 52, method: "thread/read" });
+    expect(handshake.readOnlyRequest(53, "model/list", {})).toEqual({ id: 53, method: "model/list", params: {} });
+    expect(handshake.readOnlyRequest(54, "fs/watch", { path: "C:\\fixtures" }))
+      .toEqual({ id: 54, method: "fs/watch", params: { path: "C:\\fixtures" } });
+    expect(handshake.readOnlyRequest(55, "fs/unwatch", { watchId: "watch-1" }))
+      .toMatchObject({ method: "fs/unwatch" });
+
+    expect(() => handshake.readOnlyRequest(56, "turn/start", {})).toThrow("not allowed in read-only shadow");
+    expect(handshake.state).toBe("FAILED_CLOSED");
+  });
+
+  test("normalizes lifecycle notifications as inert shadow observations", () => {
+    const handshake = initializedHandshake();
+    expect(handshake.observeServerMessage({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } },
+    })).toEqual({
+      source: "codex_app_server_shadow",
+      ordinal: 1,
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } },
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+    });
+    expect(handshake.observeServerMessage({
+      method: "item/completed",
+      params: { threadId: "thread-1", turnId: "turn-1", item: { id: "item-1", type: "agentMessage" } },
+    })).toMatchObject({ ordinal: 2, method: "item/completed", shadowOnly: true, mayDriveSideEffects: false });
+  });
+
+  test("fails closed instead of answering App Server approval or tool requests", () => {
+    const handshake = initializedHandshake();
+    expect(() => handshake.observeServerMessage({
+      id: 90,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "thread-1", turnId: "turn-1", itemId: "item-1" },
+    })).toThrow("server request is forbidden");
+    expect(handshake.state).toBe("FAILED_CLOSED");
+    expect(handshake.sideEffectsAllowed).toBe(false);
+  });
 });
+
+function initializedHandshake(): AppServerShadowHandshake {
+  const handshake = new AppServerShadowHandshake(pinnedIdentity);
+  handshake.initialize(1);
+  handshake.acceptInitializeResponse({
+    id: 1,
+    result: {
+      codexHome: "C:\\Users\\PC\\.codex",
+      platformFamily: "windows",
+      platformOs: "windows",
+      userAgent: "codex_cli_rs/0.146.1",
+    },
+  });
+  return handshake;
+}

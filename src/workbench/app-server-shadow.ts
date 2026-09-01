@@ -18,6 +18,52 @@ export type AppServerShadowHandshakeState =
 
 type RequestId = string | number;
 
+export const APP_SERVER_SHADOW_READ_ONLY_METHODS = Object.freeze([
+  "thread/list",
+  "thread/loaded/list",
+  "thread/read",
+  "model/list",
+  "fs/readFile",
+  "fs/getMetadata",
+  "fs/readDirectory",
+  "fs/watch",
+  "fs/unwatch",
+] as const);
+
+export const APP_SERVER_SHADOW_NOTIFICATION_METHODS = Object.freeze([
+  "error",
+  "warning",
+  "thread/started",
+  "thread/status/changed",
+  "thread/closed",
+  "thread/tokenUsage/updated",
+  "turn/started",
+  "turn/completed",
+  "turn/diff/updated",
+  "turn/plan/updated",
+  "turn/moderationMetadata",
+  "item/started",
+  "item/completed",
+  "item/agentMessage/delta",
+  "item/plan/delta",
+  "item/commandExecution/outputDelta",
+  "item/fileChange/outputDelta",
+  "item/fileChange/patchUpdated",
+  "item/mcpToolCall/progress",
+  "item/reasoning/summaryTextDelta",
+  "item/reasoning/summaryPartAdded",
+  "item/reasoning/textDelta",
+  "fs/changed",
+  "model/rerouted",
+  "model/verification",
+] as const);
+
+type ReadOnlyShadowMethod = typeof APP_SERVER_SHADOW_READ_ONLY_METHODS[number];
+type ShadowNotificationMethod = typeof APP_SERVER_SHADOW_NOTIFICATION_METHODS[number];
+
+const READ_ONLY_METHOD_SET: ReadonlySet<string> = new Set(APP_SERVER_SHADOW_READ_ONLY_METHODS);
+const NOTIFICATION_METHOD_SET: ReadonlySet<string> = new Set(APP_SERVER_SHADOW_NOTIFICATION_METHODS);
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -38,6 +84,7 @@ export class AppServerShadowHandshake {
   readonly sideEffectsAllowed = false;
   private handshakeState: AppServerShadowHandshakeState = "READY_TO_INITIALIZE";
   private initializeRequestId: RequestId | null = null;
+  private observationOrdinal = 0;
 
   constructor(protocol: AppServerProtocolIdentity) {
     assertPinnedAppServerProtocol(protocol);
@@ -91,6 +138,46 @@ export class AppServerShadowHandshake {
     }
     this.handshakeState = "INITIALIZED_READ_ONLY";
     return { method: "initialized" as const };
+  }
+
+  readOnlyRequest(id: RequestId, method: string, params: Record<string, unknown>) {
+    if (this.handshakeState !== "INITIALIZED_READ_ONLY") {
+      return this.fail("App Server read-only request arrived before initialization");
+    }
+    if ((typeof id !== "string" && typeof id !== "number") || id === "") {
+      return this.fail("App Server read-only request requires a valid request id");
+    }
+    if (!READ_ONLY_METHOD_SET.has(method)) {
+      return this.fail(`App Server method is not allowed in read-only shadow: ${method}`);
+    }
+    if (!isRecord(params)) {
+      return this.fail("App Server read-only request params must be an object");
+    }
+    return { id, method: method as ReadOnlyShadowMethod, params };
+  }
+
+  observeServerMessage(message: unknown) {
+    if (this.handshakeState !== "INITIALIZED_READ_ONLY") {
+      return this.fail("App Server notification arrived before initialization");
+    }
+    if (!isRecord(message) || typeof message.method !== "string" || !isRecord(message.params)) {
+      return this.fail("App Server notification does not match the pinned schema");
+    }
+    if (Object.prototype.hasOwnProperty.call(message, "id")) {
+      return this.fail(`App Server server request is forbidden in read-only shadow: ${message.method}`);
+    }
+    if (!NOTIFICATION_METHOD_SET.has(message.method)) {
+      return this.fail(`App Server notification is not supported by the pinned shadow: ${message.method}`);
+    }
+    this.observationOrdinal += 1;
+    return Object.freeze({
+      source: "codex_app_server_shadow" as const,
+      ordinal: this.observationOrdinal,
+      method: message.method as ShadowNotificationMethod,
+      params: message.params,
+      shadowOnly: true as const,
+      mayDriveSideEffects: false as const,
+    });
   }
 
   private fail(message: string): never {
