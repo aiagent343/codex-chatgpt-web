@@ -108,7 +108,8 @@ try {
     const integrity = opened.handshake.integrity;
     if (integrity.pendingResponses !== 0 || integrity.settledResponses !== 6
       || integrity.duplicates !== 0 || integrity.reordered !== 0
-      || integrity.activeTurns !== 0 || integrity.activeItems !== 0) {
+      || integrity.activeTurns !== 0 || integrity.activeItems !== 0
+      || integrity.activeWatches !== 0 || integrity.pendingWatchTransitions !== 0) {
       throw new Error(`App Server shadow integrity failed: ${JSON.stringify(integrity)}`);
     }
 

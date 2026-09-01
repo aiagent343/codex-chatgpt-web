@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { posix, win32 } from "node:path";
 import type { CodexJsonEvent } from "./types";
 
 export const PINNED_APP_SERVER_PROTOCOL = Object.freeze({
@@ -65,6 +66,10 @@ export const APP_SERVER_SHADOW_NOTIFICATION_METHODS = Object.freeze([
 
 type ReadOnlyShadowMethod = typeof APP_SERVER_SHADOW_READ_ONLY_METHODS[number];
 type ShadowNotificationMethod = typeof APP_SERVER_SHADOW_NOTIFICATION_METHODS[number];
+type PendingWatchTransition = Readonly<
+  | { kind: "watch"; watchId: string; requestedPath: string }
+  | { kind: "unwatch"; watchId: string }
+>;
 
 export const APP_SERVER_SHADOW_COVERAGE_DIMENSIONS = Object.freeze([
   "thread", "turn", "item", "tool", "diff", "plan",
@@ -163,6 +168,13 @@ const NOTIFICATION_METHOD_SET: ReadonlySet<string> = new Set(APP_SERVER_SHADOW_N
 const THREAD_STATUS_SET: ReadonlySet<string> = new Set(["notLoaded", "idle", "systemError", "active"]);
 const TURN_STATUS_SET: ReadonlySet<string> = new Set(["completed", "interrupted", "failed", "inProgress"]);
 const SESSION_SOURCE_SET: ReadonlySet<string> = new Set(["cli", "vscode", "exec", "appServer", "unknown"]);
+const THREAD_SOURCE_KIND_SET: ReadonlySet<string> = new Set([
+  "cli", "vscode", "exec", "appServer", "subAgent", "subAgentReview", "subAgentCompact",
+  "subAgentThreadSpawn", "subAgentOther", "unknown",
+]);
+const THREAD_SORT_KEY_SET: ReadonlySet<string> = new Set(["created_at", "updated_at", "recency_at"]);
+const SORT_DIRECTION_SET: ReadonlySet<string> = new Set(["asc", "desc"]);
+const UINT32_MAX = 0xffff_ffff;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -223,6 +235,151 @@ function nullableCursor(record: Record<string, unknown>, key: string): string | 
   if (value === undefined || value === null) return null;
   if (typeof value !== "string") throw new Error(`${key} must be a string or null`);
   return value;
+}
+
+function assertOnlyKeys(record: Record<string, unknown>, allowed: readonly string[]): void {
+  const allowedSet = new Set(allowed);
+  const unexpected = Object.keys(record).filter(key => !allowedSet.has(key));
+  if (unexpected.length > 0) throw new Error(`unexpected request param: ${unexpected.sort().join(", ")}`);
+}
+
+function copyOptionalNullableString(
+  source: Record<string, unknown>, target: Record<string, unknown>, key: string,
+): void {
+  if (!Object.prototype.hasOwnProperty.call(source, key)) return;
+  const value = source[key];
+  if (value !== null && typeof value !== "string") throw new Error(`${key} must be a string or null`);
+  target[key] = value;
+}
+
+function copyOptionalNullableBoolean(
+  source: Record<string, unknown>, target: Record<string, unknown>, key: string,
+): void {
+  if (!Object.prototype.hasOwnProperty.call(source, key)) return;
+  const value = source[key];
+  if (value !== null && typeof value !== "boolean") throw new Error(`${key} must be a boolean or null`);
+  target[key] = value;
+}
+
+function copyOptionalUint32(
+  source: Record<string, unknown>, target: Record<string, unknown>, key: string,
+): void {
+  if (!Object.prototype.hasOwnProperty.call(source, key)) return;
+  const value = source[key];
+  if (value !== null && (!Number.isInteger(value) || (value as number) < 0 || (value as number) > UINT32_MAX)) {
+    throw new Error(`${key} must be a uint32 or null`);
+  }
+  target[key] = value;
+}
+
+function copyOptionalStringArray(
+  source: Record<string, unknown>, target: Record<string, unknown>, key: string,
+  allowedValues?: ReadonlySet<string>,
+): void {
+  if (!Object.prototype.hasOwnProperty.call(source, key)) return;
+  const value = source[key];
+  if (value === null) {
+    target[key] = null;
+    return;
+  }
+  if (!Array.isArray(value) || !value.every(item => typeof item === "string"
+    && (!allowedValues || allowedValues.has(item)))) {
+    throw new Error(`${key} must be an array of pinned strings or null`);
+  }
+  target[key] = Object.freeze([...value]);
+}
+
+function absolutePath(value: unknown, key = "path"): string {
+  if (typeof value !== "string" || value.length === 0 || value.includes("\0")
+    || (!win32.isAbsolute(value) && !posix.isAbsolute(value))) {
+    throw new Error(`${key} must be a non-empty absolute path`);
+  }
+  return value;
+}
+
+function nonEmptyIdentifier(value: unknown, key: string): string {
+  if (typeof value !== "string" || value.length === 0 || value.includes("\0")) {
+    throw new Error(`${key} must be a non-empty string`);
+  }
+  return value;
+}
+
+function decodeReadOnlyRequestParams(
+  method: ReadOnlyShadowMethod,
+  params: Record<string, unknown>,
+): Readonly<Record<string, unknown>> {
+  const normalized: Record<string, unknown> = {};
+  if (method === "thread/list") {
+    const keys = ["useStateDbOnly", "archived", "cursor", "cwd", "isPinned", "limit", "modelProviders",
+      "sourceKinds", "searchTerm", "sortDirection", "sortKey"] as const;
+    assertOnlyKeys(params, keys);
+    if (Object.prototype.hasOwnProperty.call(params, "useStateDbOnly")) {
+      if (typeof params.useStateDbOnly !== "boolean") throw new Error("useStateDbOnly must be a boolean");
+      normalized.useStateDbOnly = params.useStateDbOnly;
+    }
+    copyOptionalNullableBoolean(params, normalized, "archived");
+    copyOptionalNullableString(params, normalized, "cursor");
+    if (Object.prototype.hasOwnProperty.call(params, "cwd")) {
+      const cwd = params.cwd;
+      if (cwd === null || typeof cwd === "string") normalized.cwd = cwd;
+      else if (Array.isArray(cwd) && cwd.every(item => typeof item === "string")) {
+        normalized.cwd = Object.freeze([...cwd]);
+      } else throw new Error("cwd must be a string, string array, or null");
+    }
+    copyOptionalNullableBoolean(params, normalized, "isPinned");
+    copyOptionalUint32(params, normalized, "limit");
+    copyOptionalStringArray(params, normalized, "modelProviders");
+    copyOptionalStringArray(params, normalized, "sourceKinds", THREAD_SOURCE_KIND_SET);
+    copyOptionalNullableString(params, normalized, "searchTerm");
+    for (const [key, allowed] of [["sortDirection", SORT_DIRECTION_SET], ["sortKey", THREAD_SORT_KEY_SET]] as const) {
+      if (!Object.prototype.hasOwnProperty.call(params, key)) continue;
+      const value = params[key];
+      if (value !== null && (typeof value !== "string" || !allowed.has(value))) {
+        throw new Error(`${key} does not match the pinned enum`);
+      }
+      normalized[key] = value;
+    }
+    return Object.freeze(normalized);
+  }
+  if (method === "thread/loaded/list") {
+    assertOnlyKeys(params, ["cursor", "limit"]);
+    copyOptionalNullableString(params, normalized, "cursor");
+    copyOptionalUint32(params, normalized, "limit");
+    return Object.freeze(normalized);
+  }
+  if (method === "thread/read") {
+    assertOnlyKeys(params, ["includeTurns", "threadId"]);
+    normalized.threadId = nonEmptyIdentifier(params.threadId, "threadId");
+    if (Object.prototype.hasOwnProperty.call(params, "includeTurns")) {
+      if (typeof params.includeTurns !== "boolean") throw new Error("includeTurns must be a boolean");
+      normalized.includeTurns = params.includeTurns;
+    }
+    return Object.freeze(normalized);
+  }
+  if (method === "model/list") {
+    assertOnlyKeys(params, ["cursor", "includeHidden", "limit"]);
+    copyOptionalNullableString(params, normalized, "cursor");
+    copyOptionalNullableBoolean(params, normalized, "includeHidden");
+    copyOptionalUint32(params, normalized, "limit");
+    return Object.freeze(normalized);
+  }
+  if (method === "fs/readFile" || method === "fs/getMetadata" || method === "fs/readDirectory") {
+    assertOnlyKeys(params, ["path"]);
+    normalized.path = absolutePath(params.path);
+    return Object.freeze(normalized);
+  }
+  if (method === "fs/watch") {
+    assertOnlyKeys(params, ["path", "watchId"]);
+    normalized.path = absolutePath(params.path);
+    normalized.watchId = nonEmptyIdentifier(params.watchId, "watchId");
+    return Object.freeze(normalized);
+  }
+  if (method === "fs/unwatch") {
+    assertOnlyKeys(params, ["watchId"]);
+    normalized.watchId = nonEmptyIdentifier(params.watchId, "watchId");
+    return Object.freeze(normalized);
+  }
+  throw new Error(`fixed request decoder is not installed for ${method}`);
 }
 
 function projectSessionSource(value: unknown): string {
@@ -354,7 +511,7 @@ function decodeReadOnlyResult(method: ReadOnlyShadowMethod, value: unknown): App
     });
   }
   if (method === "fs/watch") {
-    return Object.freeze({ kind: "fs_watch", path: stringField(value, "path", true) });
+    return Object.freeze({ kind: "fs_watch", path: absolutePath(value.path) });
   }
   if (method === "fs/unwatch") return Object.freeze({ kind: "fs_unwatch" });
   throw new Error(`fixed response decoder is not installed for ${method}`);
@@ -460,7 +617,9 @@ export class AppServerShadowHandshake {
   private initializeRequestId: RequestId | null = null;
   private observationOrdinal = 0;
   private readonly pendingReadRequests = new Map<RequestId, ReadOnlyShadowMethod>();
+  private readonly pendingWatchTransitions = new Map<RequestId, PendingWatchTransition>();
   private readonly settledReadRequests = new Set<RequestId>();
+  private readonly activeWatches = new Map<string, string>();
   private readonly seenNotificationKeys = new Set<string>();
   private readonly activeTurnKeys = new Set<string>();
   private readonly activeItemKeys = new Set<string>();
@@ -488,6 +647,8 @@ export class AppServerShadowHandshake {
       reordered: this.reorderedCount,
       activeTurns: this.activeTurnKeys.size,
       activeItems: this.activeItemKeys.size,
+      activeWatches: this.activeWatches.size,
+      pendingWatchTransitions: this.pendingWatchTransitions.size,
     });
   }
 
@@ -555,8 +716,38 @@ export class AppServerShadowHandshake {
       return this.fail(`App Server duplicate read-only request id: ${String(id)}`);
     }
     const readOnlyMethod = method as ReadOnlyShadowMethod;
+    let normalizedParams: Readonly<Record<string, unknown>>;
+    try {
+      normalizedParams = decodeReadOnlyRequestParams(readOnlyMethod, params);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return this.fail(`App Server ${readOnlyMethod} request params decode failed: ${detail}`);
+    }
+    let watchTransition: PendingWatchTransition | undefined;
+    if (readOnlyMethod === "fs/watch") {
+      const watchId = normalizedParams.watchId as string;
+      if (this.activeWatches.has(watchId)
+        || [...this.pendingWatchTransitions.values()].some(transition => transition.watchId === watchId)) {
+        return this.fail(`App Server fs/watch watchId is already active or pending: ${watchId}`);
+      }
+      watchTransition = Object.freeze({
+        kind: "watch" as const,
+        watchId,
+        requestedPath: normalizedParams.path as string,
+      });
+    } else if (readOnlyMethod === "fs/unwatch") {
+      const watchId = normalizedParams.watchId as string;
+      if (!this.activeWatches.has(watchId)) {
+        return this.fail(`App Server fs/unwatch watchId is not active: ${watchId}`);
+      }
+      if ([...this.pendingWatchTransitions.values()].some(transition => transition.watchId === watchId)) {
+        return this.fail(`App Server fs/unwatch watchId transition is already pending: ${watchId}`);
+      }
+      watchTransition = Object.freeze({ kind: "unwatch" as const, watchId });
+    }
     this.pendingReadRequests.set(id, readOnlyMethod);
-    return { id, method: readOnlyMethod, params };
+    if (watchTransition) this.pendingWatchTransitions.set(id, watchTransition);
+    return { id, method: readOnlyMethod, params: normalizedParams };
   }
 
   acceptReadOnlyResponse(message: unknown) {
@@ -590,7 +781,20 @@ export class AppServerShadowHandshake {
         return this.fail(`App Server ${method} response decode failed: ${detail}`);
       }
     }
+    const watchTransition = this.pendingWatchTransitions.get(id);
+    if (hasResult && watchTransition?.kind === "watch") {
+      if (projectedResult?.kind !== "fs_watch") {
+        return this.fail("App Server fs/watch response did not produce a watch projection");
+      }
+      this.activeWatches.set(watchTransition.watchId, projectedResult.path);
+    } else if (hasResult && watchTransition?.kind === "unwatch") {
+      if (projectedResult?.kind !== "fs_unwatch") {
+        return this.fail("App Server fs/unwatch response did not produce an unwatch projection");
+      }
+      this.activeWatches.delete(watchTransition.watchId);
+    }
     this.pendingReadRequests.delete(id);
+    this.pendingWatchTransitions.delete(id);
     this.settledReadRequests.add(id);
     const common = {
       source: "codex_app_server_shadow" as const,
@@ -617,19 +821,38 @@ export class AppServerShadowHandshake {
     if (!NOTIFICATION_METHOD_SET.has(message.method)) {
       return this.fail(`App Server notification is not supported by the pinned shadow: ${message.method}`);
     }
-    const notificationKey = canonicalJson(message);
+    let normalizedParams: Readonly<Record<string, unknown>> = message.params;
+    if (message.method === "fs/changed") {
+      const watchId = requiredString(message.params, "watchId");
+      if (!watchId) return this.fail("App Server fs/changed watchId must be a non-empty string");
+      if (!this.activeWatches.has(watchId)) {
+        return this.reordered(`App Server out-of-order fs/changed for inactive watch: ${watchId}`);
+      }
+      let changedPaths: readonly string[];
+      try {
+        assertOnlyKeys(message.params, ["changedPaths", "watchId"]);
+        changedPaths = Object.freeze(arrayField(message.params, "changedPaths")
+          .map(path => absolutePath(path, "changedPaths item")));
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        return this.fail(`App Server fs/changed params decode failed: ${detail}`);
+      }
+      normalizedParams = Object.freeze({ watchId, changedPaths });
+    }
+    const normalizedMessage = { method: message.method, params: normalizedParams };
+    const notificationKey = canonicalJson(normalizedMessage);
     if (this.seenNotificationKeys.has(notificationKey)) {
       this.duplicateCount += 1;
       return this.fail(`App Server duplicate App Server notification: ${message.method}`);
     }
     this.seenNotificationKeys.add(notificationKey);
-    this.trackLifecycle(message.method as ShadowNotificationMethod, message.params);
+    this.trackLifecycle(message.method as ShadowNotificationMethod, normalizedParams);
     this.observationOrdinal += 1;
     return Object.freeze({
       source: "codex_app_server_shadow" as const,
       ordinal: this.observationOrdinal,
       method: message.method as ShadowNotificationMethod,
-      params: message.params,
+      params: normalizedParams,
       shadowOnly: true as const,
       mayDriveSideEffects: false as const,
     });

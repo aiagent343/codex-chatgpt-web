@@ -91,13 +91,48 @@ describe("App Server read-only shadow handshake", () => {
     expect(handshake.readOnlyRequest(52, "thread/read", { threadId: "thread-1", includeTurns: true }))
       .toMatchObject({ id: 52, method: "thread/read" });
     expect(handshake.readOnlyRequest(53, "model/list", {})).toEqual({ id: 53, method: "model/list", params: {} });
-    expect(handshake.readOnlyRequest(54, "fs/watch", { path: "C:\\fixtures" }))
-      .toEqual({ id: 54, method: "fs/watch", params: { path: "C:\\fixtures" } });
-    expect(handshake.readOnlyRequest(55, "fs/unwatch", { watchId: "watch-1" }))
-      .toMatchObject({ method: "fs/unwatch" });
+    expect(handshake.readOnlyRequest(54, "fs/watch", { path: "C:\\fixtures", watchId: "watch-1" }))
+      .toEqual({ id: 54, method: "fs/watch", params: { path: "C:\\fixtures", watchId: "watch-1" } });
 
     expect(() => handshake.readOnlyRequest(56, "turn/start", {})).toThrow("not allowed in read-only shadow");
     expect(handshake.state).toBe("FAILED_CLOSED");
+  });
+
+  test("validates pinned read-only request params before transport dispatch", () => {
+    expect(initializedHandshake().readOnlyRequest(57, "thread/list", {
+      limit: 20,
+      useStateDbOnly: true,
+      sortDirection: "desc",
+      sortKey: "updated_at",
+      sourceKinds: ["exec", "appServer"],
+    })).toEqual({
+      id: 57,
+      method: "thread/list",
+      params: {
+        limit: 20,
+        useStateDbOnly: true,
+        sortDirection: "desc",
+        sortKey: "updated_at",
+        sourceKinds: ["exec", "appServer"],
+      },
+    });
+    expect(initializedHandshake().readOnlyRequest(58, "thread/loaded/list", { cursor: null, limit: 0 }))
+      .toMatchObject({ method: "thread/loaded/list", params: { cursor: null, limit: 0 } });
+    expect(initializedHandshake().readOnlyRequest(59, "model/list", { includeHidden: false, limit: 100 }))
+      .toMatchObject({ method: "model/list", params: { includeHidden: false, limit: 100 } });
+
+    expect(() => initializedHandshake().readOnlyRequest(60, "fs/readFile", { path: "relative.txt" }))
+      .toThrow("request params decode failed");
+    expect(() => initializedHandshake().readOnlyRequest(61, "fs/watch", { path: "C:\\fixtures" }))
+      .toThrow("request params decode failed");
+    expect(() => initializedHandshake().readOnlyRequest(62, "thread/read", { threadId: "" }))
+      .toThrow("request params decode failed");
+    expect(() => initializedHandshake().readOnlyRequest(63, "thread/list", { limit: -1 }))
+      .toThrow("request params decode failed");
+    expect(() => initializedHandshake().readOnlyRequest(64, "model/list", { limit: 4_294_967_296 }))
+      .toThrow("request params decode failed");
+    expect(() => initializedHandshake().readOnlyRequest(65, "thread/list", { unexpected: true }))
+      .toThrow("request params decode failed");
   });
 
   test("normalizes lifecycle notifications as inert shadow observations", () => {
@@ -301,13 +336,41 @@ describe("App Server read-only shadow handshake", () => {
       ok: true,
       result: { kind: "fs_watch", path: "C:\\fixtures" },
     });
-
-    const unwatch = initializedHandshake();
-    unwatch.readOnlyRequest(94, "fs/unwatch", { watchId: "watch-1" });
-    expect(unwatch.acceptReadOnlyResponse({ id: 94, result: {} })).toMatchObject({
+    expect(watch.integrity).toMatchObject({ activeWatches: 1, pendingWatchTransitions: 0 });
+    expect(watch.observeServerMessage({
+      method: "fs/changed",
+      params: { watchId: "watch-1", changedPaths: ["C:\\fixtures\\source.txt"] },
+    })).toMatchObject({
+      method: "fs/changed",
+      params: { watchId: "watch-1", changedPaths: ["C:\\fixtures\\source.txt"] },
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+    });
+    watch.readOnlyRequest(94, "fs/unwatch", { watchId: "watch-1" });
+    expect(watch.acceptReadOnlyResponse({ id: 94, result: {} })).toMatchObject({
       ok: true,
       result: { kind: "fs_unwatch" },
     });
+    expect(watch.integrity).toMatchObject({ activeWatches: 0, pendingWatchTransitions: 0 });
+    expect(() => watch.observeServerMessage({
+      method: "fs/changed",
+      params: { watchId: "watch-1", changedPaths: ["C:\\fixtures\\after-unwatch.txt"] },
+    })).toThrow("out-of-order fs/changed for inactive watch");
+    expect(watch.integrity.reordered).toBe(1);
+  });
+
+  test("rejects duplicate watches and unknown unwatch transitions before transport dispatch", () => {
+    const duplicateWatch = initializedHandshake();
+    duplicateWatch.readOnlyRequest(98, "fs/watch", { path: "C:\\fixtures", watchId: "watch-1" });
+    duplicateWatch.acceptReadOnlyResponse({ id: 98, result: { path: "C:\\fixtures" } });
+    expect(() => duplicateWatch.readOnlyRequest(99, "fs/watch", {
+      path: "C:\\fixtures\\nested",
+      watchId: "watch-1",
+    })).toThrow("watchId is already active");
+
+    const unknownUnwatch = initializedHandshake();
+    expect(() => unknownUnwatch.readOnlyRequest(100, "fs/unwatch", { watchId: "missing-watch" }))
+      .toThrow("watchId is not active");
   });
 
   test("fails closed on non-canonical, oversized, or escaping filesystem payloads", () => {
@@ -364,6 +427,8 @@ describe("App Server read-only shadow handshake", () => {
       reordered: 0,
       activeTurns: 0,
       activeItems: 0,
+      activeWatches: 0,
+      pendingWatchTransitions: 0,
     });
   });
 
