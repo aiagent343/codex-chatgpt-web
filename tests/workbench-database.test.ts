@@ -3,8 +3,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
+  DATABASE_CLOSE_BUSY_RETRY_LIMIT,
   MaintenanceProgressTransitionError,
   WorkbenchDatabase,
+  closeSqliteWithBusyRetry,
   deterministicTitle,
 } from "../src/workbench/database";
 
@@ -20,6 +22,37 @@ afterEach(() => {
 });
 
 describe("WorkbenchDatabase", () => {
+  test("retries transient SQLite close locks within a finite fail-closed bound", () => {
+    let closeCalls = 0;
+    let gcCalls = 0;
+    let waitCalls = 0;
+    closeSqliteWithBusyRetry({
+      close() {
+        closeCalls += 1;
+        if (closeCalls < 3) throw new Error("database is locked");
+      },
+    }, () => { gcCalls += 1; }, () => { waitCalls += 1; });
+    expect({ closeCalls, gcCalls, waitCalls }).toEqual({ closeCalls: 3, gcCalls: 3, waitCalls: 2 });
+
+    closeCalls = 0;
+    expect(() => closeSqliteWithBusyRetry({
+      close() {
+        closeCalls += 1;
+        throw new Error("database is locked");
+      },
+    }, () => {}, () => {})).toThrow("database is locked");
+    expect(closeCalls).toBe(DATABASE_CLOSE_BUSY_RETRY_LIMIT);
+
+    closeCalls = 0;
+    expect(() => closeSqliteWithBusyRetry({
+      close() {
+        closeCalls += 1;
+        throw new Error("database disk image is malformed");
+      },
+    }, () => {}, () => {})).toThrow("database disk image is malformed");
+    expect(closeCalls).toBe(1);
+  });
+
   test("persists conversations, ordered events, tools, and session links in WAL SQLite", () => {
     const path = join(temporaryDirectory(), "workbench.sqlite");
     let database = new WorkbenchDatabase(path);
