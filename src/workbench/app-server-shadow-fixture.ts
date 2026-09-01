@@ -101,7 +101,7 @@ export interface Tp14ThreadReadCoverageBindingAudit {
 export interface Tp14ThreadReadShadowEvidenceEvent {
   readonly method:
     | "thread/started" | "turn/started" | "item/started" | "item/completed" | "turn/completed"
-    | "item/commandExecution/outputDelta" | "item/mcpToolCall/progress"
+    | "item/commandExecution/outputDelta" | "item/fileChange/patchUpdated" | "item/mcpToolCall/progress"
     | "turn/diff/updated" | "turn/plan/updated";
   readonly evidenceKind: "thread_read_projection";
   readonly observedNotification: false;
@@ -135,7 +135,8 @@ export function auditTp14ReadOnlyExecBaseline(
   const warningEvents = events.filter(event => event.type === "item.completed" && event.item?.type === "error");
   const toolEvents = events.filter(event => {
     const itemType = event.item?.type ?? "";
-    return /command_execution|mcp_tool_call|tool_call|web_search/i.test(itemType) || /tool/i.test(event.type);
+    return /command_execution|file_change|mcp_tool_call|tool_call|web_search/i.test(itemType)
+      || /tool/i.test(event.type);
   }).length;
   const diffEvents = events.filter(event => {
     const itemType = event.item?.type ?? "";
@@ -255,7 +256,8 @@ export function auditTp14ToolDiffPlanExec(
   if (finalText !== expectedFinalText) throw new Error("TP-14 tool/diff/plan final text mismatch");
   const toolEvents = events.filter(event => {
     const itemType = event.item?.type ?? "";
-    return /command_execution|mcp_tool_call|tool_call|web_search/i.test(itemType) || /tool/i.test(event.type);
+    return /command_execution|file_change|mcp_tool_call|tool_call|web_search/i.test(itemType)
+      || /tool/i.test(event.type);
   }).length;
   const diffEvents = events.filter(event => {
     const itemType = event.item?.type ?? "";
@@ -382,7 +384,7 @@ function threadReadCoverageMethod(
 ): Tp14ThreadReadShadowEvidenceEvent["method"] | null {
   if (itemType === "commandExecution") return "item/commandExecution/outputDelta";
   if (itemType === "mcpToolCall") return "item/mcpToolCall/progress";
-  if (itemType === "fileChange") return "turn/diff/updated";
+  if (itemType === "fileChange") return "item/fileChange/patchUpdated";
   if (itemType === "plan") return "turn/plan/updated";
   return null;
 }

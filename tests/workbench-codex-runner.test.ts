@@ -30,6 +30,14 @@ describe("Workbench Codex runner contract", () => {
     expect(args).not.toContain("resume");
   });
 
+  test("applies the bounded Windows sandbox backend override before exec when requested", () => {
+    const args = buildCodexArguments(base, "workspace-write", "elevated");
+    const overrideIndex = args.indexOf('windows.sandbox="elevated"');
+    expect(overrideIndex).toBeGreaterThan(args.indexOf("-C"));
+    expect(overrideIndex).toBeLessThan(args.indexOf("exec"));
+    expect(args.filter(value => value === 'windows.sandbox="elevated"')).toHaveLength(1);
+  });
+
   test("does not inherit outer Codex Desktop host-control identity into a nested CLI", () => {
     const source = {
       PATH: "C:\\runtime",

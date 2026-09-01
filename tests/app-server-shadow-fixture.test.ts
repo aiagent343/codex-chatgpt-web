@@ -172,7 +172,7 @@ describe("App Server exec JSON/shadow coverage fixture", () => {
       execEventCount: 6,
       shadowEventCount: 8,
       coverage: {
-        exec: { thread: 1, turn: 2, item: 3, tool: 1, diff: 1, plan: 1 },
+        exec: { thread: 1, turn: 2, item: 3, tool: 2, diff: 1, plan: 1 },
         shadow: { thread: 1, turn: 2, item: 3, tool: 1, diff: 1, plan: 1 },
         missing: [],
         unexpected: [],
@@ -219,10 +219,9 @@ describe("App Server exec JSON/shadow coverage fixture", () => {
       turns: [{
         id: "turn-coverage",
         status: "completed" as const,
-        itemCount: 4,
+        itemCount: 3,
         items: [
           { id: "plan-1", type: "plan", text: null },
-          { id: "command-1", type: "commandExecution", text: null },
           { id: "change-1", type: "fileChange", text: null },
           { id: "message-1", type: "agentMessage", text: "TP14_TOOL_DIFF_PLAN_OK" },
         ],
@@ -236,7 +235,6 @@ describe("App Server exec JSON/shadow coverage fixture", () => {
       { type: "thread.started", thread_id: thread.id },
       { type: "turn.started" },
       { type: "item.completed", item: { id: "plan-1", type: "todo_list" } },
-      { type: "item.completed", item: { id: "command-1", type: "command_execution", exit_code: 0 } },
       { type: "item.completed", item: { id: "change-1", type: "file_change" } },
       { type: "item.completed", item: { id: "message-1", type: "agent_message", text: "TP14_TOOL_DIFF_PLAN_OK" } },
       { type: "turn.completed" },
@@ -250,13 +248,7 @@ describe("App Server exec JSON/shadow coverage fixture", () => {
         observedNotification: false,
       }),
       expect.objectContaining({
-        method: "item/commandExecution/outputDelta",
-        itemId: "command-1",
-        evidenceKind: "thread_read_projection",
-        observedNotification: false,
-      }),
-      expect.objectContaining({
-        method: "turn/diff/updated",
+        method: "item/fileChange/patchUpdated",
         itemId: "change-1",
         evidenceKind: "thread_read_projection",
         observedNotification: false,
@@ -279,7 +271,7 @@ describe("App Server exec JSON/shadow coverage fixture", () => {
       mayDriveSideEffects: false,
     });
     expect(compareAppServerShadowCoverage(execEvents, evidence)).toMatchObject({
-      exec: { thread: 1, turn: 2, item: 4, tool: 1, diff: 1, plan: 1 },
+      exec: { thread: 1, turn: 2, item: 3, tool: 1, diff: 1, plan: 1 },
       shadow: { tool: 1, diff: 1, plan: 1 },
       missing: [],
       unexpected: [],
@@ -303,7 +295,7 @@ describe("App Server exec JSON/shadow coverage fixture", () => {
       shadow("item/completed"),
     ]);
     await expect(verifyAppServerShadowCoverageFixture(incomplete))
-      .rejects.toThrow("coverage mismatch: missing=diff,plan");
+      .rejects.toThrow("coverage mismatch: missing=tool,diff,plan");
 
     const unsafe = await fixturePaths([
       { type: "thread.started" },

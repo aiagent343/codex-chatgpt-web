@@ -451,7 +451,7 @@ const APP_SERVER_THREAD_ITEM_TYPE_SET: ReadonlySet<string> = new Set([
   "exitedReviewMode", "contextCompaction",
 ]);
 const APP_SERVER_SIDE_EFFECT_ITEM_TYPE_SET: ReadonlySet<string> = new Set([
-  "commandExecution", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall",
+  "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall",
   "subAgentActivity", "webSearch", "imageView", "sleep", "imageGeneration",
 ]);
 const COMMAND_EXECUTION_STATUS_SET: ReadonlySet<string> = new Set([
@@ -1267,7 +1267,8 @@ function observeExecCoverage(counts: AppServerShadowCoverageCounts, event: Codex
   if (event.type === "turn.started" || event.type === "turn.completed") counts.turn += 1;
   if (event.type.startsWith("item.")) counts.item += 1;
   const itemType = event.item?.type ?? "";
-  if (/command_execution|mcp_tool_call|tool_call|web_search/i.test(itemType) || /tool/i.test(event.type)) counts.tool += 1;
+  if (/command_execution|file_change|mcp_tool_call|tool_call|web_search/i.test(itemType)
+    || /tool/i.test(event.type)) counts.tool += 1;
   if (/file_change|diff/i.test(itemType) || /diff/i.test(event.type)) counts.diff += 1;
   if (/todo_list|plan/i.test(itemType) || /plan/i.test(event.type)) counts.plan += 1;
 }
@@ -1276,7 +1277,7 @@ function observeShadowCoverage(counts: AppServerShadowCoverageCounts, method: st
   if (/^thread\/(?:started|status\/changed|closed)$/.test(method)) counts.thread += 1;
   if (method === "turn/started" || method === "turn/completed") counts.turn += 1;
   if (method.startsWith("item/")) counts.item += 1;
-  if (/commandExecution|mcpToolCall|\/tool\//i.test(method)) counts.tool += 1;
+  if (/commandExecution|fileChange|mcpToolCall|\/tool\//i.test(method)) counts.tool += 1;
   if (/diff|fileChange/i.test(method)) counts.diff += 1;
   if (/plan/i.test(method)) counts.plan += 1;
 }

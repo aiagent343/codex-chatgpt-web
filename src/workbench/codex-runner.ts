@@ -7,6 +7,7 @@ const MAX_STDERR_CHARS = 128 * 1024;
 const SUPPORTED_CODEX_VERSION = "0.146.1";
 const THREAD_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EFFORTS = new Set(["minimal", "low", "medium", "high", "xhigh", "ultra"]);
+export type WindowsSandboxBackend = "elevated";
 const OUTER_CODEX_HOST_ENVIRONMENT_KEYS = Object.freeze([
   "CODEX_APP_TOOLS_PIPE_PATH",
   "CODEX_CI",
@@ -78,7 +79,11 @@ export function resolveCodexExecutable(env: NodeJS.ProcessEnv = process.env): st
   return executable;
 }
 
-export function buildCodexArguments(options: RunTurnOptions, sandbox = "danger-full-access"): string[] {
+export function buildCodexArguments(
+  options: RunTurnOptions,
+  sandbox = "danger-full-access",
+  windowsSandboxBackend?: WindowsSandboxBackend,
+): string[] {
   if (options.threadId && !THREAD_ID_PATTERN.test(options.threadId)) {
     throw new Error("Workbench refused an invalid Codex thread id");
   }
@@ -95,6 +100,7 @@ export function buildCodexArguments(options: RunTurnOptions, sandbox = "danger-f
     "-a", "never",
     "-s", sandbox,
     "-C", options.cwd,
+    ...(windowsSandboxBackend ? ["-c", `windows.sandbox="${windowsSandboxBackend}"`] : []),
     "-c", `model_reasoning_effort=\"${options.effort}\"`,
     ...(options.modelAutoCompactTokenLimit !== undefined
       ? ["-c", `model_auto_compact_token_limit=${options.modelAutoCompactTokenLimit}`]
@@ -138,13 +144,20 @@ async function readStream(
 export class ProcessCodexRunner implements CodexRunner {
   readonly executable: string;
   readonly codexHome: string;
+  readonly windowsSandboxBackend: WindowsSandboxBackend | undefined;
   cliVersion: string | null = null;
   private versionPromise: Promise<string> | null = null;
 
-  constructor(options: { executable?: string; codexHome?: string; env?: NodeJS.ProcessEnv } = {}) {
+  constructor(options: {
+    executable?: string;
+    codexHome?: string;
+    env?: NodeJS.ProcessEnv;
+    windowsSandboxBackend?: WindowsSandboxBackend;
+  } = {}) {
     const env = options.env ?? process.env;
     this.executable = options.executable ?? resolveCodexExecutable(env);
     this.codexHome = options.codexHome ?? isolatedCodexHome(env);
+    this.windowsSandboxBackend = options.windowsSandboxBackend;
   }
 
   async verifyVersion(): Promise<string> {
@@ -179,7 +192,7 @@ export class ProcessCodexRunner implements CodexRunner {
   ): Promise<CodexRunResult> {
     await this.verifyVersion();
     const sandbox = process.env.CODEX_WEB_GPT_WORKBENCH_SANDBOX?.trim() || "danger-full-access";
-    const args = buildCodexArguments(options, sandbox);
+    const args = buildCodexArguments(options, sandbox, this.windowsSandboxBackend);
     const journalPath = join(this.codexHome, "integration-journal.json");
     const childEnvironment = isolatedCodexChildEnvironment(process.env);
     const child = Bun.spawn([this.executable, ...args], {

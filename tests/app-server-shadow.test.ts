@@ -1238,7 +1238,7 @@ describe("App Server read-only shadow handshake", () => {
       { method: "turn/completed" },
     ]);
     expect(coverage).toEqual({
-      exec: { thread: 1, turn: 2, item: 3, tool: 1, diff: 1, plan: 1 },
+      exec: { thread: 1, turn: 2, item: 3, tool: 2, diff: 1, plan: 1 },
       shadow: { thread: 1, turn: 2, item: 3, tool: 1, diff: 1, plan: 1 },
       missing: [],
       unexpected: [],
@@ -1258,10 +1258,10 @@ describe("App Server read-only shadow handshake", () => {
       { method: "turn/started" },
       { method: "item/completed" },
     ]);
-    expect(coverage.missing).toEqual(["diff", "plan"]);
+    expect(coverage.missing).toEqual(["tool", "diff", "plan"]);
     expect(coverage.complete).toBe(false);
     expect(() => assertCompleteAppServerShadowCoverage(coverage))
-      .toThrow("App Server shadow coverage incomplete: diff, plan");
+      .toThrow("App Server shadow coverage incomplete: tool, diff, plan");
   });
 
   test("accounts for every pinned notification as supported or explicitly rejected", () => {
