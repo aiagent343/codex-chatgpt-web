@@ -138,6 +138,28 @@ export interface AppServerShadowInternalEvent {
   readonly mayCompleteMission: false;
 }
 
+export type AppServerShadowInternalSnapshot =
+  | Readonly<{
+    kind: "TURN_DIFF_SNAPSHOT";
+    threadId: string;
+    turnId: string;
+    diff: string;
+    sha256: string;
+    shadowOnly: true;
+    mayDriveSideEffects: false;
+    mayCompleteMission: false;
+  }>
+  | Readonly<{
+    kind: "TURN_PLAN_SNAPSHOT";
+    threadId: string;
+    turnId: string;
+    explanation: string | null;
+    plan: readonly Readonly<{ step: string; status: "pending" | "inProgress" | "completed" }>[];
+    shadowOnly: true;
+    mayDriveSideEffects: false;
+    mayCompleteMission: false;
+  }>;
+
 export const MAX_APP_SERVER_SHADOW_FILE_BYTES = 8 * 1024 * 1024;
 
 export type AppServerShadowProjectedResult =
@@ -191,6 +213,14 @@ const UINT32_MAX = 0xffff_ffff;
 const CANONICAL_LIFECYCLE_NOTIFICATION_SET: ReadonlySet<ShadowNotificationMethod> = new Set([
   "thread/started", "turn/started", "turn/completed", "item/started", "item/completed",
 ]);
+const APP_SERVER_TOOL_ITEM_TYPE_SET: ReadonlySet<string> = new Set([
+  "commandExecution", "mcpToolCall", "dynamicToolCall",
+]);
+const COMMAND_EXECUTION_STATUS_SET: ReadonlySet<string> = new Set([
+  "inProgress", "completed", "failed", "declined",
+]);
+const TOOL_CALL_STATUS_SET: ReadonlySet<string> = new Set(["inProgress", "completed", "failed"]);
+const TURN_PLAN_STEP_STATUS_SET: ReadonlySet<string> = new Set(["pending", "inProgress", "completed"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -562,11 +592,17 @@ function projectCanonicalLifecycle(
   const itemId = method === "item/started" || method === "item/completed"
     ? nestedId(params, "item") ?? undefined
     : undefined;
-  const kind = method === "thread/started" ? "THREAD_STARTED"
+  const item = method === "item/started" || method === "item/completed"
+    ? recordField(params, "item")
+    : undefined;
+  const itemType = item ? requiredString(item, "type") : null;
+  const isToolItem = itemType ? APP_SERVER_TOOL_ITEM_TYPE_SET.has(itemType) : false;
+  if (isToolItem) validatePinnedToolItem(item!);
+  const kind: CanonicalEvent["kind"] = method === "thread/started" ? "THREAD_STARTED"
     : method === "turn/started" ? "TURN_STARTED"
       : method === "turn/completed" ? "TURN_COMPLETED"
-        : method === "item/started" ? "ITEM_STARTED"
-          : "ITEM_COMPLETED";
+        : method === "item/started" ? (isToolItem ? "TOOL_CALL_STARTED" : "ITEM_STARTED")
+          : isToolItem ? "TOOL_RESULT_COMPLETED" : "ITEM_COMPLETED";
   const canonicalEvent = createCanonicalEvent({
     kind,
     authority: "source_lifecycle",
@@ -575,6 +611,7 @@ function projectCanonicalLifecycle(
     threadId,
     turnId,
     itemId,
+    ...(isToolItem ? { toolCallId: itemId } : {}),
     observedAt,
     payload: params,
   });
@@ -583,6 +620,74 @@ function projectCanonicalLifecycle(
     shadowOnly: true,
     mayDriveSideEffects: false,
     mayCompleteMission: false,
+  });
+}
+
+function validatePinnedToolItem(item: Record<string, unknown>): void {
+  const type = stringField(item, "type", true);
+  const status = stringField(item, "status", true);
+  if (type === "commandExecution") {
+    stringField(item, "command");
+    arrayField(item, "commandActions");
+    stringField(item, "cwd");
+    if (!COMMAND_EXECUTION_STATUS_SET.has(status)) throw new Error("commandExecution status is not pinned");
+    return;
+  }
+  if (type === "mcpToolCall") {
+    if (!Object.prototype.hasOwnProperty.call(item, "arguments")) throw new Error("mcpToolCall arguments are required");
+    stringField(item, "server");
+    stringField(item, "tool");
+    if (!TOOL_CALL_STATUS_SET.has(status)) throw new Error("mcpToolCall status is not pinned");
+    return;
+  }
+  if (type === "dynamicToolCall") {
+    if (!Object.prototype.hasOwnProperty.call(item, "arguments")) throw new Error("dynamicToolCall arguments are required");
+    stringField(item, "tool");
+    if (!TOOL_CALL_STATUS_SET.has(status)) throw new Error("dynamicToolCall status is not pinned");
+    return;
+  }
+  throw new Error(`unsupported pinned tool item type: ${type}`);
+}
+
+function projectShadowSnapshot(
+  method: ShadowNotificationMethod,
+  params: Readonly<Record<string, unknown>>,
+): AppServerShadowInternalSnapshot | null {
+  if (method !== "turn/diff/updated" && method !== "turn/plan/updated") return null;
+  const threadId = stringField(params, "threadId", true);
+  const turnId = stringField(params, "turnId", true);
+  const common = {
+    threadId,
+    turnId,
+    shadowOnly: true as const,
+    mayDriveSideEffects: false as const,
+    mayCompleteMission: false as const,
+  };
+  if (method === "turn/diff/updated") {
+    const diff = stringField(params, "diff");
+    return Object.freeze({
+      kind: "TURN_DIFF_SNAPSHOT" as const,
+      ...common,
+      diff,
+      sha256: sha256(diff),
+    });
+  }
+  const explanationValue = params.explanation;
+  if (explanationValue !== undefined && explanationValue !== null && typeof explanationValue !== "string") {
+    throw new Error("explanation must be a string or null");
+  }
+  const plan = Object.freeze(arrayField(params, "plan").map((value, index) => {
+    if (!isRecord(value)) throw new Error(`plan[${index}] must be an object`);
+    const step = stringField(value, "step");
+    const status = stringField(value, "status");
+    if (!TURN_PLAN_STEP_STATUS_SET.has(status)) throw new Error(`plan[${index}] status is not pinned`);
+    return Object.freeze({ step, status: status as "pending" | "inProgress" | "completed" });
+  }));
+  return Object.freeze({
+    kind: "TURN_PLAN_SNAPSHOT" as const,
+    ...common,
+    explanation: explanationValue ?? null,
+    plan,
   });
 }
 
@@ -915,6 +1020,7 @@ export class AppServerShadowHandshake {
       return this.fail(`App Server duplicate App Server notification: ${message.method}`);
     }
     let internalEvent: AppServerShadowInternalEvent | null;
+    let internalSnapshot: AppServerShadowInternalSnapshot | null;
     try {
       internalEvent = projectCanonicalLifecycle(
         message.method as ShadowNotificationMethod,
@@ -924,6 +1030,12 @@ export class AppServerShadowHandshake {
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       return this.fail(`App Server canonical lifecycle projection failed: ${detail}`);
+    }
+    try {
+      internalSnapshot = projectShadowSnapshot(message.method as ShadowNotificationMethod, normalizedParams);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return this.fail(`App Server snapshot projection failed: ${detail}`);
     }
     this.seenNotificationKeys.add(notificationKey);
     this.trackLifecycle(message.method as ShadowNotificationMethod, normalizedParams);
@@ -936,6 +1048,7 @@ export class AppServerShadowHandshake {
       shadowOnly: true as const,
       mayDriveSideEffects: false as const,
       ...(internalEvent ? { internalEvent } : {}),
+      ...(internalSnapshot ? { internalSnapshot } : {}),
     });
   }
 
@@ -973,6 +1086,16 @@ export class AppServerShadowHandshake {
       }
       if (!this.activeItemKeys.has(itemKey)) return this.reordered(`App Server out-of-order item/completed: ${itemId}`);
       this.activeItemKeys.delete(itemKey);
+      return;
+    }
+    if (method === "turn/diff/updated" || method === "turn/plan/updated") {
+      const threadId = requiredString(params, "threadId");
+      const turnId = requiredString(params, "turnId");
+      if (!threadId || !turnId) return this.reordered(`App Server out-of-order ${method}: missing identity`);
+      const turnKey = `${threadId}\u0000${turnId}`;
+      if (!this.activeTurnKeys.has(turnKey)) {
+        return this.reordered(`App Server out-of-order ${method}: inactive turn ${turnId}`);
+      }
     }
   }
 

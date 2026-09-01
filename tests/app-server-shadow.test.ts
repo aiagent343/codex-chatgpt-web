@@ -316,6 +316,133 @@ describe("App Server read-only shadow handshake", () => {
     }, "2026-09-01T15:55:03.000Z")).toThrow("canonical lifecycle projection failed");
   });
 
+  test("projects pinned tool items into inert tool lifecycle events", () => {
+    const handshake = initializedHandshake();
+    handshake.observeServerMessage({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } },
+    });
+    const started = handshake.observeServerMessage({
+      method: "item/started",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        item: {
+          id: "tool-1",
+          type: "commandExecution",
+          command: "Get-ChildItem",
+          commandActions: [],
+          cwd: "C:\\fixtures",
+          status: "inProgress",
+        },
+      },
+    });
+    expect(started.internalEvent).toMatchObject({
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+      mayCompleteMission: false,
+      canonicalEvent: {
+        kind: "TOOL_CALL_STARTED",
+        itemId: "tool-1",
+        toolCallId: "tool-1",
+      },
+    });
+
+    const completed = handshake.observeServerMessage({
+      method: "item/completed",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        item: {
+          id: "tool-1",
+          type: "commandExecution",
+          command: "Get-ChildItem",
+          commandActions: [],
+          cwd: "C:\\fixtures",
+          status: "completed",
+          exitCode: 0,
+        },
+      },
+    });
+    expect(completed.internalEvent?.canonicalEvent).toMatchObject({
+      kind: "TOOL_RESULT_COMPLETED",
+      toolCallId: "tool-1",
+    });
+
+    const malformed = initializedHandshake();
+    malformed.observeServerMessage({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } },
+    });
+    expect(() => malformed.observeServerMessage({
+      method: "item/started",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        item: { id: "tool-1", type: "commandExecution", status: "inProgress" },
+      },
+    })).toThrow("canonical lifecycle projection failed");
+  });
+
+  test("freezes diff and plan notifications as inert snapshots", () => {
+    const handshake = initializedHandshake();
+    handshake.observeServerMessage({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } },
+    });
+    const diff = handshake.observeServerMessage({
+      method: "turn/diff/updated",
+      params: { threadId: "thread-1", turnId: "turn-1", diff: "diff --git a/a b/a\n+bounded\n" },
+    });
+    expect(diff.internalSnapshot).toEqual({
+      kind: "TURN_DIFF_SNAPSHOT",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      diff: "diff --git a/a b/a\n+bounded\n",
+      sha256: createHash("sha256").update("diff --git a/a b/a\n+bounded\n").digest("hex").toUpperCase(),
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+      mayCompleteMission: false,
+    });
+
+    const plan = [{ step: "Decode", status: "inProgress" }, { step: "Compare", status: "pending" }] as const;
+    const observedPlan = handshake.observeServerMessage({
+      method: "turn/plan/updated",
+      params: { threadId: "thread-1", turnId: "turn-1", explanation: "read only", plan },
+    });
+    expect(observedPlan.internalSnapshot).toEqual({
+      kind: "TURN_PLAN_SNAPSHOT",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      explanation: "read only",
+      plan,
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+      mayCompleteMission: false,
+    });
+    expect(Object.isFrozen(observedPlan.internalSnapshot)).toBe(true);
+    if (observedPlan.internalSnapshot?.kind !== "TURN_PLAN_SNAPSHOT") {
+      throw new Error("expected plan snapshot");
+    }
+    expect(Object.isFrozen(observedPlan.internalSnapshot.plan)).toBe(true);
+
+    const inactive = initializedHandshake();
+    expect(() => inactive.observeServerMessage({
+      method: "turn/diff/updated",
+      params: { threadId: "thread-1", turnId: "turn-1", diff: "orphan" },
+    })).toThrow("out-of-order turn/diff/updated: inactive turn turn-1");
+
+    const malformed = initializedHandshake();
+    malformed.observeServerMessage({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } },
+    });
+    expect(() => malformed.observeServerMessage({
+      method: "turn/plan/updated",
+      params: { threadId: "thread-1", turnId: "turn-1", plan: [{ step: "Decode", status: "unknown" }] },
+    })).toThrow("snapshot projection failed");
+  });
+
   test("decodes model list responses without granting execution authority", () => {
     const handshake = initializedHandshake();
     handshake.readOnlyRequest(82, "model/list", {});
