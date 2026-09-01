@@ -140,6 +140,15 @@ export interface AppServerShadowInternalEvent {
 
 export type AppServerShadowInternalSnapshot =
   | Readonly<{
+    kind: "THREAD_STATUS_SNAPSHOT";
+    threadId: string;
+    status: "notLoaded" | "idle" | "systemError" | "active";
+    activeFlags: readonly ("waitingOnApproval" | "waitingOnUserInput")[];
+    shadowOnly: true;
+    mayDriveSideEffects: false;
+    mayCompleteMission: false;
+  }>
+  | Readonly<{
     kind: "TURN_DIFF_SNAPSHOT";
     threadId: string;
     turnId: string;
@@ -155,6 +164,55 @@ export type AppServerShadowInternalSnapshot =
     turnId: string;
     explanation: string | null;
     plan: readonly Readonly<{ step: string; status: "pending" | "inProgress" | "completed" }>[];
+    shadowOnly: true;
+    mayDriveSideEffects: false;
+    mayCompleteMission: false;
+  }>
+  | Readonly<{
+    kind: "ITEM_DELTA_SNAPSHOT";
+    channel: "agentMessage" | "plan" | "commandExecutionOutput" | "fileChangeOutput"
+      | "reasoningText" | "reasoningSummaryText";
+    threadId: string;
+    turnId: string;
+    itemId: string;
+    delta: string;
+    contentIndex: number | null;
+    summaryIndex: number | null;
+    shadowOnly: true;
+    mayDriveSideEffects: false;
+    mayCompleteMission: false;
+  }>
+  | Readonly<{
+    kind: "ITEM_PATCH_SNAPSHOT";
+    threadId: string;
+    turnId: string;
+    itemId: string;
+    changes: readonly Readonly<{
+      diff: string;
+      kind: "add" | "delete" | "update";
+      movePath: string | null;
+      path: string;
+    }>[];
+    shadowOnly: true;
+    mayDriveSideEffects: false;
+    mayCompleteMission: false;
+  }>
+  | Readonly<{
+    kind: "ITEM_TOOL_PROGRESS_SNAPSHOT";
+    threadId: string;
+    turnId: string;
+    itemId: string;
+    message: string;
+    shadowOnly: true;
+    mayDriveSideEffects: false;
+    mayCompleteMission: false;
+  }>
+  | Readonly<{
+    kind: "ITEM_REASONING_SUMMARY_PART_SNAPSHOT";
+    threadId: string;
+    turnId: string;
+    itemId: string;
+    summaryIndex: number;
     shadowOnly: true;
     mayDriveSideEffects: false;
     mayCompleteMission: false;
@@ -221,6 +279,26 @@ const COMMAND_EXECUTION_STATUS_SET: ReadonlySet<string> = new Set([
 ]);
 const TOOL_CALL_STATUS_SET: ReadonlySet<string> = new Set(["inProgress", "completed", "failed"]);
 const TURN_PLAN_STEP_STATUS_SET: ReadonlySet<string> = new Set(["pending", "inProgress", "completed"]);
+const PATCH_CHANGE_KIND_SET: ReadonlySet<string> = new Set(["add", "delete", "update"]);
+const ITEM_CORRELATED_NOTIFICATION_SET: ReadonlySet<ShadowNotificationMethod> = new Set([
+  "item/agentMessage/delta",
+  "item/plan/delta",
+  "item/commandExecution/outputDelta",
+  "item/fileChange/outputDelta",
+  "item/fileChange/patchUpdated",
+  "item/mcpToolCall/progress",
+  "item/reasoning/summaryTextDelta",
+  "item/reasoning/summaryPartAdded",
+  "item/reasoning/textDelta",
+]);
+const ITEM_DELTA_CHANNEL_BY_METHOD = Object.freeze({
+  "item/agentMessage/delta": "agentMessage",
+  "item/plan/delta": "plan",
+  "item/commandExecution/outputDelta": "commandExecutionOutput",
+  "item/fileChange/outputDelta": "fileChangeOutput",
+  "item/reasoning/textDelta": "reasoningText",
+  "item/reasoning/summaryTextDelta": "reasoningSummaryText",
+} as const);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -436,17 +514,32 @@ function projectSessionSource(value: unknown): string {
   throw new Error("source must match SessionSource");
 }
 
+function projectPinnedThreadStatus(value: unknown): Readonly<{
+  status: AppServerThreadProjection["status"];
+  activeFlags: readonly ("waitingOnApproval" | "waitingOnUserInput")[];
+}> {
+  if (!isRecord(value)) throw new Error("thread status must be an object");
+  const statusType = stringField(value, "type", true);
+  if (!THREAD_STATUS_SET.has(statusType)) throw new Error("thread status is not supported by the pinned schema");
+  if (statusType !== "active") {
+    return Object.freeze({
+      status: statusType as Exclude<AppServerThreadProjection["status"], "active">,
+      activeFlags: Object.freeze([]),
+    });
+  }
+  const activeFlags = arrayField(value, "activeFlags");
+  if (!activeFlags.every(flag => flag === "waitingOnApproval" || flag === "waitingOnUserInput")) {
+    throw new Error("activeFlags do not match the pinned schema");
+  }
+  return Object.freeze({
+    status: "active" as const,
+    activeFlags: Object.freeze([...activeFlags] as ("waitingOnApproval" | "waitingOnUserInput")[]),
+  });
+}
+
 function projectThread(value: unknown): AppServerThreadProjection {
   if (!isRecord(value)) throw new Error("thread must be an object");
-  const status = recordField(value, "status");
-  const statusType = stringField(status, "type", true);
-  if (!THREAD_STATUS_SET.has(statusType)) throw new Error("thread status is not supported by the pinned schema");
-  if (statusType === "active") {
-    const activeFlags = arrayField(status, "activeFlags");
-    if (!activeFlags.every(flag => flag === "waitingOnApproval" || flag === "waitingOnUserInput")) {
-      throw new Error("activeFlags do not match the pinned schema");
-    }
-  }
+  const status = projectPinnedThreadStatus(value.status);
   const turns = arrayField(value, "turns");
   for (const turn of turns) {
     if (!isRecord(turn)) throw new Error("turn must be an object");
@@ -463,7 +556,7 @@ function projectThread(value: unknown): AppServerThreadProjection {
     modelProvider: stringField(value, "modelProvider", true),
     preview: stringField(value, "preview"),
     source: projectSessionSource(value.source),
-    status: statusType as AppServerThreadProjection["status"],
+    status: status.status,
     ephemeral: booleanField(value, "ephemeral"),
     createdAt: integerField(value, "createdAt"),
     updatedAt: integerField(value, "updatedAt"),
@@ -653,7 +746,20 @@ function projectShadowSnapshot(
   method: ShadowNotificationMethod,
   params: Readonly<Record<string, unknown>>,
 ): AppServerShadowInternalSnapshot | null {
-  if (method !== "turn/diff/updated" && method !== "turn/plan/updated") return null;
+  if (method === "thread/status/changed") {
+    const status = projectPinnedThreadStatus(params.status);
+    return Object.freeze({
+      kind: "THREAD_STATUS_SNAPSHOT" as const,
+      threadId: stringField(params, "threadId", true),
+      status: status.status,
+      activeFlags: status.activeFlags,
+      shadowOnly: true as const,
+      mayDriveSideEffects: false as const,
+      mayCompleteMission: false as const,
+    });
+  }
+  if (method !== "turn/diff/updated" && method !== "turn/plan/updated"
+    && !ITEM_CORRELATED_NOTIFICATION_SET.has(method)) return null;
   const threadId = stringField(params, "threadId", true);
   const turnId = stringField(params, "turnId", true);
   const common = {
@@ -672,23 +778,79 @@ function projectShadowSnapshot(
       sha256: sha256(diff),
     });
   }
-  const explanationValue = params.explanation;
-  if (explanationValue !== undefined && explanationValue !== null && typeof explanationValue !== "string") {
-    throw new Error("explanation must be a string or null");
+  if (method === "turn/plan/updated") {
+    const explanationValue = params.explanation;
+    if (explanationValue !== undefined && explanationValue !== null && typeof explanationValue !== "string") {
+      throw new Error("explanation must be a string or null");
+    }
+    const plan = Object.freeze(arrayField(params, "plan").map((value, index) => {
+      if (!isRecord(value)) throw new Error(`plan[${index}] must be an object`);
+      const step = stringField(value, "step");
+      const status = stringField(value, "status");
+      if (!TURN_PLAN_STEP_STATUS_SET.has(status)) throw new Error(`plan[${index}] status is not pinned`);
+      return Object.freeze({ step, status: status as "pending" | "inProgress" | "completed" });
+    }));
+    return Object.freeze({
+      kind: "TURN_PLAN_SNAPSHOT" as const,
+      ...common,
+      explanation: explanationValue ?? null,
+      plan,
+    });
   }
-  const plan = Object.freeze(arrayField(params, "plan").map((value, index) => {
-    if (!isRecord(value)) throw new Error(`plan[${index}] must be an object`);
-    const step = stringField(value, "step");
-    const status = stringField(value, "status");
-    if (!TURN_PLAN_STEP_STATUS_SET.has(status)) throw new Error(`plan[${index}] status is not pinned`);
-    return Object.freeze({ step, status: status as "pending" | "inProgress" | "completed" });
-  }));
-  return Object.freeze({
-    kind: "TURN_PLAN_SNAPSHOT" as const,
-    ...common,
-    explanation: explanationValue ?? null,
-    plan,
-  });
+
+  const itemId = stringField(params, "itemId", true);
+  const itemCommon = { ...common, itemId };
+  if (Object.prototype.hasOwnProperty.call(ITEM_DELTA_CHANNEL_BY_METHOD, method)) {
+    const channel = ITEM_DELTA_CHANNEL_BY_METHOD[method as keyof typeof ITEM_DELTA_CHANNEL_BY_METHOD];
+    const contentIndex = method === "item/reasoning/textDelta" ? integerField(params, "contentIndex") : null;
+    const summaryIndex = method === "item/reasoning/summaryTextDelta" ? integerField(params, "summaryIndex") : null;
+    return Object.freeze({
+      kind: "ITEM_DELTA_SNAPSHOT" as const,
+      channel,
+      ...itemCommon,
+      delta: stringField(params, "delta"),
+      contentIndex,
+      summaryIndex,
+    });
+  }
+  if (method === "item/reasoning/summaryPartAdded") {
+    return Object.freeze({
+      kind: "ITEM_REASONING_SUMMARY_PART_SNAPSHOT" as const,
+      ...itemCommon,
+      summaryIndex: integerField(params, "summaryIndex"),
+    });
+  }
+  if (method === "item/mcpToolCall/progress") {
+    return Object.freeze({
+      kind: "ITEM_TOOL_PROGRESS_SNAPSHOT" as const,
+      ...itemCommon,
+      message: stringField(params, "message"),
+    });
+  }
+  if (method === "item/fileChange/patchUpdated") {
+    const changes = Object.freeze(arrayField(params, "changes").map((value, index) => {
+      if (!isRecord(value)) throw new Error(`changes[${index}] must be an object`);
+      const kindValue = recordField(value, "kind");
+      const kind = stringField(kindValue, "type", true);
+      if (!PATCH_CHANGE_KIND_SET.has(kind)) throw new Error(`changes[${index}] kind is not pinned`);
+      const movePathValue = kindValue.move_path;
+      if (movePathValue !== undefined && movePathValue !== null && typeof movePathValue !== "string") {
+        throw new Error(`changes[${index}] move_path must be a string or null`);
+      }
+      return Object.freeze({
+        diff: stringField(value, "diff"),
+        kind: kind as "add" | "delete" | "update",
+        movePath: kind === "update" ? movePathValue ?? null : null,
+        path: stringField(value, "path"),
+      });
+    }));
+    return Object.freeze({
+      kind: "ITEM_PATCH_SNAPSHOT" as const,
+      ...itemCommon,
+      changes,
+    });
+  }
+  return null;
 }
 
 function sha256(bytes: Uint8Array | string): string {
@@ -1095,6 +1257,23 @@ export class AppServerShadowHandshake {
       const turnKey = `${threadId}\u0000${turnId}`;
       if (!this.activeTurnKeys.has(turnKey)) {
         return this.reordered(`App Server out-of-order ${method}: inactive turn ${turnId}`);
+      }
+      return;
+    }
+    if (ITEM_CORRELATED_NOTIFICATION_SET.has(method)) {
+      const threadId = requiredString(params, "threadId");
+      const turnId = requiredString(params, "turnId");
+      const itemId = requiredString(params, "itemId");
+      if (!threadId || !turnId || !itemId) {
+        return this.reordered(`App Server out-of-order ${method}: missing identity`);
+      }
+      const turnKey = `${threadId}\u0000${turnId}`;
+      if (!this.activeTurnKeys.has(turnKey)) {
+        return this.reordered(`App Server out-of-order ${method}: inactive turn ${turnId}`);
+      }
+      const itemKey = `${turnKey}\u0000${itemId}`;
+      if (!this.activeItemKeys.has(itemKey)) {
+        return this.reordered(`App Server out-of-order ${method}: inactive item ${itemId}`);
       }
     }
   }

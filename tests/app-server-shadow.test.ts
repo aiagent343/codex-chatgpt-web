@@ -443,6 +443,222 @@ describe("App Server read-only shadow handshake", () => {
     })).toThrow("snapshot projection failed");
   });
 
+  test("projects pinned thread status notifications without granting authority", () => {
+    const idle = initializedHandshake().observeServerMessage({
+      method: "thread/status/changed",
+      params: { threadId: "thread-1", status: { type: "idle" } },
+    });
+    expect(idle.internalSnapshot).toEqual({
+      kind: "THREAD_STATUS_SNAPSHOT",
+      threadId: "thread-1",
+      status: "idle",
+      activeFlags: [],
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+      mayCompleteMission: false,
+    });
+
+    const active = initializedHandshake().observeServerMessage({
+      method: "thread/status/changed",
+      params: {
+        threadId: "thread-1",
+        status: { type: "active", activeFlags: ["waitingOnApproval", "waitingOnUserInput"] },
+      },
+    });
+    expect(active.internalSnapshot).toMatchObject({
+      kind: "THREAD_STATUS_SNAPSHOT",
+      status: "active",
+      activeFlags: ["waitingOnApproval", "waitingOnUserInput"],
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+      mayCompleteMission: false,
+    });
+
+    expect(() => initializedHandshake().observeServerMessage({
+      method: "thread/status/changed",
+      params: { threadId: "thread-1", status: { type: "active", activeFlags: ["surprise"] } },
+    })).toThrow("snapshot projection failed");
+  });
+
+  test("decodes all pinned item delta notifications as correlated inert snapshots", () => {
+    const cases = [
+      {
+        method: "item/agentMessage/delta",
+        params: { delta: "agent" },
+        snapshot: { kind: "ITEM_DELTA_SNAPSHOT", channel: "agentMessage", delta: "agent", contentIndex: null, summaryIndex: null },
+      },
+      {
+        method: "item/plan/delta",
+        params: { delta: "plan" },
+        snapshot: { kind: "ITEM_DELTA_SNAPSHOT", channel: "plan", delta: "plan", contentIndex: null, summaryIndex: null },
+      },
+      {
+        method: "item/commandExecution/outputDelta",
+        params: { delta: "stdout" },
+        snapshot: { kind: "ITEM_DELTA_SNAPSHOT", channel: "commandExecutionOutput", delta: "stdout", contentIndex: null, summaryIndex: null },
+      },
+      {
+        method: "item/fileChange/outputDelta",
+        params: { delta: "patch" },
+        snapshot: { kind: "ITEM_DELTA_SNAPSHOT", channel: "fileChangeOutput", delta: "patch", contentIndex: null, summaryIndex: null },
+      },
+      {
+        method: "item/reasoning/textDelta",
+        params: { contentIndex: 2, delta: "reason" },
+        snapshot: { kind: "ITEM_DELTA_SNAPSHOT", channel: "reasoningText", delta: "reason", contentIndex: 2, summaryIndex: null },
+      },
+      {
+        method: "item/reasoning/summaryTextDelta",
+        params: { summaryIndex: 3, delta: "summary" },
+        snapshot: { kind: "ITEM_DELTA_SNAPSHOT", channel: "reasoningSummaryText", delta: "summary", contentIndex: null, summaryIndex: 3 },
+      },
+    ] as const;
+
+    for (const [index, entry] of cases.entries()) {
+      const handshake = initializedHandshake();
+      const turnId = `turn-${index}`;
+      const itemId = `item-${index}`;
+      handshake.observeServerMessage({
+        method: "turn/started",
+        params: { threadId: "thread-1", turn: { id: turnId, status: "inProgress" } },
+      });
+      handshake.observeServerMessage({
+        method: "item/started",
+        params: { threadId: "thread-1", turnId, item: { id: itemId, type: "agentMessage" } },
+      });
+      const observed = handshake.observeServerMessage({
+        method: entry.method,
+        params: { threadId: "thread-1", turnId, itemId, ...entry.params },
+      });
+      expect(observed.internalSnapshot).toEqual({
+        ...entry.snapshot,
+        threadId: "thread-1",
+        turnId,
+        itemId,
+        shadowOnly: true,
+        mayDriveSideEffects: false,
+        mayCompleteMission: false,
+      });
+      expect(Object.isFrozen(observed.internalSnapshot)).toBe(true);
+      expect(handshake.integrity).toMatchObject({ activeTurns: 1, activeItems: 1, reordered: 0 });
+    }
+  });
+
+  test("projects patch, progress, and reasoning-part notifications only for an active item", () => {
+    const patch = initializedHandshake();
+    patch.observeServerMessage({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } },
+    });
+    patch.observeServerMessage({
+      method: "item/started",
+      params: { threadId: "thread-1", turnId: "turn-1", item: { id: "item-1", type: "fileChange" } },
+    });
+    const updated = patch.observeServerMessage({
+      method: "item/fileChange/patchUpdated",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        itemId: "item-1",
+        changes: [
+          { diff: "+bounded", kind: { type: "add" }, path: "bounded.txt" },
+          { diff: "-old\n+new", kind: { type: "update", move_path: null }, path: "updated.txt" },
+        ],
+      },
+    });
+    expect(updated.internalSnapshot).toEqual({
+      kind: "ITEM_PATCH_SNAPSHOT",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      itemId: "item-1",
+      changes: [
+        { diff: "+bounded", kind: "add", movePath: null, path: "bounded.txt" },
+        { diff: "-old\n+new", kind: "update", movePath: null, path: "updated.txt" },
+      ],
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+      mayCompleteMission: false,
+    });
+    if (updated.internalSnapshot?.kind !== "ITEM_PATCH_SNAPSHOT") throw new Error("expected patch snapshot");
+    expect(Object.isFrozen(updated.internalSnapshot.changes)).toBe(true);
+    expect(Object.isFrozen(updated.internalSnapshot.changes[0])).toBe(true);
+
+    const progress = initializedHandshake();
+    progress.observeServerMessage({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-2", status: "inProgress" } },
+    });
+    progress.observeServerMessage({
+      method: "item/started",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-2",
+        item: { id: "item-2", type: "mcpToolCall", arguments: {}, server: "shadow", tool: "read", status: "inProgress" },
+      },
+    });
+    expect(progress.observeServerMessage({
+      method: "item/mcpToolCall/progress",
+      params: { threadId: "thread-1", turnId: "turn-2", itemId: "item-2", message: "observing" },
+    }).internalSnapshot).toMatchObject({
+      kind: "ITEM_TOOL_PROGRESS_SNAPSHOT",
+      message: "observing",
+      mayCompleteMission: false,
+    });
+
+    const reasoning = initializedHandshake();
+    reasoning.observeServerMessage({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-3", status: "inProgress" } },
+    });
+    reasoning.observeServerMessage({
+      method: "item/started",
+      params: { threadId: "thread-1", turnId: "turn-3", item: { id: "item-3", type: "reasoning" } },
+    });
+    expect(reasoning.observeServerMessage({
+      method: "item/reasoning/summaryPartAdded",
+      params: { threadId: "thread-1", turnId: "turn-3", itemId: "item-3", summaryIndex: 4 },
+    }).internalSnapshot).toMatchObject({
+      kind: "ITEM_REASONING_SUMMARY_PART_SNAPSHOT",
+      summaryIndex: 4,
+      mayCompleteMission: false,
+    });
+
+    const inactive = initializedHandshake();
+    expect(() => inactive.observeServerMessage({
+      method: "item/agentMessage/delta",
+      params: { threadId: "thread-1", turnId: "turn-1", itemId: "item-1", delta: "orphan" },
+    })).toThrow("out-of-order item/agentMessage/delta: inactive turn turn-1");
+
+    const missingItem = initializedHandshake();
+    missingItem.observeServerMessage({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } },
+    });
+    expect(() => missingItem.observeServerMessage({
+      method: "item/agentMessage/delta",
+      params: { threadId: "thread-1", turnId: "turn-1", itemId: "item-1", delta: "orphan" },
+    })).toThrow("out-of-order item/agentMessage/delta: inactive item item-1");
+
+    const malformed = initializedHandshake();
+    malformed.observeServerMessage({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } },
+    });
+    malformed.observeServerMessage({
+      method: "item/started",
+      params: { threadId: "thread-1", turnId: "turn-1", item: { id: "item-1", type: "fileChange" } },
+    });
+    expect(() => malformed.observeServerMessage({
+      method: "item/fileChange/patchUpdated",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        itemId: "item-1",
+        changes: [{ diff: "bad", kind: { type: "surprise" }, path: "bad.txt" }],
+      },
+    })).toThrow("snapshot projection failed");
+  });
+
   test("decodes model list responses without granting execution authority", () => {
     const handshake = initializedHandshake();
     handshake.readOnlyRequest(82, "model/list", {});
