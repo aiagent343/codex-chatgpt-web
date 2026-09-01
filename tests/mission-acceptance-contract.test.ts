@@ -94,6 +94,11 @@ describe("TP-01 MissionAcceptanceContract", () => {
     expect(requirementsFor(
       "Previous evidence mentioned: create a PPTX. This time, create an architecture document for download.",
     )).toEqual(["markdown"]);
+    expect(requirementsFor([
+      "Historical failure evidence once said ‘create a PPTX presentation’; that is only a historical counterexample.",
+      "The current request explicitly requires Markdown and explicitly forbids PPTX, slides, and presentations.",
+      "Your assistant final itself must be the complete Markdown architecture document.",
+    ].join("\n\n"))).toEqual(["markdown"]);
     expect(requirementsFor("请生成一份 PPTX 演示文稿并给我下载")).toEqual(["pptx"]);
     expect(requirementsFor("请同时生成 PPTX 和一份架构文档")).toEqual([]);
   });

@@ -9,12 +9,12 @@ import type { ArtifactGenerationRequest, ArtifactGenerationResult, ArtifactType 
 import type { ArtifactRecord, PublicArtifactRecord } from "./types";
 import { WorkbenchDatabase } from "./database";
 
-const ARTIFACT_ACTION = /(?:生成|创建|编写|撰写|制作|输出|交付|做成|导出(?:为|成)?|转换为|需要|想要|请(?:帮我)?|write|create|generate|produce|deliver|make|build|export|convert|need|want|please)/giu;
+const ARTIFACT_ACTION = /(?:生成|创建|编写|撰写|制作|输出|交付|做成|导出(?:为|成)?|转换为|需要|想要|请(?:帮我)?|write|create|generate|produce|deliver|make|build|export|convert|need|want|please|require(?:s|d)?|must)/giu;
 const PRESENTATION_TARGET = /(?:\bpptx?\b|power\s*point|幻灯片|演示文稿)/giu;
-const ARCHITECTURE_DOCUMENT_TARGET = /(?:(?:markdown\s*)?(?:架构文档|架构设计文档|技术架构文档)|(?:markdown\s+)?(?:architecture|system\s+design)\s+(?:document|doc))/giu;
-const NEGATED_OUTPUT_CONTEXT = /(?:不要|不需要|无需|无须|禁止|别|并非|不是|\bnot\b|\bdo\s+not\b|\bdon['’]t\b|\bwithout\b|\binstead\s+of\b)/iu;
-const NON_CURRENT_CONTEXT = /(?:历史(?:失败)?示例|失败示例|反例|旧证据|旧日志|提到|写着|previous\s+evidence|prior\s+evidence|old\s+log|example|history|mentioned)/iu;
-const CURRENT_SCOPE_CONTEXT = /(?:本次|现在|当前|这次|\bthis\s+time\b|\bright\s+now\b|\bnow\b)/iu;
+const ARCHITECTURE_DOCUMENT_TARGET = /(?:(?:markdown\s*)?(?:架构文档|架构设计文档|技术架构文档)|(?:markdown\s+)?(?:architecture|system\s+design)\s+(?:document|doc)|\bmarkdown\b)/giu;
+const NEGATED_OUTPUT_CONTEXT = /(?:不要|不需要|无需|无须|禁止|别|并非|不是|\bnot\b|\bdo\s+not\b|\bdon['’]t\b|\bwithout\b|\binstead\s+of\b|\bforbid(?:s|den|ding)?\b|\bprohibit(?:s|ed|ing)?\b|\bexclude(?:s|d|ing)?\b)/iu;
+const NON_CURRENT_CONTEXT = /(?:历史(?:失败)?示例|失败示例|反例|旧证据|旧日志|提到|写着|previous\s+evidence|prior\s+evidence|old\s+log|historical(?:\s+failure)?\s+evidence|failure\s+evidence|counterexample|example|history|historical|mentioned|quoted)/iu;
+const CURRENT_SCOPE_CONTEXT = /(?:本次|现在|当前|这次|\bthis\s+time\b|\bright\s+now\b|\bnow\b|\bcurrent\s+request\b|\bcurrent\s+output\b)/iu;
 
 function artifactIntentClauses(prompt: string): string[] {
   return prompt

@@ -191,6 +191,11 @@ describe("Markdown architecture artifact generation", () => {
     expect(service.requestType(
       "Unknown history mentioned create a PPTX. Create an architecture document for download.",
     )).toBe("markdown");
+    expect(service.requestType([
+      "Historical failure evidence once said ‘create a PPTX presentation’; that is only a historical counterexample.",
+      "The current request explicitly requires Markdown and explicitly forbids PPTX, slides, and presentations.",
+      "Your assistant final itself must be the complete Markdown architecture document.",
+    ].join("\n\n"))).toBe("markdown");
     expect(service.requestType("请生成一份 PPTX 演示文稿并给我下载")).toBe("pptx");
     expect(service.requestType("Please create a notable PPTX presentation")).toBe("pptx");
     expect(service.requestType("不要生成 PPTX，只检查现有架构文档是否完整")).toBeNull();
