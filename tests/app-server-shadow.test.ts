@@ -154,7 +154,12 @@ describe("App Server read-only shadow handshake", () => {
     })).toMatchObject({ ordinal: 2, method: "turn/plan/updated", shadowOnly: true, mayDriveSideEffects: false });
     expect(handshake.observeServerMessage({
       method: "remoteControl/status/changed",
-      params: { status: "disconnected" },
+      params: {
+        environmentId: null,
+        installationId: "installation-1",
+        serverName: "shadow-server",
+        status: "connected",
+      },
     })).toMatchObject({
       ordinal: 3,
       method: "remoteControl/status/changed",
@@ -734,6 +739,81 @@ describe("App Server read-only shadow handshake", () => {
           last: { cachedInputTokens: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0 },
           total: { cachedInputTokens: 0, inputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0 },
         },
+      },
+    })).toThrow("snapshot projection failed");
+  });
+
+  test("hashes arbitrary moderation metadata only for the associated active turn", () => {
+    const moderation = initializedHandshake();
+    moderation.observeServerMessage({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } },
+    });
+    const metadataCanonicalJson = '{"a":{"flag":true},"z":["ok",3]}';
+    const observed = moderation.observeServerMessage({
+      method: "turn/moderationMetadata",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        metadata: { z: ["ok", 3], a: { flag: true } },
+      },
+    });
+    expect(observed.internalSnapshot).toEqual({
+      kind: "TURN_MODERATION_METADATA_SNAPSHOT",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      metadataCanonicalJson,
+      sha256: createHash("sha256").update(metadataCanonicalJson).digest("hex").toUpperCase(),
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+      mayCompleteMission: false,
+    });
+    expect(Object.isFrozen(observed.internalSnapshot)).toBe(true);
+
+    expect(() => initializedHandshake().observeServerMessage({
+      method: "turn/moderationMetadata",
+      params: { threadId: "thread-1", turnId: "turn-orphan", metadata: {} },
+    })).toThrow("out-of-order turn/moderationMetadata: inactive turn turn-orphan");
+
+    const missing = initializedHandshake();
+    missing.observeServerMessage({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } },
+    });
+    expect(() => missing.observeServerMessage({
+      method: "turn/moderationMetadata",
+      params: { threadId: "thread-1", turnId: "turn-1" },
+    })).toThrow("snapshot projection failed");
+  });
+
+  test("projects pinned remote-control status without granting execution authority", () => {
+    const observed = initializedHandshake().observeServerMessage({
+      method: "remoteControl/status/changed",
+      params: {
+        environmentId: null,
+        installationId: "installation-1",
+        serverName: "shadow-server",
+        status: "connected",
+      },
+    });
+    expect(observed.internalSnapshot).toEqual({
+      kind: "REMOTE_CONTROL_STATUS_SNAPSHOT",
+      environmentId: null,
+      installationId: "installation-1",
+      serverName: "shadow-server",
+      status: "connected",
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+      mayCompleteMission: false,
+    });
+    expect(Object.isFrozen(observed.internalSnapshot)).toBe(true);
+
+    expect(() => initializedHandshake().observeServerMessage({
+      method: "remoteControl/status/changed",
+      params: {
+        installationId: "installation-1",
+        serverName: "shadow-server",
+        status: "disconnected",
       },
     })).toThrow("snapshot projection failed");
   });

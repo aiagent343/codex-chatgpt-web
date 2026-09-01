@@ -156,6 +156,26 @@ export type AppServerShadowInternalSnapshot =
     mayCompleteMission: false;
   }>
   | Readonly<{
+    kind: "TURN_MODERATION_METADATA_SNAPSHOT";
+    threadId: string;
+    turnId: string;
+    metadataCanonicalJson: string;
+    sha256: string;
+    shadowOnly: true;
+    mayDriveSideEffects: false;
+    mayCompleteMission: false;
+  }>
+  | Readonly<{
+    kind: "REMOTE_CONTROL_STATUS_SNAPSHOT";
+    environmentId: string | null;
+    installationId: string;
+    serverName: string;
+    status: "disabled" | "connecting" | "connected" | "errored";
+    shadowOnly: true;
+    mayDriveSideEffects: false;
+    mayCompleteMission: false;
+  }>
+  | Readonly<{
     kind: "THREAD_TOKEN_USAGE_SNAPSHOT";
     threadId: string;
     turnId: string;
@@ -373,6 +393,12 @@ const TURN_CORRELATED_DIAGNOSTIC_NOTIFICATION_SET: ReadonlySet<ShadowNotificatio
 ]);
 const TURN_CORRELATED_USAGE_NOTIFICATION_SET: ReadonlySet<ShadowNotificationMethod> = new Set([
   "thread/tokenUsage/updated",
+]);
+const TURN_CORRELATED_MODERATION_NOTIFICATION_SET: ReadonlySet<ShadowNotificationMethod> = new Set([
+  "turn/moderationMetadata",
+]);
+const REMOTE_CONTROL_CONNECTION_STATUS_SET: ReadonlySet<string> = new Set([
+  "disabled", "connecting", "connected", "errored",
 ]);
 const CODEX_ERROR_CODE_SET: ReadonlySet<string> = new Set([
   "contextWindowExceeded", "sessionBudgetExceeded", "usageLimitExceeded", "serverOverloaded",
@@ -901,6 +927,27 @@ function projectShadowSnapshot(
       mayCompleteMission: false as const,
     });
   }
+  if (method === "remoteControl/status/changed") {
+    const environmentIdValue = params.environmentId;
+    if (environmentIdValue !== undefined && environmentIdValue !== null
+      && (typeof environmentIdValue !== "string" || environmentIdValue.length === 0)) {
+      throw new Error("remote-control environmentId must be a non-empty string or null");
+    }
+    const status = stringField(params, "status", true);
+    if (!REMOTE_CONTROL_CONNECTION_STATUS_SET.has(status)) {
+      throw new Error("remote-control status is not pinned");
+    }
+    return Object.freeze({
+      kind: "REMOTE_CONTROL_STATUS_SNAPSHOT" as const,
+      environmentId: environmentIdValue ?? null,
+      installationId: stringField(params, "installationId", true),
+      serverName: stringField(params, "serverName", true),
+      status: status as "disabled" | "connecting" | "connected" | "errored",
+      shadowOnly: true as const,
+      mayDriveSideEffects: false as const,
+      mayCompleteMission: false as const,
+    });
+  }
   if (method === "warning") {
     const threadIdValue = params.threadId;
     if (threadIdValue !== undefined && threadIdValue !== null
@@ -931,7 +978,8 @@ function projectShadowSnapshot(
   if (method !== "turn/diff/updated" && method !== "turn/plan/updated"
     && !ITEM_CORRELATED_NOTIFICATION_SET.has(method)
     && !TURN_CORRELATED_DIAGNOSTIC_NOTIFICATION_SET.has(method)
-    && !TURN_CORRELATED_USAGE_NOTIFICATION_SET.has(method)) return null;
+    && !TURN_CORRELATED_USAGE_NOTIFICATION_SET.has(method)
+    && !TURN_CORRELATED_MODERATION_NOTIFICATION_SET.has(method)) return null;
   const threadId = stringField(params, "threadId", true);
   const turnId = stringField(params, "turnId", true);
   const common = {
@@ -941,6 +989,18 @@ function projectShadowSnapshot(
     mayDriveSideEffects: false as const,
     mayCompleteMission: false as const,
   };
+  if (method === "turn/moderationMetadata") {
+    if (!Object.prototype.hasOwnProperty.call(params, "metadata")) {
+      throw new Error("moderation metadata is required");
+    }
+    const metadataCanonicalJson = canonicalJson(params.metadata);
+    return Object.freeze({
+      kind: "TURN_MODERATION_METADATA_SNAPSHOT" as const,
+      ...common,
+      metadataCanonicalJson,
+      sha256: sha256(metadataCanonicalJson),
+    });
+  }
   if (method === "thread/tokenUsage/updated") {
     const tokenUsage = recordField(params, "tokenUsage");
     const contextWindowValue = tokenUsage.modelContextWindow;
@@ -1497,7 +1557,8 @@ export class AppServerShadowHandshake {
       }
       return;
     }
-    if (TURN_CORRELATED_USAGE_NOTIFICATION_SET.has(method)) {
+    if (TURN_CORRELATED_USAGE_NOTIFICATION_SET.has(method)
+      || TURN_CORRELATED_MODERATION_NOTIFICATION_SET.has(method)) {
       const threadId = requiredString(params, "threadId");
       const turnId = requiredString(params, "turnId");
       if (!threadId || !turnId) return this.reordered(`App Server out-of-order ${method}: missing identity`);
