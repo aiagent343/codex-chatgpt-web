@@ -175,6 +175,29 @@ describe("PPTX artifact generation", () => {
 });
 
 describe("Markdown architecture artifact generation", () => {
+  test("resolves one explicit output contract instead of treating PPTX mentions as intent", () => {
+    const data = root();
+    const database = new WorkbenchDatabase(join(data, "workbench.sqlite"));
+    const service = new ArtifactService(database, join(data, "artifacts"));
+    expect(service.requestType(
+      "历史失败示例：生成 PPTX。现在请生成一份 Markdown 架构文档并给我下载，本次不要 PPTX。",
+    )).toBe("markdown");
+    expect(service.requestType(
+      "请创建系统架构文档。PPTX 只是反例和旧证据，不是本次交付格式。",
+    )).toBe("markdown");
+    expect(service.requestType(
+      "Previous evidence mentioned: create a PPTX. This time, create an architecture document for download.",
+    )).toBe("markdown");
+    expect(service.requestType(
+      "Unknown history mentioned create a PPTX. Create an architecture document for download.",
+    )).toBe("markdown");
+    expect(service.requestType("请生成一份 PPTX 演示文稿并给我下载")).toBe("pptx");
+    expect(service.requestType("Please create a notable PPTX presentation")).toBe("pptx");
+    expect(service.requestType("不要生成 PPTX，只检查现有架构文档是否完整")).toBeNull();
+    expect(service.requestType("请同时生成 PPTX 和一份架构文档")).toBeNull();
+    database.close();
+  });
+
   test("validates required architecture sections and derives a safe filename", () => {
     const parsed = validateArchitectureMarkdown(architectureMarkdown());
     expect(parsed.validation.architectureSections).toEqual([

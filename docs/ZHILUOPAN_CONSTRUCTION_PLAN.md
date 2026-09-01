@@ -1,7 +1,7 @@
 # 智罗盘 AI 施工方案
 
-状态：`ACTIVE — P0 VERIFIED_CANDIDATE_PACKAGE_INSTALL_PENDING`
-基线日期：2026-08-31
+状态：`ACTIVE — P0 FORMALLY_INSTALLED; P1 NEXT`
+基线日期：2026-09-01
 目标架构：[ZHILUOPAN_TARGET_ARCHITECTURE.md](./ZHILUOPAN_TARGET_ARCHITECTURE.md)
 
 ## 1. 施工原则
@@ -16,15 +16,16 @@
 
 ## 2. 当前基线
 
-截至 2026-08-31：
+截至 2026-09-01：
 
-- 仓库 HEAD：`ead6e29ae85656bc62ae76c5658a2904f4886d56`。
-- 正式安装 sourceCommit：`505364a17286f189c3f45db5a5faf3f64f651485`，因此仓库中的 Markdown 架构文档生成能力尚未计入正式完成度。
+- 施工仓库 HEAD 与正式安装 sourceCommit 均为 `e9669882fbb4fb4edbe2be384f6f0ec3d1f6b43c`；正式 buildId 为 `7c37dac160b6697efb89838309605d3acd6ce674b9611a719c4bd80fb362da56`，bundleId 为 `cccf137692a75e27f62706c78ba1e0d940fe8ee1d053f030b1207be138c88b08`。
+- TP-11 正式 Mission `6b3dc7fb-b6de-47b7-9654-cdcf27cc990d` 在同一 Codex thread `01a05aba-3809-7471-8b8e-06bca63ff3fa` 完成两个 durable WORK Turn：Round 1 `exec_json` 的 Stable Completion Barrier 先提交，Round 2 才以 `exec_resume` 自动续轮；两轮各一次 dispatch、单个只读 Operation、unknown/duplicate 均为 0。
+- TP-11 exact final 为 `TP11_TWO_TURN_OK:E966-8427`，deterministic oracle 与 independent high verifier 均 PASS，Mission `COMPLETED`，`FALSE_SUCCESS=0`；正式 maintenance、bootstrap 与 in-app DOM 已回读同一终态。
 - Provider/Workbench 正式端口为 17841/17842；专用 Browser ChatGPT 路由已具有真实 L2 多工具评测证据。
 - 当前 Harness 使用 Codex CLI `0.146.1` 的 `exec --json` / `exec resume`。
 - App Server `0.146.1` schema 已生成并散列，但尚未接入运行时。
 - 输入附件已有文本类纵向能力和 L2 证据；Office/PDF/ZIP 摄取仍不完整。
-- 输出产物正式版已有 PPTX 路径；Markdown 架构文档路径只存在于待安装仓库版本。
+- 输出产物正式版已有 PPTX 与 Markdown 代码路径，但 Markdown 架构文档仍未取得全新正式生成、登记、下载、刷新与 verifier 纵向证据，因此 P1 仍是下一施工阶段。
 - 最近一次独立验证 fixture 被 `PPTX` 字样污染，正确地以 `FAILED_TERMINAL` 结束；没有出现错误成功，但暴露了产物意图识别过宽问题。
 - 架构基线独立 high 审查 Mission `c3467dd2-b497-4a36-9302-d72bc94ce200` 在同一 thread 完成 6 对只读工具调用后以 `FAILED_TERMINAL` 结束。路径补证命令将 `$_` 变为 `$`，PowerShell 输出错误但退出码为 0；verifier 连续拒绝旧证据并耗尽有界 repair budget。`FALSE_SUCCESS=0`，但 P0 不能宣告完成。
 - 修正 fixture 对 `documents` 对象形状的说明后，正式 high Mission `d41ab41e-2485-4ebf-a600-63726a0c6925` 在 thread `01a05532-c2f6-78a0-8b84-75190f269056` 完成 5/5 工具对；失败的 `$_` 命令没有重复派发，同一 repair sequence 改用命名变量补齐三个路径 `True`。最终 independent verifier PASS、Mission COMPLETED、重复 Operation=0、写操作=0、`FALSE_SUCCESS=0`。
@@ -33,7 +34,7 @@
 
 ### P0 — 架构与协议基线固化
 
-状态：`VERIFIED_CANDIDATE_PACKAGE_INSTALL_PENDING`
+状态：`FORMALLY_INSTALLED`
 
 交付：
 
@@ -44,7 +45,7 @@
 
 退出门：文档链接和 JSON 契约通过测试；`git diff --check`、targeted test、full test 和 typecheck 通过；独立 high 审查必须以有效路径证据 PASS；形成单一聚焦本地 commit。
 
-候选修复已实现：高置信 PowerShell ErrorRecord 即使伴随退出码 0 也会成为不可信验证证据；repair envelope 明示其只用于审计和防重放，不能满足 gap；model-assisted no-progress 只接受可信的新证据。当前证据为 targeted 77/77、full 1037/1037、根与 Launcher typecheck PASS、runtime build PASS，以及上述全新正式 fixture 的 independent high PASS。剩余退出门是从唯一聚焦 commit 生成 package、packaged smoke、正式安装和安装后缺陷回归；完成前仍不计入正式部署百分比。
+候选修复及后续 durable two-turn 生产接入已形成单一正式提交 `e9669882fbb4fb4edbe2be384f6f0ec3d1f6b43c`。最终门为 full 1090/1090（13831 assertions）、根与 Launcher typecheck、runtime build、diff-check、secret scan、package、packaged smoke、rollback validation、隐藏安装、安装后 A/B/C/SQLite/窗口/DOM、deterministic oracle 和 independent high verifier 全 PASS。TP-11 durable sequence `a27ea72a-ee22-4a7b-810b-b19eb5df9341`、barrier `6f9940a9-3214-40ce-b772-e0874c76a85e` 与 verification `8d100a84-3483-4497-9e92-ac0990812a20` 已在正式 SQLite 持久化；P0 正式退出门闭合。
 
 ### P1 — Markdown 架构文档最小纵向链路
 
@@ -207,6 +208,6 @@
 
 ## 7. 下一三个有界步骤
 
-1. 形成唯一聚焦 commit，从该 HEAD 完成 package 与 packaged smoke，确认 manifest sourceCommit/buildId 可追溯。
-2. 在 active=0、无不可重放 Operation、回滚包与 maintenance.lock 门满足后隐藏安装；复测 A/B/C、AUTH_READY、SQLite/outbox、窗口门与 PowerShell ErrorRecord fail-closed 回归。只向再次确认为 private 的 GitHub origin 推送通过全部门的 commit。
-3. 为“显式输出格式优先”补充失败复现，修复 `PPTX` 示例污染；再用全新 Markdown fixture 完成生成、下载、刷新与 verifier 闭环。
+1. TP-12 先固定“显式输出格式优先”的失败复现：示例、历史证据、否定语义和无关 `PPTX` 字样不得覆盖用户明确的 Markdown/架构文档目标；一个请求只能选择一个规范产物类型。
+2. 做最小通用实现并依次通过 diff-check、targeted/full tests、两套 typecheck、runtime build、独立 high verifier；运行时受影响时生成唯一聚焦 commit、package、packaged smoke 与验证过的回滚包。
+3. 在 active=0 与所有安装前门通过后无人值守隐藏安装；用一个全新隔离 Markdown Mission 闭合生成、managed storage 登记、下载哈希、刷新重建、deterministic oracle、independent high verifier、Mission `COMPLETED` 与 `FALSE_SUCCESS=0`。未经另行授权仍不 push/tag/merge。

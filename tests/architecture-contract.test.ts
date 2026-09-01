@@ -75,6 +75,6 @@ describe("智罗盘 architecture contract", () => {
     for (const invariant of contract.invariants) expect(combined).toContain(invariant);
     expect(combined).toContain("P1 — Markdown 架构文档最小纵向链路");
     expect(combined).toContain("Codex App Server");
-    expect(combined).toContain("43%");
+    expect(combined).toContain("44%");
   });
 });

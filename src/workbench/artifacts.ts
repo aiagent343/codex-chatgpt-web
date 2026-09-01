@@ -9,8 +9,41 @@ import type { ArtifactGenerationRequest, ArtifactGenerationResult, ArtifactType 
 import type { ArtifactRecord, PublicArtifactRecord } from "./types";
 import { WorkbenchDatabase } from "./database";
 
-const PPTX_INTENT = /(?:\bpptx?\b|power\s*point|幻灯片|演示文稿|做成\s*(?:一份|一个)?\s*ppt)/iu;
-const ARCHITECTURE_DOCUMENT_INTENT = /(?:(?:生成|创建|编写|撰写|制作|输出|交付|做|需要|想要)(?:一份|一个)?[^\n]{0,24}(?:架构文档|架构设计文档|技术架构文档)|(?:write|create|generate|produce|deliver|need|want)[^\n]{0,24}(?:architecture|system\s+design)\s+(?:document|doc))/iu;
+const ARTIFACT_ACTION = /(?:生成|创建|编写|撰写|制作|输出|交付|做成|导出(?:为|成)?|转换为|需要|想要|请(?:帮我)?|write|create|generate|produce|deliver|make|build|export|convert|need|want|please)/giu;
+const PRESENTATION_TARGET = /(?:\bpptx?\b|power\s*point|幻灯片|演示文稿)/giu;
+const ARCHITECTURE_DOCUMENT_TARGET = /(?:(?:markdown\s*)?(?:架构文档|架构设计文档|技术架构文档)|(?:markdown\s+)?(?:architecture|system\s+design)\s+(?:document|doc))/giu;
+const NEGATED_OUTPUT_CONTEXT = /(?:不要|不需要|无需|无须|禁止|别|并非|不是|\bnot\b|\bdo\s+not\b|\bdon['’]t\b|\bwithout\b|\binstead\s+of\b)/iu;
+const NON_CURRENT_CONTEXT = /(?:历史(?:失败)?示例|失败示例|反例|旧证据|旧日志|提到|写着|previous\s+evidence|prior\s+evidence|old\s+log|example|history|mentioned)/iu;
+const CURRENT_SCOPE_CONTEXT = /(?:本次|现在|当前|这次|\bthis\s+time\b|\bright\s+now\b|\bnow\b)/iu;
+
+function artifactIntentClauses(prompt: string): string[] {
+  return prompt
+    .split(/[.\r\n。！？!?；;,，]+|(?:\bbut\b|\bhowever\b|但(?:是)?|而是|并(?:且)?)/iu)
+    .map(clause => clause.trim())
+    .filter(Boolean);
+}
+
+function hasExplicitArtifactIntent(prompt: string, target: RegExp): boolean {
+  return artifactIntentClauses(prompt).some(clause => {
+    if (NON_CURRENT_CONTEXT.test(clause) && !CURRENT_SCOPE_CONTEXT.test(clause)) return false;
+    return [...clause.matchAll(target)].some(match => {
+      const targetIndex = match.index ?? 0;
+      const prefix = clause.slice(Math.max(0, targetIndex - 64), targetIndex);
+      const actions = [...prefix.matchAll(ARTIFACT_ACTION)];
+      const action = actions.at(-1);
+      if (!action || action.index === undefined) return false;
+      const actionContext = prefix.slice(Math.max(0, action.index - 16));
+      return !NEGATED_OUTPUT_CONTEXT.test(actionContext);
+    });
+  });
+}
+
+function resolveArtifactRequestType(prompt: string): ArtifactType | null {
+  const presentation = hasExplicitArtifactIntent(prompt, PRESENTATION_TARGET);
+  const architectureDocument = hasExplicitArtifactIntent(prompt, ARCHITECTURE_DOCUMENT_TARGET);
+  if (presentation === architectureDocument) return null;
+  return presentation ? "pptx" : "markdown";
+}
 
 export interface PreparedArtifact {
   artifactId: string;
@@ -63,12 +96,11 @@ export class ArtifactService {
   }
 
   isPresentationRequest(prompt: string): boolean {
-    return PPTX_INTENT.test(prompt);
+    return resolveArtifactRequestType(prompt) === "pptx";
   }
 
   requestType(prompt: string): ArtifactType | null {
-    if (this.isPresentationRequest(prompt)) return "pptx";
-    return ARCHITECTURE_DOCUMENT_INTENT.test(prompt) ? "markdown" : null;
+    return resolveArtifactRequestType(prompt);
   }
 
   prepareForPrompt(conversationId: string, turnId: string, prompt: string): PreparedArtifact | null {
