@@ -7,10 +7,10 @@ import type { CodexJsonEvent } from "../src/workbench/types";
 
 const PINNED_CODEX_VERSION = "codex-cli 0.146.1";
 const PINNED_CODEX_SHA256 = "AE9D865F3D346A1A2A60C4E84775622D74E3E7EF53E0DEDE9C68B81EAB306CCA";
-const EXPECTED_FINAL_TEXT = "TP14_TOOL_DIFF_PLAN_OK:B4E87EC-R4";
+const EXPECTED_FINAL_TEXT = "TP14_TOOL_DIFF_PLAN_OK:2CEB59E-R4B";
 const EXPECTED_FILE_NAME = "TP14_SHADOW_FIXTURE.txt";
 const EXPECTED_FILE_BYTES = Buffer.from(
-  "TP14_TOOL_DIFF_PLAN_FIXTURE\nSOURCE=B4E87EC\nSCOPE=ISOLATED_WORKSPACE\n",
+  "TP14_TOOL_DIFF_PLAN_FIXTURE\nSOURCE=2CEB59E\nSCOPE=ISOLATED_WORKSPACE\n",
   "utf8",
 );
 const TURN_TIMEOUT_MS = 16 * 60_000;
@@ -50,11 +50,14 @@ if (sourceConfig.model_provider !== "openai"
   || sourceConfig.openai_base_url !== "http://127.0.0.1:17841/v1") {
   throw new Error("TP-14 fixture requires the pinned loopback Browser ChatGPT provider");
 }
-if (workspace.includes("'")) throw new Error("TP-14 fixture workspace cannot be represented as a TOML literal key");
+const trustedWorkspaceKey = workspace.toLowerCase();
+if (trustedWorkspaceKey.includes("'")) {
+  throw new Error("TP-14 fixture workspace cannot be represented as a TOML literal key");
+}
 await writeFile(join(fixtureCodexHome, "config.toml"), [
   'model_provider = "openai"',
   'openai_base_url = "http://127.0.0.1:17841/v1"',
-  `[projects.'${workspace}']`,
+  `[projects.'${trustedWorkspaceKey}']`,
   'trust_level = "trusted"',
   "",
 ].join("\n"), { flag: "wx" });
@@ -92,11 +95,11 @@ let result;
 try {
   result = await runner.runTurn({
     conversationId: randomUUID(),
-    prompt: `TP-14 isolated transport coverage fixture r4. Work only inside the current isolated workspace. The active sandbox is workspace-write, not read-only.
+    prompt: `TP-14 isolated transport coverage fixture r4b. Work only inside the current isolated workspace. The active sandbox is workspace-write, not read-only.
 1. Use update_plan to create a short two-step plan whose first step is file creation and second step is a read-only command.
 2. Before running any shell command, use apply_patch to create exactly one file named ${EXPECTED_FILE_NAME} with these exact UTF-8 bytes:
 TP14_TOOL_DIFF_PLAN_FIXTURE
-SOURCE=B4E87EC
+SOURCE=2CEB59E
 SCOPE=ISOLATED_WORKSPACE
 3. Only after apply_patch succeeds, run exactly one read-only shell command: git --version. Do not run PowerShell, do not calculate a hash in the shell, do not modify any other file, do not browse, and do not access anything outside the current workspace. The fixture harness will verify the file bytes and SHA-256 independently.
 4. Mark both plan steps complete. If and only if apply_patch and git --version both succeed, return exactly this single line and no explanation:
