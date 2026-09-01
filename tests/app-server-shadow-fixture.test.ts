@@ -27,6 +27,7 @@ describe("App Server exec JSON/shadow coverage fixture", () => {
       turnStarted: 1,
       turnCompleted: 1,
       agentMessages: 1,
+      warningEvents: 0,
       toolEvents: 0,
       diffEvents: 0,
       planEvents: 0,
@@ -35,12 +36,28 @@ describe("App Server exec JSON/shadow coverage fixture", () => {
       sideEffectsObserved: false,
     });
 
+    expect(auditTp14ReadOnlyExecBaseline([
+      { type: "thread.started", thread_id: "019fee52-5ff3-75a2-be85-44821b9c1c62" },
+      { type: "item.completed", item: { id: "warning-1", type: "error", message: "Model metadata for `chatgpt-web/medium` not found. Defaulting to fallback metadata; this can degrade performance and cause issues." } },
+      { type: "turn.started" },
+      { type: "item.completed", item: { id: "message-1", type: "agent_message", text: "TP14_EXEC_JSON_BASELINE_OK:R2" } },
+      { type: "turn.completed" },
+    ], "TP14_EXEC_JSON_BASELINE_OK:R2")).toMatchObject({ warningEvents: 1, settled: true });
+
     expect(() => auditTp14ReadOnlyExecBaseline([
       { type: "thread.started", thread_id: "019fee52-5ff3-75a2-be85-44821b9c1c62" },
       { type: "turn.started" },
       { type: "item.completed", item: { id: "tool-1", type: "command_execution" } },
       { type: "turn.completed" },
     ], "TP14_EXEC_JSON_BASELINE_OK:62F00BE")).toThrow("side-effect-capable exec event");
+
+    expect(() => auditTp14ReadOnlyExecBaseline([
+      { type: "thread.started", thread_id: "019fee52-5ff3-75a2-be85-44821b9c1c62" },
+      { type: "item.completed", item: { id: "error-1", type: "error", message: "unexpected" } },
+      { type: "turn.started" },
+      { type: "item.completed", item: { id: "message-1", type: "agent_message", text: "TP14_EXEC_JSON_BASELINE_OK:R2" } },
+      { type: "turn.completed" },
+    ], "TP14_EXEC_JSON_BASELINE_OK:R2")).toThrow("unexpected error item");
   });
 
   test("accepts complete inert thread/turn/item/tool/diff/plan coverage", async () => {

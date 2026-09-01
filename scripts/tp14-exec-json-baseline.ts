@@ -7,8 +7,10 @@ import type { CodexJsonEvent } from "../src/workbench/types";
 
 const PINNED_CODEX_VERSION = "codex-cli 0.146.1";
 const PINNED_CODEX_SHA256 = "AE9D865F3D346A1A2A60C4E84775622D74E3E7EF53E0DEDE9C68B81EAB306CCA";
-const EXPECTED_FINAL_TEXT = "TP14_EXEC_JSON_BASELINE_OK:62F00BE";
-const TURN_TIMEOUT_MS = 120_000;
+const EXPECTED_FINAL_TEXT = "TP14_EXEC_JSON_BASELINE_OK:DE9962B-R2";
+// Medium Browser turns use a 15-minute absolute safety cap. The fixture stays bounded while
+// allowing the Provider's idle diagnostic and recovery windows to settle authoritatively.
+const TURN_TIMEOUT_MS = 16 * 60_000;
 
 const codexExe = requiredArgument("--codex-exe");
 const codexHome = requiredArgument("--codex-home");
@@ -73,6 +75,7 @@ const report = Object.freeze({
   model: "chatgpt-web/medium",
   effort: "medium",
   sandbox: "read-only",
+  timeoutMs: TURN_TIMEOUT_MS,
   execJsonlPath,
   execSha256: createHash("sha256").update(execBytes).digest("hex").toUpperCase(),
   ...audit,

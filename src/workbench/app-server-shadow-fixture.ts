@@ -35,6 +35,7 @@ export interface Tp14ReadOnlyExecBaselineAudit {
   readonly turnStarted: 1;
   readonly turnCompleted: 1;
   readonly agentMessages: 1;
+  readonly warningEvents: number;
   readonly toolEvents: 0;
   readonly diffEvents: 0;
   readonly planEvents: 0;
@@ -62,6 +63,7 @@ export function auditTp14ReadOnlyExecBaseline(
   const agentMessages = events.filter(event => (
     event.type === "item.completed" && event.item?.type === "agent_message"
   ));
+  const warningEvents = events.filter(event => event.type === "item.completed" && event.item?.type === "error");
   const toolEvents = events.filter(event => {
     const itemType = event.item?.type ?? "";
     return /command_execution|mcp_tool_call|tool_call|web_search/i.test(itemType) || /tool/i.test(event.type);
@@ -80,6 +82,13 @@ export function auditTp14ReadOnlyExecBaseline(
   if (events.some(event => event.type === "error" || event.type === "turn.failed" || event.error !== undefined)) {
     throw new Error("TP-14 read-only baseline contains an error event");
   }
+  for (const warning of warningEvents) {
+    const message = warning.item?.message;
+    if (typeof message !== "string"
+      || !/^Model metadata for `chatgpt-web\/medium` not found\. Defaulting to fallback metadata;/.test(message)) {
+      throw new Error("TP-14 read-only baseline contains an unexpected error item");
+    }
+  }
   const threadId = threadEvents[0]?.thread_id;
   if (threadEvents.length !== 1 || typeof threadId !== "string"
     || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(threadId)) {
@@ -97,6 +106,7 @@ export function auditTp14ReadOnlyExecBaseline(
     turnStarted: 1 as const,
     turnCompleted: 1 as const,
     agentMessages: 1 as const,
+    warningEvents: warningEvents.length,
     toolEvents: 0 as const,
     diffEvents: 0 as const,
     planEvents: 0 as const,
