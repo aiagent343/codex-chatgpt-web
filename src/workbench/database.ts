@@ -863,6 +863,12 @@ export class WorkbenchDatabase {
     return rows.map(artifactFromRow);
   }
 
+  listAllArtifacts(): ArtifactRecord[] {
+    const rows = this.sqlite.query("SELECT * FROM artifacts ORDER BY created_at ASC")
+      .all() as ArtifactRow[];
+    return rows.map(artifactFromRow);
+  }
+
   createAttachment(input: {
     id: string;
     conversationId: string;

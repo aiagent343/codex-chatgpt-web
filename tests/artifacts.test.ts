@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database as BunDatabase } from "bun:sqlite";
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ARTIFACT_RESULT_PREFIX, parseArtifactResult } from "../src/artifacts/cli";
@@ -462,6 +462,48 @@ describe("Artifact registry", () => {
     database = new WorkbenchDatabase(databasePath);
     expect(database.getArtifact(prepared.artifactId)?.status).toBe("failed");
     database.close();
+  });
+
+  test("removes interrupted and orphan artifact bytes without touching ready files", async () => {
+    const data = root();
+    const databasePath = join(data, "workbench.sqlite");
+    const artifactRoot = join(data, "artifacts");
+    let database = new WorkbenchDatabase(databasePath);
+    const owner = conversation(database);
+    let service = new ArtifactService(database, artifactRoot);
+
+    const ready = service.prepare(owner.id, crypto.randomUUID(), "markdown");
+    const completed = await service.finishFromAssistant(ready, architectureMarkdown());
+    const readyBytes = readFileSync(completed.record.absolutePath);
+
+    const interrupted = service.prepare(owner.id, crypto.randomUUID(), "markdown");
+    mkdirSync(join(artifactRoot, owner.id, interrupted.artifactId), { recursive: true });
+    const staleRequestPath = interrupted.requestPath.replace(/\.json$/, ".partial.tmp");
+    writeFileSync(staleRequestPath, "stale request bytes");
+    writeFileSync(database.getArtifact(interrupted.artifactId)!.absolutePath, "uncommitted artifact bytes");
+
+    const orphanDirectory = join(artifactRoot, owner.id, crypto.randomUUID());
+    const orphanPath = join(orphanDirectory, "orphan.md");
+    mkdirSync(orphanDirectory, { recursive: true });
+    writeFileSync(orphanPath, "unregistered artifact bytes");
+    database.close();
+
+    database = new WorkbenchDatabase(databasePath);
+    service = new ArtifactService(database, artifactRoot);
+    const interruptedAfterRestart = database.getArtifact(interrupted.artifactId)!;
+    const interruptedBytesExist = existsSync(interruptedAfterRestart.absolutePath);
+    const orphanBytesExist = existsSync(orphanPath);
+    const staleRequestBytesExist = existsSync(staleRequestPath);
+    const readyBytesAfterRestart = readFileSync(service.requireById(ready.artifactId).absolutePath);
+    database.close();
+    expect(interruptedAfterRestart).toMatchObject({
+      status: "failed",
+      verificationStatus: "failed",
+    });
+    expect(interruptedBytesExist).toBe(false);
+    expect(orphanBytesExist).toBe(false);
+    expect(staleRequestBytesExist).toBe(false);
+    expect(readyBytesAfterRestart).toEqual(readyBytes);
   });
 
   test("enforces canonical paths and conversation ownership", () => {

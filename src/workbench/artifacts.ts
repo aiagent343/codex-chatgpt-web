@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { parseArtifactResult } from "../artifacts/cli";
 import { assertArtifactPath, generatePptx, PPTX_MIME, validatePptx } from "../artifacts/pptx";
@@ -58,6 +58,11 @@ export interface ExtractedPresentationEnvelope {
   displayText: string;
 }
 
+export interface ArtifactStorageReconciliation {
+  removedFiles: number;
+  invalidReadyArtifacts: number;
+}
+
 export function extractPresentationEnvelope(text: string, nonce: string): ExtractedPresentationEnvelope {
   const begin = `[[[ZHILUOPAN_PPTX_SPEC_BEGIN:${nonce}]]]`;
   const end = `[[[ZHILUOPAN_PPTX_SPEC_END:${nonce}]]]`;
@@ -84,6 +89,7 @@ export function extractPresentationEnvelope(text: string, nonce: string): Extrac
 export class ArtifactService {
   readonly root: string;
   readonly requestRoot: string;
+  readonly startupReconciliation: ArtifactStorageReconciliation;
 
   constructor(
     readonly database: WorkbenchDatabase,
@@ -93,6 +99,80 @@ export class ArtifactService {
     this.root = resolve(root);
     this.requestRoot = join(this.root, ".requests");
     mkdirSync(this.requestRoot, { recursive: true });
+    this.startupReconciliation = this.reconcileStorage();
+  }
+
+  reconcileStorage(): ArtifactStorageReconciliation {
+    const records = this.database.listAllArtifacts();
+    const readyPaths = new Set<string>();
+    const activeTurnIds = new Set(records
+      .filter(record => record.status === "generating" || record.status === "verifying")
+      .map(record => record.turnId));
+    let removedFiles = 0;
+    let invalidReadyArtifacts = 0;
+
+    for (const record of records) {
+      let absolutePath: string;
+      try {
+        this.assertRegisteredPath(record);
+        absolutePath = resolve(record.absolutePath);
+      } catch {
+        if (record.status === "ready") {
+          invalidReadyArtifacts += 1;
+          this.database.updateArtifact(record.id, {
+            status: "failed",
+            verificationStatus: "failed",
+            error: "Artifact registry path is invalid after restart.",
+          });
+        }
+        continue;
+      }
+      if (record.status !== "ready") continue;
+      try {
+        const stats = lstatSync(absolutePath);
+        if (!stats.isSymbolicLink() && stats.isFile()) {
+          readyPaths.add(absolutePath);
+          continue;
+        }
+      } catch {}
+      invalidReadyArtifacts += 1;
+      this.database.updateArtifact(record.id, {
+        status: "failed",
+        verificationStatus: "failed",
+        error: "Artifact bytes are missing or unsafe after restart.",
+      });
+    }
+
+    const removeUnexpected = (directory: string, requests = false): void => {
+      for (const entry of readdirSync(directory, { withFileTypes: true })) {
+        const path = resolve(directory, entry.name);
+        if (entry.isDirectory() && !entry.isSymbolicLink()) {
+          removeUnexpected(path, requests);
+          continue;
+        }
+        const keepRequest = requests && [...activeTurnIds].some(turnId =>
+          entry.name === `${turnId}.json` || entry.name.startsWith(`${turnId}.`));
+        if ((!requests && readyPaths.has(path)) || keepRequest) continue;
+        try {
+          unlinkSync(path);
+          removedFiles += 1;
+        } catch {}
+      }
+    };
+
+    removeUnexpected(this.requestRoot, true);
+    for (const entry of readdirSync(this.root, { withFileTypes: true })) {
+      if (entry.name === ".requests") continue;
+      const path = resolve(this.root, entry.name);
+      if (entry.isDirectory() && !entry.isSymbolicLink()) removeUnexpected(path);
+      else if (!readyPaths.has(path)) {
+        try {
+          unlinkSync(path);
+          removedFiles += 1;
+        } catch {}
+      }
+    }
+    return { removedFiles, invalidReadyArtifacts };
   }
 
   isPresentationRequest(prompt: string): boolean {
