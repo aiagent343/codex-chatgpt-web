@@ -60,6 +60,7 @@ export const APP_SERVER_SHADOW_NOTIFICATION_METHODS = Object.freeze([
   "fs/changed",
   "model/rerouted",
   "model/verification",
+  "remoteControl/status/changed",
 ] as const);
 
 type ReadOnlyShadowMethod = typeof APP_SERVER_SHADOW_READ_ONLY_METHODS[number];

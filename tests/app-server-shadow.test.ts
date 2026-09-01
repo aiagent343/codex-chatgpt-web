@@ -116,6 +116,15 @@ describe("App Server read-only shadow handshake", () => {
       method: "turn/plan/updated",
       params: { threadId: "thread-1", turnId: "turn-1", plan: [] },
     })).toMatchObject({ ordinal: 2, method: "turn/plan/updated", shadowOnly: true, mayDriveSideEffects: false });
+    expect(handshake.observeServerMessage({
+      method: "remoteControl/status/changed",
+      params: { status: "disconnected" },
+    })).toMatchObject({
+      ordinal: 3,
+      method: "remoteControl/status/changed",
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+    });
   });
 
   test("fails closed instead of answering App Server approval or tool requests", () => {
