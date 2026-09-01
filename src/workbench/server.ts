@@ -570,7 +570,8 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
         if (eventsConversationId && req.method === "GET") {
           const after = Math.max(0, Number(url.searchParams.get("after") ?? "0") || 0);
           const encoder = new TextEncoder();
-          let unsubscribe = () => {};
+          let unsubscribeMessages = () => {};
+          let unsubscribeArtifacts = () => {};
           let heartbeat: ReturnType<typeof setInterval> | undefined;
           const stream = new ReadableStream<Uint8Array>({
             start(controller) {
@@ -581,10 +582,14 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
               for (const message of database.listMessages(eventsConversationId, after)) {
                 send("message", publicMessage(message), message.seq);
               }
-              unsubscribe = manager.subscribe(eventsConversationId, message => {
+              unsubscribeMessages = manager.subscribe(eventsConversationId, message => {
                 send("message", publicMessage(message), message.seq);
                 send("mission", manager.missionState(eventsConversationId));
               });
+              unsubscribeArtifacts = artifacts.subscribe(eventsConversationId, artifact => {
+                send("artifact", artifact);
+              });
+              for (const artifact of artifacts.listPublic(eventsConversationId)) send("artifact", artifact);
               heartbeat = setInterval(() => {
                 send("heartbeat", { at: new Date().toISOString() });
                 send("mission", manager.missionState(eventsConversationId));
@@ -593,7 +598,8 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
               send("ready", { conversationId: eventsConversationId });
             },
             cancel() {
-              unsubscribe();
+              unsubscribeMessages();
+              unsubscribeArtifacts();
               if (heartbeat) clearInterval(heartbeat);
             },
           });

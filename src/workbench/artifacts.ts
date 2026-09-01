@@ -63,6 +63,8 @@ export interface ArtifactStorageReconciliation {
   invalidReadyArtifacts: number;
 }
 
+type ArtifactSubscriber = (artifact: PublicArtifactRecord) => void;
+
 export function extractPresentationEnvelope(text: string, nonce: string): ExtractedPresentationEnvelope {
   const begin = `[[[ZHILUOPAN_PPTX_SPEC_BEGIN:${nonce}]]]`;
   const end = `[[[ZHILUOPAN_PPTX_SPEC_END:${nonce}]]]`;
@@ -90,6 +92,7 @@ export class ArtifactService {
   readonly root: string;
   readonly requestRoot: string;
   readonly startupReconciliation: ArtifactStorageReconciliation;
+  private readonly subscribers = new Map<string, Set<ArtifactSubscriber>>();
 
   constructor(
     readonly database: WorkbenchDatabase,
@@ -183,12 +186,33 @@ export class ArtifactService {
     return resolveArtifactRequestType(prompt);
   }
 
-  prepareForPrompt(conversationId: string, turnId: string, prompt: string): PreparedArtifact | null {
-    const type = this.requestType(prompt);
-    return type ? this.prepare(conversationId, turnId, type) : null;
+  subscribe(conversationId: string, subscriber: ArtifactSubscriber): () => void {
+    const subscribers = this.subscribers.get(conversationId) ?? new Set<ArtifactSubscriber>();
+    subscribers.add(subscriber);
+    this.subscribers.set(conversationId, subscribers);
+    return () => {
+      subscribers.delete(subscriber);
+      if (subscribers.size === 0) this.subscribers.delete(conversationId);
+    };
   }
 
-  prepare(conversationId: string, turnId: string, type: ArtifactType = "pptx"): PreparedArtifact {
+  prepareForPrompt(
+    conversationId: string,
+    turnId: string,
+    prompt: string,
+    sourceAttachmentIds: string[] = [],
+  ): PreparedArtifact | null {
+    const type = this.requestType(prompt);
+    return type ? this.prepare(conversationId, turnId, type, sourceAttachmentIds) : null;
+  }
+
+  prepare(
+    conversationId: string,
+    turnId: string,
+    type: ArtifactType = "pptx",
+    sourceAttachmentIds: string[] = [],
+  ): PreparedArtifact {
+    const authoritativeSourceIds = this.requireSourceAttachments(conversationId, sourceAttachmentIds);
     const artifactId = randomUUID();
     const nonce = randomBytes(32).toString("base64url");
     const request: ArtifactGenerationRequest = {
@@ -205,7 +229,7 @@ export class ArtifactService {
     writeFileSync(requestPath, `${JSON.stringify(request)}\n`, { encoding: "utf8", mode: 0o600 });
     const plannedFilename = type === "pptx" ? "presentation.pptx" : "architecture-document.md";
     const planned = assertArtifactPath(this.root, join(this.root, conversationId, artifactId, plannedFilename));
-    this.database.createArtifact({
+    const record = this.database.createArtifact({
       id: artifactId,
       conversationId,
       turnId,
@@ -213,7 +237,9 @@ export class ArtifactService {
       filename: plannedFilename,
       absolutePath: planned,
       mimeType: type === "pptx" ? PPTX_MIME : MARKDOWN_MIME,
+      sourceAttachmentIds: authoritativeSourceIds,
     });
+    this.publish(record);
     return { artifactId, type, requestPath, specPath, request };
   }
 
@@ -234,6 +260,7 @@ export class ArtifactService {
         error: result.error?.slice(0, 2_000) || "Artifact generation failed",
       }, ["generating"]);
       if (!failed) throw new Error("Artifact finalization is no longer active");
+      this.publish(failed);
       return failed;
     }
     const absolutePath = assertArtifactPath(this.root, result.absolutePath);
@@ -259,6 +286,7 @@ export class ArtifactService {
         error: null,
       }, ["verifying"]);
       if (!ready) throw new Error("Artifact verification lost its active registry state");
+      this.publish(ready);
       return ready;
     } catch (error) {
       try { unlinkSync(absolutePath); } catch {}
@@ -302,6 +330,7 @@ export class ArtifactService {
         error: null,
       }, ["verifying"]);
       if (!record) throw new Error("Artifact verification lost its active registry state");
+      this.publish(record);
       return { record, displayText: extracted.displayText };
     } catch (error) {
       if (verificationOwned && generatedPath) {
@@ -344,6 +373,7 @@ export class ArtifactService {
         error: null,
       }, ["verifying"]);
       if (!record) throw new Error("Artifact verification lost its active registry state");
+      this.publish(record);
       return { record, displayText: `Markdown 架构文档已生成：${filename}` };
     } catch (error) {
       try { unlinkSync(temporaryPath); } catch {}
@@ -356,6 +386,7 @@ export class ArtifactService {
     const failed = this.database.updateArtifact(prepared.artifactId, {
       status: "failed", verificationStatus: "failed", error: reason.slice(0, 2_000),
     }, ["generating", "verifying"]);
+    if (failed) this.publish(failed);
     return failed ?? this.database.getArtifact(prepared.artifactId);
   }
 
@@ -386,7 +417,10 @@ export class ArtifactService {
       if (existsSync(record.absolutePath)) throw error;
     }
     const removed = this.database.updateArtifact(record.id, { status: "removed", error: null }, [record.status]);
-    if (removed) return removed;
+    if (removed) {
+      this.publish(removed);
+      return removed;
+    }
     const current = this.database.getArtifact(record.id);
     if (current?.status === "removed") return current;
     throw new Error("Artifact registry changed during removal");
@@ -417,11 +451,12 @@ export class ArtifactService {
     if (record.sizeBytes === null || record.sha256 === null
       || bytes.byteLength !== record.sizeBytes || sha256 !== record.sha256) {
       try { unlinkSync(record.absolutePath); } catch {}
-      this.database.updateArtifact(record.id, {
+      const failed = this.database.updateArtifact(record.id, {
         status: "failed",
         verificationStatus: "failed",
         error: "Artifact download revalidation did not match the registered bytes.",
       }, ["ready"]);
+      if (failed) this.publish(failed);
       throw new Error("Artifact bytes failed registry revalidation");
     }
     return bytes;
@@ -461,15 +496,38 @@ export class ArtifactService {
       error: null,
     }, ["generating"]);
     if (!verifying) throw new Error("Artifact finalization is no longer active");
+    this.publish(verifying);
   }
 
   private failActiveArtifact(artifactId: string, error: unknown): void {
     const message = error instanceof Error ? error.message : String(error);
-    this.database.updateArtifact(artifactId, {
+    const failed = this.database.updateArtifact(artifactId, {
       status: "failed",
       verificationStatus: "failed",
       error: message.slice(0, 2_000),
     }, ["generating", "verifying"]);
+    if (failed) this.publish(failed);
+  }
+
+  private requireSourceAttachments(conversationId: string, attachmentIds: string[]): string[] {
+    if (new Set(attachmentIds).size !== attachmentIds.length) {
+      throw new Error("Artifact source attachment lineage contains duplicates");
+    }
+    for (const attachmentId of attachmentIds) {
+      const attachment = this.database.getAttachment(attachmentId);
+      if (!attachment || attachment.conversationId !== conversationId || !attachment.messageId
+        || attachment.status !== "ready") {
+        throw new Error("Artifact source attachment lineage is not durably bound to this conversation");
+      }
+    }
+    return [...attachmentIds];
+  }
+
+  private publish(record: ArtifactRecord): void {
+    const artifact = this.toPublic(record);
+    for (const subscriber of this.subscribers.get(record.conversationId) ?? []) {
+      try { subscriber(artifact); } catch {}
+    }
   }
 
   private assertRegisteredPath(record: ArtifactRecord): void {

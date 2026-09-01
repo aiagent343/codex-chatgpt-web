@@ -34,7 +34,24 @@ describe("Workbench artifact HTTP API", () => {
     const owner = database.createConversation({ cwd: process.cwd(), model: "chatgpt-web/medium", effort: "high" });
     const other = database.createConversation({ cwd: process.cwd(), model: "chatgpt-web/medium", effort: "high" });
     const turnId = crypto.randomUUID();
+    const events = await fetch(`${handle.url}/api/conversations/${owner.id}/events`, { headers: new Headers({ cookie }) });
+    const eventReader = events.body!.getReader();
+    const eventDecoder = new TextDecoder();
+    let eventBuffer = "";
+    const nextArtifactEvent = async () => {
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        const chunk = await eventReader.read();
+        if (chunk.done) break;
+        eventBuffer += eventDecoder.decode(chunk.value, { stream: true });
+        const match = /event: artifact\ndata: ([^\n]+)\n\n/.exec(eventBuffer);
+        if (match) return JSON.parse(match[1]!);
+      }
+      throw new Error("Timed out waiting for artifact SSE projection");
+    };
     const prepared = handle.artifacts.prepare(owner.id, turnId);
+    expect(await nextArtifactEvent()).toMatchObject({ id: prepared.artifactId, status: "generating" });
+    await eventReader.cancel();
     const filename = "受控文件.pptx";
     const output = join(handle.artifacts.root, owner.id, prepared.artifactId, filename);
     const generated = await generatePptx({ title: "受控文件", slides: [{ title: "内容", bullets: ["安全"] }] }, output, { backend: "pptxgenjs", validateWithCom: false });
@@ -111,6 +128,8 @@ Checkpoint 支持同线程恢复。
     )).status).toBe(410);
     const app = await (await fetch(`${handle.url}/assets/app.js`)).text();
     expect(app).toContain("文件已移除；登记与哈希保留供审计");
+    expect(app).toContain('addEventListener("artifact"');
+    expect(app).toContain("个来源附件");
     expect(app).toContain('method: "DELETE"');
     expect((await fetch(`${handle.url}/api/conversations/${other.id}/artifacts/${prepared.artifactId}/download`, { headers })).status).toBe(404);
     expect((await fetch(`${handle.url}/api/artifacts/download?path=${encodeURIComponent(output)}`, { headers })).status).toBe(404);

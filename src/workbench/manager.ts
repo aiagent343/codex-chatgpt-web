@@ -534,7 +534,7 @@ export class ConversationManager {
       this.database.updateConversation(conversationId, { title: deterministicTitle(prompt) });
     }
     const runId = randomUUID();
-    const artifact = this.artifacts?.prepareForPrompt(conversationId, runId, prompt) ?? null;
+    const artifact = this.artifacts?.prepareForPrompt(conversationId, runId, prompt, attachmentIds) ?? null;
     const controller = new AbortController();
     let desktop: { path: string } | undefined;
     try {

@@ -318,12 +318,14 @@ function messageElement(message, toolOutputs) {
     const size = artifact.sizeBytes ? `${(artifact.sizeBytes / 1024).toFixed(1)} KB` : "";
     const slides = artifact.slideCount ? `${artifact.slideCount} 页` : "";
     const sha = artifact.sha256 ? `SHA-256 ${artifact.sha256.slice(0, 12)}…` : "";
+    const sources = artifact.sourceAttachmentIds?.length ? `${artifact.sourceAttachmentIds.length} 个来源附件` : "";
     meta.textContent = artifact.status === "generating"
-      ? (artifact.type === "markdown" ? "正在生成可下载架构文档…" : "正在生成可编辑演示文稿…")
-      : artifact.status === "verifying" ? "正在验证产物…"
-        : artifact.status === "removed" ? "文件已移除；登记与哈希保留供审计"
-      : artifact.status === "failed" ? (artifact.error || "生成失败")
-        : artifact.exists ? [slides, size, sha].filter(Boolean).join(" · ") : "文件已被移动或删除";
+      ? [artifact.type === "markdown" ? "正在生成可下载架构文档…" : "正在生成可编辑演示文稿…", sources]
+        .filter(Boolean).join(" · ")
+      : artifact.status === "verifying" ? ["正在验证产物…", sources].filter(Boolean).join(" · ")
+        : artifact.status === "removed" ? ["文件已移除；登记与哈希保留供审计", sources].filter(Boolean).join(" · ")
+      : artifact.status === "failed" ? [artifact.error || "生成失败", sources].filter(Boolean).join(" · ")
+        : artifact.exists ? [slides, size, sha, sources].filter(Boolean).join(" · ") : "文件已被移动或删除";
     detail.append(name, meta);
     const actions = document.createElement("div");
     actions.className = "artifact-actions";
@@ -522,6 +524,14 @@ function openStream(id) {
     state.mission = JSON.parse(event.data);
     renderMission();
     void loadConversations();
+  });
+  stream.addEventListener("artifact", (event) => {
+    if (state.current?.id !== id) return;
+    const artifact = JSON.parse(event.data);
+    const index = state.artifacts.findIndex(item => item.id === artifact.id);
+    if (index >= 0) state.artifacts[index] = artifact;
+    else state.artifacts.push(artifact);
+    renderTimeline();
   });
   stream.addEventListener("error", () => {
     if (state.current?.id === id) byId("health-label").textContent = "正在重新连接";

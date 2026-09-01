@@ -9,6 +9,7 @@ import { parsePresentationMarkdown, presentationFilename } from "../src/artifact
 import { architectureDocumentFilename, MARKDOWN_MIME, validateArchitectureMarkdown } from "../src/artifacts/semantic-document";
 import type { ArtifactGenerationResult } from "../src/artifacts/types";
 import { ArtifactService, extractPresentationEnvelope } from "../src/workbench/artifacts";
+import { AttachmentService } from "../src/workbench/attachments";
 import { WorkbenchDatabase } from "../src/workbench/database";
 
 const roots: string[] = [];
@@ -175,6 +176,33 @@ describe("PPTX artifact generation", () => {
 });
 
 describe("Markdown architecture artifact generation", () => {
+  test("publishes committed artifact lifecycle transitions with source attachment lineage", async () => {
+    const data = root();
+    const database = new WorkbenchDatabase(join(data, "workbench.sqlite"));
+    const owner = conversation(database);
+    const service = new ArtifactService(database, join(data, "artifacts"));
+    const attachments = new AttachmentService(database, join(data, "attachments"));
+    const source = attachments.store({
+      conversationId: owner.id,
+      filename: "source.md",
+      bytes: new TextEncoder().encode("# Source\n\nDurable input."),
+    });
+    database.appendMessageWithAttachments(owner.id, "Use the source", [source.id], { attachments: [] });
+    const observed: Array<{ status: string; sourceAttachmentIds: string[] }> = [];
+    const unsubscribe = service.subscribe(owner.id, artifact => {
+      observed.push({ status: artifact.status, sourceAttachmentIds: artifact.sourceAttachmentIds });
+    });
+
+    const prepared = service.prepare(owner.id, crypto.randomUUID(), "markdown", [source.id]);
+    const completed = await service.finishFromAssistant(prepared, architectureMarkdown());
+    service.remove(owner.id, completed.record.id);
+    unsubscribe();
+
+    expect(observed.map(event => event.status)).toEqual(["generating", "verifying", "ready", "removed"]);
+    expect(observed.every(event => event.sourceAttachmentIds[0] === source.id)).toBe(true);
+    database.close();
+  });
+
   test("resolves one explicit output contract instead of treating PPTX mentions as intent", () => {
     const data = root();
     const database = new WorkbenchDatabase(join(data, "workbench.sqlite"));

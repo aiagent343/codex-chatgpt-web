@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ArtifactService } from "../src/workbench/artifacts";
+import { AttachmentService } from "../src/workbench/attachments";
 import { WorkbenchDatabase } from "../src/workbench/database";
 import { WorkbenchLogger } from "../src/workbench/logging";
 import { ConversationManager } from "../src/workbench/manager";
@@ -84,10 +85,19 @@ oracle 与 independent verifier 共同闭环。
     };
     const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(root, "workbench.log")), artifacts);
     const owner = manager.createConversation({ cwd: process.cwd() });
-    await manager.submitTurn(owner.id, "请生成一份架构文档并提供下载");
+    const attachments = new AttachmentService(database, join(root, "attachments"));
+    manager.installAttachmentService(attachments);
+    const source = attachments.store({
+      conversationId: owner.id,
+      filename: "requirements.md",
+      mimeType: "text/markdown",
+      bytes: new TextEncoder().encode("# Input requirements\n\nUse durable checkpoints."),
+    });
+    await manager.submitTurn(owner.id, "请根据附件生成一份架构文档并提供下载", [source.id]);
     for (let index = 0; index < 500 && manager.activeTurnCount(); index += 1) await Bun.sleep(10);
     expect(database.listArtifacts(owner.id)[0]).toMatchObject({
       type: "markdown", status: "ready", backend: "deterministic-markdown", slideCount: null,
+      sourceAttachmentIds: [source.id],
     });
     expect(database.listMessages(owner.id).find(message => message.eventType === "ASSISTANT")?.content)
       .toBe(markdown);
