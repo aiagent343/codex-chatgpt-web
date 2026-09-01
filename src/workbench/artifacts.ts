@@ -206,6 +206,31 @@ export class ArtifactService {
     return type ? this.prepare(conversationId, turnId, type, sourceAttachmentIds) : null;
   }
 
+  prepareRepairForPrompt(
+    conversationId: string,
+    turnId: string,
+    prompt: string,
+    previousArtifactId?: string,
+  ): PreparedArtifact | null {
+    const type = this.requestType(prompt);
+    if (!type) return null;
+    const artifacts = this.database.listArtifacts(conversationId);
+    const previous = previousArtifactId
+      ? artifacts.find(record => record.id === previousArtifactId && record.type === type)
+      : [...artifacts].reverse().find(record => record.type === type && record.status !== "removed");
+    const sourceAttachmentIds = previous?.sourceAttachmentIds ?? [];
+    if (previous?.status === "ready") {
+      const failed = this.database.updateArtifact(previous.id, {
+        status: "failed",
+        verificationStatus: "failed",
+        error: "Artifact candidate was rejected by Mission verification and superseded by a repair turn.",
+      }, ["ready"]);
+      if (!failed) throw new Error("Artifact candidate changed while preparing its repair successor");
+      this.publish(failed);
+    }
+    return this.prepare(conversationId, turnId, type, sourceAttachmentIds);
+  }
+
   prepare(
     conversationId: string,
     turnId: string,

@@ -422,6 +422,16 @@ export class MissionVerifier {
     const steps = this.repository.listSteps(missionId);
     const artifacts = this.listArtifacts(mission.conversationId);
     const conversation = this.repository.database.getConversation(mission.conversationId);
+    const missionStartedAt = mission.startedAt ?? mission.createdAt;
+    const missionUserMessage = [...this.repository.database.listMessages(mission.conversationId)].reverse()
+      .find(message => message.role === "user" && message.content === mission.goal
+        && Date.parse(message.createdAt) <= Date.parse(missionStartedAt) + 1_000);
+    const missionArtifactStart = missionUserMessage?.createdAt ?? missionStartedAt;
+    const missionSourceAttachmentIds = Array.isArray(missionUserMessage?.metadata?.attachments)
+      ? missionUserMessage.metadata.attachments.flatMap(value => {
+        if (!value || typeof value !== "object" || !("id" in value) || typeof value.id !== "string") return [];
+        return [value.id];
+      }) : [];
     const workspace = conversation?.cwd ?? cwd;
     const workspaceEvidence: VerificationEvidence = {
       evidenceId: `workspace:${mission.conversationId}:${sha256(pathIdentity(workspace))}`,
@@ -637,12 +647,20 @@ export class MissionVerifier {
       } else if (requirement.type === "ARTIFACT_READY") {
         const expectedType = typeof requirement.expected?.artifactType === "string"
           ? requirement.expected.artifactType : null;
-        const ready = artifacts.filter(artifact => (!expectedType || artifact.type === expectedType)
+        const expectedCount = typeof requirement.expected?.count === "number"
+          ? requirement.expected.count : null;
+        const missionArtifacts = artifacts.filter(artifact => artifact.createdAt >= missionArtifactStart);
+        const ready = missionArtifacts.filter(artifact => (!expectedType || artifact.type === expectedType)
           && artifact.status === "ready" && artifact.sha256 && existsSync(artifact.absolutePath));
         if (!ready.length) {
           current = resultFor(requirement, "FAIL", `No ready ${expectedType ?? ""} artifact with a readable file and SHA exists`.replace("  ", " "));
           gaps.push(gap(gaps.length + 1, requirement,
             `${expectedType ? `${expectedType} ` : ""}ready artifact registry row + file + SHA`, "missing"));
+        } else if (expectedCount !== null && ready.length !== expectedCount) {
+          current = resultFor(requirement, "FAIL",
+            `Ready artifact count does not match the Mission output contract; expected=${expectedCount}; actual=${ready.length}`);
+          gaps.push(gap(gaps.length + 1, requirement,
+            `${expectedCount} ready ${expectedType ?? "artifact"} record(s) for this Mission`, String(ready.length)));
         } else {
           for (const artifact of ready) {
             const actualHash = sha256(readFileSync(artifact.absolutePath));
@@ -659,12 +677,21 @@ export class MissionVerifier {
             try { validateArchitectureMarkdown(readFileSync(artifact.absolutePath, "utf8")); return false; }
             catch { return true; }
           });
+          const candidateArtifact = ready.at(-1)!;
+          const missingSourceLineage = missionSourceAttachmentIds
+            .filter(attachmentId => !candidateArtifact.sourceAttachmentIds.includes(attachmentId));
           if (mismatch) { current = resultFor(requirement, "FAIL", "Artifact SHA mismatch", evidenceRefs);
             gaps.push(gap(gaps.length + 1, requirement, "artifact SHA matches registry", "mismatch")); }
           else if (invalidPptx) { current = resultFor(requirement, "FAIL", "PPTX does not have a ZIP/OOXML signature", evidenceRefs);
             gaps.push(gap(gaps.length + 1, requirement, "valid PPTX/ZIP signature", "invalid")); }
           else if (invalidMarkdown) { current = resultFor(requirement, "FAIL", "Markdown architecture structure is invalid", evidenceRefs);
             gaps.push(gap(gaps.length + 1, requirement, "valid architecture Markdown structure", "invalid")); }
+          else if (missingSourceLineage.length) {
+            current = resultFor(requirement, "FAIL", "Artifact source attachment lineage is incomplete", evidenceRefs);
+            gaps.push(gap(gaps.length + 1, requirement,
+              `durable source attachment lineage: ${missionSourceAttachmentIds.join(",")}`,
+              candidateArtifact.sourceAttachmentIds.join(",") || "missing"));
+          }
           else current = resultFor(requirement, "PASS", "Artifact registry, file, and SHA evidence passed", evidenceRefs);
         }
       } else current = resultFor(requirement, "FAIL", "Unsupported deterministic requirement type");

@@ -203,6 +203,31 @@ describe("Markdown architecture artifact generation", () => {
     database.close();
   });
 
+  test("repair supersedes the rejected ready artifact and preserves source attachment lineage", async () => {
+    const data = root();
+    const database = new WorkbenchDatabase(join(data, "workbench.sqlite"));
+    const owner = conversation(database);
+    const service = new ArtifactService(database, join(data, "artifacts"));
+    const attachments = new AttachmentService(database, join(data, "attachments"));
+    const source = attachments.store({ conversationId: owner.id, filename: "source.txt",
+      bytes: new TextEncoder().encode("authoritative source") });
+    database.appendMessageWithAttachments(owner.id, "Create a Markdown architecture document", [source.id],
+      { attachments: [] });
+    const original = service.prepare(owner.id, crypto.randomUUID(), "markdown", [source.id]);
+    await service.finishFromAssistant(original, architectureMarkdown());
+
+    const repair = service.prepareRepairForPrompt(owner.id, crypto.randomUUID(),
+      "Create a Markdown architecture document", original.artifactId)!;
+
+    expect(database.getArtifact(original.artifactId)).toMatchObject({
+      status: "failed", verificationStatus: "failed",
+    });
+    expect(database.getArtifact(repair.artifactId)).toMatchObject({
+      status: "generating", sourceAttachmentIds: [source.id],
+    });
+    database.close();
+  });
+
   test("resolves one explicit output contract instead of treating PPTX mentions as intent", () => {
     const data = root();
     const database = new WorkbenchDatabase(join(data, "workbench.sqlite"));

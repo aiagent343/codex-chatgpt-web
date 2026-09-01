@@ -354,7 +354,7 @@ export class ConversationManager {
       ...(threadId ? { threadId } : {}) }, () => {
       const runId = randomUUID();
       const controller = new AbortController();
-      const artifact = this.artifacts?.prepareForPrompt(conversation.id, runId, mission.goal) ?? null;
+      const artifact = this.artifacts?.prepareRepairForPrompt(conversation.id, runId, mission.goal) ?? null;
       this.active = { conversationId: conversation.id, controller, runId, artifact,
         missionId: mission.id, attemptId: repair.context.attempt.id };
       this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
@@ -1873,6 +1873,7 @@ export class ConversationManager {
       return false;
     }
     if (outcome.action === "REPAIR") {
+      const rejectedArtifactId = this.active?.runId === runId ? this.active.artifact?.artifactId : undefined;
       let repairConversation = conversation;
       const nextModel = nextCorrectnessEscalation(conversation.model);
       if (nextModel && this.missionRecovery) {
@@ -1910,7 +1911,8 @@ export class ConversationManager {
         const nextRunId = randomUUID();
         const nextController = new AbortController();
         const repairArtifact = this.artifacts && this.missionRecovery
-          ? this.artifacts.prepareForPrompt(repairConversation.id, nextRunId, outcome.context.mission.goal) : null;
+          ? this.artifacts.prepareRepairForPrompt(repairConversation.id, nextRunId,
+            outcome.context.mission.goal, rejectedArtifactId) : null;
         this.active = { conversationId: repairConversation.id, controller: nextController, runId: nextRunId,
           artifact: repairArtifact, missionId: outcome.context.mission.id, attemptId: outcome.context.attempt.id };
         void this.executeTurn({ ...repairConversation, ...(threadId ? { codexThreadId: threadId } : {}) },

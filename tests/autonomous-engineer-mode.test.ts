@@ -53,7 +53,9 @@ async function waitForManagerQuiescence(
       || event === "AUTONOMOUS_TURN_DISPATCH_FAILED").length;
     if (manager.activeTurnCount() === 0 && queued === settled) {
       stableSamples += 1;
-      if (stableSamples >= 5) return;
+      // Keep the event loop quiescent long enough for Bun's async SQLite statements and
+      // autonomous-dispatch promise continuations to release their Windows file handles.
+      if (stableSamples >= 20) return;
     } else {
       stableSamples = 0;
     }

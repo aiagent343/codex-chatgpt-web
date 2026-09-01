@@ -597,6 +597,54 @@ Independent verification.
     expect(item.verifier.verifyDeterministic(item.context.mission.id, item.root).status).toBe("PASS");
   });
 
+  test("artifact acceptance rejects multiple ready Mission artifacts and missing attachment lineage", () => {
+    const goal = "Create a Markdown architecture document";
+    const item = fixture(goal);
+    const user = item.database.appendMessage(item.conversation.id, "USER", goal, {
+      role: "user", metadata: { attachments: [{ id: "source-attachment" }] },
+    });
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = item.repository.getAcceptanceContract(mission.id)!;
+    contract.requirements = [requirement("REQ_ARTIFACT", "ARTIFACT_READY", { artifactType: "markdown", count: 1 })];
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    const createReady = (id: string, sourceAttachmentIds: string[]) => {
+      const path = join(item.root, `${id}.md`);
+      const bytes = Buffer.from(`# Architecture
+
+## Scope
+Bounded scope.
+
+## Components
+Harness and Provider.
+
+## Data Flow
+Durable Turn flow.
+
+## Security
+Harness owns authorization.
+
+## Reliability
+Checkpoint recovery.
+
+## Verification
+Deterministic and independent verification.
+`, "utf8");
+      writeFileSync(path, bytes);
+      item.database.createArtifact({ id, conversationId: item.conversation.id, turnId: id,
+        type: "markdown", filename: `${id}.md`, absolutePath: path,
+        mimeType: "text/markdown; charset=utf-8", sourceAttachmentIds, createdAt: user.createdAt });
+      item.database.updateArtifact(id, { status: "ready", sizeBytes: bytes.length,
+        sha256: createHash("sha256").update(bytes).digest("hex") });
+    };
+    createReady("first", ["source-attachment"]);
+    createReady("second", []);
+    expect(item.verifier.verifyDeterministic(mission.id, item.root).status).toBe("FAIL_RECOVERABLE");
+    item.database.updateArtifact("first", { status: "failed", verificationStatus: "failed" }, ["ready"]);
+    expect(item.verifier.verifyDeterministic(mission.id, item.root).status).toBe("FAIL_RECOVERABLE");
+    item.database.updateArtifact("second", { sourceAttachmentIds: ["source-attachment"] }, ["ready"]);
+    expect(item.verifier.verifyDeterministic(mission.id, item.root).status).toBe("PASS");
+  });
+
   test("UNKNOWN non-idempotent side effect enters WAITING_USER", () => {
     const item = fixture("perform action"); const mission = item.repository.getMission(item.context.mission.id)!;
     const operation = item.repository.prepareOperation({ missionId: mission.id, stepId: item.context.step.id,

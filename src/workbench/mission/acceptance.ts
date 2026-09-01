@@ -304,11 +304,13 @@ export function createAcceptanceContract(input: {
   const artifactType = resolveArtifactRequestType(input.originalUserRequest);
   if (artifactType === "pptx") {
     addRequirement(requirements, { description: "Requested presentation artifact is registered, present, and valid",
-      type: "ARTIFACT_READY", required: true, verificationMode: "ARTIFACT_EVIDENCE", expected: { artifactType: "pptx" } });
+      type: "ARTIFACT_READY", required: true, verificationMode: "ARTIFACT_EVIDENCE",
+      expected: { artifactType: "pptx", count: 1 } });
   }
   if (artifactType === "markdown") {
     addRequirement(requirements, { description: "Requested architecture document is registered, present, and valid",
-      type: "ARTIFACT_READY", required: true, verificationMode: "ARTIFACT_EVIDENCE", expected: { artifactType: "markdown" } });
+      type: "ARTIFACT_READY", required: true, verificationMode: "ARTIFACT_EVIDENCE",
+      expected: { artifactType: "markdown", count: 1 } });
   }
   if (/分析|梳理|总结|识别|列出|analy[sz]e|review|summari[sz]e|identify|explain/i.test(goal)) {
     addRequirement(requirements, { description: `Semantic completeness of the requested analysis: ${goal}`,
