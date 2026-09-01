@@ -1532,6 +1532,9 @@ Deterministic and independent verification.
     expect(calls).toBe(3);
     expect(prompts[1]).toContain("result.txt");
     expect(prompts[1]).toContain("full original output contract");
+    expect(prompts[1]).toContain("every prior ZLP_VERIFY protocol request are finished");
+    expect(prompts[1]).toContain("Never emit, repeat, or answer with a ZLP_VERIFY frame");
+    expect(prompts[1]).toContain("controlling output contract for your entire response");
     const repairEnvelope = /<verification_gap_repair>(.+)<\/verification_gap_repair>/s.exec(prompts[1]!)?.[1];
     expect(repairEnvelope).toBeTruthy();
     expect(JSON.parse(repairEnvelope!).originalGoal).toBe(originalGoal);

@@ -38,7 +38,14 @@ turndown.addRule("compactListItem", {
 });
 
 export function chatGptHtmlToMarkdown(html: string): string {
-  return html.trim() ? turndown.turndown(html).trim() : "";
+  if (!html.trim()) return "";
+  // CommonMark does not treat underscores inside an alphanumeric identifier as emphasis.
+  // Turndown nevertheless escapes every such underscore, which changes byte-exact literals
+  // (for example durable artifact or source identifiers) even though the rendered text is
+  // unchanged. Restore only the provably non-structural intraword form; underscores at a word
+  // boundary remain escaped so actual Markdown emphasis stays unambiguous.
+  return turndown.turndown(html).trim()
+    .replace(/(?<=[\p{L}\p{N}])\\_(?=[\p{L}\p{N}])/gu, "_");
 }
 
 const NATIVE_RELAY_FINAL_DECISION_MARKER = "[[[DECISION_FINAL]]]";

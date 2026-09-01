@@ -109,7 +109,10 @@ test("WMI-launched dedicated Chrome is outside the caller job and survives its E
     if (browserPid) spawnSync("taskkill.exe", ["/PID", String(browserPid), "/T", "/F"], {
       stdio: "ignore", windowsHide: true,
     });
-    fs.rmSync(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    // taskkill can return before Chrome's profile handles have fully drained on Windows.
+    // Keep cleanup bounded, but give the process tree enough time to release those handles
+    // so a transient EBUSY cannot corrupt the surrounding serial test run.
+    await fs.promises.rm(profile, { recursive: true, force: true, maxRetries: 100, retryDelay: 100 });
   }
 });
 

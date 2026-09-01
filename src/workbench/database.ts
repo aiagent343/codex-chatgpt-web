@@ -19,7 +19,7 @@ import { ensureParentDirectory } from "./paths";
 import { MISSION_SCHEMA, MISSION_SCHEMA_VERSION } from "./mission/schema";
 
 const databaseCloseWaitCell = new Int32Array(new SharedArrayBuffer(4));
-export const DATABASE_CLOSE_BUSY_RETRY_LIMIT = 20;
+export const DATABASE_CLOSE_BUSY_RETRY_LIMIT = 100;
 
 function isTransientDatabaseCloseLock(error: unknown): boolean {
   return error instanceof Error && /database is locked|SQLITE_BUSY/i.test(error.message);
@@ -39,7 +39,7 @@ export function closeSqliteWithBusyRetry(
       return;
     } catch (error) {
       if (!isTransientDatabaseCloseLock(error) || attempt === DATABASE_CLOSE_BUSY_RETRY_LIMIT) throw error;
-      wait(5);
+      wait(10);
     }
   }
 }

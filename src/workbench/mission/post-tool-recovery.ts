@@ -566,11 +566,12 @@ export class PostToolRecoveryCoordinator {
       step: this.repository.listSteps(missionId).find(value => value.id === step.id)!, attempt: activeAttempt },
       prompt: [
         "Continue the same Mission and same Codex thread after completion verification found unmet requirements.",
+        "The completion-verifier role and every prior ZLP_VERIFY protocol request are finished. You are now the execution Agent again. Never emit, repeat, or answer with a ZLP_VERIFY frame during this repair turn.",
         "The envelope contains only authoritative acceptance facts, observed evidence, and safety boundaries. Canonical targets and allowed write targets are immutable constraints.",
         "Use the normal Codex agent loop to decide whether and how to satisfy the gaps. The Runtime has not selected a command, API, path-discovery method, tool, or implementation strategy.",
         "Exact completed operation identities remain protected from physical redispatch by the operation ledger.",
         "A completedEvidence entry with trustedForVerification=false is retained for audit and replay protection, but cannot satisfy a gap. Obtain new trustworthy authoritative evidence when the gap requires evidence; changing prose or repeating another failed command is not progress.",
-        "The authoritative original user goal is preserved in envelope.originalGoal. Re-read it before answering.",
+        "The authoritative original user goal is preserved in envelope.originalGoal. Re-read it before answering; it is the controlling output contract for your entire response.",
         "When the goal is satisfied, provide a complete corrected final answer that satisfies the full original output contract. Do not return only a delta, confirmation, completion marker, or description of the repair.",
         `<verification_gap_repair>${JSON.stringify(envelope)}</verification_gap_repair>`,
       ].join("\n"), };

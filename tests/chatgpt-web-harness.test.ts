@@ -798,6 +798,13 @@ describe("ChatGPT outer-native harness v3", () => {
     });
   });
 
+  test("preserves byte-exact intraword underscore identifiers without weakening Markdown emphasis", () => {
+    expect(chatGptHtmlToMarkdown("<p>TP13_LEDGER_SOURCE_D30AC4B_R4=ATTACHED</p>"))
+      .toBe("TP13_LEDGER_SOURCE_D30AC4B_R4=ATTACHED");
+    expect(chatGptHtmlToMarkdown("<p><em>emphasis</em> and _literal boundary_</p>"))
+      .toBe("*emphasis* and \\_literal boundary\\_");
+  });
+
   test("restores semantic Markdown in final relay frames without rewriting tool-call protocol text", () => {
     const nonce = "0123456789abcdef0123456789abcdef";
     const begin = `[[[JDCLOUD_NATIVE_RELAY_V4_BEGIN:${nonce}]]]`;
