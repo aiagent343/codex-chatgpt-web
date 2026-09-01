@@ -229,6 +229,43 @@ export class SequencedWorkTurnStore {
     `).run(randomUUID(), sequenceId, turnId, input.kind, new Date().toISOString());
   }
 
+  bindObservedThread(sequenceId: string, dispatchAttemptId: string,
+    expectedThreadId: string, observedThreadId: string): WorkTurnSequenceRecord {
+    const expected = identity(expectedThreadId, "expectedThreadId");
+    const observed = identity(observedThreadId, "observedThreadId");
+    const transaction = this.sqlite.transaction(() => {
+      const sequence = this.getRequired(sequenceId);
+      const dispatch = this.sqlite.query(`
+        SELECT thread_id, acceptance_lineage_id, work_turn_ordinal, transport, state
+        FROM dispatch_attempts WHERE id = ?
+      `).get(dispatchAttemptId) as DispatchIdentityRow | null;
+      if (!dispatch) throw new Error("WORK Turn thread binding requires a durable DispatchAttempt");
+      if (sequence.threadId === observed && dispatch.thread_id === observed) return sequence;
+      if (sequence.threadId !== expected || dispatch.thread_id !== expected) {
+        throw new Error("WORK Turn provisional thread identity drift");
+      }
+      if (dispatch.acceptance_lineage_id !== sequence.acceptanceLineageId) {
+        throw new Error("WORK Turn acceptance lineage drift during thread binding");
+      }
+      if (dispatch.state !== "PREPARED" && dispatch.state !== "DISPATCHING") {
+        throw new Error("WORK Turn thread identity can only bind before acknowledgement");
+      }
+      const at = new Date().toISOString();
+      const sequenceUpdate = this.sqlite.query(`
+        UPDATE work_turn_sequences SET thread_id = ?, updated_at = ?, version = version + 1
+        WHERE id = ? AND thread_id = ? AND version = ?
+      `).run(observed, at, sequenceId, expected, sequence.version);
+      if (sequenceUpdate.changes !== 1) throw new Error("WORK Turn sequence thread binding was rejected");
+      const dispatchUpdate = this.sqlite.query(`
+        UPDATE dispatch_attempts SET thread_id = ?, updated_at = ?, version = version + 1
+        WHERE id = ? AND thread_id = ? AND state IN ('PREPARED','DISPATCHING')
+      `).run(observed, at, dispatchAttemptId, expected);
+      if (dispatchUpdate.changes !== 1) throw new Error("DispatchAttempt thread binding was rejected");
+      return this.getRequired(sequenceId);
+    });
+    return transaction();
+  }
+
   assertIdentity(sequenceId: string, input: { threadId: string; acceptanceLineageId: string }): void {
     const sequence = this.getRequired(sequenceId);
     if (sequence.threadId !== input.threadId) throw new Error("WORK Turn thread identity drift");

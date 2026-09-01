@@ -12,6 +12,7 @@ import { MissionJournalFlusher } from "../src/workbench/mission/journal";
 import { MissionRecoveryCoordinator } from "../src/workbench/mission/recovery";
 import { AutonomousModeController } from "../src/workbench/autonomous/controller";
 import type { CodexJsonEvent, CodexRunResult, CodexRunner, RunTurnOptions } from "../src/workbench/types";
+import { DurableWorkTurnCoordinator } from "../src/workbench/runtime/durable-work-turn";
 
 type Script = (options: RunTurnOptions, emit: (event: CodexJsonEvent) => Promise<void>, signal: AbortSignal) => Promise<CodexRunResult>;
 
@@ -221,8 +222,9 @@ describe("ConversationManager", () => {
       await emit({ type: "turn.completed" });
       return { exitCode: 0, threadId, stderr: "", cancelled: false };
     } };
+    const durableWorkTurns = new DurableWorkTurnCoordinator(database.sqlite, repository);
     const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(path, "workbench.log")),
-      undefined, recovery);
+      undefined, recovery, undefined, undefined, undefined, undefined, durableWorkTurns);
     const conversation = manager.createConversation({ cwd: path, model: "chatgpt-web/high" });
     await manager.submitTurn(conversation.id, "Read a missing config, recover autonomously, then report the current date.");
     await waitFor(() => manager.activeTurnCount() === 0, 4_000);
@@ -237,6 +239,54 @@ describe("ConversationManager", () => {
       .toHaveLength(1);
     expect(database.listMessages(conversation.id).some(message => message.metadata.code === "mission_waiting_user"))
       .toBe(false);
+    const sequence = database.sqlite.query("SELECT * FROM work_turn_sequences WHERE workflow_run_id = ?")
+      .get(mission.id) as { id: string; thread_id: string; external_human_submit_id: string };
+    expect(sequence.thread_id).toBe(threadId);
+    expect(sequence.external_human_submit_id).toBeTruthy();
+    expect(database.sqlite.query("SELECT ordinal,origin FROM sequenced_work_turns WHERE sequence_id=? ORDER BY ordinal")
+      .all(sequence.id)).toEqual([
+        { ordinal: 1, origin: "EXTERNAL_HUMAN" },
+        { ordinal: 2, origin: "AUTOMATIC_CONTINUATION" },
+      ]);
+    expect(database.sqlite.query("SELECT transport,state FROM dispatch_attempts ORDER BY work_turn_ordinal")
+      .all()).toEqual([
+        { transport: "exec_json", state: "SETTLED" },
+        { transport: "exec_resume", state: "SETTLED" },
+      ]);
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM round_one_completion_authority")
+      .get()).toEqual({ count: 1 });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM turn_barrier_snapshots")
+      .get()).toEqual({ count: 1 });
+    database.close();
+  });
+
+  test("durable WORK Turn failure after the send boundary never enters legacy automatic recovery", async () => {
+    const path = mkdtempSync(join(tmpdir(), "cww-manager-durable-failure-gate-"));
+    temporaryDirectories.push(path);
+    const database = new WorkbenchDatabase(join(path, "workbench.sqlite"));
+    const repository = new MissionRepository(database);
+    const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "manager-durable-failure-gate" });
+    let runnerCalls = 0;
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn(_options, emit) {
+      runnerCalls += 1;
+      await emit({ type: "thread.started", thread_id: "thread-durable-failure-gate" });
+      await emit({ type: "error", message: "provider disconnected after authoritative thread acknowledgement" });
+      return { exitCode: 1, threadId: "thread-durable-failure-gate", stderr: "disconnected", cancelled: false };
+    } };
+    const durableWorkTurns = new DurableWorkTurnCoordinator(database.sqlite, repository);
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(path, "workbench.log")),
+      undefined, recovery, undefined, undefined, undefined, undefined, durableWorkTurns);
+    const conversation = manager.createConversation({ cwd: path, model: "chatgpt-web/high" });
+
+    await manager.submitTurn(conversation.id, "Do not replay this turn after an uncertain provider failure.");
+    await waitFor(() => manager.activeTurnCount() === 0, 4_000);
+
+    expect(runnerCalls).toBe(1);
+    const mission = repository.latestMissionForConversation(conversation.id)!;
+    expect(mission.status).toBe("WAITING_USER");
+    expect(database.sqlite.query("SELECT state FROM dispatch_attempts").all()).toEqual([{ state: "SETTLED" }]);
+    expect(database.listMessages(conversation.id)
+      .some(message => message.metadata.code === "durable_work_turn_recovery_blocked")).toBe(true);
     database.close();
   });
 

@@ -36,13 +36,16 @@ afterEach(async () => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 
-function harness() {
+function harness(codexResumeAfterToolOutput = false) {
   const root = mkdtempSync(join(tmpdir(), "cww-phase3-adapter-")); roots.push(root);
   const database = new WorkbenchDatabase(":memory:");
   databases.push(database);
   const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
   const repository = new MissionRepository(database);
-  const coordinator = new PostToolRecoveryCoordinator(repository, { sleep: async () => {} });
+  const coordinator = new PostToolRecoveryCoordinator(repository, {
+    sleep: async () => {},
+    codexResumeAfterToolOutput,
+  });
   const context = coordinator.createTurnMission({ conversationId: conversation.id, title: "phase3", goal: "recover", threadId: "thread-phase3-adapter" });
   installPostToolRecoveryCoordinator(coordinator);
   return { database, repository, coordinator, context };
@@ -223,6 +226,31 @@ describe("Phase 3 native relay post-tool recovery", () => {
     expect(repository.listOperations(context.mission.id).every(operation => operation.status === "COMPLETED")).toBe(true);
     expect(repository.listCheckpoints(context.mission.id)
       .filter(checkpoint => checkpoint.eventType === "TOOL_DISPATCHED")).toHaveLength(8);
+  });
+
+  test("formal runtime ends the first Codex WORK Turn after durable tool output without a second BrowserTurn", async () => {
+    const { repository, coordinator, context } = harness(true);
+    let browserTurns = 0;
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async () => {
+      browserTurns += 1;
+      throw new Error("post-tool continuation must cross the exec-resume stable barrier");
+    };
+    const callId = "codex-resume-boundary";
+    const batch = coordinator.prepareToolBatch(request([user]), [{ callId, wireName: "shell_command",
+      freeform: false, arguments: { command: "Get-Content fixture.txt" } }], "browser-round-1")!;
+    coordinator.markBatchDispatched(batch);
+
+    const events = await run(request([user,
+      { type: "function_call_output", call_id: callId, output: "durable-result" }]));
+    const handoffText = events.find(event => event.type === "text_delta");
+    expect(handoffText?.type === "text_delta" ? parseCodexAgentLoopHandoff(handoffText.text) : null)
+      .toMatchObject({
+        kind: "COMPLETED_OPERATION_RECONCILIATION",
+        missionId: context.mission.id,
+        operationIds: [batch.operations[0]!.id],
+      });
+    expect(browserTurns).toBe(0);
+    expect(repository.listOperations(context.mission.id)).toMatchObject([{ status: "COMPLETED" }]);
   });
 
   test("acceptance fault injection is explicitly gated and fires once per Mission", () => {

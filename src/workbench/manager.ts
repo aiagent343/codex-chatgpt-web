@@ -30,6 +30,7 @@ import {
 } from "./mission/failure-diagnostics";
 import { classifyAdaptiveTask, ModelRouter, nextCorrectnessEscalation, routeAdaptiveMission,
   type AdaptiveModelRoutingDecision } from "./model-router";
+import { DurableWorkTurnCoordinator, type DurableWorkTurnContext } from "./runtime/durable-work-turn";
 
 const MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
 const MAX_PROMPT_CHARS = 64 * 1024;
@@ -197,7 +198,7 @@ export function isFatalNativeRelayEnvelopeFailure(error: unknown): boolean {
 
 export class ConversationManager {
   private active: { conversationId: string; controller: AbortController; runId: string; artifact: PreparedArtifact | null;
-    missionId?: string; attemptId?: string } | null = null;
+    missionId?: string; attemptId?: string; workTurn?: DurableWorkTurnContext } | null = null;
   private readonly subscribers = new Map<string, Set<Subscriber>>();
   private readonly completion: MissionCompletionCoordinator | AutonomousVerificationCoordinator | null;
   private readonly missionRecoveryController: MissionRecoveryController | null;
@@ -218,6 +219,7 @@ export class ConversationManager {
     readonly autonomousMode?: AutonomousModeController,
     modelGenerationRecovery?: ModelGenerationRecoveryController,
     readonly capacityRetryScheduler: CapacityRetryScheduler = scheduleCapacityRetry,
+    readonly durableWorkTurns?: DurableWorkTurnCoordinator,
   ) {
     this.completion = missionRecovery
       ? autonomousMode?.enabled ? autonomousMode.verification : new MissionCompletionCoordinator(missionRecovery)
@@ -575,16 +577,32 @@ export class ConversationManager {
       throw new WorkbenchError(`Acceptance target resolution failed: ${error instanceof Error ? error.message : String(error)}`,
         503, "acceptance_target_resolution_failed");
     }
-    this.active = { conversationId, controller, runId, artifact,
-      ...(missionContext ? { missionId: missionContext.mission.id, attemptId: missionContext.attempt.id } : {}) };
-    this.database.updateConversation(conversationId, { status: "running", lastTurnAt: new Date().toISOString() });
-    this.logger.write("info", "turn.started", { conversationId, runId, resumed: Boolean(conversation.codexThreadId) });
     const baseInitialPrompt = missionContext && this.autonomousMode?.enabled
       ? this.autonomousMode.initialTurnPrompt(missionContext.mission.id, prompt)
       : prompt;
     const initialPrompt = preparedAttachments
       ? `${baseInitialPrompt}\n\n${preparedAttachments.promptContext}`
       : baseInitialPrompt;
+    let workTurn: DurableWorkTurnContext | undefined;
+    if (missionContext && this.durableWorkTurns && this.missionRecovery) {
+      const acceptance = this.missionRecovery.repository.getAcceptanceContract(missionContext.mission.id);
+      if (!acceptance?.contractId) throw new WorkbenchError("Mission acceptance lineage is unavailable", 503,
+        "acceptance_lineage_unavailable");
+      workTurn = this.durableWorkTurns.beginExternal({
+        workflowRunId: missionContext.mission.id,
+        ...(conversation.codexThreadId ? { knownThreadId: conversation.codexThreadId } : {}),
+        acceptanceLineageId: acceptance.contractId,
+        externalHumanSubmitId: userMessage.id,
+        dispatchKey: `${missionContext.mission.id}:work-turn:1`,
+        payload: initialPrompt,
+      });
+    }
+    this.active = { conversationId, controller, runId, artifact,
+      ...(missionContext ? { missionId: missionContext.mission.id, attemptId: missionContext.attempt.id } : {}),
+      ...(workTurn ? { workTurn } : {}) };
+    this.database.updateConversation(conversationId, { status: "running", lastTurnAt: new Date().toISOString() });
+    this.logger.write("info", "turn.started", { conversationId, runId, resumed: Boolean(conversation.codexThreadId),
+      ...(workTurn ? { workTurnOrdinal: workTurn.ordinal, dispatchAttemptId: workTurn.dispatchAttemptId } : {}) });
     void this.executeTurn(this.database.getConversation(conversationId)!, initialPrompt, runId, controller, artifact);
     return { runId, userMessage };
   }
@@ -623,16 +641,43 @@ export class ConversationManager {
 
   resumeRecoveredMission(missionId: string): boolean {
     if (this.active || !this.missionRecovery) return false;
+    if (this.durableWorkTurns) {
+      const assessment = this.durableWorkTurns.assessAutomaticMissionRecovery(missionId);
+      if (!assessment.allowed) {
+        this.missionRecovery.blockUnsafeAutomaticRecovery(missionId, assessment.reason);
+        this.logger.write("error", "turn.post_tool_restart_recovery_blocked", {
+          missionId, reason: assessment.reason, blindReplayAllowed: false,
+        });
+        return false;
+      }
+    }
     const resumed = this.missionRecovery.resumeAfterRestart(missionId);
     if (!resumed) return false;
     const conversation = this.database.getConversation(resumed.context.mission.conversationId);
     if (!conversation || !resumed.context.attempt.codexThreadId) return false;
+    let workTurn: DurableWorkTurnContext | undefined;
+    if (this.durableWorkTurns) {
+      try {
+        workTurn = this.durableWorkTurns.beginRecoveryContinuation(missionId, {
+          threadId: resumed.context.attempt.codexThreadId,
+          dispatchKey: `${missionId}:work-turn:2`,
+          payload: resumed.prompt,
+        });
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        this.missionRecovery.blockUnsafeAutomaticRecovery(missionId, reason);
+        this.logger.write("error", "turn.post_tool_restart_recovery_prepare_blocked", {
+          missionId, reason, blindReplayAllowed: false,
+        });
+        return false;
+      }
+    }
     return this.scheduleContinuation(conversation, { missionId, kind: "RECOVERY", stepId: resumed.context.step.id,
       attemptId: resumed.context.attempt.id, threadId: resumed.context.attempt.codexThreadId }, () => {
       const runId = randomUUID();
       const controller = new AbortController();
       this.active = { conversationId: conversation.id, controller, runId, artifact: null,
-        missionId, attemptId: resumed.context.attempt.id };
+        missionId, attemptId: resumed.context.attempt.id, ...(workTurn ? { workTurn } : {}) };
       this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
       const message = this.database.appendMessage(conversation.id, "SYSTEM_STATUS",
         "Recovering durable post-tool continuation after restart.", {
@@ -868,33 +913,58 @@ export class ConversationManager {
 
   resumePhase4Mission(missionId: string, recoveryReason: string): boolean {
     if (this.active || !this.missionRecovery) return false;
-    if (classifyMissionError({ code: recoveryReason }) === "MODEL_CAPACITY_ERROR") {
-      const mission = this.missionRecovery.repository.getMission(missionId);
-      const conversation = mission ? this.database.getConversation(mission.conversationId) : null;
-      if (!mission || !conversation) return false;
-      const lastAttempt = this.missionRecovery.repository.listAttempts(missionId).at(-1);
-      return this.handleModelCapacityFailure(conversation, randomUUID(), missionId, {
-        code: "external_model_capacity",
-        provider: "browser_chatgpt",
-        message: lastAttempt?.failureSummary ?? "Selected model is at capacity. Please try a different model.",
-      });
-    }
     const missionBeforeResume = this.missionRecovery.repository.getMission(missionId);
     const lastAttempt = this.missionRecovery.repository.listAttempts(missionId).at(-1);
     if (this.completion && this.missionRecovery.repository.latestCandidateFinal(missionId)
       && (missionBeforeResume?.status === "VERIFYING" || lastAttempt?.component.startsWith("mission-verifier"))) {
       return this.resumeVerification(missionId);
     }
+    if (this.durableWorkTurns) {
+      const assessment = this.durableWorkTurns.assessAutomaticMissionRecovery(missionId);
+      if (!assessment.allowed) {
+        this.missionRecovery.blockUnsafeAutomaticRecovery(missionId, assessment.reason);
+        this.logger.write("error", "turn.phase4_component_recovery_blocked", {
+          missionId, recoveryReason, reason: assessment.reason, blindReplayAllowed: false,
+        });
+        return false;
+      }
+    }
+    if (!this.durableWorkTurns && classifyMissionError({ code: recoveryReason }) === "MODEL_CAPACITY_ERROR") {
+      const conversation = missionBeforeResume ? this.database.getConversation(missionBeforeResume.conversationId) : null;
+      if (!missionBeforeResume || !conversation) return false;
+      return this.handleModelCapacityFailure(conversation, randomUUID(), missionId, {
+        code: "external_model_capacity",
+        provider: "browser_chatgpt",
+        message: lastAttempt?.failureSummary ?? "Selected model is at capacity. Please try a different model.",
+      });
+    }
     const resumed = this.missionRecovery.resumeAfterComponentFailure(missionId, recoveryReason);
     if (!resumed) return false;
     const conversation = this.database.getConversation(resumed.context.mission.conversationId);
     if (!conversation || !resumed.context.attempt.codexThreadId) return false;
+    let workTurn: DurableWorkTurnContext | undefined;
+    if (this.durableWorkTurns) {
+      try {
+        workTurn = this.durableWorkTurns.beginRecoveryContinuation(missionId, {
+          threadId: resumed.context.attempt.codexThreadId,
+          dispatchKey: `${missionId}:work-turn:2`,
+          payload: resumed.prompt,
+        });
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        this.missionRecovery.blockUnsafeAutomaticRecovery(missionId, reason);
+        this.logger.write("error", "turn.phase4_component_recovery_prepare_blocked", {
+          missionId, recoveryReason, reason, blindReplayAllowed: false,
+        });
+        return false;
+      }
+    }
     return this.scheduleContinuation(conversation, { missionId, kind: "RECOVERY", stepId: resumed.context.step.id,
       attemptId: resumed.context.attempt.id, threadId: resumed.context.attempt.codexThreadId }, () => {
       const runId = randomUUID();
       const controller = new AbortController();
       this.active = { conversationId: conversation.id, controller, runId, artifact: null,
-        missionId, attemptId: resumed.context.attempt.id };
+        missionId, attemptId: resumed.context.attempt.id, ...(workTurn ? { workTurn } : {}) };
       this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
       const message = this.database.appendMessage(conversation.id, "SYSTEM_STATUS", "Recovering Mission after a component failure.", {
         role: "system", metadata: { code: "phase4_component_recovery", runId, missionId, recoveryReason },
@@ -984,7 +1054,9 @@ export class ConversationManager {
     let candidateFinal: { text: string; itemId: string | null } | null = null;
     let terminalEventError: Error | null = null;
     const turnStartedAt = Date.now();
+    const durableWorkTurn = this.active?.runId === runId ? this.active.workTurn : undefined;
     try {
+      if (durableWorkTurn) this.durableWorkTurns?.markDispatching(durableWorkTurn);
       const result = await this.runner.runTurn({
         conversationId: conversation.id,
         prompt,
@@ -999,6 +1071,7 @@ export class ConversationManager {
             ?.checkpointAutoCompactTokenLimit(this.active.missionId) }
           : {}),
       }, async event => {
+        if (durableWorkTurn) this.durableWorkTurns?.observe(durableWorkTurn, event);
         if (event.type === "thread.started" && typeof event.thread_id === "string") {
           if (this.active?.runId === runId && this.active.missionId && this.active.attemptId) {
             if (this.autonomousMode?.enabled) {
@@ -1161,6 +1234,21 @@ export class ConversationManager {
       } else {
         const acceptedCandidate = candidateFinal as { text: string; itemId: string | null };
         const activeMissionId = this.active?.runId === runId ? this.active.missionId : undefined;
+        const agentLoopHandoff = parseCodexAgentLoopHandoff(acceptedCandidate.text);
+        if (durableWorkTurn) {
+          if (durableWorkTurn.ordinal === 1 && agentLoopHandoff) {
+            if (!activeMissionId || !result.threadId) {
+              throw new Error("Round 1 stable completion barrier lost Mission or thread identity");
+            }
+            this.durableWorkTurns?.settleRoundOneAndCommitBarrier(durableWorkTurn, result, {
+              missionId: activeMissionId,
+              threadId: result.threadId,
+              finalMessage: acceptedCandidate.text,
+            });
+          } else {
+            this.durableWorkTurns?.settleSuccessful(durableWorkTurn, result, acceptedCandidate.text);
+          }
+        }
         if (activeMissionId && this.autonomousMode) {
           const decision = this.autonomousMode.onCodexTurnCompleted(activeMissionId, acceptedCandidate.text);
           if (this.autonomousMode.enabled && decision.action === "PLAN") {
@@ -1176,7 +1264,6 @@ export class ConversationManager {
             return;
           }
         }
-        const agentLoopHandoff = parseCodexAgentLoopHandoff(acceptedCandidate.text);
         if (agentLoopHandoff) {
           this.handleCodexAgentLoopHandoff(conversation, runId, agentLoopHandoff);
           return;
@@ -1202,6 +1289,7 @@ export class ConversationManager {
         exitCode: result.exitCode,
       });
     } catch (error) {
+      if (durableWorkTurn) this.durableWorkTurns?.fail(durableWorkTurn, error);
       const normalizedFailure = normalizeModelProviderFailure(error, {
         provider: "browser_chatgpt", model: conversation.model,
       });
@@ -1213,6 +1301,22 @@ export class ConversationManager {
           missionId: activeMissionId, runId,
         });
         this.logger.write("info", "turn.suspended_at_mission_pause", { conversationId: conversation.id, runId, missionId: activeMissionId });
+        return;
+      }
+      if (durableWorkTurn && activeMissionId && this.missionRecovery) {
+        const reason = `WORK_TURN_FAILED_AFTER_PHYSICAL_SEND_BOUNDARY:${normalizedFailure.code ?? "unknown"}`;
+        this.missionRecovery.blockUnsafeAutomaticRecovery(activeMissionId, reason);
+        this.database.updateConversation(conversation.id, { status: "idle" });
+        this.publishStatus(conversation.id,
+          "A durable WORK Turn ended without authoritative success. Automatic replay is blocked pending reconciliation.",
+          "durable_work_turn_recovery_blocked", {
+            missionId: activeMissionId, runId, reason, blindReplayAllowed: false,
+            dispatchAttemptId: durableWorkTurn.dispatchAttemptId,
+          });
+        this.logger.write("error", "turn.durable_work_turn_recovery_blocked", {
+          conversationId: conversation.id, missionId: activeMissionId, runId, reason,
+          dispatchAttemptId: durableWorkTurn.dispatchAttemptId, blindReplayAllowed: false,
+        });
         return;
       }
       const failureDomain = classifyMissionFailure(normalizedFailure);
@@ -1558,13 +1662,22 @@ export class ConversationManager {
     }
     const threadId = outcome.context.attempt.codexThreadId ?? conversation.codexThreadId;
     if (!threadId) throw new Error("Codex thread unavailable after agent-loop handoff");
+    const previousWorkTurn = this.active?.runId === runId ? this.active.workTurn : undefined;
+    const nextWorkTurn = previousWorkTurn && this.durableWorkTurns
+      ? this.durableWorkTurns.beginAutomaticContinuation(previousWorkTurn, {
+        threadId,
+        dispatchKey: `${previousWorkTurn.workflowRunId}:work-turn:2`,
+        payload: outcome.prompt,
+      })
+      : undefined;
     this.scheduleContinuation(conversation, { missionId: activeMissionId, kind: "TOOL_RESULT",
       stepId: outcome.context.step.id, attemptId: outcome.context.attempt.id, threadId }, () => {
       const nextRunId = randomUUID();
       const nextController = new AbortController();
       const artifact = this.artifacts?.prepareForPrompt(conversation.id, nextRunId, outcome.context.mission.goal) ?? null;
       this.active = { conversationId: conversation.id, controller: nextController, runId: nextRunId, artifact,
-        missionId: activeMissionId, attemptId: outcome.context.attempt.id };
+        missionId: activeMissionId, attemptId: outcome.context.attempt.id,
+        ...(nextWorkTurn ? { workTurn: nextWorkTurn } : {}) };
       this.database.updateConversation(conversation.id, { status: "running", lastTurnAt: new Date().toISOString() });
       this.publishStatus(conversation.id, "Codex is continuing from the authoritative completed Tool Result.",
         "mission_agent_loop_handoff", { missionId: activeMissionId, runId: nextRunId,

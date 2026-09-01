@@ -21,6 +21,8 @@ import { CHATGPT_WEB_MODEL_ROUTES } from "../chatgpt-web-models";
 import { ArtifactService } from "./artifacts";
 import { MissionJournalFlusher } from "./mission/journal";
 import { MissionRecoveryCoordinator } from "./mission/recovery";
+import { createExecPrimaryRuntimePort } from "./runtime/codex-runtime-port";
+import { DurableWorkTurnCoordinator } from "./runtime/durable-work-turn";
 import { MissionRepository } from "./mission/repository";
 import { installPostToolRecoveryCoordinator, phase3RuntimeInstanceId, PostToolRecoveryCoordinator } from "./mission/post-tool-recovery";
 import { existingAbsoluteDirectory, resolveNewConversationCwd } from "./cwd";
@@ -245,11 +247,14 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
       folder: "Desktop", message: error instanceof Error ? error.message : String(error),
     });
   });
-  const runner = options.runner ?? new ProcessCodexRunner({ codexHome: options.codexHome ?? isolatedCodexHome() });
+  const execRunner = options.runner ?? new ProcessCodexRunner({ codexHome: options.codexHome ?? isolatedCodexHome() });
+  const runner = createExecPrimaryRuntimePort({ execRunner });
   const artifacts = options.artifactService ?? new ArtifactService(database, join(dataDir, "artifacts"));
   const attachments = options.attachmentService ?? new AttachmentService(database, join(dataDir, "attachments"));
   const missionRepository = new MissionRepository(database);
-  const postToolRecovery = new PostToolRecoveryCoordinator(missionRepository);
+  const postToolRecovery = new PostToolRecoveryCoordinator(missionRepository, {
+    codexResumeAfterToolOutput: true,
+  });
   installPostToolRecoveryCoordinator(postToolRecovery);
   const missionJournal = new MissionJournalFlusher(database, join(dataDir, "mission-recovery.jsonl"));
   const missionRecoveryCoordinator = new MissionRecoveryCoordinator(missionRepository, missionJournal, {
@@ -257,9 +262,24 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
   });
   const autonomousMode = new AutonomousModeController(postToolRecovery,
     options.autonomousEngineerMode ?? autonomousEngineerModeEnabled());
+  const durableWorkTurns = new DurableWorkTurnCoordinator(database.sqlite, missionRepository);
+  const workTurnStartupRecovery = durableWorkTurns.recoverOnStartup();
+  logger.write(workTurnStartupRecovery.hardBlocked.length > 0 ? "error" : "info",
+    "work_turn.startup_recovery_completed", { ...workTurnStartupRecovery });
   const manager = options.manager ?? new ConversationManager(database, runner, logger, artifacts, postToolRecovery,
-    missionRecoveryCoordinator, autonomousMode);
+    missionRecoveryCoordinator, autonomousMode, undefined, undefined, durableWorkTurns);
   manager.installAttachmentService(attachments);
+  const resumePhase4IfDurable = (missionId: string, recoveryReason: string): boolean => {
+    const assessment = durableWorkTurns.assessAutomaticMissionRecovery(missionId);
+    if (!assessment.allowed) {
+      postToolRecovery.blockUnsafeAutomaticRecovery(missionId, assessment.reason);
+      logger.write("error", "mission.automatic_recovery_blocked_by_work_turn_gate", {
+        missionId, recoveryReason, reason: assessment.reason, blindReplayAllowed: false,
+      });
+      return false;
+    }
+    return manager.resumePhase4Mission(missionId, recoveryReason);
+  };
   const missionRecovery = missionRecoveryCoordinator.scan();
   logger.write("info", "mission.recovery_scan_completed", {
     instanceId: missionRecovery.instanceId,
@@ -291,7 +311,7 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
           || plan.verifyRequiredOperations.length > 0 || plan.unknownOperations.length > 0) continue;
         if (manager.activeTurnCount() === 0) {
           if (plan.fromStatus === "VERIFYING") manager.resumeVerification(plan.missionId);
-          else manager.resumePhase4Mission(plan.missionId, plan.failureDomain ?? "LEASE_EXPIRED");
+          else resumePhase4IfDurable(plan.missionId, plan.failureDomain ?? "LEASE_EXPIRED");
         }
       }
     } catch (error) {
@@ -308,8 +328,8 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
   let cliError: string | null = null;
   let actualPort = requestedPort;
 
-  if (runner instanceof ProcessCodexRunner) {
-    void runner.verifyVersion().catch(error => {
+  if (execRunner instanceof ProcessCodexRunner) {
+    void execRunner.verifyVersion().catch(error => {
       cliError = error instanceof Error ? error.message : String(error);
       logger.write("error", "codex.version_check_failed", { message: cliError });
     });
@@ -609,7 +629,7 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
       while (!stopped && manager.activeTurnCount() > 0) await Bun.sleep(100);
       if (stopped) return;
       if (plan.fromStatus === "VERIFYING") manager.resumeVerification(plan.missionId);
-      else manager.resumePhase4Mission(plan.missionId, plan.failureDomain ?? "WORKBENCH_PROCESS_LOST");
+      else resumePhase4IfDurable(plan.missionId, plan.failureDomain ?? "WORKBENCH_PROCESS_LOST");
     }
   })();
 

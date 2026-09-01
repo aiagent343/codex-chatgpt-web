@@ -9,6 +9,7 @@ import { MissionJournalFlusher } from "../src/workbench/mission/journal";
 import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
 import { MissionRecoveryCoordinator } from "../src/workbench/mission/recovery";
 import { MissionRepository } from "../src/workbench/mission/repository";
+import { DurableWorkTurnCoordinator } from "../src/workbench/runtime/durable-work-turn";
 import type { CodexJsonEvent, CodexRunner, RunTurnOptions } from "../src/workbench/types";
 
 const roots: string[] = [];
@@ -114,5 +115,49 @@ test("failed process-restart continuation remains component-recoverable without 
   expect(repository.getMission(context.mission.id)?.status).toBe("RECOVERING");
   expect(repository.listSteps(context.mission.id)[0]?.status).toBe("RECOVERING");
   expect(repository.listAttempts(context.mission.id).at(-1)?.status).toBe("FAILED_RECOVERABLE");
+  database.close();
+});
+
+test("production recovery refuses an ambiguous durable dispatch instead of replaying executeTurn", () => {
+  const root = mkdtempSync(join(tmpdir(), "cww-phase3-ambiguous-gate-")); roots.push(root);
+  const path = join(root, "workbench.sqlite");
+  let database = new WorkbenchDatabase(path); databases.push(database);
+  const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
+  const firstRepository = new MissionRepository(database);
+  const firstCoordinator = new PostToolRecoveryCoordinator(firstRepository, { instanceId: "owner-a", leaseMs: 10 });
+  const context = firstCoordinator.createTurnMission({ conversationId: conversation.id, title: "ambiguous",
+    goal: "never replay an unknown send", threadId: "thread-ambiguous-restart" });
+  const acceptance = firstRepository.getAcceptanceContract(context.mission.id)!;
+  if (!acceptance.contractId) throw new Error("acceptance lineage missing");
+  const firstDurable = new DurableWorkTurnCoordinator(database.sqlite, firstRepository);
+  const workTurn = firstDurable.beginExternal({ workflowRunId: context.mission.id,
+    knownThreadId: "thread-ambiguous-restart", acceptanceLineageId: acceptance.contractId,
+    externalHumanSubmitId: "submit-ambiguous", dispatchKey: `${context.mission.id}:work-turn:1`,
+    payload: "never replay an unknown send" });
+  firstDurable.markDispatching(workTurn);
+  database.close();
+
+  database = new WorkbenchDatabase(path); databases.push(database);
+  const repository = new MissionRepository(database);
+  const durable = new DurableWorkTurnCoordinator(database.sqlite, repository);
+  expect(durable.recoverOnStartup().ambiguousAwaitingProof).toEqual([workTurn.dispatchAttemptId]);
+  const journal = new MissionJournalFlusher(database, join(root, "mission.jsonl"));
+  const recoveryScan = new MissionRecoveryCoordinator(repository, journal,
+    { instanceId: "owner-b", leaseMs: 60_000 }).scan(new Date(Date.now() + 60_000));
+  expect(recoveryScan.plans[0]?.recommendedAction).toBe("RESUME_SAFE");
+
+  let runnerCalls = 0;
+  const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn() {
+    runnerCalls += 1;
+    throw new Error("runner must not be called for ambiguous dispatch recovery");
+  } };
+  const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "owner-b", leaseMs: 60_000 });
+  const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(root, "workbench.log")),
+    undefined, recovery, undefined, undefined, undefined, undefined, durable);
+  expect(manager.resumePhase4Mission(context.mission.id, "WORKBENCH_PROCESS_LOST")).toBe(false);
+  expect(runnerCalls).toBe(0);
+  expect(repository.getMission(context.mission.id)?.status).toBe("WAITING_USER");
+  expect(database.sqlite.query("SELECT state FROM dispatch_attempts WHERE id = ?")
+    .get(workTurn.dispatchAttemptId)).toEqual({ state: "AMBIGUOUS" });
   database.close();
 });

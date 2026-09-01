@@ -404,6 +404,35 @@ export function createChatGptWebAdapter(
               continuation: completedToolOutputs > 0,
               completedToolOutputs,
             }, logNativeRelayState);
+            if (missionContext && persistedToolOutputs?.newlyCompletedOperationIds.length
+              && missionRecovery?.requiresCodexResumeAfterToolOutput) {
+              const operationIds = persistedToolOutputs.newlyCompletedOperationIds;
+              const handoff = encodeCodexAgentLoopHandoff({
+                schemaVersion: 1,
+                kind: "COMPLETED_OPERATION_RECONCILIATION",
+                missionId: missionContext.mission.id,
+                operationIds,
+                traceId,
+              });
+              logNativeResponsesDiagnostic("codex_resume_work_turn_boundary", {
+                traceId,
+                missionId: missionContext.mission.id,
+                completedToolOutputs,
+                operationIds: operationIds.join(","),
+                browserTurnCreated: false,
+                physicalRedispatch: false,
+              });
+              console.info(`[chatgpt-web] codex resume WORK Turn boundary ${JSON.stringify({
+                traceId,
+                missionId: missionContext.mission.id,
+                completedToolOutputs,
+                operationIds,
+                browserTurnCreated: false,
+                physicalRedispatch: false,
+              })}`);
+              relayState.decision("final");
+              return { decision: { type: "final", content: handoff }, state: relayState };
+            }
             if (missionContext && persistedToolOutputs?.operationBudget.shouldYield) {
               const operationIds = persistedToolOutputs.operationBudget.completedOperationIds;
               const handoff = encodeCodexAgentLoopHandoff({

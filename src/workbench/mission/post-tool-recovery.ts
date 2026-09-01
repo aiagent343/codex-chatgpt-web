@@ -258,7 +258,7 @@ function rawInputItems(parsed: CodexParsedRequest): Array<Record<string, unknown
 
 export class PostToolRecoveryCoordinator {
   readonly options: { sleep?: (milliseconds: number) => Promise<void>; leaseMs?: number; instanceId?: string;
-    knownFolder?: KnownFolderResolver };
+    knownFolder?: KnownFolderResolver; codexResumeAfterToolOutput?: boolean };
   readonly instanceId: string;
   readonly leaseMs: number;
 
@@ -267,10 +267,15 @@ export class PostToolRecoveryCoordinator {
     leaseMs?: number;
     instanceId?: string;
     knownFolder?: KnownFolderResolver;
+    codexResumeAfterToolOutput?: boolean;
   }) {
     this.options = options ?? {};
     this.instanceId = this.options.instanceId ?? phase3RuntimeInstanceId;
     this.leaseMs = this.options.leaseMs ?? 60_000;
+  }
+
+  get requiresCodexResumeAfterToolOutput(): boolean {
+    return this.options.codexResumeAfterToolOutput === true;
   }
 
   createTurnMission(input: { conversationId: string; title: string; goal: string; cwd?: string; threadId?: string;
@@ -599,6 +604,42 @@ export class PostToolRecoveryCoordinator {
   resumeAfterRestart(missionId: string): { context: MissionContext; prompt: string } | null {
     return this.resumeAfterComponentFailure(missionId, "PROCESS_RESTART_AFTER_TOOL_COMPLETED", false,
       "process-restart-continuation");
+  }
+
+  blockUnsafeAutomaticRecovery(missionId: string, reason: string): void {
+    let mission = this.ensureLease(missionId);
+    if (!mission || ["COMPLETED", "FAILED_TERMINAL", "CANCELLED", "WAITING_USER"].includes(mission.status)) return;
+    const attempts = this.repository.listAttempts(mission.id);
+    const latestAttempt = attempts.at(-1);
+    if (latestAttempt && ["CREATED", "STARTED", "ACTIVE"].includes(latestAttempt.status)) {
+      this.repository.markAttemptFailure(latestAttempt.id, "FAILED_RECOVERABLE", mission.fencingToken, {
+        failureClass: "WORKBENCH_PROCESS_LOST",
+        failureCode: "durable_work_turn_recovery_blocked",
+        failureSummary: reason,
+      });
+    }
+    const step = mission.currentStepId
+      ? this.repository.listSteps(mission.id).find(candidate => candidate.id === mission!.currentStepId)
+      : null;
+    if (step && ["RUNNING", "RECOVERING", "VERIFYING"].includes(step.status)) {
+      this.repository.transitionStep(step.id, "WAITING_USER", mission.fencingToken);
+    }
+    mission = this.repository.getMission(mission.id)!;
+    if (["RUNNING", "RECOVERING", "VERIFYING"].includes(mission.status)) {
+      mission = this.repository.transitionMission(mission.id, "WAITING_USER", mission.fencingToken);
+    }
+    this.repository.checkpoint({
+      missionId: mission.id,
+      stepId: mission.currentStepId ?? undefined,
+      attemptId: latestAttempt?.id,
+      eventType: "MODEL_CONTINUATION",
+      state: {
+        missionEvent: "DURABLE_WORK_TURN_RECOVERY_BLOCKED",
+        reason,
+        blindReplayAllowed: false,
+        userDecisionRequired: true,
+      },
+    }, mission.fencingToken);
   }
 
   resumeAfterComponentFailure(missionId: string, recoveryReason: string,
