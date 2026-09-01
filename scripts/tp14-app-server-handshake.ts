@@ -75,10 +75,32 @@ try {
     if (threadList.result.kind !== "thread_list") {
       throw new Error("App Server thread/list result does not match the pinned response shape");
     }
+    const readOnlyMethodsVerified = ["thread/list"];
+    let readThreadId: string | null = null;
+    const firstThread = threadList.result.threads[0];
+    if (firstThread) {
+      const threadRead = await requestReadOnly(9, "thread/read", {
+        threadId: firstThread.id,
+        includeTurns: true,
+      });
+      if (threadRead.result.kind !== "thread_read" || threadRead.result.thread.id !== firstThread.id) {
+        throw new Error("App Server thread/read result does not match the isolated thread/list result");
+      }
+      readThreadId = firstThread.id;
+      readOnlyMethodsVerified.push("thread/read");
+    }
+
+    const modelList = await requestReadOnly(10, "model/list", {});
+    if (modelList.result.kind !== "model_list" || modelList.result.models.length === 0) {
+      throw new Error("App Server model/list result does not match the pinned response shape");
+    }
+    readOnlyMethodsVerified.push("model/list");
+
     const loadedThreads = await requestReadOnly(8, "thread/loaded/list", { limit: 10 });
     if (loadedThreads.result.kind !== "thread_loaded_list") {
       throw new Error("App Server thread/loaded/list result does not match the pinned response shape");
     }
+    readOnlyMethodsVerified.push("thread/loaded/list");
 
     const fileRead = await requestReadOnly(3, "fs/readFile", { path: fixtureFile });
     if (fileRead.result.kind !== "fs_read_file"
@@ -86,31 +108,37 @@ try {
       || fileRead.result.byteLength !== fixtureBytes.byteLength) {
       throw new Error("App Server fs/readFile projection does not match the isolated fixture bytes");
     }
+    readOnlyMethodsVerified.push("fs/readFile");
 
     const metadata = await requestReadOnly(4, "fs/getMetadata", { path: fixtureFile });
     if (metadata.result.kind !== "fs_metadata" || !metadata.result.isFile
       || metadata.result.isDirectory || metadata.result.isSymlink) {
       throw new Error("App Server fs/getMetadata projection does not match the isolated fixture");
     }
+    readOnlyMethodsVerified.push("fs/getMetadata");
 
     const directory = await requestReadOnly(5, "fs/readDirectory", { path: isolatedFixtureRoot });
     if (directory.result.kind !== "fs_directory"
       || !directory.result.entries.some(entry => entry.fileName === "shadow.txt" && entry.isFile)) {
       throw new Error("App Server fs/readDirectory projection omitted the isolated fixture entry");
     }
+    readOnlyMethodsVerified.push("fs/readDirectory");
 
     const watchId = "tp14-isolated-shadow-watch";
     const watch = await requestReadOnly(6, "fs/watch", { path: isolatedFixtureRoot, watchId });
     if (watch.result.kind !== "fs_watch" || !watch.result.path) {
       throw new Error("App Server fs/watch projection does not match the pinned response shape");
     }
+    readOnlyMethodsVerified.push("fs/watch");
     const unwatch = await requestReadOnly(7, "fs/unwatch", { watchId });
     if (unwatch.result.kind !== "fs_unwatch") {
       throw new Error("App Server fs/unwatch projection does not match the pinned response shape");
     }
+    readOnlyMethodsVerified.push("fs/unwatch");
 
     const integrity = opened.handshake.integrity;
-    if (integrity.pendingResponses !== 0 || integrity.settledResponses !== 7
+    const expectedSettledResponses = readThreadId ? 9 : 8;
+    if (integrity.pendingResponses !== 0 || integrity.settledResponses !== expectedSettledResponses
       || integrity.duplicates !== 0 || integrity.reordered !== 0
       || integrity.activeTurns !== 0 || integrity.activeItems !== 0
       || integrity.activeWatches !== 0 || integrity.pendingWatchTransitions !== 0) {
@@ -125,9 +153,9 @@ try {
       handshakeState: opened.handshake.state,
       returnedThreads: threadList.result.threads.length,
       returnedLoadedThreads: loadedThreads.result.threadIds.length,
-      readOnlyMethodsVerified: [
-        "thread/list", "thread/loaded/list", "fs/readFile", "fs/getMetadata", "fs/readDirectory", "fs/watch", "fs/unwatch",
-      ],
+      returnedModels: modelList.result.models.length,
+      readThreadId,
+      readOnlyMethodsVerified,
       fixtureBytes: fixtureBytes.byteLength,
       fixtureSha256: fileRead.result.sha256,
       notificationCount,
