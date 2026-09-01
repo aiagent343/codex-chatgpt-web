@@ -480,6 +480,142 @@ describe("App Server read-only shadow handshake", () => {
     })).toThrow("snapshot projection failed");
   });
 
+  test("decodes warning and error notifications into inert diagnostic snapshots", () => {
+    const warning = initializedHandshake().observeServerMessage({
+      method: "warning",
+      params: { message: "read-only warning", threadId: null },
+    });
+    expect(warning.internalSnapshot).toEqual({
+      kind: "WARNING_SNAPSHOT",
+      message: "read-only warning",
+      threadId: null,
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+      mayCompleteMission: false,
+    });
+
+    const error = initializedHandshake();
+    error.observeServerMessage({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } },
+    });
+    const observed = error.observeServerMessage({
+      method: "error",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        willRetry: true,
+        error: {
+          message: "stream disconnected",
+          additionalDetails: null,
+          codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 502 } },
+        },
+      },
+    });
+    expect(observed.internalSnapshot).toEqual({
+      kind: "TURN_ERROR_SNAPSHOT",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      message: "stream disconnected",
+      additionalDetails: null,
+      code: "responseStreamDisconnected",
+      httpStatusCode: 502,
+      turnKind: null,
+      willRetry: true,
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+      mayCompleteMission: false,
+    });
+    expect(Object.isFrozen(observed.internalSnapshot)).toBe(true);
+
+    const malformed = initializedHandshake();
+    malformed.observeServerMessage({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } },
+    });
+    expect(() => malformed.observeServerMessage({
+      method: "error",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        willRetry: false,
+        error: { message: "bad", codexErrorInfo: "unrecognized" },
+      },
+    })).toThrow("snapshot projection failed");
+  });
+
+  test("projects model reroute and verification notifications only for an active turn", () => {
+    const reroute = initializedHandshake();
+    reroute.observeServerMessage({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } },
+    });
+    expect(reroute.observeServerMessage({
+      method: "model/rerouted",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        fromModel: "model-a",
+        toModel: "model-b",
+        reason: "highRiskCyberActivity",
+      },
+    }).internalSnapshot).toEqual({
+      kind: "MODEL_REROUTE_SNAPSHOT",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      fromModel: "model-a",
+      toModel: "model-b",
+      reason: "highRiskCyberActivity",
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+      mayCompleteMission: false,
+    });
+
+    const verification = initializedHandshake();
+    verification.observeServerMessage({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-2", status: "inProgress" } },
+    });
+    const observed = verification.observeServerMessage({
+      method: "model/verification",
+      params: { threadId: "thread-1", turnId: "turn-2", verifications: ["trustedAccessForCyber"] },
+    });
+    expect(observed.internalSnapshot).toEqual({
+      kind: "MODEL_VERIFICATION_SNAPSHOT",
+      threadId: "thread-1",
+      turnId: "turn-2",
+      verifications: ["trustedAccessForCyber"],
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+      mayCompleteMission: false,
+    });
+    if (observed.internalSnapshot?.kind !== "MODEL_VERIFICATION_SNAPSHOT") {
+      throw new Error("expected model verification snapshot");
+    }
+    expect(Object.isFrozen(observed.internalSnapshot.verifications)).toBe(true);
+
+    expect(() => initializedHandshake().observeServerMessage({
+      method: "model/rerouted",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-orphan",
+        fromModel: "model-a",
+        toModel: "model-b",
+        reason: "highRiskCyberActivity",
+      },
+    })).toThrow("out-of-order model/rerouted: inactive turn turn-orphan");
+
+    const malformed = initializedHandshake();
+    malformed.observeServerMessage({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } },
+    });
+    expect(() => malformed.observeServerMessage({
+      method: "model/verification",
+      params: { threadId: "thread-1", turnId: "turn-1", verifications: ["untrusted"] },
+    })).toThrow("snapshot projection failed");
+  });
+
   test("decodes all pinned item delta notifications as correlated inert snapshots", () => {
     const cases = [
       {

@@ -140,6 +140,48 @@ export interface AppServerShadowInternalEvent {
 
 export type AppServerShadowInternalSnapshot =
   | Readonly<{
+    kind: "WARNING_SNAPSHOT";
+    message: string;
+    threadId: string | null;
+    shadowOnly: true;
+    mayDriveSideEffects: false;
+    mayCompleteMission: false;
+  }>
+  | Readonly<{
+    kind: "TURN_ERROR_SNAPSHOT";
+    threadId: string;
+    turnId: string;
+    message: string;
+    additionalDetails: string | null;
+    code: string | null;
+    httpStatusCode: number | null;
+    turnKind: "review" | "compact" | null;
+    willRetry: boolean;
+    shadowOnly: true;
+    mayDriveSideEffects: false;
+    mayCompleteMission: false;
+  }>
+  | Readonly<{
+    kind: "MODEL_REROUTE_SNAPSHOT";
+    threadId: string;
+    turnId: string;
+    fromModel: string;
+    toModel: string;
+    reason: "highRiskCyberActivity";
+    shadowOnly: true;
+    mayDriveSideEffects: false;
+    mayCompleteMission: false;
+  }>
+  | Readonly<{
+    kind: "MODEL_VERIFICATION_SNAPSHOT";
+    threadId: string;
+    turnId: string;
+    verifications: readonly "trustedAccessForCyber"[];
+    shadowOnly: true;
+    mayDriveSideEffects: false;
+    mayCompleteMission: false;
+  }>
+  | Readonly<{
     kind: "THREAD_STATUS_SNAPSHOT";
     threadId: string;
     status: "notLoaded" | "idle" | "systemError" | "active";
@@ -299,6 +341,19 @@ const ITEM_DELTA_CHANNEL_BY_METHOD = Object.freeze({
   "item/reasoning/textDelta": "reasoningText",
   "item/reasoning/summaryTextDelta": "reasoningSummaryText",
 } as const);
+const TURN_CORRELATED_DIAGNOSTIC_NOTIFICATION_SET: ReadonlySet<ShadowNotificationMethod> = new Set([
+  "error", "model/rerouted", "model/verification",
+]);
+const CODEX_ERROR_CODE_SET: ReadonlySet<string> = new Set([
+  "contextWindowExceeded", "sessionBudgetExceeded", "usageLimitExceeded", "serverOverloaded",
+  "cyberPolicy", "internalServerError", "unauthorized", "badRequest", "threadRollbackFailed",
+  "sandboxError", "other",
+]);
+const CODEX_HTTP_ERROR_CODE_SET: ReadonlySet<string> = new Set([
+  "httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected",
+  "responseTooManyFailedAttempts",
+]);
+const NON_STEERABLE_TURN_KIND_SET: ReadonlySet<string> = new Set(["review", "compact"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -537,6 +592,49 @@ function projectPinnedThreadStatus(value: unknown): Readonly<{
   });
 }
 
+function projectCodexErrorInfo(value: unknown): Readonly<{
+  code: string | null;
+  httpStatusCode: number | null;
+  turnKind: "review" | "compact" | null;
+}> {
+  if (value === undefined || value === null) {
+    return Object.freeze({ code: null, httpStatusCode: null, turnKind: null });
+  }
+  if (typeof value === "string") {
+    if (!CODEX_ERROR_CODE_SET.has(value)) throw new Error("codexErrorInfo string is not pinned");
+    return Object.freeze({ code: value, httpStatusCode: null, turnKind: null });
+  }
+  if (!isRecord(value)) throw new Error("codexErrorInfo must match the pinned schema");
+  const keys = Object.keys(value);
+  if (keys.length !== 1) throw new Error("codexErrorInfo object must have exactly one pinned variant");
+  const code = keys[0]!;
+  const detail = recordField(value, code);
+  if (CODEX_HTTP_ERROR_CODE_SET.has(code)) {
+    const statusValue = detail.httpStatusCode;
+    if (statusValue !== undefined && statusValue !== null
+      && (!Number.isInteger(statusValue) || (statusValue as number) < 0 || (statusValue as number) > 65_535)) {
+      throw new Error("codexErrorInfo httpStatusCode must be a uint16 or null");
+    }
+    return Object.freeze({
+      code,
+      httpStatusCode: statusValue === undefined ? null : statusValue as number | null,
+      turnKind: null,
+    });
+  }
+  if (code === "activeTurnNotSteerable") {
+    const turnKind = stringField(detail, "turnKind", true);
+    if (!NON_STEERABLE_TURN_KIND_SET.has(turnKind)) {
+      throw new Error("activeTurnNotSteerable turnKind is not pinned");
+    }
+    return Object.freeze({
+      code,
+      httpStatusCode: null,
+      turnKind: turnKind as "review" | "compact",
+    });
+  }
+  throw new Error("codexErrorInfo object variant is not pinned");
+}
+
 function projectThread(value: unknown): AppServerThreadProjection {
   if (!isRecord(value)) throw new Error("thread must be an object");
   const status = projectPinnedThreadStatus(value.status);
@@ -746,6 +844,21 @@ function projectShadowSnapshot(
   method: ShadowNotificationMethod,
   params: Readonly<Record<string, unknown>>,
 ): AppServerShadowInternalSnapshot | null {
+  if (method === "warning") {
+    const threadIdValue = params.threadId;
+    if (threadIdValue !== undefined && threadIdValue !== null
+      && (typeof threadIdValue !== "string" || threadIdValue.length === 0)) {
+      throw new Error("warning threadId must be a non-empty string or null");
+    }
+    return Object.freeze({
+      kind: "WARNING_SNAPSHOT" as const,
+      message: stringField(params, "message"),
+      threadId: threadIdValue ?? null,
+      shadowOnly: true as const,
+      mayDriveSideEffects: false as const,
+      mayCompleteMission: false as const,
+    });
+  }
   if (method === "thread/status/changed") {
     const status = projectPinnedThreadStatus(params.status);
     return Object.freeze({
@@ -759,7 +872,8 @@ function projectShadowSnapshot(
     });
   }
   if (method !== "turn/diff/updated" && method !== "turn/plan/updated"
-    && !ITEM_CORRELATED_NOTIFICATION_SET.has(method)) return null;
+    && !ITEM_CORRELATED_NOTIFICATION_SET.has(method)
+    && !TURN_CORRELATED_DIAGNOSTIC_NOTIFICATION_SET.has(method)) return null;
   const threadId = stringField(params, "threadId", true);
   const turnId = stringField(params, "turnId", true);
   const common = {
@@ -769,6 +883,47 @@ function projectShadowSnapshot(
     mayDriveSideEffects: false as const,
     mayCompleteMission: false as const,
   };
+  if (method === "error") {
+    const error = recordField(params, "error");
+    const additionalDetailsValue = error.additionalDetails;
+    if (additionalDetailsValue !== undefined && additionalDetailsValue !== null
+      && typeof additionalDetailsValue !== "string") {
+      throw new Error("additionalDetails must be a string or null");
+    }
+    const code = projectCodexErrorInfo(error.codexErrorInfo);
+    return Object.freeze({
+      kind: "TURN_ERROR_SNAPSHOT" as const,
+      ...common,
+      message: stringField(error, "message"),
+      additionalDetails: additionalDetailsValue ?? null,
+      code: code.code,
+      httpStatusCode: code.httpStatusCode,
+      turnKind: code.turnKind,
+      willRetry: booleanField(params, "willRetry"),
+    });
+  }
+  if (method === "model/rerouted") {
+    const reason = stringField(params, "reason", true);
+    if (reason !== "highRiskCyberActivity") throw new Error("model reroute reason is not pinned");
+    return Object.freeze({
+      kind: "MODEL_REROUTE_SNAPSHOT" as const,
+      ...common,
+      fromModel: stringField(params, "fromModel"),
+      toModel: stringField(params, "toModel"),
+      reason: "highRiskCyberActivity" as const,
+    });
+  }
+  if (method === "model/verification") {
+    const verifications = arrayField(params, "verifications");
+    if (!verifications.every(value => value === "trustedAccessForCyber")) {
+      throw new Error("model verification is not pinned");
+    }
+    return Object.freeze({
+      kind: "MODEL_VERIFICATION_SNAPSHOT" as const,
+      ...common,
+      verifications: Object.freeze([...verifications] as "trustedAccessForCyber"[]),
+    });
+  }
   if (method === "turn/diff/updated") {
     const diff = stringField(params, "diff");
     return Object.freeze({
@@ -1251,6 +1406,16 @@ export class AppServerShadowHandshake {
       return;
     }
     if (method === "turn/diff/updated" || method === "turn/plan/updated") {
+      const threadId = requiredString(params, "threadId");
+      const turnId = requiredString(params, "turnId");
+      if (!threadId || !turnId) return this.reordered(`App Server out-of-order ${method}: missing identity`);
+      const turnKey = `${threadId}\u0000${turnId}`;
+      if (!this.activeTurnKeys.has(turnKey)) {
+        return this.reordered(`App Server out-of-order ${method}: inactive turn ${turnId}`);
+      }
+      return;
+    }
+    if (TURN_CORRELATED_DIAGNOSTIC_NOTIFICATION_SET.has(method)) {
       const threadId = requiredString(params, "threadId");
       const turnId = requiredString(params, "turnId");
       if (!threadId || !turnId) return this.reordered(`App Server out-of-order ${method}: missing identity`);
