@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { posix, win32 } from "node:path";
 import type { CodexJsonEvent } from "./types";
+import { createCanonicalEvent, type CanonicalEvent } from "./runtime/canonical-event";
 
 export const PINNED_APP_SERVER_PROTOCOL = Object.freeze({
   codexVersion: "0.146.1",
@@ -130,6 +131,13 @@ export interface AppServerFsDirectoryEntryProjection {
   readonly isFile: boolean;
 }
 
+export interface AppServerShadowInternalEvent {
+  readonly canonicalEvent: Readonly<CanonicalEvent>;
+  readonly shadowOnly: true;
+  readonly mayDriveSideEffects: false;
+  readonly mayCompleteMission: false;
+}
+
 export const MAX_APP_SERVER_SHADOW_FILE_BYTES = 8 * 1024 * 1024;
 
 export type AppServerShadowProjectedResult =
@@ -138,6 +146,11 @@ export type AppServerShadowProjectedResult =
     threads: readonly AppServerThreadProjection[];
     nextCursor: string | null;
     backwardsCursor: string | null;
+  }>
+  | Readonly<{
+    kind: "thread_loaded_list";
+    threadIds: readonly string[];
+    nextCursor: string | null;
   }>
   | Readonly<{ kind: "thread_read"; thread: AppServerThreadProjection }>
   | Readonly<{
@@ -175,6 +188,9 @@ const THREAD_SOURCE_KIND_SET: ReadonlySet<string> = new Set([
 const THREAD_SORT_KEY_SET: ReadonlySet<string> = new Set(["created_at", "updated_at", "recency_at"]);
 const SORT_DIRECTION_SET: ReadonlySet<string> = new Set(["asc", "desc"]);
 const UINT32_MAX = 0xffff_ffff;
+const CANONICAL_LIFECYCLE_NOTIFICATION_SET: ReadonlySet<ShadowNotificationMethod> = new Set([
+  "thread/started", "turn/started", "turn/completed", "item/started", "item/completed",
+]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -483,6 +499,18 @@ function decodeReadOnlyResult(method: ReadOnlyShadowMethod, value: unknown): App
       backwardsCursor: nullableCursor(value, "backwardsCursor"),
     });
   }
+  if (method === "thread/loaded/list") {
+    const threadIds = arrayField(value, "data").map((threadId, index) =>
+      nonEmptyIdentifier(threadId, `data[${index}]`));
+    if (new Set(threadIds).size !== threadIds.length) {
+      throw new Error("data must not contain duplicate loaded thread ids");
+    }
+    return Object.freeze({
+      kind: "thread_loaded_list",
+      threadIds: Object.freeze(threadIds),
+      nextCursor: nullableCursor(value, "nextCursor"),
+    });
+  }
   if (method === "thread/read") {
     return Object.freeze({ kind: "thread_read", thread: projectThread(value.thread) });
   }
@@ -515,6 +543,47 @@ function decodeReadOnlyResult(method: ReadOnlyShadowMethod, value: unknown): App
   }
   if (method === "fs/unwatch") return Object.freeze({ kind: "fs_unwatch" });
   throw new Error(`fixed response decoder is not installed for ${method}`);
+}
+
+function projectCanonicalLifecycle(
+  method: ShadowNotificationMethod,
+  params: Readonly<Record<string, unknown>>,
+  observedAt: string,
+): AppServerShadowInternalEvent | null {
+  if (!CANONICAL_LIFECYCLE_NOTIFICATION_SET.has(method)) return null;
+  const threadId = method === "thread/started"
+    ? nestedId(params, "thread") ?? undefined
+    : requiredString(params, "threadId") ?? undefined;
+  const turnId = method === "turn/started" || method === "turn/completed"
+    ? nestedId(params, "turn") ?? undefined
+    : method === "item/started" || method === "item/completed"
+      ? requiredString(params, "turnId") ?? undefined
+      : undefined;
+  const itemId = method === "item/started" || method === "item/completed"
+    ? nestedId(params, "item") ?? undefined
+    : undefined;
+  const kind = method === "thread/started" ? "THREAD_STARTED"
+    : method === "turn/started" ? "TURN_STARTED"
+      : method === "turn/completed" ? "TURN_COMPLETED"
+        : method === "item/started" ? "ITEM_STARTED"
+          : "ITEM_COMPLETED";
+  const canonicalEvent = createCanonicalEvent({
+    kind,
+    authority: "source_lifecycle",
+    source: "app_server",
+    sourceEventType: method,
+    threadId,
+    turnId,
+    itemId,
+    observedAt,
+    payload: params,
+  });
+  return Object.freeze({
+    canonicalEvent,
+    shadowOnly: true,
+    mayDriveSideEffects: false,
+    mayCompleteMission: false,
+  });
 }
 
 function sha256(bytes: Uint8Array | string): string {
@@ -808,7 +877,7 @@ export class AppServerShadowHandshake {
       : Object.freeze({ ...common, ok: false as const, error: message.error });
   }
 
-  observeServerMessage(message: unknown) {
+  observeServerMessage(message: unknown, observedAt = new Date().toISOString()) {
     if (this.handshakeState !== "INITIALIZED_READ_ONLY") {
       return this.fail("App Server notification arrived before initialization");
     }
@@ -845,6 +914,17 @@ export class AppServerShadowHandshake {
       this.duplicateCount += 1;
       return this.fail(`App Server duplicate App Server notification: ${message.method}`);
     }
+    let internalEvent: AppServerShadowInternalEvent | null;
+    try {
+      internalEvent = projectCanonicalLifecycle(
+        message.method as ShadowNotificationMethod,
+        normalizedParams,
+        observedAt,
+      );
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return this.fail(`App Server canonical lifecycle projection failed: ${detail}`);
+    }
     this.seenNotificationKeys.add(notificationKey);
     this.trackLifecycle(message.method as ShadowNotificationMethod, normalizedParams);
     this.observationOrdinal += 1;
@@ -855,6 +935,7 @@ export class AppServerShadowHandshake {
       params: normalizedParams,
       shadowOnly: true as const,
       mayDriveSideEffects: false as const,
+      ...(internalEvent ? { internalEvent } : {}),
     });
   }
 

@@ -140,7 +140,7 @@ describe("App Server read-only shadow handshake", () => {
     expect(handshake.observeServerMessage({
       method: "turn/started",
       params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } },
-    })).toEqual({
+    })).toMatchObject({
       source: "codex_app_server_shadow",
       ordinal: 1,
       method: "turn/started",
@@ -231,6 +231,89 @@ describe("App Server read-only shadow handshake", () => {
       shadowOnly: true,
       mayDriveSideEffects: false,
     });
+  });
+
+  test("decodes loaded thread ids with fixed pagination semantics", () => {
+    const loaded = initializedHandshake();
+    loaded.readOnlyRequest(811, "thread/loaded/list", { cursor: null, limit: 2 });
+    expect(loaded.acceptReadOnlyResponse({
+      id: 811,
+      result: { data: ["thread-1", "thread-2"], nextCursor: "loaded-next" },
+    })).toMatchObject({
+      ok: true,
+      result: {
+        kind: "thread_loaded_list",
+        threadIds: ["thread-1", "thread-2"],
+        nextCursor: "loaded-next",
+      },
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+    });
+
+    const malformed = initializedHandshake();
+    malformed.readOnlyRequest(812, "thread/loaded/list", {});
+    expect(() => malformed.acceptReadOnlyResponse({
+      id: 812,
+      result: { data: ["thread-1", "thread-1"], nextCursor: null },
+    })).toThrow("thread/loaded/list response decode failed");
+  });
+
+  test("projects authoritative lifecycle notifications into inert internal shadow events", () => {
+    const thread = initializedHandshake();
+    const threadStarted = thread.observeServerMessage({
+      method: "thread/started",
+      params: { thread: validThread() },
+    }, "2026-09-01T15:55:00.000Z");
+    expect(threadStarted.internalEvent).toMatchObject({
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+      mayCompleteMission: false,
+      canonicalEvent: {
+        kind: "THREAD_STARTED",
+        authority: "source_lifecycle",
+        source: "app_server",
+        sourceEventType: "thread/started",
+        threadId: "thread-1",
+        observedAt: "2026-09-01T15:55:00.000Z",
+      },
+    });
+
+    const lifecycle = initializedHandshake();
+    lifecycle.observeServerMessage({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } },
+    }, "2026-09-01T15:55:01.000Z");
+    lifecycle.observeServerMessage({
+      method: "item/started",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        startedAtMs: 1_756_743_301_000,
+        item: { id: "message-1", type: "agentMessage", text: "draft" },
+      },
+    }, "2026-09-01T15:55:01.000Z");
+    const completed = lifecycle.observeServerMessage({
+      method: "item/completed",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        completedAtMs: 1_756_743_302_000,
+        item: { id: "message-1", type: "agentMessage", text: "looks final" },
+      },
+    }, "2026-09-01T15:55:02.000Z");
+    const completedInternal = completed.internalEvent;
+    if (!completedInternal) throw new Error("expected item/completed internal shadow event");
+    expect(completedInternal).toMatchObject({
+      mayCompleteMission: false,
+      canonicalEvent: { kind: "ITEM_COMPLETED", itemId: "message-1" },
+    });
+    expect(completedInternal.canonicalEvent.kind).not.toBe("FINAL_COMPLETED");
+
+    const malformed = initializedHandshake();
+    expect(() => malformed.observeServerMessage({
+      method: "thread/started",
+      params: { thread: { ...validThread(), id: "" } },
+    }, "2026-09-01T15:55:03.000Z")).toThrow("canonical lifecycle projection failed");
   });
 
   test("decodes model list responses without granting execution authority", () => {

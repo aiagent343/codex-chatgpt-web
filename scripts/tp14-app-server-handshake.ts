@@ -75,6 +75,10 @@ try {
     if (threadList.result.kind !== "thread_list") {
       throw new Error("App Server thread/list result does not match the pinned response shape");
     }
+    const loadedThreads = await requestReadOnly(8, "thread/loaded/list", { limit: 10 });
+    if (loadedThreads.result.kind !== "thread_loaded_list") {
+      throw new Error("App Server thread/loaded/list result does not match the pinned response shape");
+    }
 
     const fileRead = await requestReadOnly(3, "fs/readFile", { path: fixtureFile });
     if (fileRead.result.kind !== "fs_read_file"
@@ -106,7 +110,7 @@ try {
     }
 
     const integrity = opened.handshake.integrity;
-    if (integrity.pendingResponses !== 0 || integrity.settledResponses !== 6
+    if (integrity.pendingResponses !== 0 || integrity.settledResponses !== 7
       || integrity.duplicates !== 0 || integrity.reordered !== 0
       || integrity.activeTurns !== 0 || integrity.activeItems !== 0
       || integrity.activeWatches !== 0 || integrity.pendingWatchTransitions !== 0) {
@@ -120,8 +124,9 @@ try {
       codexSha256: executableSha256,
       handshakeState: opened.handshake.state,
       returnedThreads: threadList.result.threads.length,
+      returnedLoadedThreads: loadedThreads.result.threadIds.length,
       readOnlyMethodsVerified: [
-        "thread/list", "fs/readFile", "fs/getMetadata", "fs/readDirectory", "fs/watch", "fs/unwatch",
+        "thread/list", "thread/loaded/list", "fs/readFile", "fs/getMetadata", "fs/readDirectory", "fs/watch", "fs/unwatch",
       ],
       fixtureBytes: fixtureBytes.byteLength,
       fixtureSha256: fileRead.result.sha256,
