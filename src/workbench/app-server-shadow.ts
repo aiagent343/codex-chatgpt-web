@@ -93,8 +93,51 @@ export interface VerifiedAppServerSchemaFiles {
   v2SchemaBytes: number;
 }
 
+export interface AppServerThreadProjection {
+  readonly id: string;
+  readonly sessionId: string;
+  readonly cwd: string;
+  readonly cliVersion: string;
+  readonly modelProvider: string;
+  readonly preview: string;
+  readonly source: string;
+  readonly status: "notLoaded" | "idle" | "systemError" | "active";
+  readonly ephemeral: boolean;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly turnCount: number;
+}
+
+export interface AppServerModelProjection {
+  readonly id: string;
+  readonly model: string;
+  readonly displayName: string;
+  readonly description: string;
+  readonly hidden: boolean;
+  readonly isDefault: boolean;
+  readonly defaultReasoningEffort: string;
+  readonly supportedReasoningEfforts: readonly string[];
+}
+
+export type AppServerShadowProjectedResult =
+  | Readonly<{
+    kind: "thread_list";
+    threads: readonly AppServerThreadProjection[];
+    nextCursor: string | null;
+    backwardsCursor: string | null;
+  }>
+  | Readonly<{ kind: "thread_read"; thread: AppServerThreadProjection }>
+  | Readonly<{
+    kind: "model_list";
+    models: readonly AppServerModelProjection[];
+    nextCursor: string | null;
+  }>;
+
 const READ_ONLY_METHOD_SET: ReadonlySet<string> = new Set(APP_SERVER_SHADOW_READ_ONLY_METHODS);
 const NOTIFICATION_METHOD_SET: ReadonlySet<string> = new Set(APP_SERVER_SHADOW_NOTIFICATION_METHODS);
+const THREAD_STATUS_SET: ReadonlySet<string> = new Set(["notLoaded", "idle", "systemError", "active"]);
+const TURN_STATUS_SET: ReadonlySet<string> = new Set(["completed", "interrupted", "failed", "inProgress"]);
+const SESSION_SOURCE_SET: ReadonlySet<string> = new Set(["cli", "vscode", "exec", "appServer", "unknown"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -116,6 +159,130 @@ function requiredString(record: Record<string, unknown>, key: string): string | 
 function nestedId(record: Record<string, unknown>, key: string): string | null {
   const nested = record[key];
   return isRecord(nested) ? requiredString(nested, "id") : null;
+}
+
+function stringField(record: Record<string, unknown>, key: string, nonEmpty = false): string {
+  const value = record[key];
+  if (typeof value !== "string" || (nonEmpty && value.length === 0)) {
+    throw new Error(`${key} must be ${nonEmpty ? "a non-empty " : "a "}string`);
+  }
+  return value;
+}
+
+function booleanField(record: Record<string, unknown>, key: string): boolean {
+  const value = record[key];
+  if (typeof value !== "boolean") throw new Error(`${key} must be a boolean`);
+  return value;
+}
+
+function integerField(record: Record<string, unknown>, key: string): number {
+  const value = record[key];
+  if (!Number.isSafeInteger(value)) throw new Error(`${key} must be a safe integer`);
+  return value as number;
+}
+
+function arrayField(record: Record<string, unknown>, key: string): unknown[] {
+  const value = record[key];
+  if (!Array.isArray(value)) throw new Error(`${key} must be an array`);
+  return value;
+}
+
+function recordField(record: Record<string, unknown>, key: string): Record<string, unknown> {
+  const value = record[key];
+  if (!isRecord(value)) throw new Error(`${key} must be an object`);
+  return value;
+}
+
+function nullableCursor(record: Record<string, unknown>, key: string): string | null {
+  const value = record[key];
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") throw new Error(`${key} must be a string or null`);
+  return value;
+}
+
+function projectSessionSource(value: unknown): string {
+  if (typeof value === "string" && SESSION_SOURCE_SET.has(value)) return value;
+  if (!isRecord(value)) throw new Error("source must match SessionSource");
+  if (typeof value.custom === "string") return `custom:${value.custom}`;
+  if (Object.prototype.hasOwnProperty.call(value, "subAgent") && value.subAgent !== null) return "subAgent";
+  throw new Error("source must match SessionSource");
+}
+
+function projectThread(value: unknown): AppServerThreadProjection {
+  if (!isRecord(value)) throw new Error("thread must be an object");
+  const status = recordField(value, "status");
+  const statusType = stringField(status, "type", true);
+  if (!THREAD_STATUS_SET.has(statusType)) throw new Error("thread status is not supported by the pinned schema");
+  if (statusType === "active") {
+    const activeFlags = arrayField(status, "activeFlags");
+    if (!activeFlags.every(flag => flag === "waitingOnApproval" || flag === "waitingOnUserInput")) {
+      throw new Error("activeFlags do not match the pinned schema");
+    }
+  }
+  const turns = arrayField(value, "turns");
+  for (const turn of turns) {
+    if (!isRecord(turn)) throw new Error("turn must be an object");
+    stringField(turn, "id", true);
+    arrayField(turn, "items");
+    const turnStatus = stringField(turn, "status", true);
+    if (!TURN_STATUS_SET.has(turnStatus)) throw new Error("turn status is not supported by the pinned schema");
+  }
+  return Object.freeze({
+    id: stringField(value, "id", true),
+    sessionId: stringField(value, "sessionId", true),
+    cwd: stringField(value, "cwd", true),
+    cliVersion: stringField(value, "cliVersion", true),
+    modelProvider: stringField(value, "modelProvider", true),
+    preview: stringField(value, "preview"),
+    source: projectSessionSource(value.source),
+    status: statusType as AppServerThreadProjection["status"],
+    ephemeral: booleanField(value, "ephemeral"),
+    createdAt: integerField(value, "createdAt"),
+    updatedAt: integerField(value, "updatedAt"),
+    turnCount: turns.length,
+  });
+}
+
+function projectModel(value: unknown): AppServerModelProjection {
+  if (!isRecord(value)) throw new Error("model must be an object");
+  const efforts = arrayField(value, "supportedReasoningEfforts").map(option => {
+    if (!isRecord(option)) throw new Error("supportedReasoningEfforts item must be an object");
+    stringField(option, "description");
+    return stringField(option, "reasoningEffort", true);
+  });
+  return Object.freeze({
+    id: stringField(value, "id", true),
+    model: stringField(value, "model", true),
+    displayName: stringField(value, "displayName"),
+    description: stringField(value, "description"),
+    hidden: booleanField(value, "hidden"),
+    isDefault: booleanField(value, "isDefault"),
+    defaultReasoningEffort: stringField(value, "defaultReasoningEffort", true),
+    supportedReasoningEfforts: Object.freeze(efforts),
+  });
+}
+
+function decodeReadOnlyResult(method: ReadOnlyShadowMethod, value: unknown): AppServerShadowProjectedResult {
+  if (!isRecord(value)) throw new Error("result must be an object");
+  if (method === "thread/list") {
+    return Object.freeze({
+      kind: "thread_list",
+      threads: Object.freeze(arrayField(value, "data").map(projectThread)),
+      nextCursor: nullableCursor(value, "nextCursor"),
+      backwardsCursor: nullableCursor(value, "backwardsCursor"),
+    });
+  }
+  if (method === "thread/read") {
+    return Object.freeze({ kind: "thread_read", thread: projectThread(value.thread) });
+  }
+  if (method === "model/list") {
+    return Object.freeze({
+      kind: "model_list",
+      models: Object.freeze(arrayField(value, "data").map(projectModel)),
+      nextCursor: nullableCursor(value, "nextCursor"),
+    });
+  }
+  throw new Error(`fixed response decoder is not installed for ${method}`);
 }
 
 function sha256(bytes: Uint8Array | string): string {
@@ -339,6 +506,15 @@ export class AppServerShadowHandshake {
     if (hasResult === hasError || (hasError && !isRecord(message.error))) {
       return this.fail("App Server read-only response has an invalid result/error shape");
     }
+    let projectedResult: AppServerShadowProjectedResult | undefined;
+    if (hasResult) {
+      try {
+        projectedResult = decodeReadOnlyResult(method, message.result);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        return this.fail(`App Server ${method} response decode failed: ${detail}`);
+      }
+    }
     this.pendingReadRequests.delete(id);
     this.settledReadRequests.add(id);
     const common = {
@@ -349,7 +525,7 @@ export class AppServerShadowHandshake {
       mayDriveSideEffects: false as const,
     };
     return hasResult
-      ? Object.freeze({ ...common, ok: true as const, result: message.result })
+      ? Object.freeze({ ...common, ok: true as const, result: projectedResult! })
       : Object.freeze({ ...common, ok: false as const, error: message.error });
   }
 

@@ -66,7 +66,7 @@ try {
     if (!normalizedResponse) throw new Error("App Server thread/list response did not arrive within the bounded fixture");
     if (!normalizedResponse.ok) throw new Error(`App Server thread/list failed: ${JSON.stringify(normalizedResponse.error)}`);
     const result = normalizedResponse.result;
-    if (!isRecord(result) || !Array.isArray(result.data)) {
+    if (result.kind !== "thread_list") {
       throw new Error("App Server thread/list result does not match the pinned response shape");
     }
 
@@ -84,7 +84,7 @@ try {
       codexSha256: executableSha256,
       handshakeState: opened.handshake.state,
       method: normalizedResponse.method,
-      returnedThreads: result.data.length,
+      returnedThreads: result.threads.length,
       notificationCount,
       integrity,
       turnsCreated: 0,

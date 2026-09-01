@@ -146,7 +146,12 @@ describe("App Server read-only shadow handshake", () => {
       requestId: 70,
       method: "thread/list",
       ok: true,
-      result: { data: [], nextCursor: null },
+      result: {
+        kind: "thread_list",
+        threads: [],
+        nextCursor: null,
+        backwardsCursor: null,
+      },
       shadowOnly: true,
       mayDriveSideEffects: false,
     });
@@ -154,6 +159,85 @@ describe("App Server read-only shadow handshake", () => {
     expect(() => handshake.acceptReadOnlyResponse({ id: 70, result: { data: [] } }))
       .toThrow("duplicate read-only response");
     expect(handshake.state).toBe("FAILED_CLOSED");
+  });
+
+  test("decodes thread list/read responses into bounded read-only projections", () => {
+    const list = initializedHandshake();
+    list.readOnlyRequest(80, "thread/list", { limit: 1 });
+    expect(list.acceptReadOnlyResponse({
+      id: 80,
+      result: { data: [validThread()], nextCursor: "next-1", backwardsCursor: null },
+    })).toMatchObject({
+      ok: true,
+      result: {
+        kind: "thread_list",
+        nextCursor: "next-1",
+        backwardsCursor: null,
+        threads: [{
+          id: "thread-1",
+          sessionId: "session-1",
+          cwd: "C:\\fixtures",
+          cliVersion: "0.146.1",
+          source: "exec",
+          status: "idle",
+          turnCount: 1,
+        }],
+      },
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+    });
+
+    const read = initializedHandshake();
+    read.readOnlyRequest(81, "thread/read", { threadId: "thread-1", includeTurns: true });
+    expect(read.acceptReadOnlyResponse({ id: 81, result: { thread: validThread() } })).toMatchObject({
+      ok: true,
+      result: { kind: "thread_read", thread: { id: "thread-1", turnCount: 1 } },
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+    });
+  });
+
+  test("decodes model list responses without granting execution authority", () => {
+    const handshake = initializedHandshake();
+    handshake.readOnlyRequest(82, "model/list", {});
+    expect(handshake.acceptReadOnlyResponse({
+      id: 82,
+      result: { data: [validModel()], nextCursor: null },
+    })).toMatchObject({
+      ok: true,
+      result: {
+        kind: "model_list",
+        nextCursor: null,
+        models: [{
+          id: "gpt-5.6-sol",
+          model: "gpt-5.6-sol",
+          displayName: "GPT-5.6 Sol",
+          defaultReasoningEffort: "medium",
+          supportedReasoningEfforts: ["low", "medium", "high"],
+        }],
+      },
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+    });
+    expect(handshake.sideEffectsAllowed).toBe(false);
+  });
+
+  test("fails closed on malformed fixed response payloads", () => {
+    const list = initializedHandshake();
+    list.readOnlyRequest(83, "thread/list", {});
+    expect(() => list.acceptReadOnlyResponse({
+      id: 83,
+      result: { data: [{ ...validThread(), status: { type: "surprise" } }] },
+    })).toThrow("thread/list response decode failed");
+    expect(list.state).toBe("FAILED_CLOSED");
+
+    const models = initializedHandshake();
+    models.readOnlyRequest(84, "model/list", {});
+    expect(() => models.acceptReadOnlyResponse({
+      id: 84,
+      result: { data: [{ ...validModel(), supportedReasoningEfforts: [{}] }] },
+    })).toThrow("model/list response decode failed");
+    expect(models.state).toBe("FAILED_CLOSED");
   });
 
   test("fails closed on an unmatched read-only response", () => {
@@ -321,4 +405,38 @@ function initializedHandshake(): AppServerShadowHandshake {
     },
   });
   return handshake;
+}
+
+function validThread() {
+  return {
+    cliVersion: "0.146.1",
+    createdAt: 1_700_000_000,
+    cwd: "C:\\fixtures",
+    ephemeral: false,
+    id: "thread-1",
+    modelProvider: "openai",
+    preview: "bounded shadow fixture",
+    sessionId: "session-1",
+    source: "exec",
+    status: { type: "idle" },
+    turns: [{ id: "turn-1", items: [], status: "completed" }],
+    updatedAt: 1_700_000_001,
+  };
+}
+
+function validModel() {
+  return {
+    defaultReasoningEffort: "medium",
+    description: "Pinned fixture model",
+    displayName: "GPT-5.6 Sol",
+    hidden: false,
+    id: "gpt-5.6-sol",
+    isDefault: true,
+    model: "gpt-5.6-sol",
+    supportedReasoningEfforts: [
+      { description: "Low", reasoningEffort: "low" },
+      { description: "Medium", reasoningEffort: "medium" },
+      { description: "High", reasoningEffort: "high" },
+    ],
+  };
 }
