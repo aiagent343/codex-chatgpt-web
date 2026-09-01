@@ -38,7 +38,7 @@ function hasExplicitArtifactIntent(prompt: string, target: RegExp): boolean {
   });
 }
 
-function resolveArtifactRequestType(prompt: string): ArtifactType | null {
+export function resolveArtifactRequestType(prompt: string): ArtifactType | null {
   const presentation = hasExplicitArtifactIntent(prompt, PRESENTATION_TARGET);
   const architectureDocument = hasExplicitArtifactIntent(prompt, ARCHITECTURE_DOCUMENT_TARGET);
   if (presentation === architectureDocument) return null;

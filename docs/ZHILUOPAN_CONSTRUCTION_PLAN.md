@@ -208,6 +208,6 @@
 
 ## 7. 下一三个有界步骤
 
-1. TP-12 先固定“显式输出格式优先”的失败复现：示例、历史证据、否定语义和无关 `PPTX` 字样不得覆盖用户明确的 Markdown/架构文档目标；一个请求只能选择一个规范产物类型。
+1. TP-12 先固定“显式输出格式优先”的失败复现：示例、历史证据、否定语义和无关 `PPTX` 字样不得覆盖用户明确的 Markdown/架构文档目标；ArtifactService 与 Mission acceptance 必须复用同一 canonical resolver，一个请求只能选择一个规范产物类型。
 2. 做最小通用实现并依次通过 diff-check、targeted/full tests、两套 typecheck、runtime build、独立 high verifier；运行时受影响时生成唯一聚焦 commit、package、packaged smoke 与验证过的回滚包。
 3. 在 active=0 与所有安装前门通过后无人值守隐藏安装；用一个全新隔离 Markdown Mission 闭合生成、managed storage 登记、下载哈希、刷新重建、deterministic oracle、independent high verifier、Mission `COMPLETED` 与 `FALSE_SUCCESS=0`。未经另行授权仍不 push/tag/merge。

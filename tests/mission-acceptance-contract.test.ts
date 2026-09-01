@@ -79,4 +79,22 @@ describe("TP-01 MissionAcceptanceContract", () => {
 
     expect(contract.requirements.some(requirement => requirement.type === "FINAL_CONTAINS")).toBe(false);
   });
+
+  test("uses the canonical artifact resolver for the Mission acceptance contract", () => {
+    const requirementsFor = (prompt: string) => createAcceptanceContract({
+      missionId: randomUUID(),
+      cwd: process.cwd(),
+      originalUserRequest: prompt,
+    }).requirements.filter(requirement => requirement.type === "ARTIFACT_READY")
+      .map(requirement => requirement.expected?.artifactType);
+
+    expect(requirementsFor(
+      "历史失败示例：生成 PPTX。现在请生成一份 Markdown 架构文档并给我下载，本次不要 PPTX。",
+    )).toEqual(["markdown"]);
+    expect(requirementsFor(
+      "Previous evidence mentioned: create a PPTX. This time, create an architecture document for download.",
+    )).toEqual(["markdown"]);
+    expect(requirementsFor("请生成一份 PPTX 演示文稿并给我下载")).toEqual(["pptx"]);
+    expect(requirementsFor("请同时生成 PPTX 和一份架构文档")).toEqual([]);
+  });
 });

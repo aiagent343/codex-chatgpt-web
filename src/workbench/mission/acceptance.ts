@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { isAbsolute, join, resolve } from "node:path";
+import { resolveArtifactRequestType } from "../artifacts";
 import { resolveWindowsKnownFolder, type KnownFolderResolver } from "../known-folders";
 
 export const VERIFICATION_MODES = [
@@ -300,11 +301,12 @@ export function createAcceptanceContract(input: {
       expected: { content: marker, matchMode: "EXACT_LINE", ...authoritativeBytes(marker) },
     });
   }
-  if (/\b(pptx|powerpoint|slide deck)\b|PPT|幻灯片|演示文稿/i.test(goal)) {
+  const artifactType = resolveArtifactRequestType(input.originalUserRequest);
+  if (artifactType === "pptx") {
     addRequirement(requirements, { description: "Requested presentation artifact is registered, present, and valid",
       type: "ARTIFACT_READY", required: true, verificationMode: "ARTIFACT_EVIDENCE", expected: { artifactType: "pptx" } });
   }
-  if (/(?:架构文档|架构设计文档|技术架构文档|architecture\s+(?:document|doc)|system\s+design\s+(?:document|doc))/i.test(goal)) {
+  if (artifactType === "markdown") {
     addRequirement(requirements, { description: "Requested architecture document is registered, present, and valid",
       type: "ARTIFACT_READY", required: true, verificationMode: "ARTIFACT_EVIDENCE", expected: { artifactType: "markdown" } });
   }
