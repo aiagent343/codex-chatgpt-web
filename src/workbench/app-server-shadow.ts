@@ -1,3 +1,7 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import type { CodexJsonEvent } from "./types";
+
 export const PINNED_APP_SERVER_PROTOCOL = Object.freeze({
   codexVersion: "0.146.1",
   combinedSchemaRawSha256: "076851E5AF9B4A7B1940A73BE3E703BEEBF6D390BB5DC0049C8243B47B3DCDBE",
@@ -76,6 +80,18 @@ export interface AppServerShadowCoverage {
   complete: boolean;
 }
 
+export interface AppServerSchemaFileGateInput {
+  observedCodexVersion: string;
+  combinedSchemaPath: string;
+  v2SchemaPath: string;
+}
+
+export interface VerifiedAppServerSchemaFiles {
+  identity: AppServerProtocolIdentity;
+  combinedSchemaBytes: number;
+  v2SchemaBytes: number;
+}
+
 const READ_ONLY_METHOD_SET: ReadonlySet<string> = new Set(APP_SERVER_SHADOW_READ_ONLY_METHODS);
 const NOTIFICATION_METHOD_SET: ReadonlySet<string> = new Set(APP_SERVER_SHADOW_NOTIFICATION_METHODS);
 
@@ -99,6 +115,10 @@ function requiredString(record: Record<string, unknown>, key: string): string | 
 function nestedId(record: Record<string, unknown>, key: string): string | null {
   const nested = record[key];
   return isRecord(nested) ? requiredString(nested, "id") : null;
+}
+
+function sha256(bytes: Uint8Array | string): string {
+  return createHash("sha256").update(bytes).digest("hex").toUpperCase();
 }
 
 function emptyCoverageCounts(): AppServerShadowCoverageCounts {
@@ -159,6 +179,37 @@ export function assertPinnedAppServerProtocol(
   return observed;
 }
 
+export async function verifyPinnedAppServerSchemaFiles(
+  input: AppServerSchemaFileGateInput,
+): Promise<VerifiedAppServerSchemaFiles> {
+  const [combinedBytes, v2Bytes] = await Promise.all([
+    readFile(input.combinedSchemaPath),
+    readFile(input.v2SchemaPath),
+  ]);
+  let combinedSchema: unknown;
+  let v2Schema: unknown;
+  try {
+    combinedSchema = JSON.parse(combinedBytes.toString("utf8"));
+    v2Schema = JSON.parse(v2Bytes.toString("utf8"));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`App Server pinned schema JSON decode failed: ${message}`);
+  }
+  const identity: AppServerProtocolIdentity = {
+    codexVersion: input.observedCodexVersion,
+    combinedSchemaRawSha256: sha256(combinedBytes),
+    combinedSchemaCanonicalSha256: sha256(canonicalJson(combinedSchema)),
+    v2SchemaRawSha256: sha256(v2Bytes),
+    v2SchemaCanonicalSha256: sha256(canonicalJson(v2Schema)),
+  };
+  assertPinnedAppServerProtocol(identity);
+  return Object.freeze({
+    identity: Object.freeze(identity),
+    combinedSchemaBytes: combinedBytes.byteLength,
+    v2SchemaBytes: v2Bytes.byteLength,
+  });
+}
+
 export class AppServerShadowHandshake {
   readonly shadowOnly = true;
   readonly sideEffectsAllowed = false;
@@ -175,6 +226,11 @@ export class AppServerShadowHandshake {
 
   constructor(protocol: AppServerProtocolIdentity) {
     assertPinnedAppServerProtocol(protocol);
+  }
+
+  static async fromPinnedSchemaFiles(input: AppServerSchemaFileGateInput): Promise<AppServerShadowHandshake> {
+    const verified = await verifyPinnedAppServerSchemaFiles(input);
+    return new AppServerShadowHandshake(verified.identity);
   }
 
   get state(): AppServerShadowHandshakeState {
@@ -374,4 +430,3 @@ export class AppServerShadowHandshake {
     throw new Error(message);
   }
 }
-import type { CodexJsonEvent } from "./types";

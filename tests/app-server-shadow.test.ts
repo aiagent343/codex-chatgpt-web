@@ -1,10 +1,14 @@
 import { describe, expect, test } from "bun:test";
+import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   AppServerShadowHandshake,
   PINNED_APP_SERVER_PROTOCOL,
   assertCompleteAppServerShadowCoverage,
   assertPinnedAppServerProtocol,
   compareAppServerShadowCoverage,
+  verifyPinnedAppServerSchemaFiles,
 } from "../src/workbench/app-server-shadow";
 
 const pinnedIdentity = {
@@ -243,7 +247,57 @@ describe("App Server read-only shadow handshake", () => {
     expect(() => assertCompleteAppServerShadowCoverage(coverage))
       .toThrow("App Server shadow coverage incomplete: diff, plan");
   });
+
+  test("recomputes raw and canonical schema fingerprints before opening the shadow gate", async () => {
+    const paths = pinnedSchemaPaths();
+    const verified = await verifyPinnedAppServerSchemaFiles({
+      ...paths,
+      observedCodexVersion: "0.146.1",
+    });
+    expect(verified).toEqual({
+      identity: pinnedIdentity,
+      combinedSchemaBytes: 590478,
+      v2SchemaBytes: 498606,
+    });
+    const handshake = await AppServerShadowHandshake.fromPinnedSchemaFiles({
+      ...paths,
+      observedCodexVersion: "0.146.1",
+    });
+    expect(handshake.state).toBe("READY_TO_INITIALIZE");
+    expect(handshake.shadowOnly).toBe(true);
+  });
+
+  test("refuses schema byte drift and Codex version drift before initialization", async () => {
+    const source = pinnedSchemaPaths();
+    const root = mkdtempSync(join(tmpdir(), "zhiluopan-app-server-schema-"));
+    const combinedSchemaPath = join(root, "combined.json");
+    const v2SchemaPath = join(root, "v2.json");
+    try {
+      copyFileSync(source.combinedSchemaPath, combinedSchemaPath);
+      copyFileSync(source.v2SchemaPath, v2SchemaPath);
+      writeFileSync(combinedSchemaPath, "\n", { flag: "a" });
+      await expect(verifyPinnedAppServerSchemaFiles({
+        combinedSchemaPath,
+        v2SchemaPath,
+        observedCodexVersion: "0.146.1",
+      })).rejects.toThrow("App Server protocol fingerprint mismatch: combinedSchemaRawSha256");
+      await expect(AppServerShadowHandshake.fromPinnedSchemaFiles({
+        ...source,
+        observedCodexVersion: "0.147.0",
+      })).rejects.toThrow("App Server protocol fingerprint mismatch: codexVersion");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
+
+function pinnedSchemaPaths() {
+  const root = join(import.meta.dir, "..", "docs", "protocol", "codex-0.146.1", "non-experimental");
+  return {
+    combinedSchemaPath: join(root, "codex_app_server_protocol.schemas.json"),
+    v2SchemaPath: join(root, "codex_app_server_protocol.v2.schemas.json"),
+  };
+}
 
 function initializedHandshake(): AppServerShadowHandshake {
   const handshake = new AppServerShadowHandshake(pinnedIdentity);
