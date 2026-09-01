@@ -7,10 +7,11 @@ import type { CodexJsonEvent } from "../src/workbench/types";
 
 const PINNED_CODEX_VERSION = "codex-cli 0.146.1";
 const PINNED_CODEX_SHA256 = "AE9D865F3D346A1A2A60C4E84775622D74E3E7EF53E0DEDE9C68B81EAB306CCA";
-const EXPECTED_FINAL_TEXT = "TP14_TOOL_DIFF_PLAN_OK:37CAD2B-R4C";
+const PINNED_MODEL_CACHE_SHA256 = "DDF78745119256601A6A90D1F4720895F00450932B24E9D34E2E3F1AB0840D69";
+const EXPECTED_FINAL_TEXT = "TP14_TOOL_DIFF_PLAN_OK:34122BA-R4D";
 const EXPECTED_FILE_NAME = "TP14_SHADOW_FIXTURE.txt";
 const EXPECTED_FILE_BYTES = Buffer.from(
-  "TP14_TOOL_DIFF_PLAN_FIXTURE\nSOURCE=37CAD2B\nSCOPE=ISOLATED_WORKSPACE\n",
+  "TP14_TOOL_DIFF_PLAN_FIXTURE\nSOURCE=34122BA\nSCOPE=ISOLATED_WORKSPACE\n",
   "utf8",
 );
 const TURN_TIMEOUT_MS = 16 * 60_000;
@@ -43,6 +44,22 @@ const workspace = join(outputDir, "workspace");
 await mkdir(workspace, { recursive: false });
 const fixtureCodexHome = join(outputDir, "codex-home");
 await mkdir(fixtureCodexHome, { recursive: false });
+const modelCacheBytes = await readFile(join(sourceCodexHome, "models_cache.json"));
+const modelCacheSha256 = createHash("sha256").update(modelCacheBytes).digest("hex").toUpperCase();
+if (modelCacheSha256 !== PINNED_MODEL_CACHE_SHA256) {
+  throw new Error(`TP-14 model metadata cache SHA-256 mismatch: ${modelCacheSha256}`);
+}
+const modelCache = JSON.parse(modelCacheBytes.toString("utf8")) as {
+  client_version?: unknown;
+  models?: unknown[];
+};
+const modelMetadata = modelCache.models?.find((value): value is Record<string, unknown> => (
+  typeof value === "object" && value !== null && (value as Record<string, unknown>).slug === "chatgpt-web/medium"
+));
+if (modelCache.client_version !== "0.146.1" || modelMetadata?.apply_patch_tool_type !== "freeform") {
+  throw new Error("TP-14 fixture requires pinned chatgpt-web/medium freeform apply_patch metadata");
+}
+await writeFile(join(fixtureCodexHome, "models_cache.json"), modelCacheBytes, { flag: "wx" });
 const sourceConfig = Bun.TOML.parse(
   await readFile(join(sourceCodexHome, "config.toml"), "utf8"),
 ) as Record<string, unknown>;
@@ -97,11 +114,11 @@ let result;
 try {
   result = await runner.runTurn({
     conversationId: randomUUID(),
-    prompt: `TP-14 isolated transport coverage fixture r4c. Work only inside the current isolated workspace. The active sandbox is workspace-write, not read-only.
+    prompt: `TP-14 isolated transport coverage fixture r4d. Work only inside the current isolated workspace. The active sandbox is workspace-write, not read-only.
 1. Use update_plan to create a short two-step plan whose first step is file creation and second step is a read-only command.
 2. Before running any shell command, use apply_patch to create exactly one file named ${EXPECTED_FILE_NAME} with these exact UTF-8 bytes:
 TP14_TOOL_DIFF_PLAN_FIXTURE
-SOURCE=37CAD2B
+SOURCE=34122BA
 SCOPE=ISOLATED_WORKSPACE
 3. Only after apply_patch succeeds, run exactly one read-only shell command: git --version. Do not run PowerShell, do not calculate a hash in the shell, do not modify any other file, do not browse, and do not access anything outside the current workspace. The fixture harness will verify the file bytes and SHA-256 independently.
 4. Mark both plan steps complete. If and only if apply_patch and git --version both succeed, return exactly this single line and no explanation:
@@ -140,6 +157,8 @@ const report = Object.freeze({
   timeoutMs: TURN_TIMEOUT_MS,
   workspace,
   fixtureCodexHome,
+  modelCacheSha256,
+  applyPatchToolType: modelMetadata.apply_patch_tool_type,
   permissionPreflight: "workspace-write" as const,
   permissionPreflightSha256,
   artifactPath,
