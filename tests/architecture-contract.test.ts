@@ -18,6 +18,8 @@ const contract = JSON.parse(readFileSync(contractPath, "utf8")) as {
   invariants: string[];
   deliveryOrder: string[];
   formalCompletionGates: string[];
+  completedMilestones: string[];
+  nextMilestone: string;
   documents: Record<string, string>;
   deliveryPolicy: { githubRepository: string; requiredVisibility: string; forcePushAllowed: boolean;
     pushRequiresVerifiedFocusedCommit: boolean };
@@ -26,7 +28,7 @@ const contract = JSON.parse(readFileSync(contractPath, "utf8")) as {
 describe("智罗盘 architecture contract", () => {
   test("pins the public Codex protocol evidence used by the plan", () => {
     expect(contract.contractVersion).toBe(1);
-    expect(contract.status).toBe("P1_FORMALLY_INSTALLED");
+    expect(contract.status).toBe("P2_FORMALLY_INSTALLED");
     expect(contract.productPurpose).toBe("LOCAL_LONG_RUNNING_COMPUTER_ROBOT");
     expect(contract.codexProtocolBaseline.cliVersion).toBe("0.146.1");
     expect(contract.codexProtocolBaseline.clientRequestCount).toBe(90);
@@ -60,6 +62,8 @@ describe("智罗盘 architecture contract", () => {
   test("orders implementation from the Markdown artifact slice through L8 soak", () => {
     expect(contract.deliveryOrder[0]).toBe("P0_ARCHITECTURE_PROTOCOL_BASELINE");
     expect(contract.deliveryOrder[1]).toBe("P1_MARKDOWN_ARCHITECTURE_ARTIFACT");
+    expect(contract.completedMilestones).toContain("P2_GENERIC_ARTIFACT_LEDGER");
+    expect(contract.nextMilestone).toBe("P3_APP_SERVER_READ_ONLY_SHADOW");
     expect(contract.deliveryOrder.at(-1)).toBe("P8_L3_L8_EVALS_AND_SOAK");
   });
 
@@ -75,6 +79,6 @@ describe("智罗盘 architecture contract", () => {
     for (const invariant of contract.invariants) expect(combined).toContain(invariant);
     expect(combined).toContain("P1 — Markdown 架构文档最小纵向链路");
     expect(combined).toContain("Codex App Server");
-    expect(combined).toContain("47%");
+    expect(combined).toContain("50%");
   });
 });

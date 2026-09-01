@@ -1,6 +1,6 @@
 {
   "contractVersion": 1,
-  "status": "P1_FORMALLY_INSTALLED",
+  "status": "P2_FORMALLY_INSTALLED",
   "evidenceDate": "2026-09-01",
   "productPurpose": "LOCAL_LONG_RUNNING_COMPUTER_ROBOT",
   "codexProtocolBaseline": {
@@ -83,7 +83,17 @@
   },
   "completedMilestones": [
     "P0_ARCHITECTURE_PROTOCOL_BASELINE",
-    "P1_MARKDOWN_ARCHITECTURE_ARTIFACT"
+    "P1_MARKDOWN_ARCHITECTURE_ARTIFACT",
+    "P2_GENERIC_ARTIFACT_LEDGER"
   ],
-  "nextMilestone": "P2_GENERIC_ARTIFACT_LEDGER"
+  "nextMilestone": "P3_APP_SERVER_READ_ONLY_SHADOW",
+  "latestFormalEvidence": {
+    "sourceCommit": "90f7de393b048b77169fecf414d617f9c7e09f03",
+    "buildId": "7970556f2054913ec090ed9549a94d5edcf958416bb860d9eecfaa944a83450e",
+    "bundleId": "dec96b8d990efe0f19d01f664ebfaa11de386483d5af27703548b86e4d33e0ac",
+    "missionId": "2be12647-6729-4fa9-a3b6-9507e0b42cfc",
+    "artifactId": "88babf7c-3c62-472f-b2cb-8c2352bcffa4",
+    "independentVerificationId": "7e74bee9-0ed0-4084-a863-4b33fdf9c001",
+    "falseSuccess": 0
+  }
 }

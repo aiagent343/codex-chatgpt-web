@@ -1,6 +1,6 @@
 # 智罗盘 AI 施工方案
 
-状态：`ACTIVE — P0/P1 FORMALLY_INSTALLED; P2 NEXT`
+状态：`ACTIVE — P0/P1/P2 FORMALLY_INSTALLED; P3 NEXT`
 基线日期：2026-09-01
 目标架构：[ZHILUOPAN_TARGET_ARCHITECTURE.md](./ZHILUOPAN_TARGET_ARCHITECTURE.md)
 
@@ -18,7 +18,7 @@
 
 截至 2026-09-01：
 
-- 施工仓库 HEAD 与正式安装 sourceCommit 均为 `904785ef7650280c000fa7d125faf446d34f2499`；正式 buildId 为 `9ffd46ea6b4398e93a1fee0ce868507633976fc7642a18db55718bf2a9ea06f0`，bundleId 为 `73b84d71df59ab8f0cee4ae3d21267563fc88d9a61551505cdaf338c949a8e7b`。
+- P2 正式运行时提交为 `90f7de393b048b77169fecf414d617f9c7e09f03`；正式 buildId 为 `7970556f2054913ec090ed9549a94d5edcf958416bb860d9eecfaa944a83450e`，bundleId 为 `dec96b8d990efe0f19d01f664ebfaa11de386483d5af27703548b86e4d33e0ac`，双 manifest 一致。
 - TP-11 正式 Mission `6b3dc7fb-b6de-47b7-9654-cdcf27cc990d` 在同一 Codex thread `01a05aba-3809-7471-8b8e-06bca63ff3fa` 完成两个 durable WORK Turn：Round 1 `exec_json` 的 Stable Completion Barrier 先提交，Round 2 才以 `exec_resume` 自动续轮；两轮各一次 dispatch、单个只读 Operation、unknown/duplicate 均为 0。
 - TP-11 exact final 为 `TP11_TWO_TURN_OK:E966-8427`，deterministic oracle 与 independent high verifier 均 PASS，Mission `COMPLETED`，`FALSE_SUCCESS=0`；正式 maintenance、bootstrap 与 in-app DOM 已回读同一终态。
 - Provider/Workbench 正式端口为 17841/17842；专用 Browser ChatGPT 路由已具有真实 L2 多工具评测证据。
@@ -28,6 +28,9 @@
 - TP-12 正式 Mission `b9dd58e5-18a2-4d9e-9876-db81a29a68cb` 在全新隔离 thread `01a05bc6-fb40-71d2-b720-1bf257b8e47e` 完成一个且仅一个 WORK Turn；dispatch `570608d3-37c1-47c8-87f8-0256e85642a5` 已 `SETTLED` 且仅派发一次，Operation=0、unknown=0、duplicate=0。
 - TP-12 managed Markdown artifact `e40a214b-065f-4932-bb52-1cb789177c0b` 为 `READY`，3967 bytes，SHA-256 `c71e886e66629fa4e58f5dd34582af067234df6acc887c14bc5aa2a6fe157527`；两次独立下载、SQLite registry 和新会话刷新重建的字节/哈希一致。
 - TP-12 架构章节 deterministic oracle 与 independent high verification `3f3b1e61-1c3d-496a-b541-313bb8e0c84d` 均 PASS；Mission `COMPLETED`、provider=`browser_chatgpt`、远程 OpenAI API=0、`FALSE_SUCCESS=0`。因此 P1 已正式安装，P2 是下一施工阶段。
+- TP-13 r5 Mission `2be12647-6729-4fa9-a3b6-9507e0b42cfc` 在全新隔离 thread `01a05d15-46ec-7452-a3a6-fd95612915be` 完成；唯一 WORK dispatch `7d4595a6-69f8-4283-b323-4933ece7454a` 为 `exec_json/SETTLED`，Operation=0、recovery=0、duplicate=0、unknown=0。
+- TP-13 managed artifact `88babf7c-3c62-472f-b2cb-8c2352bcffa4` 为 `READY/passed`，4834 bytes，SHA-256 `35f40c348667ebb701ae47571d55b8fe8c6a0671ed20ef58fcbaf72244ae7411`；source attachment `6fa14526-afbc-4c85-9da2-6f4a224159fc` 的 315 bytes / SHA-256 `d27789c81b937b51d6f0d20a199bf57a32a032b6205faeb97b96ef76f74b2874` 持久存在于 lineage。
+- 两次认证下载、刷新和 SSE 重连均重建同一 registry/bytes/hash/lineage 投影；deterministic oracle 全项 PASS，独立 high verifier r7 Mission `ced77e5c-00b2-45b5-ac86-df644576976c` 与 verification `7e74bee9-0ed0-4084-a863-4b33fdf9c001` PASS，最终为 `TP13_R7_INDEPENDENT_HIGH_VERIFIER_PASS`。因此 P2 已正式安装，P3 是下一施工阶段。
 - 架构基线独立 high 审查 Mission `c3467dd2-b497-4a36-9302-d72bc94ce200` 在同一 thread 完成 6 对只读工具调用后以 `FAILED_TERMINAL` 结束。路径补证命令将 `$_` 变为 `$`，PowerShell 输出错误但退出码为 0；verifier 连续拒绝旧证据并耗尽有界 repair budget。`FALSE_SUCCESS=0`，但 P0 不能宣告完成。
 - 修正 fixture 对 `documents` 对象形状的说明后，正式 high Mission `d41ab41e-2485-4ebf-a600-63726a0c6925` 在 thread `01a05532-c2f6-78a0-8b84-75190f269056` 完成 5/5 工具对；失败的 `$_` 命令没有重复派发，同一 repair sequence 改用命名变量补齐三个路径 `True`。最终 independent verifier PASS、Mission COMPLETED、重复 Operation=0、写操作=0、`FALSE_SUCCESS=0`。
 
@@ -67,7 +70,7 @@
 
 ### P2 — 通用 Artifact Ledger 与 lineage
 
-状态：`NEXT`
+状态：`FORMALLY_INSTALLED`
 
 范围：
 
@@ -79,9 +82,11 @@
 
 退出门：重启、刷新、SSE 重连后 registry 与字节一致；孤儿数 0；越界读取 0；重复 Operation 0。
 
+正式证据：提交 `90f7de393b048b77169fecf414d617f9c7e09f03` 已通过 targeted 114/114（547 expectations）、browser lifecycle 22/22、full serial 1103/1103（13903 expectations）、两套 typecheck、runtime build、diff-check、secret scan、package、packaged smoke、rollback validation、隐藏安装和安装后 A/B/C/SQLite/DOM/窗口门。TP-13 r5 的单一 source attachment、managed storage id、generator/parser version、verification status、download disposition 与 lineage 均在 SQLite 持久化；两次下载、刷新与 SSE 重连一致，deterministic oracle 与独立 high verifier r7 均 PASS，Mission `COMPLETED`，`FALSE_SUCCESS=0`。P2 退出门闭合。
+
 ### P3 — App Server 只读影子适配器
 
-状态：`PLANNED`
+状态：`NEXT`
 
 范围：
 
