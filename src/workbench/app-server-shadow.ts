@@ -61,6 +61,21 @@ export const APP_SERVER_SHADOW_NOTIFICATION_METHODS = Object.freeze([
 type ReadOnlyShadowMethod = typeof APP_SERVER_SHADOW_READ_ONLY_METHODS[number];
 type ShadowNotificationMethod = typeof APP_SERVER_SHADOW_NOTIFICATION_METHODS[number];
 
+export const APP_SERVER_SHADOW_COVERAGE_DIMENSIONS = Object.freeze([
+  "thread", "turn", "item", "tool", "diff", "plan",
+] as const);
+
+export type AppServerShadowCoverageDimension = typeof APP_SERVER_SHADOW_COVERAGE_DIMENSIONS[number];
+export type AppServerShadowCoverageCounts = Record<AppServerShadowCoverageDimension, number>;
+
+export interface AppServerShadowCoverage {
+  exec: AppServerShadowCoverageCounts;
+  shadow: AppServerShadowCoverageCounts;
+  missing: AppServerShadowCoverageDimension[];
+  unexpected: AppServerShadowCoverageDimension[];
+  complete: boolean;
+}
+
 const READ_ONLY_METHOD_SET: ReadonlySet<string> = new Set(APP_SERVER_SHADOW_READ_ONLY_METHODS);
 const NOTIFICATION_METHOD_SET: ReadonlySet<string> = new Set(APP_SERVER_SHADOW_NOTIFICATION_METHODS);
 
@@ -84,6 +99,53 @@ function requiredString(record: Record<string, unknown>, key: string): string | 
 function nestedId(record: Record<string, unknown>, key: string): string | null {
   const nested = record[key];
   return isRecord(nested) ? requiredString(nested, "id") : null;
+}
+
+function emptyCoverageCounts(): AppServerShadowCoverageCounts {
+  return { thread: 0, turn: 0, item: 0, tool: 0, diff: 0, plan: 0 };
+}
+
+function observeExecCoverage(counts: AppServerShadowCoverageCounts, event: CodexJsonEvent): void {
+  if (event.type.startsWith("thread.")) counts.thread += 1;
+  if (event.type === "turn.started" || event.type === "turn.completed") counts.turn += 1;
+  if (event.type.startsWith("item.")) counts.item += 1;
+  const itemType = event.item?.type ?? "";
+  if (/command_execution|mcp_tool_call|tool_call|web_search/i.test(itemType) || /tool/i.test(event.type)) counts.tool += 1;
+  if (/file_change|diff/i.test(itemType) || /diff/i.test(event.type)) counts.diff += 1;
+  if (/todo_list|plan/i.test(itemType) || /plan/i.test(event.type)) counts.plan += 1;
+}
+
+function observeShadowCoverage(counts: AppServerShadowCoverageCounts, method: string): void {
+  if (/^thread\/(?:started|status\/changed|closed)$/.test(method)) counts.thread += 1;
+  if (method === "turn/started" || method === "turn/completed") counts.turn += 1;
+  if (method.startsWith("item/")) counts.item += 1;
+  if (/commandExecution|mcpToolCall|\/tool\//i.test(method)) counts.tool += 1;
+  if (/diff|fileChange/i.test(method)) counts.diff += 1;
+  if (/plan/i.test(method)) counts.plan += 1;
+}
+
+export function compareAppServerShadowCoverage(
+  execEvents: readonly CodexJsonEvent[],
+  shadowEvents: readonly { method: string }[],
+): AppServerShadowCoverage {
+  const exec = emptyCoverageCounts();
+  const shadow = emptyCoverageCounts();
+  for (const event of execEvents) observeExecCoverage(exec, event);
+  for (const event of shadowEvents) observeShadowCoverage(shadow, event.method);
+  const missing = APP_SERVER_SHADOW_COVERAGE_DIMENSIONS
+    .filter(dimension => exec[dimension] > 0 && shadow[dimension] === 0);
+  const unexpected = APP_SERVER_SHADOW_COVERAGE_DIMENSIONS
+    .filter(dimension => exec[dimension] === 0 && shadow[dimension] > 0);
+  return Object.freeze({ exec, shadow, missing: [...missing], unexpected: [...unexpected], complete: missing.length === 0 });
+}
+
+export function assertCompleteAppServerShadowCoverage(
+  coverage: AppServerShadowCoverage,
+): AppServerShadowCoverage {
+  if (!coverage.complete || coverage.missing.length > 0) {
+    throw new Error(`App Server shadow coverage incomplete: ${coverage.missing.join(", ")}`);
+  }
+  return coverage;
 }
 
 export function assertPinnedAppServerProtocol(
@@ -312,3 +374,4 @@ export class AppServerShadowHandshake {
     throw new Error(message);
   }
 }
+import type { CodexJsonEvent } from "./types";

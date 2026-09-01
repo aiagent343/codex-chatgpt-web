@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test";
 import {
   AppServerShadowHandshake,
   PINNED_APP_SERVER_PROTOCOL,
+  assertCompleteAppServerShadowCoverage,
   assertPinnedAppServerProtocol,
+  compareAppServerShadowCoverage,
 } from "../src/workbench/app-server-shadow";
 
 const pinnedIdentity = {
@@ -195,6 +197,51 @@ describe("App Server read-only shadow handshake", () => {
     })).toThrow("out-of-order item/completed");
     expect(reordered.integrity.reordered).toBe(1);
     expect(reordered.state).toBe("FAILED_CLOSED");
+  });
+
+  test("proves thread/turn/item/tool/diff/plan coverage across exec JSON and shadow events", () => {
+    const coverage = compareAppServerShadowCoverage([
+      { type: "thread.started", thread_id: "thread-1" },
+      { type: "turn.started" },
+      { type: "item.started", item: { id: "tool-1", type: "command_execution" } },
+      { type: "item.completed", item: { id: "patch-1", type: "file_change" } },
+      { type: "item.completed", item: { id: "plan-1", type: "todo_list" } },
+      { type: "turn.completed" },
+    ], [
+      { method: "thread/started" },
+      { method: "turn/started" },
+      { method: "item/started" },
+      { method: "item/commandExecution/outputDelta" },
+      { method: "turn/diff/updated" },
+      { method: "turn/plan/updated" },
+      { method: "item/completed" },
+      { method: "turn/completed" },
+    ]);
+    expect(coverage).toEqual({
+      exec: { thread: 1, turn: 2, item: 3, tool: 1, diff: 1, plan: 1 },
+      shadow: { thread: 1, turn: 2, item: 3, tool: 1, diff: 1, plan: 1 },
+      missing: [],
+      unexpected: [],
+      complete: true,
+    });
+    expect(assertCompleteAppServerShadowCoverage(coverage)).toBe(coverage);
+  });
+
+  test("reports missing shadow dimensions and refuses false completeness", () => {
+    const coverage = compareAppServerShadowCoverage([
+      { type: "thread.started" },
+      { type: "turn.started" },
+      { type: "item.completed", item: { id: "patch-1", type: "file_change" } },
+      { type: "item.completed", item: { id: "plan-1", type: "todo_list" } },
+    ], [
+      { method: "thread/started" },
+      { method: "turn/started" },
+      { method: "item/completed" },
+    ]);
+    expect(coverage.missing).toEqual(["diff", "plan"]);
+    expect(coverage.complete).toBe(false);
+    expect(() => assertCompleteAppServerShadowCoverage(coverage))
+      .toThrow("App Server shadow coverage incomplete: diff, plan");
   });
 });
 
