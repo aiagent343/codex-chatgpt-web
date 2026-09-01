@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { Database as BunDatabase } from "bun:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { ARTIFACT_RESULT_PREFIX, parseArtifactResult } from "../src/artifacts/cli";
 import { generatePptx, powerPointComAvailable, PPTX_MIME, validatePptx } from "../src/artifacts/pptx";
 import { parsePresentationMarkdown, presentationFilename } from "../src/artifacts/semantic-presentation";
@@ -235,6 +235,54 @@ describe("Markdown architecture artifact generation", () => {
     database = new WorkbenchDatabase(databasePath);
     service = new ArtifactService(database, join(data, "artifacts"));
     expect(service.listPublic(owner.id)[0]).toMatchObject({ type: "markdown", exists: true, status: "ready" });
+    database.close();
+  });
+
+  test("rejects a concurrent second finalizer without overwriting the committed artifact", async () => {
+    const data = root();
+    const database = new WorkbenchDatabase(join(data, "workbench.sqlite"));
+    const owner = conversation(database);
+    const service = new ArtifactService(database, join(data, "artifacts"));
+    const prepared = service.prepare(owner.id, crypto.randomUUID(), "markdown");
+    const competingMarkdown = architectureMarkdown().replace("智罗盘AI 架构设计", "智罗盘AI 并发覆盖设计");
+
+    const results = await Promise.allSettled([
+      service.finishFromAssistant(prepared, architectureMarkdown()),
+      service.finishFromAssistant(prepared, competingMarkdown),
+    ]);
+
+    expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter(result => result.status === "rejected")).toHaveLength(1);
+    const committed = database.getArtifact(prepared.artifactId)!;
+    expect(committed).toMatchObject({ status: "ready", verificationStatus: "passed" });
+    const bytes = readFileSync(committed.absolutePath, "utf8");
+    expect(committed.sha256).not.toBeNull();
+    expect(validateArchitectureMarkdown(bytes).validation.sha256).toBe(committed.sha256!);
+    database.close();
+  });
+
+  test("fails closed and removes bytes left by an interrupted verification", () => {
+    const data = root();
+    const databasePath = join(data, "workbench.sqlite");
+    const artifactRoot = join(data, "artifacts");
+    let database = new WorkbenchDatabase(databasePath);
+    const owner = conversation(database);
+    let service = new ArtifactService(database, artifactRoot);
+    const prepared = service.prepare(owner.id, crypto.randomUUID(), "markdown");
+    const partial = database.updateArtifact(prepared.artifactId, { status: "verifying" })!;
+    mkdirSync(dirname(partial.absolutePath), { recursive: true });
+    writeFileSync(partial.absolutePath, "partial uncommitted bytes");
+    database.close();
+
+    database = new WorkbenchDatabase(databasePath);
+    service = new ArtifactService(database, artifactRoot);
+    expect(database.getArtifact(prepared.artifactId)).toMatchObject({
+      status: "failed",
+      verificationStatus: "failed",
+      error: "Artifact generation was interrupted.",
+    });
+    expect(existsSync(partial.absolutePath)).toBe(false);
+    expect(service.startupReconciliation.removedFiles).toBeGreaterThanOrEqual(1);
     database.close();
   });
 

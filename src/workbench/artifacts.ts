@@ -123,7 +123,7 @@ export class ArtifactService {
             status: "failed",
             verificationStatus: "failed",
             error: "Artifact registry path is invalid after restart.",
-          });
+          }, ["ready"]);
         }
         continue;
       }
@@ -140,7 +140,7 @@ export class ArtifactService {
         status: "failed",
         verificationStatus: "failed",
         error: "Artifact bytes are missing or unsafe after restart.",
-      });
+      }, ["ready"]);
     }
 
     const removeUnexpected = (directory: string, requests = false): void => {
@@ -223,7 +223,7 @@ export class ArtifactService {
     if (!result) return null;
     this.assertResult(prepared, result);
     if (result.status === "failed") {
-      return this.database.updateArtifact(prepared.artifactId, {
+      const failed = this.database.updateArtifact(prepared.artifactId, {
         filename: basename(result.filename),
         absolutePath: assertArtifactPath(this.root, result.absolutePath),
         status: "failed",
@@ -232,35 +232,50 @@ export class ArtifactService {
         generatorVersion: "1",
         verificationStatus: "failed",
         error: result.error?.slice(0, 2_000) || "Artifact generation failed",
-      });
+      }, ["generating"]);
+      if (!failed) throw new Error("Artifact finalization is no longer active");
+      return failed;
     }
     const absolutePath = assertArtifactPath(this.root, result.absolutePath);
     const expectedDirectory = resolve(this.root, prepared.request.conversationId, prepared.artifactId);
     if (dirname(absolutePath) !== expectedDirectory) throw new Error("Artifact result path does not match its registry owner");
-    const validation = validatePptx(absolutePath);
-    if (result.validation && (result.validation.sha256 !== validation.sha256 || result.validation.slideCount !== validation.slideCount)) {
-      throw new Error("Artifact result validation did not match the registered file");
+    this.beginVerification(prepared);
+    try {
+      const validation = validatePptx(absolutePath);
+      if (result.validation && (result.validation.sha256 !== validation.sha256 || result.validation.slideCount !== validation.slideCount)) {
+        throw new Error("Artifact result validation did not match the registered file");
+      }
+      const ready = this.database.updateArtifact(prepared.artifactId, {
+        filename: basename(result.filename),
+        absolutePath,
+        sizeBytes: validation.sizeBytes,
+        sha256: validation.sha256,
+        status: "ready",
+        backend: result.backend,
+        generator: result.backend,
+        generatorVersion: "1",
+        verificationStatus: "passed",
+        slideCount: validation.slideCount,
+        error: null,
+      }, ["verifying"]);
+      if (!ready) throw new Error("Artifact verification lost its active registry state");
+      return ready;
+    } catch (error) {
+      try { unlinkSync(absolutePath); } catch {}
+      this.failActiveArtifact(prepared.artifactId, error);
+      throw error;
     }
-    return this.database.updateArtifact(prepared.artifactId, {
-      filename: basename(result.filename),
-      absolutePath,
-      sizeBytes: validation.sizeBytes,
-      sha256: validation.sha256,
-      status: "ready",
-      backend: result.backend,
-      generator: result.backend,
-      generatorVersion: "1",
-      verificationStatus: "passed",
-      slideCount: validation.slideCount,
-      error: null,
-    });
   }
 
   async finishFromAssistant(
     prepared: PreparedArtifact,
     assistantText: string,
   ): Promise<{ record: ArtifactRecord; displayText: string }> {
+    let generatedPath: string | null = null;
+    let verificationOwned = false;
     try {
+      this.beginVerification(prepared);
+      verificationOwned = true;
       if (prepared.type === "markdown") return this.finishMarkdownFromAssistant(prepared, assistantText);
       const extracted = extractPresentationEnvelope(assistantText, prepared.request.nonce);
       writeFileSync(prepared.specPath, `${extracted.markdown}\n`, { encoding: "utf8", mode: 0o600 });
@@ -271,6 +286,7 @@ export class ArtifactService {
         join(this.root, prepared.request.conversationId, prepared.artifactId),
       );
       const absolutePath = assertArtifactPath(this.root, resolve(directory, filename));
+      generatedPath = absolutePath;
       const generated = await generatePptx(spec, absolutePath, { backend: this.backend });
       const record = this.database.updateArtifact(prepared.artifactId, {
         filename,
@@ -284,14 +300,14 @@ export class ArtifactService {
         verificationStatus: "passed",
         slideCount: generated.validation.slideCount,
         error: null,
-      });
-      if (!record) throw new Error("Artifact registry row disappeared during generation");
+      }, ["verifying"]);
+      if (!record) throw new Error("Artifact verification lost its active registry state");
       return { record, displayText: extracted.displayText };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      this.database.updateArtifact(prepared.artifactId, {
-        status: "failed", verificationStatus: "failed", error: message.slice(0, 2_000),
-      });
+      if (verificationOwned && generatedPath) {
+        try { unlinkSync(generatedPath); } catch {}
+      }
+      if (verificationOwned) this.failActiveArtifact(prepared.artifactId, error);
       throw error;
     }
   }
@@ -326,8 +342,8 @@ export class ArtifactService {
         verificationStatus: "passed",
         slideCount: null,
         error: null,
-      });
-      if (!record) throw new Error("Artifact registry row disappeared during generation");
+      }, ["verifying"]);
+      if (!record) throw new Error("Artifact verification lost its active registry state");
       return { record, displayText: `Markdown 架构文档已生成：${filename}` };
     } catch (error) {
       try { unlinkSync(temporaryPath); } catch {}
@@ -337,11 +353,10 @@ export class ArtifactService {
   }
 
   failIfPending(prepared: PreparedArtifact, reason: string): ArtifactRecord | null {
-    const current = this.database.getArtifact(prepared.artifactId);
-    if (!current || current.status !== "generating") return current;
-    return this.database.updateArtifact(prepared.artifactId, {
+    const failed = this.database.updateArtifact(prepared.artifactId, {
       status: "failed", verificationStatus: "failed", error: reason.slice(0, 2_000),
-    });
+    }, ["generating", "verifying"]);
+    return failed ?? this.database.getArtifact(prepared.artifactId);
   }
 
   cleanup(prepared: PreparedArtifact): void {
@@ -370,9 +385,11 @@ export class ArtifactService {
     catch (error) {
       if (existsSync(record.absolutePath)) throw error;
     }
-    const removed = this.database.updateArtifact(record.id, { status: "removed", error: null });
-    if (!removed) throw new Error("Artifact registry row disappeared during removal");
-    return removed;
+    const removed = this.database.updateArtifact(record.id, { status: "removed", error: null }, [record.status]);
+    if (removed) return removed;
+    const current = this.database.getArtifact(record.id);
+    if (current?.status === "removed") return current;
+    throw new Error("Artifact registry changed during removal");
   }
 
   requireById(artifactId: string): ArtifactRecord {
@@ -404,7 +421,7 @@ export class ArtifactService {
         status: "failed",
         verificationStatus: "failed",
         error: "Artifact download revalidation did not match the registered bytes.",
-      });
+      }, ["ready"]);
       throw new Error("Artifact bytes failed registry revalidation");
     }
     return bytes;
@@ -435,6 +452,24 @@ export class ArtifactService {
       || result.mimeType !== PPTX_MIME) {
       throw new Error("Artifact result did not match its one-time registry request");
     }
+  }
+
+  private beginVerification(prepared: PreparedArtifact): void {
+    const verifying = this.database.updateArtifact(prepared.artifactId, {
+      status: "verifying",
+      verificationStatus: "pending",
+      error: null,
+    }, ["generating"]);
+    if (!verifying) throw new Error("Artifact finalization is no longer active");
+  }
+
+  private failActiveArtifact(artifactId: string, error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error);
+    this.database.updateArtifact(artifactId, {
+      status: "failed",
+      verificationStatus: "failed",
+      error: message.slice(0, 2_000),
+    }, ["generating", "verifying"]);
   }
 
   private assertRegisteredPath(record: ArtifactRecord): void {

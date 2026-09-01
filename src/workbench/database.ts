@@ -820,7 +820,7 @@ export class WorkbenchDatabase {
     downloadDisposition?: ArtifactRecord["downloadDisposition"];
     lineage?: ArtifactRecord["lineage"];
     error?: string | null;
-  }): ArtifactRecord | null {
+  }, expectedStatuses?: readonly ArtifactRecord["status"][]): ArtifactRecord | null {
     const entries: Array<[string, string | number | null]> = [];
     if (fields.filename !== undefined) entries.push(["filename", fields.filename]);
     if (fields.absolutePath !== undefined) entries.push(["absolute_path", fields.absolutePath]);
@@ -841,8 +841,13 @@ export class WorkbenchDatabase {
     if (fields.error !== undefined) entries.push(["error", fields.error]);
     if (!entries.length) return this.getArtifact(id);
     entries.push(["updated_at", now()]);
-    this.sqlite.query(`UPDATE artifacts SET ${entries.map(([key]) => `${key} = ?`).join(", ")} WHERE id = ?`)
-      .run(...entries.map(([, value]) => value), id);
+    const statusGuard = expectedStatuses?.length
+      ? ` AND status IN (${expectedStatuses.map(() => "?").join(",")})`
+      : "";
+    const result = this.sqlite.query(
+      `UPDATE artifacts SET ${entries.map(([key]) => `${key} = ?`).join(", ")} WHERE id = ?${statusGuard}`,
+    ).run(...entries.map(([, value]) => value), id, ...(expectedStatuses ?? []));
+    if (expectedStatuses?.length && result.changes === 0) return null;
     return this.getArtifact(id);
   }
 
