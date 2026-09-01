@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { artifactAwarePrompt, buildCodexArguments } from "../src/workbench/codex-runner";
+import {
+  artifactAwarePrompt,
+  buildCodexArguments,
+  isolatedCodexChildEnvironment,
+} from "../src/workbench/codex-runner";
 
 const base = {
   conversationId: "conversation",
@@ -24,6 +28,27 @@ describe("Workbench Codex runner contract", () => {
     expect(args.at(-1)).toBe("-");
     expect(args).not.toContain(base.prompt);
     expect(args).not.toContain("resume");
+  });
+
+  test("does not inherit outer Codex Desktop host-control identity into a nested CLI", () => {
+    const source = {
+      PATH: "C:\\runtime",
+      CODEX_APP_TOOLS_PIPE_PATH: "outer-pipe",
+      CODEX_CI: "1",
+      CODEX_INTERNAL_ORIGINATOR_OVERRIDE: "codex_app",
+      CODEX_SESSION_ID: "outer-session",
+      CODEX_THREAD_ID: "outer-thread",
+      CODEX_MCP_NODE_PATH: "C:\\runtime\\node.exe",
+      CODEX_WEB_GPT_WORKBENCH_SANDBOX: "workspace-write",
+    };
+    const isolated = isolatedCodexChildEnvironment(source);
+
+    expect(isolated).toEqual({
+      PATH: "C:\\runtime",
+      CODEX_MCP_NODE_PATH: "C:\\runtime\\node.exe",
+      CODEX_WEB_GPT_WORKBENCH_SANDBOX: "workspace-write",
+    });
+    expect(source.CODEX_APP_TOOLS_PIPE_PATH).toBe("outer-pipe");
   });
 
   test("uses codex exec resume with the exact persisted thread id", () => {

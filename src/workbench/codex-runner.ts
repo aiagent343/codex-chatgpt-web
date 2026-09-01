@@ -7,6 +7,19 @@ const MAX_STDERR_CHARS = 128 * 1024;
 const SUPPORTED_CODEX_VERSION = "0.146.1";
 const THREAD_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EFFORTS = new Set(["minimal", "low", "medium", "high", "xhigh", "ultra"]);
+const OUTER_CODEX_HOST_ENVIRONMENT_KEYS = Object.freeze([
+  "CODEX_APP_TOOLS_PIPE_PATH",
+  "CODEX_CI",
+  "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
+  "CODEX_SESSION_ID",
+  "CODEX_THREAD_ID",
+] as const);
+
+export function isolatedCodexChildEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const isolated = { ...env };
+  for (const key of OUTER_CODEX_HOST_ENVIRONMENT_KEYS) delete isolated[key];
+  return isolated;
+}
 
 export function artifactAwarePrompt(options: RunTurnOptions): string {
   if (!options.artifactNonce) return options.prompt;
@@ -168,10 +181,11 @@ export class ProcessCodexRunner implements CodexRunner {
     const sandbox = process.env.CODEX_WEB_GPT_WORKBENCH_SANDBOX?.trim() || "danger-full-access";
     const args = buildCodexArguments(options, sandbox);
     const journalPath = join(this.codexHome, "integration-journal.json");
+    const childEnvironment = isolatedCodexChildEnvironment(process.env);
     const child = Bun.spawn([this.executable, ...args], {
       cwd: options.cwd,
       env: {
-        ...process.env,
+        ...childEnvironment,
         CODEX_HOME: this.codexHome,
         CODEX_CHATGPT_WEB_CODEX_JOURNAL: journalPath,
       },
