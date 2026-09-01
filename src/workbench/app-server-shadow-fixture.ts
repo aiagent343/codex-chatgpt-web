@@ -28,11 +28,82 @@ export interface AppServerShadowCoverageFixtureReport {
   readonly mayCompleteMission: false;
 }
 
+export interface Tp14ReadOnlyExecBaselineAudit {
+  readonly threadId: string;
+  readonly eventCount: number;
+  readonly threadStarted: 1;
+  readonly turnStarted: 1;
+  readonly turnCompleted: 1;
+  readonly agentMessages: 1;
+  readonly toolEvents: 0;
+  readonly diffEvents: 0;
+  readonly planEvents: 0;
+  readonly finalText: string;
+  readonly settled: true;
+  readonly sideEffectsObserved: false;
+}
+
 interface InertShadowFixtureEvent {
   readonly method: string;
   readonly shadowOnly: true;
   readonly mayDriveSideEffects: false;
   readonly mayCompleteMission: false;
+}
+
+export function auditTp14ReadOnlyExecBaseline(
+  events: readonly CodexJsonEvent[],
+  expectedFinalText: string,
+): Tp14ReadOnlyExecBaselineAudit {
+  if (events.length === 0) throw new Error("TP-14 exec baseline contains no events");
+  if (!expectedFinalText.trim()) throw new Error("TP-14 exec baseline expected final text is required");
+  const threadEvents = events.filter(event => event.type === "thread.started");
+  const turnStarted = events.filter(event => event.type === "turn.started").length;
+  const turnCompleted = events.filter(event => event.type === "turn.completed").length;
+  const agentMessages = events.filter(event => (
+    event.type === "item.completed" && event.item?.type === "agent_message"
+  ));
+  const toolEvents = events.filter(event => {
+    const itemType = event.item?.type ?? "";
+    return /command_execution|mcp_tool_call|tool_call|web_search/i.test(itemType) || /tool/i.test(event.type);
+  }).length;
+  const diffEvents = events.filter(event => {
+    const itemType = event.item?.type ?? "";
+    return /file_change|diff/i.test(itemType) || /diff/i.test(event.type);
+  }).length;
+  const planEvents = events.filter(event => {
+    const itemType = event.item?.type ?? "";
+    return /todo_list|plan/i.test(itemType) || /plan/i.test(event.type);
+  }).length;
+  if (toolEvents > 0 || diffEvents > 0 || planEvents > 0) {
+    throw new Error("TP-14 read-only baseline observed a side-effect-capable exec event");
+  }
+  if (events.some(event => event.type === "error" || event.type === "turn.failed" || event.error !== undefined)) {
+    throw new Error("TP-14 read-only baseline contains an error event");
+  }
+  const threadId = threadEvents[0]?.thread_id;
+  if (threadEvents.length !== 1 || typeof threadId !== "string"
+    || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(threadId)) {
+    throw new Error("TP-14 read-only baseline must contain exactly one valid thread.started event");
+  }
+  if (turnStarted !== 1 || turnCompleted !== 1 || agentMessages.length !== 1) {
+    throw new Error("TP-14 read-only baseline must contain one settled turn and one agent message");
+  }
+  const finalText = agentMessages[0]?.item?.text;
+  if (finalText !== expectedFinalText) throw new Error("TP-14 read-only baseline final text mismatch");
+  return Object.freeze({
+    threadId,
+    eventCount: events.length,
+    threadStarted: 1 as const,
+    turnStarted: 1 as const,
+    turnCompleted: 1 as const,
+    agentMessages: 1 as const,
+    toolEvents: 0 as const,
+    diffEvents: 0 as const,
+    planEvents: 0 as const,
+    finalText,
+    settled: true as const,
+    sideEffectsObserved: false as const,
+  });
 }
 
 export async function verifyAppServerShadowCoverageFixture(

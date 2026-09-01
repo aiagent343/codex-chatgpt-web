@@ -2,7 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { verifyAppServerShadowCoverageFixture } from "../src/workbench/app-server-shadow-fixture";
+import {
+  auditTp14ReadOnlyExecBaseline,
+  verifyAppServerShadowCoverageFixture,
+} from "../src/workbench/app-server-shadow-fixture";
 
 const roots: string[] = [];
 
@@ -11,6 +14,35 @@ afterEach(async () => {
 });
 
 describe("App Server exec JSON/shadow coverage fixture", () => {
+  test("accepts exactly one settled read-only exec baseline without tools", () => {
+    expect(auditTp14ReadOnlyExecBaseline([
+      { type: "thread.started", thread_id: "019fee52-5ff3-75a2-be85-44821b9c1c62" },
+      { type: "turn.started" },
+      { type: "item.completed", item: { id: "message-1", type: "agent_message", text: "TP14_EXEC_JSON_BASELINE_OK:62F00BE" } },
+      { type: "turn.completed" },
+    ], "TP14_EXEC_JSON_BASELINE_OK:62F00BE")).toEqual({
+      threadId: "019fee52-5ff3-75a2-be85-44821b9c1c62",
+      eventCount: 4,
+      threadStarted: 1,
+      turnStarted: 1,
+      turnCompleted: 1,
+      agentMessages: 1,
+      toolEvents: 0,
+      diffEvents: 0,
+      planEvents: 0,
+      finalText: "TP14_EXEC_JSON_BASELINE_OK:62F00BE",
+      settled: true,
+      sideEffectsObserved: false,
+    });
+
+    expect(() => auditTp14ReadOnlyExecBaseline([
+      { type: "thread.started", thread_id: "019fee52-5ff3-75a2-be85-44821b9c1c62" },
+      { type: "turn.started" },
+      { type: "item.completed", item: { id: "tool-1", type: "command_execution" } },
+      { type: "turn.completed" },
+    ], "TP14_EXEC_JSON_BASELINE_OK:62F00BE")).toThrow("side-effect-capable exec event");
+  });
+
   test("accepts complete inert thread/turn/item/tool/diff/plan coverage", async () => {
     const paths = await fixturePaths([
       { type: "thread.started", thread_id: "thread-1" },
