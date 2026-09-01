@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { parseArtifactResult } from "../artifacts/cli";
@@ -380,7 +380,19 @@ export class ArtifactService {
   fileBytes(record: ArtifactRecord): Uint8Array {
     this.assertRegisteredPath(record);
     if (record.status !== "ready" || !existsSync(record.absolutePath)) throw new Error("Artifact file is unavailable");
-    return readFileSync(record.absolutePath);
+    const bytes = readFileSync(record.absolutePath);
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    if (record.sizeBytes === null || record.sha256 === null
+      || bytes.byteLength !== record.sizeBytes || sha256 !== record.sha256) {
+      try { unlinkSync(record.absolutePath); } catch {}
+      this.database.updateArtifact(record.id, {
+        status: "failed",
+        verificationStatus: "failed",
+        error: "Artifact download revalidation did not match the registered bytes.",
+      });
+      throw new Error("Artifact bytes failed registry revalidation");
+    }
+    return bytes;
   }
 
   open(record: ArtifactRecord, reveal = false): void {

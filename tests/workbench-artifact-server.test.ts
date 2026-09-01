@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ARTIFACT_RESULT_PREFIX } from "../src/artifacts/cli";
@@ -52,6 +52,16 @@ describe("Workbench artifact HTTP API", () => {
     expect(download.status).toBe(200);
     expect(download.headers.get("content-type")).toContain("presentationml.presentation");
     expect((await download.arrayBuffer()).byteLength).toBe(generated.validation.sizeBytes);
+    writeFileSync(output, "tampered artifact bytes");
+    const tamperedDownload = await fetch(
+      `${handle.url}/api/conversations/${owner.id}/artifacts/${prepared.artifactId}/download`, { headers },
+    );
+    expect(tamperedDownload.status).toBe(410);
+    expect(database.getArtifact(prepared.artifactId)).toMatchObject({
+      status: "failed",
+      verificationStatus: "failed",
+    });
+    expect(existsSync(output)).toBe(false);
     const markdownPrepared = handle.artifacts.prepare(owner.id, crypto.randomUUID(), "markdown");
     const markdown = await handle.artifacts.finishFromAssistant(markdownPrepared, `# 下载测试架构
 
@@ -73,10 +83,16 @@ Checkpoint 支持同线程恢复。
 ## 测试与验收
 哈希和回读必须一致。
 `);
+    database.updateArtifact(markdownPrepared.artifactId, {
+      filename: "报告\r\nInjected/architecture.md",
+      downloadDisposition: "inline",
+    });
     const markdownDownload = await fetch(`${handle.url}/api/conversations/${owner.id}/artifacts/${markdownPrepared.artifactId}/download`, { headers });
     expect(markdownDownload.status).toBe(200);
     expect(markdownDownload.headers.get("content-type")).toContain("text/markdown");
-    expect(markdownDownload.headers.get("content-disposition")).toContain(encodeURIComponent(markdown.record.filename));
+    expect(markdownDownload.headers.get("content-disposition")).toBe(
+      `inline; filename*=UTF-8''${encodeURIComponent("报告Injected_architecture.md")}`,
+    );
     expect(await markdownDownload.text()).toContain("# 下载测试架构");
     expect((await fetch(`${handle.url}/api/conversations/${other.id}/artifacts/${prepared.artifactId}/download`, { headers })).status).toBe(404);
     expect((await fetch(`${handle.url}/api/artifacts/download?path=${encodeURIComponent(output)}`, { headers })).status).toBe(404);

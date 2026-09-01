@@ -33,6 +33,16 @@ import { AttachmentError, AttachmentService, MAX_ATTACHMENT_BYTES } from "./atta
 const MAX_JSON_BODY_BYTES = 128 * 1024;
 const SESSION_COOKIE = "cww_session";
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function artifactContentDisposition(disposition: "attachment" | "inline", filename: string): string {
+  const cleaned = filename
+    .replace(/[\\/]/g, "_")
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .trim()
+    .slice(0, 200);
+  const safeFilename = cleaned && cleaned !== "." && cleaned !== ".." ? cleaned : "artifact";
+  return `${disposition}; filename*=UTF-8''${encodeURIComponent(safeFilename)}`;
+}
 const NEW_CONVERSATION_CWD_KEY = "new_conversation_cwd";
 const MAINTENANCE_ID_PATTERN = /^[a-z0-9][a-z0-9._:-]{0,127}$/i;
 
@@ -582,7 +592,7 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
           catch { throw new WorkbenchError("Artifact file is unavailable", 410, "artifact_missing"); }
           const headers = securityHeaders(record.mimeType);
           headers.set("content-length", String(bytes.byteLength));
-          headers.set("content-disposition", `attachment; filename*=UTF-8''${encodeURIComponent(record.filename)}`);
+          headers.set("content-disposition", artifactContentDisposition(record.downloadDisposition, record.filename));
           return new Response(new Blob([bytes as unknown as BlobPart]), { headers });
         }
         const openArtifact = requestArtifactIds(url.pathname, "open");
