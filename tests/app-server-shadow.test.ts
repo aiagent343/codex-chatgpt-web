@@ -1,13 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  APP_SERVER_SHADOW_REJECTED_NOTIFICATION_METHODS,
   AppServerShadowHandshake,
   PINNED_APP_SERVER_PROTOCOL,
+  assertCompleteAppServerShadowNotificationDispositions,
   assertCompleteAppServerShadowCoverage,
   assertPinnedAppServerProtocol,
+  auditAppServerShadowNotificationDispositions,
   compareAppServerShadowCoverage,
   verifyPinnedAppServerSchemaFiles,
 } from "../src/workbench/app-server-shadow";
@@ -1261,6 +1264,39 @@ describe("App Server read-only shadow handshake", () => {
       .toThrow("App Server shadow coverage incomplete: diff, plan");
   });
 
+  test("accounts for every pinned notification as supported or explicitly rejected", () => {
+    const audit = auditAppServerShadowNotificationDispositions(pinnedNotificationMethods());
+    expect(audit).toEqual({
+      schemaMethodCount: 70,
+      supportedCount: 26,
+      rejectedCount: 44,
+      missing: [],
+      unexpected: [],
+      overlap: [],
+      complete: true,
+    });
+    expect(Object.isFrozen(audit)).toBe(true);
+    expect(Object.isFrozen(audit.missing)).toBe(true);
+    expect(assertCompleteAppServerShadowNotificationDispositions(audit)).toBe(audit);
+
+    for (const method of APP_SERVER_SHADOW_REJECTED_NOTIFICATION_METHODS) {
+      const rejected = initializedHandshake();
+      expect(() => rejected.observeServerMessage({ method, params: {} }))
+        .toThrow(`notification is not supported by the pinned shadow: ${method}`);
+      expect(rejected.state).toBe("FAILED_CLOSED");
+      expect(rejected.sideEffectsAllowed).toBe(false);
+    }
+
+    const missing = auditAppServerShadowNotificationDispositions([
+      ...pinnedNotificationMethods(),
+      "future/notification",
+    ]);
+    expect(missing.missing).toEqual(["future/notification"]);
+    expect(missing.complete).toBe(false);
+    expect(() => assertCompleteAppServerShadowNotificationDispositions(missing))
+      .toThrow("missing=future/notification");
+  });
+
   test("recomputes raw and canonical schema fingerprints before opening the shadow gate", async () => {
     const paths = pinnedSchemaPaths();
     const verified = await verifyPinnedAppServerSchemaFiles({
@@ -1310,6 +1346,13 @@ function pinnedSchemaPaths() {
     combinedSchemaPath: join(root, "codex_app_server_protocol.schemas.json"),
     v2SchemaPath: join(root, "codex_app_server_protocol.v2.schemas.json"),
   };
+}
+
+function pinnedNotificationMethods(): string[] {
+  const schema = JSON.parse(readFileSync(pinnedSchemaPaths().v2SchemaPath, "utf8")) as {
+    definitions: { ServerNotification: { oneOf: Array<{ properties: { method: { enum: string[] } } }> } };
+  };
+  return schema.definitions.ServerNotification.oneOf.map(entry => entry.properties.method.enum[0]!);
 }
 
 function initializedHandshake(): AppServerShadowHandshake {

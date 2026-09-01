@@ -65,6 +65,53 @@ export const APP_SERVER_SHADOW_NOTIFICATION_METHODS = Object.freeze([
   "remoteControl/status/changed",
 ] as const);
 
+export const APP_SERVER_SHADOW_REJECTED_NOTIFICATION_METHODS = Object.freeze([
+  "account/login/completed",
+  "account/rateLimits/updated",
+  "account/updated",
+  "app/list/updated",
+  "command/exec/outputDelta",
+  "configWarning",
+  "deprecationNotice",
+  "externalAgentConfig/import/completed",
+  "externalAgentConfig/import/progress",
+  "fuzzyFileSearch/sessionCompleted",
+  "fuzzyFileSearch/sessionUpdated",
+  "guardianWarning",
+  "hook/completed",
+  "hook/started",
+  "item/autoApprovalReview/completed",
+  "item/autoApprovalReview/started",
+  "item/commandExecution/terminalInteraction",
+  "mcpServer/oauthLogin/completed",
+  "mcpServer/startupStatus/updated",
+  "model/safetyBuffering/updated",
+  "process/exited",
+  "process/outputDelta",
+  "serverRequest/resolved",
+  "skills/changed",
+  "thread/archived",
+  "thread/compacted",
+  "thread/deleted",
+  "thread/environment/connected",
+  "thread/environment/disconnected",
+  "thread/goal/cleared",
+  "thread/goal/updated",
+  "thread/name/updated",
+  "thread/realtime/closed",
+  "thread/realtime/error",
+  "thread/realtime/itemAdded",
+  "thread/realtime/outputAudio/delta",
+  "thread/realtime/sdp",
+  "thread/realtime/started",
+  "thread/realtime/transcript/delta",
+  "thread/realtime/transcript/done",
+  "thread/settings/updated",
+  "thread/unarchived",
+  "windows/worldWritableWarning",
+  "windowsSandbox/setupCompleted",
+] as const);
+
 type ReadOnlyShadowMethod = typeof APP_SERVER_SHADOW_READ_ONLY_METHODS[number];
 type ShadowNotificationMethod = typeof APP_SERVER_SHADOW_NOTIFICATION_METHODS[number];
 type PendingWatchTransition = Readonly<
@@ -85,6 +132,16 @@ export interface AppServerShadowCoverage {
   missing: AppServerShadowCoverageDimension[];
   unexpected: AppServerShadowCoverageDimension[];
   complete: boolean;
+}
+
+export interface AppServerShadowNotificationDispositionAudit {
+  readonly schemaMethodCount: number;
+  readonly supportedCount: number;
+  readonly rejectedCount: number;
+  readonly missing: readonly string[];
+  readonly unexpected: readonly string[];
+  readonly overlap: readonly string[];
+  readonly complete: boolean;
 }
 
 export interface AppServerSchemaFileGateInput {
@@ -1166,6 +1223,37 @@ function observeShadowCoverage(counts: AppServerShadowCoverageCounts, method: st
   if (/commandExecution|mcpToolCall|\/tool\//i.test(method)) counts.tool += 1;
   if (/diff|fileChange/i.test(method)) counts.diff += 1;
   if (/plan/i.test(method)) counts.plan += 1;
+}
+
+export function auditAppServerShadowNotificationDispositions(
+  schemaMethods: readonly string[],
+): AppServerShadowNotificationDispositionAudit {
+  const schema = new Set(schemaMethods);
+  const supported = new Set<string>(APP_SERVER_SHADOW_NOTIFICATION_METHODS);
+  const rejected = new Set<string>(APP_SERVER_SHADOW_REJECTED_NOTIFICATION_METHODS);
+  const dispositions = new Set([...supported, ...rejected]);
+  const missing = Object.freeze([...schema].filter(method => !dispositions.has(method)).sort());
+  const unexpected = Object.freeze([...dispositions].filter(method => !schema.has(method)).sort());
+  const overlap = Object.freeze([...supported].filter(method => rejected.has(method)).sort());
+  return Object.freeze({
+    schemaMethodCount: schema.size,
+    supportedCount: supported.size,
+    rejectedCount: rejected.size,
+    missing,
+    unexpected,
+    overlap,
+    complete: missing.length === 0 && unexpected.length === 0 && overlap.length === 0,
+  });
+}
+
+export function assertCompleteAppServerShadowNotificationDispositions(
+  audit: AppServerShadowNotificationDispositionAudit,
+): AppServerShadowNotificationDispositionAudit {
+  if (!audit.complete) {
+    throw new Error(`App Server notification disposition incomplete: missing=${audit.missing.join(",") || "none"}; `
+      + `unexpected=${audit.unexpected.join(",") || "none"}; overlap=${audit.overlap.join(",") || "none"}`);
+  }
+  return audit;
 }
 
 export function compareAppServerShadowCoverage(
