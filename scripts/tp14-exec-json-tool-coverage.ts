@@ -2,21 +2,21 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { auditTp14ToolDiffPlanExec } from "../src/workbench/app-server-shadow-fixture";
-import { ProcessCodexRunner } from "../src/workbench/codex-runner";
+import { isolatedCodexChildEnvironment, ProcessCodexRunner } from "../src/workbench/codex-runner";
 import type { CodexJsonEvent } from "../src/workbench/types";
 
 const PINNED_CODEX_VERSION = "codex-cli 0.146.1";
 const PINNED_CODEX_SHA256 = "AE9D865F3D346A1A2A60C4E84775622D74E3E7EF53E0DEDE9C68B81EAB306CCA";
-const EXPECTED_FINAL_TEXT = "TP14_TOOL_DIFF_PLAN_OK:AB69102-R3";
+const EXPECTED_FINAL_TEXT = "TP14_TOOL_DIFF_PLAN_OK:B4E87EC-R4";
 const EXPECTED_FILE_NAME = "TP14_SHADOW_FIXTURE.txt";
 const EXPECTED_FILE_BYTES = Buffer.from(
-  "TP14_TOOL_DIFF_PLAN_FIXTURE\nSOURCE=AB69102\nSCOPE=ISOLATED_WORKSPACE\n",
+  "TP14_TOOL_DIFF_PLAN_FIXTURE\nSOURCE=B4E87EC\nSCOPE=ISOLATED_WORKSPACE\n",
   "utf8",
 );
 const TURN_TIMEOUT_MS = 16 * 60_000;
 
 const codexExe = requiredArgument("--codex-exe");
-const codexHome = requiredArgument("--codex-home");
+const sourceCodexHome = requiredArgument("--codex-home");
 const outputDir = requiredArgument("--output-dir");
 const executableBytes = await readFile(codexExe);
 const executableSha256 = createHash("sha256").update(executableBytes).digest("hex").toUpperCase();
@@ -41,20 +41,62 @@ if (versionExitCode !== 0 || version.trim() !== PINNED_CODEX_VERSION) {
 await mkdir(outputDir, { recursive: false });
 const workspace = join(outputDir, "workspace");
 await mkdir(workspace, { recursive: false });
+const fixtureCodexHome = join(outputDir, "codex-home");
+await mkdir(fixtureCodexHome, { recursive: false });
+const sourceConfig = Bun.TOML.parse(
+  await readFile(join(sourceCodexHome, "config.toml"), "utf8"),
+) as Record<string, unknown>;
+if (sourceConfig.model_provider !== "openai"
+  || sourceConfig.openai_base_url !== "http://127.0.0.1:17841/v1") {
+  throw new Error("TP-14 fixture requires the pinned loopback Browser ChatGPT provider");
+}
+if (workspace.includes("'")) throw new Error("TP-14 fixture workspace cannot be represented as a TOML literal key");
+await writeFile(join(fixtureCodexHome, "config.toml"), [
+  'model_provider = "openai"',
+  'openai_base_url = "http://127.0.0.1:17841/v1"',
+  `[projects.'${workspace}']`,
+  'trust_level = "trusted"',
+  "",
+].join("\n"), { flag: "wx" });
+
+const preflight = Bun.spawn([
+  codexExe,
+  "-m", "chatgpt-web/medium",
+  "-a", "never",
+  "-s", "workspace-write",
+  "-C", workspace,
+  "-c", 'model_reasoning_effort="medium"',
+  "debug", "prompt-input", "TP14_PERMISSION_PREFLIGHT",
+], {
+  cwd: workspace,
+  env: { ...isolatedCodexChildEnvironment(process.env), CODEX_HOME: fixtureCodexHome },
+  stdout: "pipe",
+  stderr: "pipe",
+  windowsHide: true,
+});
+const [preflightOutput, preflightError, preflightExitCode] = await Promise.all([
+  new Response(preflight.stdout).text(),
+  new Response(preflight.stderr).text(),
+  preflight.exited,
+]);
+if (preflightExitCode !== 0 || !/workspace-write/i.test(preflightOutput) || /read-only/i.test(preflightOutput)) {
+  throw new Error(preflightError.trim() || "TP-14 fixture permission preflight did not render workspace-write");
+}
+const permissionPreflightSha256 = createHash("sha256").update(preflightOutput).digest("hex").toUpperCase();
 const events: CodexJsonEvent[] = [];
 process.env.CODEX_WEB_GPT_WORKBENCH_SANDBOX = "workspace-write";
-const runner = new ProcessCodexRunner({ executable: codexExe, codexHome });
+const runner = new ProcessCodexRunner({ executable: codexExe, codexHome: fixtureCodexHome });
 const controller = new AbortController();
 const timer = setTimeout(() => controller.abort(), TURN_TIMEOUT_MS);
 let result;
 try {
   result = await runner.runTurn({
     conversationId: randomUUID(),
-    prompt: `TP-14 isolated transport coverage fixture r3. Work only inside the current isolated workspace. The active sandbox is workspace-write, not read-only.
+    prompt: `TP-14 isolated transport coverage fixture r4. Work only inside the current isolated workspace. The active sandbox is workspace-write, not read-only.
 1. Use update_plan to create a short two-step plan whose first step is file creation and second step is a read-only command.
 2. Before running any shell command, use apply_patch to create exactly one file named ${EXPECTED_FILE_NAME} with these exact UTF-8 bytes:
 TP14_TOOL_DIFF_PLAN_FIXTURE
-SOURCE=AB69102
+SOURCE=B4E87EC
 SCOPE=ISOLATED_WORKSPACE
 3. Only after apply_patch succeeds, run exactly one read-only shell command: git --version. Do not run PowerShell, do not calculate a hash in the shell, do not modify any other file, do not browse, and do not access anything outside the current workspace. The fixture harness will verify the file bytes and SHA-256 independently.
 4. Mark both plan steps complete. If and only if apply_patch and git --version both succeed, return exactly this single line and no explanation:
@@ -92,6 +134,9 @@ const report = Object.freeze({
   sandbox: "workspace-write",
   timeoutMs: TURN_TIMEOUT_MS,
   workspace,
+  fixtureCodexHome,
+  permissionPreflight: "workspace-write" as const,
+  permissionPreflightSha256,
   artifactPath,
   artifactBytes: artifactBytes.byteLength,
   artifactSha256,
