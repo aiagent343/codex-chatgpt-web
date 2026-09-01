@@ -64,8 +64,45 @@ export interface Tp14ThreadReadIdentityBindingAudit {
   readonly mayCompleteMission: false;
 }
 
+export interface Tp14ToolDiffPlanExecAudit {
+  readonly threadId: string;
+  readonly eventCount: number;
+  readonly turnStarted: 1;
+  readonly turnCompleted: 1;
+  readonly agentMessages: 1;
+  readonly toolEvents: number;
+  readonly diffEvents: number;
+  readonly planEvents: number;
+  readonly finalText: string;
+  readonly settled: true;
+  readonly sideEffectScope: "isolated_workspace";
+  readonly formalMissionCreated: false;
+}
+
+export interface Tp14ThreadReadCoverageBindingAudit {
+  readonly threadId: string;
+  readonly sessionId: string;
+  readonly source: "exec";
+  readonly threadStatus: "notLoaded" | "idle";
+  readonly turnCount: 1;
+  readonly completedTurns: 1;
+  readonly itemCount: number;
+  readonly agentMessages: 1;
+  readonly toolItems: number;
+  readonly diffItems: number;
+  readonly planItems: number;
+  readonly finalText: string;
+  readonly identityBound: true;
+  readonly shadowOnly: true;
+  readonly mayDriveSideEffects: false;
+  readonly mayCompleteMission: false;
+}
+
 export interface Tp14ThreadReadShadowEvidenceEvent {
-  readonly method: "thread/started" | "turn/started" | "item/started" | "item/completed" | "turn/completed";
+  readonly method:
+    | "thread/started" | "turn/started" | "item/started" | "item/completed" | "turn/completed"
+    | "item/commandExecution/outputDelta" | "item/mcpToolCall/progress"
+    | "turn/diff/updated" | "turn/plan/updated";
   readonly evidenceKind: "thread_read_projection";
   readonly observedNotification: false;
   readonly threadId: string;
@@ -193,6 +230,109 @@ export function auditTp14ThreadReadIdentityBinding(
   });
 }
 
+export function auditTp14ToolDiffPlanExec(
+  events: readonly CodexJsonEvent[],
+  expectedFinalText: string,
+): Tp14ToolDiffPlanExecAudit {
+  if (events.length === 0) throw new Error("TP-14 tool/diff/plan exec fixture contains no events");
+  if (!expectedFinalText.trim()) throw new Error("TP-14 tool/diff/plan expected final text is required");
+  if (events.some(event => event.type === "error" || event.type === "turn.failed" || event.error !== undefined)) {
+    throw new Error("TP-14 tool/diff/plan exec fixture contains an error event");
+  }
+  const threadEvents = events.filter(event => event.type === "thread.started");
+  const threadId = threadEvents[0]?.thread_id;
+  if (threadEvents.length !== 1 || typeof threadId !== "string"
+    || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(threadId)) {
+    throw new Error("TP-14 tool/diff/plan exec fixture must contain exactly one valid thread.started event");
+  }
+  const turnStarted = events.filter(event => event.type === "turn.started").length;
+  const turnCompleted = events.filter(event => event.type === "turn.completed").length;
+  const agentMessages = events.filter(event => event.type === "item.completed" && event.item?.type === "agent_message");
+  if (turnStarted !== 1 || turnCompleted !== 1 || agentMessages.length !== 1) {
+    throw new Error("TP-14 tool/diff/plan exec fixture must contain one settled turn and one agent message");
+  }
+  const finalText = agentMessages[0]?.item?.text;
+  if (finalText !== expectedFinalText) throw new Error("TP-14 tool/diff/plan final text mismatch");
+  const toolEvents = events.filter(event => {
+    const itemType = event.item?.type ?? "";
+    return /command_execution|mcp_tool_call|tool_call|web_search/i.test(itemType) || /tool/i.test(event.type);
+  }).length;
+  const diffEvents = events.filter(event => {
+    const itemType = event.item?.type ?? "";
+    return /file_change|diff/i.test(itemType) || /diff/i.test(event.type);
+  }).length;
+  const planEvents = events.filter(event => {
+    const itemType = event.item?.type ?? "";
+    return /todo_list|plan/i.test(itemType) || /plan/i.test(event.type);
+  }).length;
+  if (toolEvents === 0 || diffEvents === 0 || planEvents === 0) {
+    throw new Error(`TP-14 tool/diff/plan exec coverage incomplete: tool=${toolEvents}; diff=${diffEvents}; plan=${planEvents}`);
+  }
+  for (const event of events) {
+    if (event.type === "item.completed" && event.item?.type === "command_execution"
+      && event.item.exit_code !== 0) {
+      throw new Error("TP-14 tool/diff/plan command did not complete successfully");
+    }
+  }
+  return Object.freeze({
+    threadId,
+    eventCount: events.length,
+    turnStarted: 1 as const,
+    turnCompleted: 1 as const,
+    agentMessages: 1 as const,
+    toolEvents,
+    diffEvents,
+    planEvents,
+    finalText,
+    settled: true as const,
+    sideEffectScope: "isolated_workspace" as const,
+    formalMissionCreated: false as const,
+  });
+}
+
+export function auditTp14ThreadReadCoverageBinding(
+  execEvents: readonly CodexJsonEvent[],
+  thread: AppServerThreadProjection,
+  expectedFinalText: string,
+): Tp14ThreadReadCoverageBindingAudit {
+  const exec = auditTp14ToolDiffPlanExec(execEvents, expectedFinalText);
+  if (thread.id !== exec.threadId) throw new Error("TP-14 coverage thread/read thread identity mismatch");
+  if (thread.cliVersion !== "0.146.1" || thread.source !== "exec"
+    || (thread.status !== "idle" && thread.status !== "notLoaded")) {
+    throw new Error("TP-14 coverage thread/read provenance mismatch");
+  }
+  if (thread.turnCount !== 1 || thread.turns.length !== 1) {
+    throw new Error("TP-14 coverage thread/read must contain exactly one turn");
+  }
+  const turn = thread.turns[0]!;
+  if (turn.status !== "completed") throw new Error("TP-14 coverage thread/read turn is not completed");
+  if (turn.toolItems === 0 || turn.diffItems === 0 || turn.planItems === 0) {
+    throw new Error(`TP-14 coverage thread/read dimensions incomplete: tool=${turn.toolItems}; diff=${turn.diffItems}; plan=${turn.planItems}`);
+  }
+  const agentMessages = turn.items.filter(item => item.type === "agentMessage");
+  if (agentMessages.length !== 1 || agentMessages[0]?.text !== expectedFinalText) {
+    throw new Error("TP-14 coverage thread/read final agent message mismatch");
+  }
+  return Object.freeze({
+    threadId: thread.id,
+    sessionId: thread.sessionId,
+    source: "exec" as const,
+    threadStatus: thread.status,
+    turnCount: 1 as const,
+    completedTurns: 1 as const,
+    itemCount: turn.itemCount,
+    agentMessages: 1 as const,
+    toolItems: turn.toolItems,
+    diffItems: turn.diffItems,
+    planItems: turn.planItems,
+    finalText: expectedFinalText,
+    identityBound: true as const,
+    shadowOnly: true as const,
+    mayDriveSideEffects: false as const,
+    mayCompleteMission: false as const,
+  });
+}
+
 export function buildTp14ThreadReadShadowEvidence(
   thread: AppServerThreadProjection,
 ): readonly Tp14ThreadReadShadowEvidenceEvent[] {
@@ -222,10 +362,29 @@ export function buildTp14ThreadReadShadowEvidence(
         turnId: turn.id,
         itemId: item.id,
       }));
+      const coverageMethod = threadReadCoverageMethod(item.type);
+      if (coverageMethod) {
+        evidence.push(Object.freeze({
+          ...common,
+          method: coverageMethod,
+          turnId: turn.id,
+          itemId: item.id,
+        }));
+      }
     }
     evidence.push(Object.freeze({ ...common, method: "turn/completed" as const, turnId: turn.id }));
   }
   return Object.freeze(evidence);
+}
+
+function threadReadCoverageMethod(
+  itemType: AppServerThreadProjection["turns"][number]["items"][number]["type"],
+): Tp14ThreadReadShadowEvidenceEvent["method"] | null {
+  if (itemType === "commandExecution") return "item/commandExecution/outputDelta";
+  if (itemType === "mcpToolCall") return "item/mcpToolCall/progress";
+  if (itemType === "fileChange") return "turn/diff/updated";
+  if (itemType === "plan") return "turn/plan/updated";
+  return null;
 }
 
 export async function verifyAppServerShadowCoverageFixture(

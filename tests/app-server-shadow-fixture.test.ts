@@ -4,10 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   auditTp14ReadOnlyExecBaseline,
+  auditTp14ThreadReadCoverageBinding,
   auditTp14ThreadReadIdentityBinding,
+  auditTp14ToolDiffPlanExec,
   buildTp14ThreadReadShadowEvidence,
   verifyAppServerShadowCoverageFixture,
 } from "../src/workbench/app-server-shadow-fixture";
+import { compareAppServerShadowCoverage } from "../src/workbench/app-server-shadow";
 
 const roots: string[] = [];
 
@@ -197,6 +200,95 @@ describe("App Server exec JSON/shadow coverage fixture", () => {
       status: "PASS",
       sideEffectsAllowed: false,
     });
+  });
+
+  test("derives inert tool, diff, and plan coverage from thread/read items", () => {
+    const thread = {
+      id: "019fee52-5ff3-75a2-be85-44821b9c1c62",
+      sessionId: "019fee52-5ff3-75a2-be85-44821b9c1c62",
+      cwd: "C:\\fixtures",
+      cliVersion: "0.146.1",
+      modelProvider: "chatgpt_web_http",
+      preview: "TP-14 isolated tool/diff/plan transport fixture",
+      source: "exec",
+      status: "notLoaded" as const,
+      ephemeral: false,
+      createdAt: 1_700_000_000,
+      updatedAt: 1_700_000_001,
+      turnCount: 1,
+      turns: [{
+        id: "turn-coverage",
+        status: "completed" as const,
+        itemCount: 4,
+        items: [
+          { id: "plan-1", type: "plan", text: null },
+          { id: "command-1", type: "commandExecution", text: null },
+          { id: "change-1", type: "fileChange", text: null },
+          { id: "message-1", type: "agentMessage", text: "TP14_TOOL_DIFF_PLAN_OK" },
+        ],
+        toolItems: 1,
+        diffItems: 1,
+        planItems: 1,
+      }],
+    } as const;
+    const evidence = buildTp14ThreadReadShadowEvidence(thread);
+    const execEvents = [
+      { type: "thread.started", thread_id: thread.id },
+      { type: "turn.started" },
+      { type: "item.completed", item: { id: "plan-1", type: "todo_list" } },
+      { type: "item.completed", item: { id: "command-1", type: "command_execution", exit_code: 0 } },
+      { type: "item.completed", item: { id: "change-1", type: "file_change" } },
+      { type: "item.completed", item: { id: "message-1", type: "agent_message", text: "TP14_TOOL_DIFF_PLAN_OK" } },
+      { type: "turn.completed" },
+    ];
+
+    expect(evidence).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        method: "turn/plan/updated",
+        itemId: "plan-1",
+        evidenceKind: "thread_read_projection",
+        observedNotification: false,
+      }),
+      expect.objectContaining({
+        method: "item/commandExecution/outputDelta",
+        itemId: "command-1",
+        evidenceKind: "thread_read_projection",
+        observedNotification: false,
+      }),
+      expect.objectContaining({
+        method: "turn/diff/updated",
+        itemId: "change-1",
+        evidenceKind: "thread_read_projection",
+        observedNotification: false,
+      }),
+    ]));
+    expect(auditTp14ToolDiffPlanExec(execEvents, "TP14_TOOL_DIFF_PLAN_OK")).toMatchObject({
+      threadId: thread.id,
+      toolEvents: 1,
+      diffEvents: 1,
+      planEvents: 1,
+      sideEffectScope: "isolated_workspace",
+      formalMissionCreated: false,
+    });
+    expect(auditTp14ThreadReadCoverageBinding(execEvents, thread, "TP14_TOOL_DIFF_PLAN_OK")).toMatchObject({
+      threadId: thread.id,
+      toolItems: 1,
+      diffItems: 1,
+      planItems: 1,
+      identityBound: true,
+      mayDriveSideEffects: false,
+    });
+    expect(compareAppServerShadowCoverage(execEvents, evidence)).toMatchObject({
+      exec: { thread: 1, turn: 2, item: 4, tool: 1, diff: 1, plan: 1 },
+      shadow: { tool: 1, diff: 1, plan: 1 },
+      missing: [],
+      unexpected: [],
+      complete: true,
+    });
+    expect(() => auditTp14ToolDiffPlanExec(
+      execEvents.filter(event => event.item?.type !== "todo_list"),
+      "TP14_TOOL_DIFF_PLAN_OK",
+    )).toThrow("coverage incomplete");
   });
 
   test("fails closed on incomplete or side-effect-capable shadow evidence", async () => {
