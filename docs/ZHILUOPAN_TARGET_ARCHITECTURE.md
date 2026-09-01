@@ -31,7 +31,7 @@ Codex CLI / App Server 协议基线：`0.146.1`
 本机 `codex-cli 0.146.1` 生成的协议基线包括 90 个客户端请求、1 个客户端通知、70 个服务端通知和 10 个服务端反向请求。两个聚合 schema 的 SHA-256 为：
 
 - `codex_app_server_protocol.schemas.json`: `076851E5AF9B4A7B1940A73BE3E703BEEBF6D390BB5DC0049C8243B47B3DCDBE`
-- `codex_app_server_protocol.v2.schemas.json`: `9E9CE3597DBB4A89715B9E56F9B373501B23914B8168F6C4336B05072354D571`
+- `codex_app_server_protocol.v2.schemas.json`: `1087B32757030C1B117BAF179EB9E01AB6335A110EBF80248DD02FE170F6DEB1`
 
 每次允许升级 Codex CLI 前后都必须重新生成、散列并比较 schema；不允许用旧文档猜测新协议。
 

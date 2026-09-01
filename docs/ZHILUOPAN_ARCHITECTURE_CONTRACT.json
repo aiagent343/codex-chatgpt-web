@@ -1,7 +1,7 @@
 {
   "contractVersion": 1,
-  "status": "INDEPENDENTLY_VERIFIED_CANDIDATE",
-  "evidenceDate": "2026-08-31",
+  "status": "P1_FORMALLY_INSTALLED",
+  "evidenceDate": "2026-09-01",
   "productPurpose": "LOCAL_LONG_RUNNING_COMPUTER_ROBOT",
   "codexProtocolBaseline": {
     "cliVersion": "0.146.1",
@@ -11,7 +11,7 @@
     "serverRequestCount": 10,
     "schemaSha256": {
       "codex_app_server_protocol.schemas.json": "076851E5AF9B4A7B1940A73BE3E703BEEBF6D390BB5DC0049C8243B47B3DCDBE",
-      "codex_app_server_protocol.v2.schemas.json": "9E9CE3597DBB4A89715B9E56F9B373501B23914B8168F6C4336B05072354D571"
+      "codex_app_server_protocol.v2.schemas.json": "1087B32757030C1B117BAF179EB9E01AB6335A110EBF80248DD02FE170F6DEB1"
     }
   },
   "invariants": [
@@ -81,5 +81,9 @@
     "forcePushAllowed": false,
     "pushRequiresVerifiedFocusedCommit": true
   },
-  "nextMilestone": "P1_MARKDOWN_ARCHITECTURE_ARTIFACT"
+  "completedMilestones": [
+    "P0_ARCHITECTURE_PROTOCOL_BASELINE",
+    "P1_MARKDOWN_ARCHITECTURE_ARTIFACT"
+  ],
+  "nextMilestone": "P2_GENERIC_ARTIFACT_LEDGER"
 }

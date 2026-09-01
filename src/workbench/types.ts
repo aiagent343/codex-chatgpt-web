@@ -117,6 +117,20 @@ export interface ToolCallRecord {
   completedAt: string | null;
 }
 
+export type ArtifactStatus = "generating" | "verifying" | "ready" | "failed" | "removed";
+export type ArtifactVerificationStatus = "pending" | "passed" | "failed";
+export type ArtifactDownloadDisposition = "attachment" | "inline";
+
+export interface ArtifactLineage {
+  conversationId: string;
+  turnId: string;
+  threadId?: string | null;
+  missionId?: string | null;
+  attemptId?: string | null;
+  operationId?: string | null;
+  verificationId?: string | null;
+}
+
 export interface ArtifactRecord {
   id: string;
   conversationId: string;
@@ -127,9 +141,18 @@ export interface ArtifactRecord {
   mimeType: string;
   sizeBytes: number | null;
   sha256: string | null;
-  status: "generating" | "ready" | "failed";
+  status: ArtifactStatus;
   backend: string | null;
   slideCount: number | null;
+  managedStorageId: string;
+  generator: string | null;
+  generatorVersion: string | null;
+  parser: string | null;
+  parserVersion: string | null;
+  sourceAttachmentIds: string[];
+  verificationStatus: ArtifactVerificationStatus;
+  downloadDisposition: ArtifactDownloadDisposition;
+  lineage: ArtifactLineage;
   error: string | null;
   createdAt: string;
   updatedAt: string;

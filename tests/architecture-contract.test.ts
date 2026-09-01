@@ -26,7 +26,7 @@ const contract = JSON.parse(readFileSync(contractPath, "utf8")) as {
 describe("智罗盘 architecture contract", () => {
   test("pins the public Codex protocol evidence used by the plan", () => {
     expect(contract.contractVersion).toBe(1);
-    expect(contract.status).toBe("INDEPENDENTLY_VERIFIED_CANDIDATE");
+    expect(contract.status).toBe("P1_FORMALLY_INSTALLED");
     expect(contract.productPurpose).toBe("LOCAL_LONG_RUNNING_COMPUTER_ROBOT");
     expect(contract.codexProtocolBaseline.cliVersion).toBe("0.146.1");
     expect(contract.codexProtocolBaseline.clientRequestCount).toBe(90);
@@ -75,6 +75,6 @@ describe("智罗盘 architecture contract", () => {
     for (const invariant of contract.invariants) expect(combined).toContain(invariant);
     expect(combined).toContain("P1 — Markdown 架构文档最小纵向链路");
     expect(combined).toContain("Codex App Server");
-    expect(combined).toContain("44%");
+    expect(combined).toContain("47%");
   });
 });

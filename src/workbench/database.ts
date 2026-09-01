@@ -80,9 +80,18 @@ interface ArtifactRow {
   mime_type: string;
   size_bytes: number | null;
   sha256: string | null;
-  status: "generating" | "ready" | "failed";
+  status: ArtifactRecord["status"];
   backend: string | null;
   slide_count: number | null;
+  managed_storage_id: string;
+  generator: string | null;
+  generator_version: string | null;
+  parser: string | null;
+  parser_version: string | null;
+  source_attachment_ids_json: string;
+  verification_status: ArtifactRecord["verificationStatus"];
+  download_disposition: ArtifactRecord["downloadDisposition"];
+  lineage_json: string;
   error: string | null;
   created_at: string;
   updated_at: string;
@@ -205,9 +214,18 @@ CREATE TABLE IF NOT EXISTS artifacts (
   mime_type TEXT NOT NULL,
   size_bytes INTEGER,
   sha256 TEXT,
-  status TEXT NOT NULL CHECK (status IN ('generating','ready','failed')),
+  status TEXT NOT NULL CHECK (status IN ('generating','verifying','ready','failed','removed')),
   backend TEXT,
   slide_count INTEGER,
+  managed_storage_id TEXT NOT NULL,
+  generator TEXT,
+  generator_version TEXT,
+  parser TEXT,
+  parser_version TEXT,
+  source_attachment_ids_json TEXT NOT NULL DEFAULT '[]',
+  verification_status TEXT NOT NULL DEFAULT 'pending' CHECK (verification_status IN ('pending','passed','failed')),
+  download_disposition TEXT NOT NULL DEFAULT 'attachment' CHECK (download_disposition IN ('attachment','inline')),
+  lineage_json TEXT NOT NULL DEFAULT '{}',
   error TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -306,6 +324,14 @@ function messageFromRow(row: MessageRow): MessageRecord {
 }
 
 function artifactFromRow(row: ArtifactRow): ArtifactRecord {
+  const sourceAttachmentIds = JSON.parse(row.source_attachment_ids_json) as unknown;
+  if (!Array.isArray(sourceAttachmentIds) || !sourceAttachmentIds.every(value => typeof value === "string")) {
+    throw new Error(`Artifact ${row.id} has invalid source attachment lineage`);
+  }
+  const lineage = JSON.parse(row.lineage_json) as unknown;
+  if (!lineage || typeof lineage !== "object" || Array.isArray(lineage)) {
+    throw new Error(`Artifact ${row.id} has invalid lineage`);
+  }
   return {
     id: row.id,
     conversationId: row.conversation_id,
@@ -319,6 +345,15 @@ function artifactFromRow(row: ArtifactRow): ArtifactRecord {
     status: row.status,
     backend: row.backend,
     slideCount: row.slide_count,
+    managedStorageId: row.managed_storage_id,
+    generator: row.generator,
+    generatorVersion: row.generator_version,
+    parser: row.parser,
+    parserVersion: row.parser_version,
+    sourceAttachmentIds,
+    verificationStatus: row.verification_status,
+    downloadDisposition: row.download_disposition,
+    lineage: lineage as ArtifactRecord["lineage"],
     error: row.error,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -382,7 +417,7 @@ export class WorkbenchDatabase {
       this.sqlite.exec("PRAGMA synchronous = FULL");
     }
     this.sqlite.exec(SCHEMA);
-    this.upgradeArtifactTypes();
+    this.upgradeArtifactLedger();
     this.sqlite.transaction(() => {
       this.sqlite.exec(MISSION_SCHEMA);
       this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('schema_version', ?)")
@@ -398,13 +433,20 @@ export class WorkbenchDatabase {
     this.sqlite.close(true);
   }
 
-  private upgradeArtifactTypes(): void {
+  private upgradeArtifactLedger(): void {
     const row = this.sqlite.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='artifacts'")
       .get() as { sql: string } | null;
-    if (!row || row.sql.includes("'markdown'")) return;
+    if (!row) return;
+    const columns = new Set((this.sqlite.query("PRAGMA table_info(artifacts)").all() as Array<{ name: string }>)
+      .map(column => column.name));
+    const requiredColumns = ["managed_storage_id", "generator", "generator_version", "parser", "parser_version",
+      "source_attachment_ids_json", "verification_status", "download_disposition", "lineage_json"];
+    if (row.sql.includes("'markdown'") && row.sql.includes("'verifying'") && row.sql.includes("'removed'")
+      && requiredColumns.every(column => columns.has(column))) return;
+    const value = (column: string, fallback: string): string => columns.has(column) ? column : fallback;
     this.sqlite.transaction(() => {
       this.sqlite.exec(`
-        CREATE TABLE artifacts_type_upgrade (
+        CREATE TABLE artifacts_ledger_upgrade (
           id TEXT PRIMARY KEY,
           conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
           turn_id TEXT NOT NULL,
@@ -414,19 +456,47 @@ export class WorkbenchDatabase {
           mime_type TEXT NOT NULL,
           size_bytes INTEGER,
           sha256 TEXT,
-          status TEXT NOT NULL CHECK (status IN ('generating','ready','failed')),
+          status TEXT NOT NULL CHECK (status IN ('generating','verifying','ready','failed','removed')),
           backend TEXT,
           slide_count INTEGER,
+          managed_storage_id TEXT NOT NULL,
+          generator TEXT,
+          generator_version TEXT,
+          parser TEXT,
+          parser_version TEXT,
+          source_attachment_ids_json TEXT NOT NULL DEFAULT '[]',
+          verification_status TEXT NOT NULL DEFAULT 'pending' CHECK (verification_status IN ('pending','passed','failed')),
+          download_disposition TEXT NOT NULL DEFAULT 'attachment' CHECK (download_disposition IN ('attachment','inline')),
+          lineage_json TEXT NOT NULL DEFAULT '{}',
           error TEXT,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
           UNIQUE(conversation_id, turn_id, id)
         );
-        INSERT INTO artifacts_type_upgrade SELECT * FROM artifacts;
+        INSERT INTO artifacts_ledger_upgrade(
+          id, conversation_id, turn_id, type, filename, absolute_path, mime_type, size_bytes, sha256, status,
+          backend, slide_count, managed_storage_id, generator, generator_version, parser, parser_version,
+          source_attachment_ids_json, verification_status, download_disposition, lineage_json,
+          error, created_at, updated_at
+        ) SELECT
+          id, conversation_id, turn_id, type, filename, absolute_path, mime_type, size_bytes, sha256, status,
+          backend, slide_count,
+          ${value("managed_storage_id", "'artifact/' || conversation_id || '/' || id")},
+          ${value("generator", "backend")},
+          ${value("generator_version", "NULL")},
+          ${value("parser", "CASE type WHEN 'markdown' THEN 'architecture-markdown' ELSE 'presentation-markdown' END")},
+          ${value("parser_version", "'1'")},
+          ${value("source_attachment_ids_json", "'[]'")},
+          ${value("verification_status", "CASE status WHEN 'ready' THEN 'passed' WHEN 'failed' THEN 'failed' ELSE 'pending' END")},
+          ${value("download_disposition", "'attachment'")},
+          ${value("lineage_json", "json_object('conversationId', conversation_id, 'turnId', turn_id)")},
+          error, created_at, updated_at
+        FROM artifacts;
         DROP TABLE artifacts;
-        ALTER TABLE artifacts_type_upgrade RENAME TO artifacts;
+        ALTER TABLE artifacts_ledger_upgrade RENAME TO artifacts;
         CREATE INDEX idx_artifacts_conversation ON artifacts(conversation_id, created_at);
       `);
+      this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('artifact_schema_version', '2')").run();
     })();
   }
 
@@ -462,8 +532,9 @@ export class WorkbenchDatabase {
 
   recoverInterruptedArtifacts(): number {
     const statement = this.sqlite.query(`
-      UPDATE artifacts SET status = 'failed', error = 'Artifact generation was interrupted.', updated_at = ?
-      WHERE status = 'generating'
+      UPDATE artifacts SET status = 'failed', verification_status = 'failed',
+        error = 'Artifact generation was interrupted.', updated_at = ?
+      WHERE status IN ('generating','verifying')
     `);
     try {
       return statement.run(now()).changes;
@@ -701,16 +772,33 @@ export class WorkbenchDatabase {
     filename: string;
     absolutePath: string;
     mimeType: string;
+    managedStorageId?: string;
+    generator?: string | null;
+    generatorVersion?: string | null;
+    parser?: string | null;
+    parserVersion?: string | null;
+    sourceAttachmentIds?: string[];
+    verificationStatus?: ArtifactRecord["verificationStatus"];
+    downloadDisposition?: ArtifactRecord["downloadDisposition"];
+    lineage?: ArtifactRecord["lineage"];
     createdAt?: string;
   }): ArtifactRecord {
     const createdAt = input.createdAt ?? now();
+    const managedStorageId = input.managedStorageId ?? `artifact/${input.conversationId}/${input.id}`;
+    const parser = input.parser ?? (input.type === "markdown" ? "architecture-markdown" : "presentation-markdown");
+    const parserVersion = input.parserVersion ?? "1";
+    const lineage = input.lineage ?? { conversationId: input.conversationId, turnId: input.turnId };
     this.sqlite.query(`
       INSERT INTO artifacts(
         id, conversation_id, turn_id, type, filename, absolute_path, mime_type,
-        status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'generating', ?, ?)
+        status, managed_storage_id, generator, generator_version, parser, parser_version,
+        source_attachment_ids_json, verification_status, download_disposition, lineage_json,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'generating', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(input.id, input.conversationId, input.turnId, input.type, input.filename,
-      input.absolutePath, input.mimeType, createdAt, createdAt);
+      input.absolutePath, input.mimeType, managedStorageId, input.generator ?? null, input.generatorVersion ?? null,
+      parser, parserVersion, JSON.stringify(input.sourceAttachmentIds ?? []), input.verificationStatus ?? "pending",
+      input.downloadDisposition ?? "attachment", JSON.stringify(lineage), createdAt, createdAt);
     return this.getArtifact(input.id)!;
   }
 
@@ -719,9 +807,18 @@ export class WorkbenchDatabase {
     absolutePath?: string;
     sizeBytes?: number | null;
     sha256?: string | null;
-    status?: "generating" | "ready" | "failed";
+    status?: ArtifactRecord["status"];
     backend?: string | null;
     slideCount?: number | null;
+    managedStorageId?: string;
+    generator?: string | null;
+    generatorVersion?: string | null;
+    parser?: string | null;
+    parserVersion?: string | null;
+    sourceAttachmentIds?: string[];
+    verificationStatus?: ArtifactRecord["verificationStatus"];
+    downloadDisposition?: ArtifactRecord["downloadDisposition"];
+    lineage?: ArtifactRecord["lineage"];
     error?: string | null;
   }): ArtifactRecord | null {
     const entries: Array<[string, string | number | null]> = [];
@@ -732,6 +829,15 @@ export class WorkbenchDatabase {
     if (fields.status !== undefined) entries.push(["status", fields.status]);
     if (fields.backend !== undefined) entries.push(["backend", fields.backend]);
     if (fields.slideCount !== undefined) entries.push(["slide_count", fields.slideCount]);
+    if (fields.managedStorageId !== undefined) entries.push(["managed_storage_id", fields.managedStorageId]);
+    if (fields.generator !== undefined) entries.push(["generator", fields.generator]);
+    if (fields.generatorVersion !== undefined) entries.push(["generator_version", fields.generatorVersion]);
+    if (fields.parser !== undefined) entries.push(["parser", fields.parser]);
+    if (fields.parserVersion !== undefined) entries.push(["parser_version", fields.parserVersion]);
+    if (fields.sourceAttachmentIds !== undefined) entries.push(["source_attachment_ids_json", JSON.stringify(fields.sourceAttachmentIds)]);
+    if (fields.verificationStatus !== undefined) entries.push(["verification_status", fields.verificationStatus]);
+    if (fields.downloadDisposition !== undefined) entries.push(["download_disposition", fields.downloadDisposition]);
+    if (fields.lineage !== undefined) entries.push(["lineage_json", JSON.stringify(fields.lineage)]);
     if (fields.error !== undefined) entries.push(["error", fields.error]);
     if (!entries.length) return this.getArtifact(id);
     entries.push(["updated_at", now()]);

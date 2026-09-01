@@ -1,6 +1,6 @@
 # 智罗盘 AI 施工方案
 
-状态：`ACTIVE — P0 FORMALLY_INSTALLED; P1 NEXT`
+状态：`ACTIVE — P0/P1 FORMALLY_INSTALLED; P2 NEXT`
 基线日期：2026-09-01
 目标架构：[ZHILUOPAN_TARGET_ARCHITECTURE.md](./ZHILUOPAN_TARGET_ARCHITECTURE.md)
 
@@ -18,15 +18,16 @@
 
 截至 2026-09-01：
 
-- 施工仓库 HEAD 与正式安装 sourceCommit 均为 `e9669882fbb4fb4edbe2be384f6f0ec3d1f6b43c`；正式 buildId 为 `7c37dac160b6697efb89838309605d3acd6ce674b9611a719c4bd80fb362da56`，bundleId 为 `cccf137692a75e27f62706c78ba1e0d940fe8ee1d053f030b1207be138c88b08`。
+- 施工仓库 HEAD 与正式安装 sourceCommit 均为 `904785ef7650280c000fa7d125faf446d34f2499`；正式 buildId 为 `9ffd46ea6b4398e93a1fee0ce868507633976fc7642a18db55718bf2a9ea06f0`，bundleId 为 `73b84d71df59ab8f0cee4ae3d21267563fc88d9a61551505cdaf338c949a8e7b`。
 - TP-11 正式 Mission `6b3dc7fb-b6de-47b7-9654-cdcf27cc990d` 在同一 Codex thread `01a05aba-3809-7471-8b8e-06bca63ff3fa` 完成两个 durable WORK Turn：Round 1 `exec_json` 的 Stable Completion Barrier 先提交，Round 2 才以 `exec_resume` 自动续轮；两轮各一次 dispatch、单个只读 Operation、unknown/duplicate 均为 0。
 - TP-11 exact final 为 `TP11_TWO_TURN_OK:E966-8427`，deterministic oracle 与 independent high verifier 均 PASS，Mission `COMPLETED`，`FALSE_SUCCESS=0`；正式 maintenance、bootstrap 与 in-app DOM 已回读同一终态。
 - Provider/Workbench 正式端口为 17841/17842；专用 Browser ChatGPT 路由已具有真实 L2 多工具评测证据。
 - 当前 Harness 使用 Codex CLI `0.146.1` 的 `exec --json` / `exec resume`。
 - App Server `0.146.1` schema 已生成并散列，但尚未接入运行时。
 - 输入附件已有文本类纵向能力和 L2 证据；Office/PDF/ZIP 摄取仍不完整。
-- 输出产物正式版已有 PPTX 与 Markdown 代码路径，但 Markdown 架构文档仍未取得全新正式生成、登记、下载、刷新与 verifier 纵向证据，因此 P1 仍是下一施工阶段。
-- 最近一次独立验证 fixture 被 `PPTX` 字样污染，正确地以 `FAILED_TERMINAL` 结束；没有出现错误成功，但暴露了产物意图识别过宽问题。
+- TP-12 正式 Mission `b9dd58e5-18a2-4d9e-9876-db81a29a68cb` 在全新隔离 thread `01a05bc6-fb40-71d2-b720-1bf257b8e47e` 完成一个且仅一个 WORK Turn；dispatch `570608d3-37c1-47c8-87f8-0256e85642a5` 已 `SETTLED` 且仅派发一次，Operation=0、unknown=0、duplicate=0。
+- TP-12 managed Markdown artifact `e40a214b-065f-4932-bb52-1cb789177c0b` 为 `READY`，3967 bytes，SHA-256 `c71e886e66629fa4e58f5dd34582af067234df6acc887c14bc5aa2a6fe157527`；两次独立下载、SQLite registry 和新会话刷新重建的字节/哈希一致。
+- TP-12 架构章节 deterministic oracle 与 independent high verification `3f3b1e61-1c3d-496a-b541-313bb8e0c84d` 均 PASS；Mission `COMPLETED`、provider=`browser_chatgpt`、远程 OpenAI API=0、`FALSE_SUCCESS=0`。因此 P1 已正式安装，P2 是下一施工阶段。
 - 架构基线独立 high 审查 Mission `c3467dd2-b497-4a36-9302-d72bc94ce200` 在同一 thread 完成 6 对只读工具调用后以 `FAILED_TERMINAL` 结束。路径补证命令将 `$_` 变为 `$`，PowerShell 输出错误但退出码为 0；verifier 连续拒绝旧证据并耗尽有界 repair budget。`FALSE_SUCCESS=0`，但 P0 不能宣告完成。
 - 修正 fixture 对 `documents` 对象形状的说明后，正式 high Mission `d41ab41e-2485-4ebf-a600-63726a0c6925` 在 thread `01a05532-c2f6-78a0-8b84-75190f269056` 完成 5/5 工具对；失败的 `$_` 命令没有重复派发，同一 repair sequence 改用命名变量补齐三个路径 `True`。最终 independent verifier PASS、Mission COMPLETED、重复 Operation=0、写操作=0、`FALSE_SUCCESS=0`。
 
@@ -49,7 +50,7 @@
 
 ### P1 — Markdown 架构文档最小纵向链路
 
-状态：`NEXT`
+状态：`FORMALLY_INSTALLED`
 
 范围：
 
@@ -62,9 +63,11 @@
 
 退出门：正式 17842 请求一次用户输入；`provider=browser_chatgpt`；远程 OpenAI API 调用 0；同一 thread；生成/登记/验证 Operation 不重复；下载字节哈希一致；架构章节 oracle 全过；独立 high verifier PASS；Mission COMPLETED；`FALSE_SUCCESS=0`。
 
+正式证据：提交 `904785ef7650280c000fa7d125faf446d34f2499` 已通过 targeted 32/32（121 assertions）、full serial 1093/1093（13852 assertions）、两套 typecheck、runtime build、diff-check、secret scan、package、packaged smoke、rollback validation、隐藏安装与安装后 A/B/C/SQLite/DOM/窗口门。全新 TP-12 r7 Mission 只产生一个 Markdown requirement 和一个 `READY` artifact；两次下载与刷新重建均匹配 registry SHA-256，deterministic oracle 与 independent high verifier PASS，`FALSE_SUCCESS=0`。P1 退出门闭合。
+
 ### P2 — 通用 Artifact Ledger 与 lineage
 
-状态：`PLANNED`
+状态：`NEXT`
 
 范围：
 

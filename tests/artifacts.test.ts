@@ -238,6 +238,46 @@ describe("Markdown architecture artifact generation", () => {
     database.close();
   });
 
+  test("persists generic Artifact Ledger metadata across restart", async () => {
+    const data = root();
+    const databasePath = join(data, "workbench.sqlite");
+    let database = new WorkbenchDatabase(databasePath);
+    const owner = conversation(database);
+    const turnId = crypto.randomUUID();
+    let service = new ArtifactService(database, join(data, "artifacts"));
+    const prepared = service.prepare(owner.id, turnId, "markdown");
+    expect(database.getArtifact(prepared.artifactId)).toMatchObject({
+      managedStorageId: `artifact/${owner.id}/${prepared.artifactId}`,
+      generator: null,
+      generatorVersion: null,
+      parser: "architecture-markdown",
+      parserVersion: "1",
+      sourceAttachmentIds: [],
+      verificationStatus: "pending",
+      downloadDisposition: "attachment",
+      lineage: { conversationId: owner.id, turnId },
+    });
+    const completed = await service.finishFromAssistant(prepared, architectureMarkdown());
+    expect(completed.record).toMatchObject({
+      generator: "deterministic-markdown",
+      generatorVersion: "1",
+      parser: "architecture-markdown",
+      parserVersion: "1",
+      verificationStatus: "passed",
+    });
+    database.close();
+
+    database = new WorkbenchDatabase(databasePath);
+    expect(database.getArtifact(prepared.artifactId)).toMatchObject({
+      managedStorageId: `artifact/${owner.id}/${prepared.artifactId}`,
+      sourceAttachmentIds: [],
+      downloadDisposition: "attachment",
+      lineage: { conversationId: owner.id, turnId },
+      verificationStatus: "passed",
+    });
+    database.close();
+  });
+
   test("fails closed and removes unregistered files for an invalid architecture document", async () => {
     const data = root();
     const database = new WorkbenchDatabase(join(data, "workbench.sqlite"));
@@ -270,6 +310,60 @@ describe("Markdown architecture artifact generation", () => {
     const schema = database.sqlite.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='artifacts'")
       .get() as { sql: string };
     expect(schema.sql).toContain("'markdown'");
+    database.close();
+  });
+
+  test("upgrades P1 artifact rows into the generic ledger without losing authority", () => {
+    const data = root();
+    const databasePath = join(data, "workbench.sqlite");
+    const conversationId = crypto.randomUUID();
+    const artifactId = crypto.randomUUID();
+    const turnId = crypto.randomUUID();
+    const legacy = new BunDatabase(databasePath, { create: true });
+    legacy.exec(`CREATE TABLE conversations (
+      id TEXT PRIMARY KEY, title TEXT NOT NULL, cwd TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL,
+      status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_turn_at TEXT,
+      last_response TEXT, archived INTEGER NOT NULL DEFAULT 0, imported INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE artifacts (
+        id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        turn_id TEXT NOT NULL, type TEXT NOT NULL CHECK (type IN ('pptx','markdown')), filename TEXT NOT NULL,
+        absolute_path TEXT NOT NULL, mime_type TEXT NOT NULL, size_bytes INTEGER, sha256 TEXT,
+        status TEXT NOT NULL CHECK (status IN ('generating','ready','failed')), backend TEXT, slide_count INTEGER,
+        error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(conversation_id, turn_id, id));`);
+    const timestamp = "2026-09-01T00:00:00.000Z";
+    legacy.query(`INSERT INTO conversations(
+      id,title,cwd,model,effort,status,created_at,updated_at,archived,imported
+    ) VALUES (?,?,?,?,?,'idle',?,?,0,0)`).run(
+      conversationId, "legacy", data, "chatgpt-web/medium", "high", timestamp, timestamp,
+    );
+    legacy.query(`INSERT INTO artifacts(
+      id,conversation_id,turn_id,type,filename,absolute_path,mime_type,size_bytes,sha256,status,
+      backend,slide_count,error,created_at,updated_at
+    ) VALUES (?,?,?,?,?,?,?,?,?,'ready',?,NULL,NULL,?,?)`).run(
+      artifactId, conversationId, turnId, "markdown", "architecture.md", join(data, "architecture.md"),
+      MARKDOWN_MIME, 17, "a".repeat(64), "deterministic-markdown", timestamp, timestamp,
+    );
+    legacy.close();
+
+    const database = new WorkbenchDatabase(databasePath);
+    expect(database.getArtifact(artifactId)).toMatchObject({
+      id: artifactId,
+      conversationId,
+      turnId,
+      type: "markdown",
+      status: "ready",
+      sha256: "a".repeat(64),
+      managedStorageId: `artifact/${conversationId}/${artifactId}`,
+      generator: "deterministic-markdown",
+      parser: "architecture-markdown",
+      parserVersion: "1",
+      sourceAttachmentIds: [],
+      verificationStatus: "passed",
+      downloadDisposition: "attachment",
+      lineage: { conversationId, turnId },
+    });
+    expect(database.getMeta("artifact_schema_version")).toBe("2");
+    expect(database.integrityCheck()).toBe("ok");
     database.close();
   });
 });

@@ -5,7 +5,7 @@
 
 ## 1. 总体完成度
 
-加权完成度：**44%**。
+加权完成度：**47%**。
 
 这表示基础 Provider、同 thread 运行、持久化和安装恢复已经形成产品骨架，但距离“公开行为高保真 Codex/OpenAI 工作台”仍有明显差距，尤其是 App Server 协议、通用产物链路、Office/PDF/ZIP、完整审批和 Codex 式信息架构。
 
@@ -14,17 +14,17 @@
 | Codex Harness / App Server 对齐 | 12% | 20% | 2.4% |
 | 长期 Mission 工作流 | 12% | 65% | 7.8% |
 | Browser ChatGPT Provider | 10% | 80% | 8.0% |
-| 工作台信息架构 | 10% | 40% | 4.0% |
+| 工作台信息架构 | 10% | 45% | 4.5% |
 | 上传附件 | 8% | 30% | 2.4% |
-| 生成附件 / 下载 | 10% | 20% | 2.0% |
-| 文档 / Office / PDF / ZIP | 8% | 8% | 0.6% |
-| 持久化 / 恢复 | 10% | 65% | 6.5% |
+| 生成附件 / 下载 | 10% | 35% | 3.5% |
+| 文档 / Office / PDF / ZIP | 8% | 12% | 1.0% |
+| 持久化 / 恢复 | 10% | 70% | 7.0% |
 | 审批 / 沙箱 / 安全 | 7% | 30% | 2.1% |
-| Oracle / Verifier / Evals | 7% | 60% | 4.2% |
+| Oracle / Verifier / Evals | 7% | 65% | 4.6% |
 | 隐藏运行 / 安装恢复 | 3% | 75% | 2.3% |
 | 维护进展 / 可观测性 | 3% | 65% | 2.0% |
 
-四舍五入后总计 44%。本次只把 TP-11 正式证明覆盖的 durable two-turn、屏障、oracle/verifier 和隐藏安装能力各上调一个保守档位；App Server、审批、通用 Artifact 和 Office/PDF/ZIP 等缺口未加分。每个重大安装里程碑重新计算；不得通过修改权重掩盖缺口。
+四舍五入后总计 47%。本次只把 TP-12 正式证明覆盖的 Markdown 生成/下载、artifact 卡片、刷新重建、结构 oracle 和独立 verifier 各上调一个保守档位；App Server、审批、通用 Artifact lineage 和 Office/PDF/ZIP 等缺口未加分。每个重大安装里程碑重新计算；不得通过修改权重掩盖缺口。
 
 ## 2. 详细矩阵
 
@@ -44,19 +44,19 @@
 | 工作台详情 | owner/lease/checkpoint/ledger/verifier/风险 | 后台状态部分可查 | PARTIAL | 右侧详情和完整 lineage 尚未闭环 | P2 | 活动与历史 lease 不混淆 |
 | 上传文本附件 | 上传、解析、引用和持久卡片 | 文本附件已有真实 L2 fixture | PARTIAL | 格式/安全矩阵、UI 操作和连续评测不足 | P1 | 正式上传→读取证据→刷新重建 |
 | Office/PDF 输入 | 文件可被解析并保留页/表/幻灯片来源 | 无完整正式纵向证据 | GAP | DOCX/PDF/XLSX/PPTX/ZIP 安全解析缺失 | P2 | 损坏/宏/traversal fail closed |
-| 生成 Markdown | 生成文件、预览、下载、修订 | e966988 正式安装字节包含生成路径，但尚无全新安装版纵向 Mission | NOT_COUNTED_INSTALLED_UNVERIFIED | 意图识别污染、正式 artifact verifier 未通过 | P0 | 全新 fixture 生成→登记→下载→刷新→验证 |
+| 生成 Markdown | 生成文件、预览、下载、修订 | 904785e 正式 TP-12 r7 单一 WORK Turn 生成一个 `READY` managed Markdown；两次下载与刷新重建字节/哈希一致，结构 oracle 和 independent high verifier PASS | STRONG_PARTIAL | 修订、预览和通用 lineage 尚未闭环 | P0 | 修订后保留 lineage，旧版本可审计且下载哈希一致 |
 | 生成 PPTX | 生成并下载演示文稿 | 正式 Artifact Service 已生成 PPTX | PARTIAL | 通用 lineage、预览和意图选择不完整 | P1 | 显式格式唯一选择、下载哈希一致 |
 | 生成 DOCX/PDF/XLSX/ZIP | 可创建、预览、下载和继续修改 | 无正式能力 | GAP | 生成器、解析/渲染 verifier、安全门缺失 | P2 | 各格式独立解析/渲染与安全 fixture |
-| Artifact Ledger | 受管存储、哈希、MIME、lineage、下载 | artifacts 表、受管路径、SHA-256、下载卡片 | PARTIAL | 通用 source ids、verification、lineage、孤儿恢复缺失 | P0 | registry/字节/哈希/关联逐项一致 |
-| 持久化重建 | history、状态和事件在重连后可恢复 | SQLite WAL、bootstrap、SSE、stale reconciliation；TP-11 sequence/authority/barrier/两次 dispatch 与 final 均可重读 | PARTIAL | App Server 历史、所有 Item/Approval/Artifact 未全覆盖 | P1 | Runtime 重启和页面刷新状态等价 |
+| Artifact Ledger | 受管存储、哈希、MIME、lineage、下载 | TP-12 证明 registry ID、受管路径、MIME/bytes/SHA-256、下载卡片和刷新重建一致 | PARTIAL | 通用 source ids、verification、lineage、孤儿恢复和移除态缺失 | P0 | registry/字节/哈希/关联逐项一致 |
+| 持久化重建 | history、状态和事件在重连后可恢复 | SQLite WAL、bootstrap、SSE、stale reconciliation；TP-11 durable sequence 可重读，TP-12 artifact 在新会话刷新后按 registry 精确重建 | PARTIAL | App Server 历史、所有 Item/Approval/Artifact 事件未全覆盖 | P1 | Runtime 重启和 SSE 重连后状态等价 |
 | Compaction | 长上下文压缩保持 thread 连续 | 依赖 Codex CLI 内部上下文 | GAP | compaction 事件、checkpoint 和 verifier 证据不足 | P2 | L5 长上下文/断线/compaction fixture |
 | 审批 | command/file/permissions/MCP/user input 请求可见可决策 | Mission 有人工门概念 | GAP | 未覆盖 App Server server-request 生命周期 | P1 | 请求/决定/resolved 全链持久化 |
 | 沙箱与权限 | OS sandbox + approval policy；审批不扩大边界 | Codex 启动参数与本地边界存在 | PARTIAL | UI/策略映射、权限差异和审计不足 | P1 | 无审批越界；附件提示注入不改变授权 |
-| Oracle/Verifier | Evals、确定性事实和独立判定 | TP-11 exact oracle、canonical Round 1 authority 与 independent high verifier 均 PASS；Mission 仅此后 COMPLETED | PARTIAL | 产物/复杂恢复 oracle 仍需扩展 | P0 | 错误成功=0，证据缺口必失败 |
+| Oracle/Verifier | Evals、确定性事实和独立判定 | TP-11 exact oracle 与 TP-12 Markdown 结构/字节 oracle、independent high verifier 均 PASS；Mission 仅此后 COMPLETED | PARTIAL | Office/PDF、复杂恢复和通用 lineage oracle 仍需扩展 | P0 | 错误成功=0，证据缺口必失败 |
 | Verifier repair | 失败证据应触发新策略并复用有效结果 | e966988 正式字节已包含 PowerShell ErrorRecord 不可信证据与 no-progress 修复；candidate gates、package/smoke/install 均通过 | PARTIAL | 尚缺一个全新安装版 ErrorRecord/no-progress 缺陷回归 | P0 | 安全失败后用不同只读策略补证，旧 Operation 不重派 |
 | 无干扰运行 | 后台任务不抢焦点 | hidden launcher/runtime 流程和窗口巡检 | STRONG_PARTIAL | 长 turn 15 秒窗口门需持续回归 | P1 | 精确进程树 visibleOwnedWindowCount=0 |
-| 安装与恢复 | 可恢复客户端和长期任务 | e966988 已由 rollback/package/smoke/hidden install 正式闭环；双 manifest、A/B/C、SQLite、lock 与窗口门一致 | PARTIAL | 专用 Chrome 生命周期隔离仍需长期 soak | P1 | 多次升级/回滚后 Chrome 与 provenance 持续一致 |
-| 维护状态 | 长任务和维护进展可观察 | maintenance API、run/event 去重、bootstrap 与 TP-11 in-app DOM 中央卡一致 | PARTIAL | 左侧系统施工可见性与更多阶段证据待完善 | P2 | 刷新后中央卡与左侧活动状态一致 |
+| 安装与恢复 | 可恢复客户端和长期任务 | 904785e 已由 rollback/package/smoke/hidden install 正式闭环；双 manifest、A/B/C、SQLite、lock 与窗口门一致 | PARTIAL | 专用 Chrome 生命周期隔离仍需长期 soak | P1 | 多次升级/回滚后 Chrome 与 provenance 持续一致 |
+| 维护状态 | 长任务和维护进展可观察 | maintenance API、run/event 去重、bootstrap 与 TP-11/TP-12 in-app DOM 中央卡一致 | PARTIAL | 左侧系统施工可见性与更多阶段证据待完善 | P2 | 刷新后中央卡与左侧活动状态一致 |
 
 ## 3. 公开协议覆盖清单
 
@@ -92,7 +92,9 @@
 
 TP-11 正式安装证据：sourceCommit `e9669882fbb4fb4edbe2be384f6f0ec3d1f6b43c`，buildId `7c37dac160b6697efb89838309605d3acd6ce674b9611a719c4bd80fb362da56`，Mission `6b3dc7fb-b6de-47b7-9654-cdcf27cc990d`，conversation `d80d9ee1-6c7b-47de-98bf-e6826d59f43a`，sequence `a27ea72a-ee22-4a7b-810b-b19eb5df9341`，thread `01a05aba-3809-7471-8b8e-06bca63ff3fa`。外部提交数为 1，WORK Turn 为 2（`EXTERNAL_HUMAN`、`AUTOMATIC_CONTINUATION`）；Round 1 barrier `6f9940a9-3214-40ce-b772-e0874c76a85e` 在 Round 2 创建前提交，两轮 dispatch 各 1 且 `SETTLED`，Operation 仅 1 个且 `READ_ONLY/COMPLETED`，duplicate/unknown 均为 0。exact final `TP11_TWO_TURN_OK:E966-8427`；verification `8d100a84-3483-4497-9e92-ac0990812a20` 为 PASS；Mission `COMPLETED`，`FALSE_SUCCESS=0`。
 
-早期 Mission `c3467dd2-b497-4a36-9302-d72bc94ce200` 因无效路径证据 fail closed。纠正 fixture 后，Mission `d41ab41e-2485-4ebf-a600-63726a0c6925` 在同一 thread 完成 5/5 只读工具对，并通过 independent high verifier：`USER_INPUT_COUNT=1`、provider=browser_chatgpt、重复 Operation=0、写操作=0、Mission COMPLETED、`FALSE_SUCCESS=0`。因此架构合同先成为独立验证过的候选基线；TP-11 又把 durable two-turn 与安装证据闭合后，`44%` 仍只统计正式已部署且被对应正式回归证明的能力，已安装但尚无纵向 fixture 的 Markdown 路径仍不加分。
+TP-12/P1 正式安装证据：sourceCommit `904785ef7650280c000fa7d125faf446d34f2499`，buildId `9ffd46ea6b4398e93a1fee0ce868507633976fc7642a18db55718bf2a9ea06f0`，bundleId `73b84d71df59ab8f0cee4ae3d21267563fc88d9a61551505cdaf338c949a8e7b`。全新 r7 conversation `f5158b0a-b951-474d-b416-f0b7d66a60cd`、Mission `b9dd58e5-18a2-4d9e-9876-db81a29a68cb`、thread `01a05bc6-fb40-71d2-b720-1bf257b8e47e`、sequence `ded5c5b1-2ac9-4a79-ba3a-48e59b15d2ea`、lineage `CONTRACT_62D27BEAE566`。外部提交数为 1，WORK Turn 为 1；dispatch `570608d3-37c1-47c8-87f8-0256e85642a5` 仅一次且 `SETTLED`，Operation=0、duplicate=0、unknown=0。managed Markdown artifact `e40a214b-065f-4932-bb52-1cb789177c0b` 为 `READY`，3967 bytes，SHA-256 `c71e886e66629fa4e58f5dd34582af067234df6acc887c14bc5aa2a6fe157527`；两次独立下载、registry 和新会话刷新重建一致。assistant final 恰好一个 H1、六个有序 H2；verification `3f3b1e61-1c3d-496a-b541-313bb8e0c84d` PASS；Mission `COMPLETED`，provider=`browser_chatgpt`，remote OpenAI API=0，`FALSE_SUCCESS=0`。
+
+早期 Mission `c3467dd2-b497-4a36-9302-d72bc94ce200` 因无效路径证据 fail closed。纠正 fixture 后，Mission `d41ab41e-2485-4ebf-a600-63726a0c6925` 在同一 thread 完成 5/5 只读工具对，并通过 independent high verifier：`USER_INPUT_COUNT=1`、provider=browser_chatgpt、重复 Operation=0、写操作=0、Mission COMPLETED、`FALSE_SUCCESS=0`。因此架构合同先成为独立验证过的候选基线；TP-11 闭合 durable two-turn，TP-12 闭合 Markdown 正式纵向链路后，`47%` 仍只统计正式已部署且被对应正式回归证明的能力，通用 Artifact lineage 与 Office/PDF/ZIP 等缺口不加分。
 
 产品目的为 `LOCAL_LONG_RUNNING_COMPUTER_ROBOT`。深度研究、公开网页和 Browser ChatGPT 的报告只能补充外部设计证据；本机 App Server schema、Harness 事件、SQLite、受管字节、oracle 和 independent verifier 才能推动矩阵状态。当前 GitHub 交付目标为经 `gh repo view` 证明 `isPrivate=true` 的 `aiagent343/codex-chatgpt-web`；私有推送不替代正式安装证据。
 

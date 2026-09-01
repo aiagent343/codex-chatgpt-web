@@ -148,6 +148,9 @@ export class ArtifactService {
         absolutePath: assertArtifactPath(this.root, result.absolutePath),
         status: "failed",
         backend: result.backend,
+        generator: result.backend,
+        generatorVersion: "1",
+        verificationStatus: "failed",
         error: result.error?.slice(0, 2_000) || "Artifact generation failed",
       });
     }
@@ -165,6 +168,9 @@ export class ArtifactService {
       sha256: validation.sha256,
       status: "ready",
       backend: result.backend,
+      generator: result.backend,
+      generatorVersion: "1",
+      verificationStatus: "passed",
       slideCount: validation.slideCount,
       error: null,
     });
@@ -193,6 +199,9 @@ export class ArtifactService {
         sha256: generated.validation.sha256,
         status: "ready",
         backend: generated.backend,
+        generator: generated.backend,
+        generatorVersion: "1",
+        verificationStatus: "passed",
         slideCount: generated.validation.slideCount,
         error: null,
       });
@@ -200,7 +209,9 @@ export class ArtifactService {
       return { record, displayText: extracted.displayText };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.database.updateArtifact(prepared.artifactId, { status: "failed", error: message.slice(0, 2_000) });
+      this.database.updateArtifact(prepared.artifactId, {
+        status: "failed", verificationStatus: "failed", error: message.slice(0, 2_000),
+      });
       throw error;
     }
   }
@@ -230,6 +241,9 @@ export class ArtifactService {
         sha256: parsed.validation.sha256,
         status: "ready",
         backend: "deterministic-markdown",
+        generator: "deterministic-markdown",
+        generatorVersion: "1",
+        verificationStatus: "passed",
         slideCount: null,
         error: null,
       });
@@ -245,7 +259,9 @@ export class ArtifactService {
   failIfPending(prepared: PreparedArtifact, reason: string): ArtifactRecord | null {
     const current = this.database.getArtifact(prepared.artifactId);
     if (!current || current.status !== "generating") return current;
-    return this.database.updateArtifact(prepared.artifactId, { status: "failed", error: reason.slice(0, 2_000) });
+    return this.database.updateArtifact(prepared.artifactId, {
+      status: "failed", verificationStatus: "failed", error: reason.slice(0, 2_000),
+    });
   }
 
   cleanup(prepared: PreparedArtifact): void {
