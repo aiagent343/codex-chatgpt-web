@@ -616,6 +616,128 @@ describe("App Server read-only shadow handshake", () => {
     })).toThrow("snapshot projection failed");
   });
 
+  test("projects thread closure only at a stable read-only lifecycle boundary", () => {
+    expect(initializedHandshake().observeServerMessage({
+      method: "thread/closed",
+      params: { threadId: "thread-1" },
+    }).internalSnapshot).toEqual({
+      kind: "THREAD_CLOSED_SNAPSHOT",
+      threadId: "thread-1",
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+      mayCompleteMission: false,
+    });
+
+    const active = initializedHandshake();
+    active.observeServerMessage({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } },
+    });
+    expect(() => active.observeServerMessage({
+      method: "thread/closed",
+      params: { threadId: "thread-1" },
+    })).toThrow("out-of-order thread/closed with active turn");
+    expect(active.integrity).toMatchObject({ activeTurns: 1, reordered: 1 });
+
+    expect(() => initializedHandshake().observeServerMessage({
+      method: "thread/closed",
+      params: { threadId: "" },
+    })).toThrow("snapshot projection failed");
+  });
+
+  test("decodes pinned token usage only for the associated active turn", () => {
+    const usage = initializedHandshake();
+    usage.observeServerMessage({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } },
+    });
+    const observed = usage.observeServerMessage({
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        tokenUsage: {
+          last: {
+            cachedInputTokens: 10,
+            inputTokens: 20,
+            outputTokens: 30,
+            reasoningOutputTokens: 40,
+            totalTokens: 100,
+          },
+          total: {
+            cacheWriteInputTokens: 5,
+            cachedInputTokens: 110,
+            inputTokens: 120,
+            outputTokens: 130,
+            reasoningOutputTokens: 140,
+            totalTokens: 500,
+          },
+          modelContextWindow: 200_000,
+        },
+      },
+    });
+    expect(observed.internalSnapshot).toEqual({
+      kind: "THREAD_TOKEN_USAGE_SNAPSHOT",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      last: {
+        cacheWriteInputTokens: 0,
+        cachedInputTokens: 10,
+        inputTokens: 20,
+        outputTokens: 30,
+        reasoningOutputTokens: 40,
+        totalTokens: 100,
+      },
+      total: {
+        cacheWriteInputTokens: 5,
+        cachedInputTokens: 110,
+        inputTokens: 120,
+        outputTokens: 130,
+        reasoningOutputTokens: 140,
+        totalTokens: 500,
+      },
+      modelContextWindow: 200_000,
+      shadowOnly: true,
+      mayDriveSideEffects: false,
+      mayCompleteMission: false,
+    });
+    if (observed.internalSnapshot?.kind !== "THREAD_TOKEN_USAGE_SNAPSHOT") {
+      throw new Error("expected token usage snapshot");
+    }
+    expect(Object.isFrozen(observed.internalSnapshot.last)).toBe(true);
+    expect(Object.isFrozen(observed.internalSnapshot.total)).toBe(true);
+
+    expect(() => initializedHandshake().observeServerMessage({
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-orphan",
+        tokenUsage: {
+          last: { cachedInputTokens: 0, inputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0 },
+          total: { cachedInputTokens: 0, inputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0 },
+          modelContextWindow: null,
+        },
+      },
+    })).toThrow("out-of-order thread/tokenUsage/updated: inactive turn turn-orphan");
+
+    const malformed = initializedHandshake();
+    malformed.observeServerMessage({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } },
+    });
+    expect(() => malformed.observeServerMessage({
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        tokenUsage: {
+          last: { cachedInputTokens: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+          total: { cachedInputTokens: 0, inputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0 },
+        },
+      },
+    })).toThrow("snapshot projection failed");
+  });
+
   test("decodes all pinned item delta notifications as correlated inert snapshots", () => {
     const cases = [
       {

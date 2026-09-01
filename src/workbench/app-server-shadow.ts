@@ -138,7 +138,34 @@ export interface AppServerShadowInternalEvent {
   readonly mayCompleteMission: false;
 }
 
+export interface AppServerTokenUsageBreakdownProjection {
+  readonly cacheWriteInputTokens: number;
+  readonly cachedInputTokens: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly reasoningOutputTokens: number;
+  readonly totalTokens: number;
+}
+
 export type AppServerShadowInternalSnapshot =
+  | Readonly<{
+    kind: "THREAD_CLOSED_SNAPSHOT";
+    threadId: string;
+    shadowOnly: true;
+    mayDriveSideEffects: false;
+    mayCompleteMission: false;
+  }>
+  | Readonly<{
+    kind: "THREAD_TOKEN_USAGE_SNAPSHOT";
+    threadId: string;
+    turnId: string;
+    last: AppServerTokenUsageBreakdownProjection;
+    total: AppServerTokenUsageBreakdownProjection;
+    modelContextWindow: number | null;
+    shadowOnly: true;
+    mayDriveSideEffects: false;
+    mayCompleteMission: false;
+  }>
   | Readonly<{
     kind: "WARNING_SNAPSHOT";
     message: string;
@@ -343,6 +370,9 @@ const ITEM_DELTA_CHANNEL_BY_METHOD = Object.freeze({
 } as const);
 const TURN_CORRELATED_DIAGNOSTIC_NOTIFICATION_SET: ReadonlySet<ShadowNotificationMethod> = new Set([
   "error", "model/rerouted", "model/verification",
+]);
+const TURN_CORRELATED_USAGE_NOTIFICATION_SET: ReadonlySet<ShadowNotificationMethod> = new Set([
+  "thread/tokenUsage/updated",
 ]);
 const CODEX_ERROR_CODE_SET: ReadonlySet<string> = new Set([
   "contextWindowExceeded", "sessionBudgetExceeded", "usageLimitExceeded", "serverOverloaded",
@@ -635,6 +665,24 @@ function projectCodexErrorInfo(value: unknown): Readonly<{
   throw new Error("codexErrorInfo object variant is not pinned");
 }
 
+function projectTokenUsageBreakdown(
+  value: unknown,
+  key: string,
+): AppServerTokenUsageBreakdownProjection {
+  if (!isRecord(value)) throw new Error(`${key} token usage must be an object`);
+  const cacheWriteInputTokens = value.cacheWriteInputTokens === undefined
+    ? 0
+    : integerField(value, "cacheWriteInputTokens");
+  return Object.freeze({
+    cacheWriteInputTokens,
+    cachedInputTokens: integerField(value, "cachedInputTokens"),
+    inputTokens: integerField(value, "inputTokens"),
+    outputTokens: integerField(value, "outputTokens"),
+    reasoningOutputTokens: integerField(value, "reasoningOutputTokens"),
+    totalTokens: integerField(value, "totalTokens"),
+  });
+}
+
 function projectThread(value: unknown): AppServerThreadProjection {
   if (!isRecord(value)) throw new Error("thread must be an object");
   const status = projectPinnedThreadStatus(value.status);
@@ -844,6 +892,15 @@ function projectShadowSnapshot(
   method: ShadowNotificationMethod,
   params: Readonly<Record<string, unknown>>,
 ): AppServerShadowInternalSnapshot | null {
+  if (method === "thread/closed") {
+    return Object.freeze({
+      kind: "THREAD_CLOSED_SNAPSHOT" as const,
+      threadId: stringField(params, "threadId", true),
+      shadowOnly: true as const,
+      mayDriveSideEffects: false as const,
+      mayCompleteMission: false as const,
+    });
+  }
   if (method === "warning") {
     const threadIdValue = params.threadId;
     if (threadIdValue !== undefined && threadIdValue !== null
@@ -873,7 +930,8 @@ function projectShadowSnapshot(
   }
   if (method !== "turn/diff/updated" && method !== "turn/plan/updated"
     && !ITEM_CORRELATED_NOTIFICATION_SET.has(method)
-    && !TURN_CORRELATED_DIAGNOSTIC_NOTIFICATION_SET.has(method)) return null;
+    && !TURN_CORRELATED_DIAGNOSTIC_NOTIFICATION_SET.has(method)
+    && !TURN_CORRELATED_USAGE_NOTIFICATION_SET.has(method)) return null;
   const threadId = stringField(params, "threadId", true);
   const turnId = stringField(params, "turnId", true);
   const common = {
@@ -883,6 +941,21 @@ function projectShadowSnapshot(
     mayDriveSideEffects: false as const,
     mayCompleteMission: false as const,
   };
+  if (method === "thread/tokenUsage/updated") {
+    const tokenUsage = recordField(params, "tokenUsage");
+    const contextWindowValue = tokenUsage.modelContextWindow;
+    if (contextWindowValue !== undefined && contextWindowValue !== null
+      && !Number.isSafeInteger(contextWindowValue)) {
+      throw new Error("modelContextWindow must be a safe integer or null");
+    }
+    return Object.freeze({
+      kind: "THREAD_TOKEN_USAGE_SNAPSHOT" as const,
+      ...common,
+      last: projectTokenUsageBreakdown(tokenUsage.last, "last"),
+      total: projectTokenUsageBreakdown(tokenUsage.total, "total"),
+      modelContextWindow: contextWindowValue === undefined ? null : contextWindowValue as number | null,
+    });
+  }
   if (method === "error") {
     const error = recordField(params, "error");
     const additionalDetailsValue = error.additionalDetails;
@@ -1370,6 +1443,15 @@ export class AppServerShadowHandshake {
   }
 
   private trackLifecycle(method: ShadowNotificationMethod, params: Record<string, unknown>): void {
+    if (method === "thread/closed") {
+      const threadId = requiredString(params, "threadId");
+      if (!threadId) return this.reordered("App Server out-of-order thread/closed: missing identity");
+      const activeTurnPrefix = `${threadId}\u0000`;
+      if ([...this.activeTurnKeys].some(key => key.startsWith(activeTurnPrefix))) {
+        return this.reordered(`App Server out-of-order thread/closed with active turn: ${threadId}`);
+      }
+      return;
+    }
     if (method === "turn/started" || method === "turn/completed") {
       const threadId = requiredString(params, "threadId");
       const turnId = nestedId(params, "turn");
@@ -1406,6 +1488,16 @@ export class AppServerShadowHandshake {
       return;
     }
     if (method === "turn/diff/updated" || method === "turn/plan/updated") {
+      const threadId = requiredString(params, "threadId");
+      const turnId = requiredString(params, "turnId");
+      if (!threadId || !turnId) return this.reordered(`App Server out-of-order ${method}: missing identity`);
+      const turnKey = `${threadId}\u0000${turnId}`;
+      if (!this.activeTurnKeys.has(turnKey)) {
+        return this.reordered(`App Server out-of-order ${method}: inactive turn ${turnId}`);
+      }
+      return;
+    }
+    if (TURN_CORRELATED_USAGE_NOTIFICATION_SET.has(method)) {
       const threadId = requiredString(params, "threadId");
       const turnId = requiredString(params, "turnId");
       if (!threadId || !turnId) return this.reordered(`App Server out-of-order ${method}: missing identity`);
