@@ -14,7 +14,7 @@ const desktopIdentity = Object.freeze({
   selectedEventSha256: "F85912EA57735FEF6ADFB5CA5CFF8A0A62821BCB6FA2B45FE613F46615BCB530",
 });
 const combinedSchemaBytes = encoder.encode('{"z":1,"a":{"y":2,"x":3}}\n');
-const v2SchemaBytes = encoder.encode('{"definitions":{"Turn":{"type":"object"}},"version":2}\n');
+const v2SchemaBytes = encoder.encode('{"definitions":{"Turn":{"type":"object"}},"modes":["aa","bb"],"version":2}\n');
 const ledger: Tp14CandidateLedgerSnapshot = Object.freeze({
   totalMissions: 8,
   totalDispatches: 18,
@@ -23,17 +23,20 @@ const ledger: Tp14CandidateLedgerSnapshot = Object.freeze({
   currentUnknownOperations: 0,
 });
 
-function fixture() {
+function fixture(observedV2SchemaBytes: Uint8Array = v2SchemaBytes) {
   const protocol = Object.freeze({
     codexVersion: "0.146.1",
+    codexExecutableSha256: "A".repeat(64),
+    generatorCommand: "codex app-server generate-json-schema" as const,
+    combinedSchemaBytes: combinedSchemaBytes.byteLength,
+    v2SchemaBytes: observedV2SchemaBytes.byteLength,
     combinedSchemaRawSha256: sha256(combinedSchemaBytes),
     combinedSchemaCanonicalSha256: canonicalSha256(JSON.parse(new TextDecoder().decode(combinedSchemaBytes))),
-    v2SchemaRawSha256: sha256(v2SchemaBytes),
-    v2SchemaCanonicalSha256: canonicalSha256(JSON.parse(new TextDecoder().decode(v2SchemaBytes))),
+    v2SchemaCanonicalSha256: canonicalSha256(JSON.parse(new TextDecoder().decode(observedV2SchemaBytes))),
   });
   const body = {
     fixture: "TP14_DESKTOP_SCHEMA_SHADOW_BINDING",
-    envelopeVersion: 1,
+    envelopeVersion: 2,
     status: "PASS",
     desktop: {
       ...desktopIdentity,
@@ -46,7 +49,22 @@ function fixture() {
       diffApplications: 4,
       coverage: { thread: true, turn: true, item: true, tool: true, diff: true, plan: true },
     },
-    protocol: { identity: protocol, combinedSchemaBytes: combinedSchemaBytes.byteLength, v2SchemaBytes: v2SchemaBytes.byteLength },
+    protocol: {
+      identity: {
+        codexVersion: protocol.codexVersion,
+        combinedSchemaRawSha256: protocol.combinedSchemaRawSha256,
+        combinedSchemaCanonicalSha256: protocol.combinedSchemaCanonicalSha256,
+        v2SchemaCanonicalSha256: protocol.v2SchemaCanonicalSha256,
+      },
+      generator: {
+        command: protocol.generatorCommand,
+        codexVersion: protocol.codexVersion,
+        codexExecutableSha256: protocol.codexExecutableSha256,
+      },
+      combinedSchemaBytes: protocol.combinedSchemaBytes,
+      v2SchemaBytes: protocol.v2SchemaBytes,
+      v2SchemaObservedRawSha256: sha256(observedV2SchemaBytes),
+    },
     shadow: {
       sequence: {
         eventCount: 13,
@@ -82,15 +100,17 @@ function fixture() {
     desktop: desktopIdentity,
     protocol,
   });
-  return { report, bindingReportBytes, expected };
+  return { report, bindingReportBytes, expected, v2SchemaBytes: observedV2SchemaBytes };
 }
 
-function verify(overrides: Partial<Parameters<typeof verifyTp14CandidateEvidence>[0]> = {}) {
-  const item = fixture();
+function verify(
+  overrides: Partial<Parameters<typeof verifyTp14CandidateEvidence>[0]> = {},
+  item = fixture(),
+) {
   return verifyTp14CandidateEvidence({
     bindingReportBytes: item.bindingReportBytes,
     combinedSchemaBytes,
-    v2SchemaBytes,
+    v2SchemaBytes: item.v2SchemaBytes,
     expected: item.expected,
     ledgerBefore: ledger,
     ledgerAfter: ledger,
@@ -140,6 +160,31 @@ describe("TP-14 independent deterministic candidate verifier", () => {
     expect(() => verify({ combinedSchemaBytes: encoder.encode("{}") })).toThrow("combined schema byte count mismatch");
   });
 
+  test("accepts different v2 object-key raw order when canonical semantics and bytes match", () => {
+    const reordered = encoder.encode('{"version":2,"modes":["aa","bb"],"definitions":{"Turn":{"type":"object"}}}\n');
+    expect(reordered.byteLength).toBe(v2SchemaBytes.byteLength);
+    expect(sha256(reordered)).not.toBe(sha256(v2SchemaBytes));
+    expect(canonicalSha256(JSON.parse(new TextDecoder().decode(reordered))))
+      .toBe(canonicalSha256(JSON.parse(new TextDecoder().decode(v2SchemaBytes))));
+    const item = fixture(reordered);
+    expect(verify({}, item).evidence.v2SchemaObservedRawSha256).toBe(sha256(reordered));
+  });
+
+  test("fails closed for array order, missing/additional fields, and type changes", () => {
+    const source = new TextDecoder().decode(v2SchemaBytes);
+    const mutations = [
+      encoder.encode('{"definitions":{"Turn":{"type":"object"}},"modes":["bb","aa"],"version":2}\n'),
+      encoder.encode(source.replace(',"version":2', "            ")),
+      encoder.encode(source.replace(',"version":2', ',"extra":222')),
+      encoder.encode('{"definitions":{"Turn":{"type":"string"}},"modes":["aa","bb"],"version":2}\n'),
+    ];
+    for (const mutation of mutations) {
+      expect(mutation.byteLength).toBe(v2SchemaBytes.byteLength);
+      const item = rebindObservedV2(fixture(), mutation);
+      expect(() => verify({}, item)).toThrow("v2 schema canonical JSON SHA-256 mismatch");
+    }
+  });
+
   test("fails closed when coverage is incomplete, duplicated, or reordered", () => {
     for (const [field, value] of [["duplicates", 1], ["reordered", 1]] as const) {
       const item = fixture();
@@ -168,6 +213,27 @@ describe("TP-14 independent deterministic candidate verifier", () => {
 
 function sha256(value: Uint8Array | string): string {
   return createHash("sha256").update(value).digest("hex").toUpperCase();
+}
+
+function rebindObservedV2(item: ReturnType<typeof fixture>, bytes: Uint8Array): ReturnType<typeof fixture> {
+  const report = structuredClone(item.report);
+  report.protocol.v2SchemaBytes = bytes.byteLength;
+  report.protocol.v2SchemaObservedRawSha256 = sha256(bytes);
+  const body = { ...report };
+  delete (body as Partial<typeof report>).evidenceSha256;
+  report.evidenceSha256 = canonicalSha256(body);
+  const bindingReportBytes = encoder.encode(`${JSON.stringify(report, null, 2)}\n`);
+  return {
+    ...item,
+    report,
+    bindingReportBytes,
+    v2SchemaBytes: bytes,
+    expected: {
+      ...item.expected,
+      bindingReportRawSha256: sha256(bindingReportBytes),
+      envelopeSha256: report.evidenceSha256,
+    },
+  };
 }
 
 function canonicalSha256(value: unknown): string {

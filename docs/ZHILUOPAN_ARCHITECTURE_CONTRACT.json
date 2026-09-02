@@ -10,8 +10,16 @@
     "serverNotificationCount": 70,
     "serverRequestCount": 10,
     "schemaSha256": {
-      "codex_app_server_protocol.schemas.json": "076851E5AF9B4A7B1940A73BE3E703BEEBF6D390BB5DC0049C8243B47B3DCDBE",
-      "codex_app_server_protocol.v2.schemas.json": "1087B32757030C1B117BAF179EB9E01AB6335A110EBF80248DD02FE170F6DEB1"
+      "codex_app_server_protocol.schemas.json": {
+        "raw": "076851E5AF9B4A7B1940A73BE3E703BEEBF6D390BB5DC0049C8243B47B3DCDBE",
+        "canonical": "C0247D23BAF8CF9ABCD7C1150638537C68B7D2C75DDD80158E514D9B4FF26460",
+        "rawAuthority": "REQUIRED"
+      },
+      "codex_app_server_protocol.v2.schemas.json": {
+        "observedRaw": "1087B32757030C1B117BAF179EB9E01AB6335A110EBF80248DD02FE170F6DEB1",
+        "canonical": "0DBB75599E372F1D46ACB5FB31703909ACD5794DE39F6C027A70DEA3DC38D366",
+        "rawAuthority": "OBSERVED_ONLY"
+      }
     }
   },
   "invariants": [

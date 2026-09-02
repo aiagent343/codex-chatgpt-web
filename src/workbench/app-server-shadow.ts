@@ -8,12 +8,26 @@ export const PINNED_APP_SERVER_PROTOCOL = Object.freeze({
   codexVersion: "0.146.1",
   combinedSchemaRawSha256: "076851E5AF9B4A7B1940A73BE3E703BEEBF6D390BB5DC0049C8243B47B3DCDBE",
   combinedSchemaCanonicalSha256: "C0247D23BAF8CF9ABCD7C1150638537C68B7D2C75DDD80158E514D9B4FF26460",
-  v2SchemaRawSha256: "1087B32757030C1B117BAF179EB9E01AB6335A110EBF80248DD02FE170F6DEB1",
   v2SchemaCanonicalSha256: "0DBB75599E372F1D46ACB5FB31703909ACD5794DE39F6C027A70DEA3DC38D366",
+} as const);
+
+export const PINNED_APP_SERVER_SCHEMA_GENERATOR = Object.freeze({
+  command: "codex app-server generate-json-schema",
+  codexVersion: "0.146.1",
+  codexExecutableSha256: "AE9D865F3D346A1A2A60C4E84775622D74E3E7EF53E0DEDE9C68B81EAB306CCA",
+} as const);
+
+export const PINNED_APP_SERVER_SCHEMA_BYTES = Object.freeze({
+  combined: 590_478,
+  v2: 498_606,
 } as const);
 
 export type AppServerProtocolIdentity = {
   [Key in keyof typeof PINNED_APP_SERVER_PROTOCOL]: string;
+};
+
+export type AppServerSchemaGeneratorIdentity = {
+  [Key in keyof typeof PINNED_APP_SERVER_SCHEMA_GENERATOR]: string;
 };
 
 export type AppServerShadowHandshakeState =
@@ -146,14 +160,17 @@ export interface AppServerShadowNotificationDispositionAudit {
 
 export interface AppServerSchemaFileGateInput {
   observedCodexVersion: string;
+  observedCodexExecutableSha256: string;
   combinedSchemaPath: string;
   v2SchemaPath: string;
 }
 
 export interface VerifiedAppServerSchemaFiles {
   identity: AppServerProtocolIdentity;
+  generator: AppServerSchemaGeneratorIdentity;
   combinedSchemaBytes: number;
   v2SchemaBytes: number;
+  v2SchemaObservedRawSha256: string;
 }
 
 export interface AppServerThreadProjection {
@@ -1348,6 +1365,17 @@ export function assertPinnedAppServerProtocol(
   return observed;
 }
 
+export function assertPinnedAppServerSchemaGenerator(
+  observed: AppServerSchemaGeneratorIdentity,
+): AppServerSchemaGeneratorIdentity {
+  for (const key of Object.keys(PINNED_APP_SERVER_SCHEMA_GENERATOR) as Array<keyof AppServerSchemaGeneratorIdentity>) {
+    if (observed[key] !== PINNED_APP_SERVER_SCHEMA_GENERATOR[key]) {
+      throw new Error(`App Server schema generator identity mismatch: ${key}`);
+    }
+  }
+  return observed;
+}
+
 export async function verifyPinnedAppServerSchemaFiles(
   input: AppServerSchemaFileGateInput,
 ): Promise<VerifiedAppServerSchemaFiles> {
@@ -1364,19 +1392,79 @@ export async function verifyPinnedAppServerSchemaFiles(
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`App Server pinned schema JSON decode failed: ${message}`);
   }
+  if (combinedBytes.byteLength !== PINNED_APP_SERVER_SCHEMA_BYTES.combined) {
+    throw new Error("App Server protocol schema byte count mismatch: combined");
+  }
+  if (v2Bytes.byteLength !== PINNED_APP_SERVER_SCHEMA_BYTES.v2) {
+    throw new Error("App Server protocol schema byte count mismatch: v2");
+  }
+  assertPinnedV2ProtocolSurface(v2Schema);
   const identity: AppServerProtocolIdentity = {
     codexVersion: input.observedCodexVersion,
     combinedSchemaRawSha256: sha256(combinedBytes),
     combinedSchemaCanonicalSha256: sha256(canonicalJson(combinedSchema)),
-    v2SchemaRawSha256: sha256(v2Bytes),
     v2SchemaCanonicalSha256: sha256(canonicalJson(v2Schema)),
   };
+  const generator: AppServerSchemaGeneratorIdentity = {
+    command: PINNED_APP_SERVER_SCHEMA_GENERATOR.command,
+    codexVersion: input.observedCodexVersion,
+    codexExecutableSha256: input.observedCodexExecutableSha256.toUpperCase(),
+  };
   assertPinnedAppServerProtocol(identity);
+  assertPinnedAppServerSchemaGenerator(generator);
   return Object.freeze({
     identity: Object.freeze(identity),
+    generator: Object.freeze(generator),
     combinedSchemaBytes: combinedBytes.byteLength,
     v2SchemaBytes: v2Bytes.byteLength,
+    v2SchemaObservedRawSha256: sha256(v2Bytes),
   });
+}
+
+function assertPinnedV2ProtocolSurface(value: unknown): void {
+  if (!isRecord(value)) throw new Error("App Server v2 schema surface is not an object");
+  const definitions = value.definitions;
+  if (!isRecord(definitions)) throw new Error("App Server v2 schema definitions are missing");
+  const requiredDefinitions = [
+    "ClientRequest", "ServerNotification", "ThreadListParams", "ThreadListResponse",
+    "ThreadReadParams", "ThreadReadResponse", "ModelListParams", "ModelListResponse",
+    "FsWatchParams", "FsWatchResponse", "ItemStartedNotification", "ItemCompletedNotification",
+    "CommandExecutionOutputDeltaNotification", "FileChangePatchUpdatedNotification",
+    "TurnDiffUpdatedNotification", "TurnPlanUpdatedNotification",
+  ] as const;
+  for (const name of requiredDefinitions) {
+    if (!Object.prototype.hasOwnProperty.call(definitions, name)) {
+      throw new Error(`App Server v2 schema protocol surface is missing: ${name}`);
+    }
+  }
+  const requestMethods = extractSchemaMethods(definitions.ClientRequest, "ClientRequest");
+  for (const method of APP_SERVER_SHADOW_READ_ONLY_METHODS) {
+    if (!requestMethods.has(method)) {
+      throw new Error(`App Server v2 schema read-only method surface is missing: ${method}`);
+    }
+  }
+  const notificationMethods = extractSchemaMethods(definitions.ServerNotification, "ServerNotification");
+  for (const method of APP_SERVER_SHADOW_NOTIFICATION_METHODS) {
+    if (!notificationMethods.has(method)) {
+      throw new Error(`App Server v2 schema notification surface is missing: ${method}`);
+    }
+  }
+}
+
+function extractSchemaMethods(value: unknown, label: string): Set<string> {
+  if (!isRecord(value) || !Array.isArray(value.oneOf)) {
+    throw new Error(`App Server v2 schema ${label} union is missing`);
+  }
+  const methods = new Set<string>();
+  for (const variant of value.oneOf) {
+    if (!isRecord(variant) || !isRecord(variant.properties) || !isRecord(variant.properties.method)
+      || !Array.isArray(variant.properties.method.enum) || variant.properties.method.enum.length !== 1
+      || typeof variant.properties.method.enum[0] !== "string") {
+      throw new Error(`App Server v2 schema ${label} method variant is invalid`);
+    }
+    methods.add(variant.properties.method.enum[0]);
+  }
+  return methods;
 }
 
 export class AppServerShadowHandshake {

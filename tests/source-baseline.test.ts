@@ -57,12 +57,14 @@ const baseline: SourceBaselineContract = {
         path: "docs/protocol/codex-0.146.1/non-experimental/codex_app_server_protocol.schemas.json",
         bytes: 1,
         rawSha256: sha("B"),
+        rawAuthority: "REQUIRED",
         canonicalSha256: sha("D"),
       },
       "codex_app_server_protocol.v2.schemas.json": {
         path: "docs/protocol/codex-0.146.1/non-experimental/codex_app_server_protocol.v2.schemas.json",
         bytes: 1,
         rawSha256: sha("C"),
+        rawAuthority: "OBSERVED_ONLY",
         canonicalSha256: sha("E"),
       },
     },
@@ -121,6 +123,7 @@ describe("TP-00 source baseline provenance contract", () => {
       const bytes = readFileSync(resolve(import.meta.dir, "..", artifact.path));
       expect(bytes.byteLength).toBe(artifact.bytes);
       expect(createHash("sha256").update(bytes).digest("hex").toUpperCase()).toBe(artifact.rawSha256);
+      expect(["REQUIRED", "OBSERVED_ONLY"]).toContain(artifact.rawAuthority);
       expect(canonicalJsonSha256(bytes.toString("utf8"))).toBe(artifact.canonicalSha256);
     }
   });
@@ -224,5 +227,21 @@ describe("TP-00 source baseline provenance contract", () => {
     expect(createHash("sha256").update(first).digest("hex"))
       .not.toBe(createHash("sha256").update(reordered).digest("hex"));
     expect(canonicalJsonSha256(first)).toBe(canonicalJsonSha256(reordered));
+  });
+
+  test("treats v2 raw bytes as a bounded observation while keeping canonical semantics authoritative", () => {
+    const changedV2Raw = {
+      ...observed.protocolSchemaRawSha256,
+      "codex_app_server_protocol.v2.schemas.json": sha("F"),
+    };
+    expect(validateSourceBaseline(baseline, { ...observed, protocolSchemaRawSha256: changedV2Raw }))
+      .toEqual({ ok: true, issues: [] });
+    expect(issueCodes({
+      ...observed,
+      protocolSchemaRawSha256: {
+        ...observed.protocolSchemaRawSha256,
+        "codex_app_server_protocol.schemas.json": sha("F"),
+      },
+    })).toContain("PROTOCOL_SCHEMA_BYTES_MISMATCH");
   });
 });

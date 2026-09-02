@@ -1,7 +1,9 @@
 import { canonicalJsonSha256 } from "../provenance/source-baseline";
 import {
   APP_SERVER_SHADOW_COVERAGE_DIMENSIONS,
+  PINNED_APP_SERVER_SCHEMA_BYTES,
   assertPinnedAppServerProtocol,
+  assertPinnedAppServerSchemaGenerator,
   compareAppServerShadowCoverage,
   type AppServerProtocolIdentity,
   type AppServerShadowCoverage,
@@ -52,7 +54,7 @@ export interface Tp14DesktopShadowSequenceAudit {
 
 export interface Tp14DesktopSchemaShadowBindingEnvelope {
   readonly fixture: "TP14_DESKTOP_SCHEMA_SHADOW_BINDING";
-  readonly envelopeVersion: 1;
+  readonly envelopeVersion: 2;
   readonly status: "PASS";
   readonly desktop: Readonly<{
     threadId: string;
@@ -70,8 +72,10 @@ export interface Tp14DesktopSchemaShadowBindingEnvelope {
   }>;
   readonly protocol: Readonly<{
     identity: AppServerProtocolIdentity;
+    generator: VerifiedAppServerSchemaFiles["generator"];
     combinedSchemaBytes: number;
     v2SchemaBytes: number;
+    v2SchemaObservedRawSha256: string;
   }>;
   readonly shadow: Readonly<{
     sequence: Tp14DesktopShadowSequenceAudit;
@@ -210,9 +214,13 @@ export function bindTp14DesktopSchemaShadowEvidence(input: Readonly<{
   const { desktop, expectedIdentity, schemas } = input;
   assertExpectedDesktopIdentity(desktop, expectedIdentity);
   assertPinnedAppServerProtocol(schemas.identity);
-  if (!Number.isSafeInteger(schemas.combinedSchemaBytes) || schemas.combinedSchemaBytes < 1
-    || !Number.isSafeInteger(schemas.v2SchemaBytes) || schemas.v2SchemaBytes < 1) {
-    throw new Error("TP-14 Desktop schema byte counts are invalid");
+  assertPinnedAppServerSchemaGenerator(schemas.generator);
+  if (schemas.combinedSchemaBytes !== PINNED_APP_SERVER_SCHEMA_BYTES.combined
+    || schemas.v2SchemaBytes !== PINNED_APP_SERVER_SCHEMA_BYTES.v2) {
+    throw new Error("TP-14 Desktop schema byte counts mismatch");
+  }
+  if (!SHA256_PATTERN.test(schemas.v2SchemaObservedRawSha256)) {
+    throw new Error("TP-14 Desktop observed v2 schema raw digest is invalid");
   }
   if (desktop.status !== "PASS" || desktop.executionSurface !== "codex_desktop_native"
     || desktop.selectedEventCount < 1 || desktop.toolCalls < 1
@@ -231,7 +239,7 @@ export function bindTp14DesktopSchemaShadowEvidence(input: Readonly<{
   const sequence = auditTp14DesktopShadowSequence(input.shadowEvents, expectedIdentity);
   const body = deepFreeze({
     fixture: "TP14_DESKTOP_SCHEMA_SHADOW_BINDING" as const,
-    envelopeVersion: 1 as const,
+    envelopeVersion: 2 as const,
     status: "PASS" as const,
     desktop: {
       threadId: desktop.threadId,
@@ -249,8 +257,10 @@ export function bindTp14DesktopSchemaShadowEvidence(input: Readonly<{
     },
     protocol: {
       identity: schemas.identity,
+      generator: schemas.generator,
       combinedSchemaBytes: schemas.combinedSchemaBytes,
       v2SchemaBytes: schemas.v2SchemaBytes,
+      v2SchemaObservedRawSha256: schemas.v2SchemaObservedRawSha256.toUpperCase(),
     },
     shadow: {
       sequence,

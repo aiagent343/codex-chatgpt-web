@@ -47,6 +47,7 @@ export interface SourceBaselineContract {
       path: string;
       bytes: number;
       rawSha256: string;
+      rawAuthority: "REQUIRED" | "OBSERVED_ONLY";
       canonicalSha256: string;
     }>;
   };
@@ -193,11 +194,17 @@ export function validateSourceBaseline(
     "Protocol schema generation command or options do not match the source baseline");
 
   const expectedRaw = Object.fromEntries(Object.entries(baseline.protocol.schemaArtifacts)
+    .filter(([, artifact]) => artifact.rawAuthority === "REQUIRED")
     .map(([name, artifact]) => [name, artifact.rawSha256]));
+  const observedRequiredRaw = Object.fromEntries(Object.keys(expectedRaw)
+    .map(name => [name, observed.protocolSchemaRawSha256[name] ?? ""]));
   const expectedCanonical = Object.fromEntries(Object.entries(baseline.protocol.schemaArtifacts)
     .map(([name, artifact]) => [name, artifact.canonicalSha256]));
-  add(sameRecord(expectedRaw, observed.protocolSchemaRawSha256),
-    "PROTOCOL_SCHEMA_BYTES_MISMATCH", "Checked-in protocol schema bytes do not match the source baseline");
+  const observedRawDigestsValid = Object.values(observed.protocolSchemaRawSha256)
+    .every(value => /^[0-9a-f]{64}$/i.test(value));
+  add(observedRawDigestsValid && sameRecord(expectedRaw, observedRequiredRaw),
+    "PROTOCOL_SCHEMA_BYTES_MISMATCH",
+    "Protocol raw bytes do not match the required byte-stable baseline or an observation digest is invalid");
   add(sameRecord(expectedCanonical, observed.protocolSchemaCanonicalSha256),
     "PROTOCOL_SCHEMA_FINGERPRINT_MISMATCH", "Regenerated protocol schema fingerprint is not reproducible");
 

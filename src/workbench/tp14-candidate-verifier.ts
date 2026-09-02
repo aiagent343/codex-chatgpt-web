@@ -22,16 +22,19 @@ export interface Tp14CandidateVerifierExpected {
   }>;
   readonly protocol: Readonly<{
     codexVersion: string;
+    codexExecutableSha256: string;
+    generatorCommand: "codex app-server generate-json-schema";
+    combinedSchemaBytes: number;
+    v2SchemaBytes: number;
     combinedSchemaRawSha256: string;
     combinedSchemaCanonicalSha256: string;
-    v2SchemaRawSha256: string;
     v2SchemaCanonicalSha256: string;
   }>;
 }
 
 export interface Tp14CandidateVerifierReport {
   readonly fixture: "TP14_CANDIDATE_VERIFIER_GATE";
-  readonly reportVersion: 1;
+  readonly reportVersion: 2;
   readonly status: "PASS";
   readonly verifier: Readonly<{
     implementationPathIndependent: true;
@@ -45,9 +48,10 @@ export interface Tp14CandidateVerifierReport {
     desktopTurnId: string;
     desktopSourceCommit: string;
     selectedEventSha256: string;
+    codexExecutableSha256: string;
     combinedSchemaRawSha256: string;
     combinedSchemaCanonicalSha256: string;
-    v2SchemaRawSha256: string;
+    v2SchemaObservedRawSha256: string;
     v2SchemaCanonicalSha256: string;
     shadowEventCount: number;
     coverageDimensions: readonly string[];
@@ -95,7 +99,7 @@ export function verifyTp14CandidateEvidence(input: Readonly<{
     "fixture", "envelopeVersion", "status", "desktop", "protocol", "shadow", "safety", "evidenceSha256",
   ], "TP-14 binding report");
   assertLiteral(report.fixture, "TP14_DESKTOP_SCHEMA_SHADOW_BINDING", "binding fixture");
-  assertLiteral(report.envelopeVersion, 1, "binding envelope version");
+  assertLiteral(report.envelopeVersion, 2, "binding envelope version");
   assertLiteral(report.status, "PASS", "binding status");
 
   const embeddedEnvelopeSha256 = requiredString(report, "evidenceSha256").toUpperCase();
@@ -125,23 +129,40 @@ export function verifyTp14CandidateEvidence(input: Readonly<{
   for (const dimension of COVERAGE_DIMENSIONS) assertLiteral(desktopCoverage[dimension], true, `Desktop ${dimension} coverage`);
 
   const protocol = requiredObject(report, "protocol");
-  assertExactKeys(protocol, ["identity", "combinedSchemaBytes", "v2SchemaBytes"], "TP-14 protocol evidence");
+  assertExactKeys(protocol, [
+    "identity", "generator", "combinedSchemaBytes", "v2SchemaBytes", "v2SchemaObservedRawSha256",
+  ], "TP-14 protocol evidence");
   const protocolIdentity = requiredObject(protocol, "identity");
   assertExactKeys(protocolIdentity, [
     "codexVersion", "combinedSchemaRawSha256", "combinedSchemaCanonicalSha256",
-    "v2SchemaRawSha256", "v2SchemaCanonicalSha256",
+    "v2SchemaCanonicalSha256",
   ], "TP-14 protocol identity");
-  for (const [key, expected] of Object.entries(input.expected.protocol)) {
-    assertStringEquals(protocolIdentity, key, expected, key !== "codexVersion");
-  }
-  assertLiteral(protocol.combinedSchemaBytes, input.combinedSchemaBytes.byteLength, "combined schema byte count");
-  assertLiteral(protocol.v2SchemaBytes, input.v2SchemaBytes.byteLength, "v2 schema byte count");
+  assertStringEquals(protocolIdentity, "codexVersion", input.expected.protocol.codexVersion);
+  assertStringEquals(protocolIdentity, "combinedSchemaRawSha256",
+    input.expected.protocol.combinedSchemaRawSha256, true);
+  assertStringEquals(protocolIdentity, "combinedSchemaCanonicalSha256",
+    input.expected.protocol.combinedSchemaCanonicalSha256, true);
+  assertStringEquals(protocolIdentity, "v2SchemaCanonicalSha256",
+    input.expected.protocol.v2SchemaCanonicalSha256, true);
+  const generator = requiredObject(protocol, "generator");
+  assertExactKeys(generator, ["command", "codexVersion", "codexExecutableSha256"],
+    "TP-14 schema generator identity");
+  assertStringEquals(generator, "command", input.expected.protocol.generatorCommand);
+  assertStringEquals(generator, "codexVersion", input.expected.protocol.codexVersion);
+  assertStringEquals(generator, "codexExecutableSha256", input.expected.protocol.codexExecutableSha256, true);
+  assertLiteral(protocol.combinedSchemaBytes, input.expected.protocol.combinedSchemaBytes,
+    "combined schema pinned byte count");
+  assertLiteral(protocol.v2SchemaBytes, input.expected.protocol.v2SchemaBytes, "v2 schema pinned byte count");
+  assertLiteral(input.combinedSchemaBytes.byteLength, input.expected.protocol.combinedSchemaBytes,
+    "combined schema byte count");
+  assertLiteral(input.v2SchemaBytes.byteLength, input.expected.protocol.v2SchemaBytes, "v2 schema byte count");
   assertEqualDigest(sha256(input.combinedSchemaBytes), input.expected.protocol.combinedSchemaRawSha256,
     "combined schema raw bytes");
   assertEqualDigest(canonicalSha256(parseJson(input.combinedSchemaBytes, "combined schema")),
     input.expected.protocol.combinedSchemaCanonicalSha256, "combined schema canonical JSON");
-  assertEqualDigest(sha256(input.v2SchemaBytes), input.expected.protocol.v2SchemaRawSha256,
-    "v2 schema raw bytes");
+  const v2SchemaObservedRawSha256 = sha256(input.v2SchemaBytes);
+  assertEqualDigest(requiredString(protocol, "v2SchemaObservedRawSha256"), v2SchemaObservedRawSha256,
+    "v2 schema observed raw bytes");
   assertEqualDigest(canonicalSha256(parseJson(input.v2SchemaBytes, "v2 schema")),
     input.expected.protocol.v2SchemaCanonicalSha256, "v2 schema canonical JSON");
 
@@ -188,7 +209,7 @@ export function verifyTp14CandidateEvidence(input: Readonly<{
 
   const body = deepFreeze({
     fixture: "TP14_CANDIDATE_VERIFIER_GATE" as const,
-    reportVersion: 1 as const,
+    reportVersion: 2 as const,
     status: "PASS" as const,
     verifier: {
       implementationPathIndependent: true as const,
@@ -202,9 +223,10 @@ export function verifyTp14CandidateEvidence(input: Readonly<{
       desktopTurnId: input.expected.desktop.turnId,
       desktopSourceCommit: input.expected.desktop.sourceCommit,
       selectedEventSha256: input.expected.desktop.selectedEventSha256.toUpperCase(),
+      codexExecutableSha256: input.expected.protocol.codexExecutableSha256.toUpperCase(),
       combinedSchemaRawSha256: input.expected.protocol.combinedSchemaRawSha256.toUpperCase(),
       combinedSchemaCanonicalSha256: input.expected.protocol.combinedSchemaCanonicalSha256.toUpperCase(),
-      v2SchemaRawSha256: input.expected.protocol.v2SchemaRawSha256.toUpperCase(),
+      v2SchemaObservedRawSha256,
       v2SchemaCanonicalSha256: input.expected.protocol.v2SchemaCanonicalSha256.toUpperCase(),
       shadowEventCount,
       coverageDimensions: [...COVERAGE_DIMENSIONS],
@@ -238,10 +260,18 @@ export function verifyTp14CandidateEvidence(input: Readonly<{
 function assertExpectedDigests(expected: Tp14CandidateVerifierExpected): void {
   const digests = [
     expected.bindingReportRawSha256, expected.envelopeSha256, expected.desktop.selectedEventSha256,
+    expected.protocol.codexExecutableSha256,
     expected.protocol.combinedSchemaRawSha256, expected.protocol.combinedSchemaCanonicalSha256,
-    expected.protocol.v2SchemaRawSha256, expected.protocol.v2SchemaCanonicalSha256,
+    expected.protocol.v2SchemaCanonicalSha256,
   ];
   if (digests.some(value => !SHA256_PATTERN.test(value))) throw new Error("TP-14 verifier expected digest is invalid");
+  if (!Number.isSafeInteger(expected.protocol.combinedSchemaBytes) || expected.protocol.combinedSchemaBytes < 1
+    || !Number.isSafeInteger(expected.protocol.v2SchemaBytes) || expected.protocol.v2SchemaBytes < 1) {
+    throw new Error("TP-14 verifier expected schema byte count is invalid");
+  }
+  if (expected.protocol.generatorCommand !== "codex app-server generate-json-schema") {
+    throw new Error("TP-14 verifier expected schema generator command is invalid");
+  }
 }
 
 function assertLedgerSnapshot(snapshot: Tp14CandidateLedgerSnapshot, label: string): void {

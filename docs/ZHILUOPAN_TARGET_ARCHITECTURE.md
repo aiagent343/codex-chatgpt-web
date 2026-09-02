@@ -31,9 +31,9 @@ Codex CLI / App Server 协议基线：`0.146.1`
 本机 `codex-cli 0.146.1` 生成的协议基线包括 90 个客户端请求、1 个客户端通知、70 个服务端通知和 10 个服务端反向请求。两个聚合 schema 的 SHA-256 为：
 
 - `codex_app_server_protocol.schemas.json`: `076851E5AF9B4A7B1940A73BE3E703BEEBF6D390BB5DC0049C8243B47B3DCDBE`
-- `codex_app_server_protocol.v2.schemas.json`: `1087B32757030C1B117BAF179EB9E01AB6335A110EBF80248DD02FE170F6DEB1`
+- `codex_app_server_protocol.v2.schemas.json`: canonical `0DBB75599E372F1D46ACB5FB31703909ACD5794DE39F6C027A70DEA3DC38D366`；raw `1087B32757030C1B117BAF179EB9E01AB6335A110EBF80248DD02FE170F6DEB1` 仅为一次有界观测
 
-每次允许升级 Codex CLI 前后都必须重新生成、散列并比较 schema；不允许用旧文档猜测新协议。
+`0.146.1` 的 v2 生成器会以非确定顺序输出 JSON 对象键，因此 v2 协议权威是固定字节数、canonical SHA-256、解析结构和关键协议 surface；每次 raw SHA-256 仍写入证据 envelope，但不得把单次 raw 观测冒充语义权威。combined schema 继续同时固定 raw、canonical 和字节数。每次允许升级 Codex CLI 前后都必须重新生成、散列并比较 schema；不允许用旧文档猜测新协议。
 
 2026-08-31 的第一次正式独立审查以 `FAILED_TERMINAL` 结束：验证器要求证明 JSON 契约中的三个文档路径存在，但 Codex 生成的只读 PowerShell 命令把自动变量 `$_` 写成了 `$`，且 PowerShell 非终止错误仍返回退出码 0。该失败没有修改文件，也没有形成错误成功。仓库随后加入候选通用修复：识别高置信 PowerShell ErrorRecord，把对应 Operation 保留在账本但标记为不可信验证证据，并禁止不可信的新调用重置 no-progress 门。
 

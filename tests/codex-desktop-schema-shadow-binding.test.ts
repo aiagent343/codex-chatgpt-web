@@ -4,7 +4,10 @@ import {
   buildTp14DesktopShadowSequence,
   auditTp14DesktopShadowSequence,
 } from "../src/workbench/codex-desktop-schema-shadow-binding";
-import { PINNED_APP_SERVER_PROTOCOL } from "../src/workbench/app-server-shadow";
+import {
+  PINNED_APP_SERVER_PROTOCOL,
+  PINNED_APP_SERVER_SCHEMA_GENERATOR,
+} from "../src/workbench/app-server-shadow";
 import type { Tp14CodexDesktopNativeAuditReport } from "../src/workbench/codex-desktop-native-audit";
 
 const identity = {
@@ -37,8 +40,10 @@ const desktop: Tp14CodexDesktopNativeAuditReport = Object.freeze({
 
 const schemas = Object.freeze({
   identity: PINNED_APP_SERVER_PROTOCOL,
+  generator: PINNED_APP_SERVER_SCHEMA_GENERATOR,
   combinedSchemaBytes: 590478,
   v2SchemaBytes: 498606,
+  v2SchemaObservedRawSha256: "1087B32757030C1B117BAF179EB9E01AB6335A110EBF80248DD02FE170F6DEB1",
 });
 
 describe("TP-14 Codex Desktop schema/shadow evidence binding", () => {
@@ -48,7 +53,7 @@ describe("TP-14 Codex Desktop schema/shadow evidence binding", () => {
 
     expect(envelope).toMatchObject({
       fixture: "TP14_DESKTOP_SCHEMA_SHADOW_BINDING",
-      envelopeVersion: 1,
+      envelopeVersion: 2,
       status: "PASS",
       desktop: {
         ...identity,
@@ -58,8 +63,10 @@ describe("TP-14 Codex Desktop schema/shadow evidence binding", () => {
       },
       protocol: {
         identity: PINNED_APP_SERVER_PROTOCOL,
+        generator: PINNED_APP_SERVER_SCHEMA_GENERATOR,
         combinedSchemaBytes: 590478,
         v2SchemaBytes: 498606,
+        v2SchemaObservedRawSha256: schemas.v2SchemaObservedRawSha256,
       },
       shadow: {
         sequence: {

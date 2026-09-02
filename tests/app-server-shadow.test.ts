@@ -7,6 +7,7 @@ import {
   APP_SERVER_SHADOW_REJECTED_NOTIFICATION_METHODS,
   AppServerShadowHandshake,
   PINNED_APP_SERVER_PROTOCOL,
+  PINNED_APP_SERVER_SCHEMA_GENERATOR,
   assertCompleteAppServerShadowNotificationDispositions,
   assertCompleteAppServerShadowCoverage,
   assertPinnedAppServerProtocol,
@@ -19,9 +20,9 @@ const pinnedIdentity = {
   codexVersion: "0.146.1",
   combinedSchemaRawSha256: "076851E5AF9B4A7B1940A73BE3E703BEEBF6D390BB5DC0049C8243B47B3DCDBE",
   combinedSchemaCanonicalSha256: "C0247D23BAF8CF9ABCD7C1150638537C68B7D2C75DDD80158E514D9B4FF26460",
-  v2SchemaRawSha256: "1087B32757030C1B117BAF179EB9E01AB6335A110EBF80248DD02FE170F6DEB1",
   v2SchemaCanonicalSha256: "0DBB75599E372F1D46ACB5FB31703909ACD5794DE39F6C027A70DEA3DC38D366",
 } as const;
+const codexExecutableSha256 = "AE9D865F3D346A1A2A60C4E84775622D74E3E7EF53E0DEDE9C68B81EAB306CCA";
 
 describe("App Server read-only shadow handshake", () => {
   test("accepts only the exact Codex 0.146.1 protocol identity", () => {
@@ -1302,15 +1303,19 @@ describe("App Server read-only shadow handshake", () => {
     const verified = await verifyPinnedAppServerSchemaFiles({
       ...paths,
       observedCodexVersion: "0.146.1",
+      observedCodexExecutableSha256: codexExecutableSha256,
     });
     expect(verified).toEqual({
       identity: pinnedIdentity,
+      generator: PINNED_APP_SERVER_SCHEMA_GENERATOR,
       combinedSchemaBytes: 590478,
       v2SchemaBytes: 498606,
+      v2SchemaObservedRawSha256: "1087B32757030C1B117BAF179EB9E01AB6335A110EBF80248DD02FE170F6DEB1",
     });
     const handshake = await AppServerShadowHandshake.fromPinnedSchemaFiles({
       ...paths,
       observedCodexVersion: "0.146.1",
+      observedCodexExecutableSha256: codexExecutableSha256,
     });
     expect(handshake.state).toBe("READY_TO_INITIALIZE");
     expect(handshake.shadowOnly).toBe(true);
@@ -1329,11 +1334,66 @@ describe("App Server read-only shadow handshake", () => {
         combinedSchemaPath,
         v2SchemaPath,
         observedCodexVersion: "0.146.1",
-      })).rejects.toThrow("App Server protocol fingerprint mismatch: combinedSchemaRawSha256");
+        observedCodexExecutableSha256: codexExecutableSha256,
+      })).rejects.toThrow("App Server protocol schema byte count mismatch: combined");
       await expect(AppServerShadowHandshake.fromPinnedSchemaFiles({
         ...source,
         observedCodexVersion: "0.147.0",
+        observedCodexExecutableSha256: codexExecutableSha256,
       })).rejects.toThrow("App Server protocol fingerprint mismatch: codexVersion");
+      await expect(AppServerShadowHandshake.fromPinnedSchemaFiles({
+        ...source,
+        observedCodexVersion: "0.146.1",
+        observedCodexExecutableSha256: "0".repeat(64),
+      })).rejects.toThrow("schema generator identity mismatch: codexExecutableSha256");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("accepts v2 object-key emission order changes while preserving the observed raw digest", async () => {
+    const source = pinnedSchemaPaths();
+    const root = mkdtempSync(join(tmpdir(), "zhiluopan-app-server-v2-order-"));
+    const v2SchemaPath = join(root, "v2-reordered.json");
+    try {
+      const original = readFileSync(source.v2SchemaPath, "utf8");
+      const reordered = original.replace(
+        '  "$schema": "http://json-schema.org/draft-07/schema#",\n  "title": "CodexAppServerProtocolV2",',
+        '  "title": "CodexAppServerProtocolV2",\n  "$schema": "http://json-schema.org/draft-07/schema#",',
+      );
+      expect(reordered).not.toBe(original);
+      expect(Buffer.byteLength(reordered)).toBe(Buffer.byteLength(original));
+      writeFileSync(v2SchemaPath, reordered);
+      const verified = await verifyPinnedAppServerSchemaFiles({
+        combinedSchemaPath: source.combinedSchemaPath,
+        v2SchemaPath,
+        observedCodexVersion: "0.146.1",
+        observedCodexExecutableSha256: codexExecutableSha256,
+      });
+      expect(verified.identity).toEqual(pinnedIdentity);
+      expect(verified.v2SchemaObservedRawSha256).not.toBe(
+        "1087B32757030C1B117BAF179EB9E01AB6335A110EBF80248DD02FE170F6DEB1",
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects a same-length v2 semantic or type change", async () => {
+    const source = pinnedSchemaPaths();
+    const root = mkdtempSync(join(tmpdir(), "zhiluopan-app-server-v2-semantic-"));
+    const v2SchemaPath = join(root, "v2-mutated.json");
+    try {
+      const original = readFileSync(source.v2SchemaPath, "utf8");
+      const mutated = original.replace('  "type": "object",', '  "type": "string",');
+      expect(Buffer.byteLength(mutated)).toBe(Buffer.byteLength(original));
+      writeFileSync(v2SchemaPath, mutated);
+      await expect(verifyPinnedAppServerSchemaFiles({
+        combinedSchemaPath: source.combinedSchemaPath,
+        v2SchemaPath,
+        observedCodexVersion: "0.146.1",
+        observedCodexExecutableSha256: codexExecutableSha256,
+      })).rejects.toThrow("protocol fingerprint mismatch: v2SchemaCanonicalSha256");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

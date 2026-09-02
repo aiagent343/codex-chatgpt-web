@@ -17,6 +17,7 @@ const protocolRoot = resolve(import.meta.dir, "..", "docs", "protocol", "codex-0
 const desktop = JSON.parse(await readFile(desktopReportPath, "utf8")) as Tp14CodexDesktopNativeAuditReport;
 const schemas = await verifyPinnedAppServerSchemaFiles({
   observedCodexVersion: "0.146.1",
+  observedCodexExecutableSha256: "AE9D865F3D346A1A2A60C4E84775622D74E3E7EF53E0DEDE9C68B81EAB306CCA",
   combinedSchemaPath: resolve(protocolRoot, "codex_app_server_protocol.schemas.json"),
   v2SchemaPath: resolve(protocolRoot, "codex_app_server_protocol.v2.schemas.json"),
 });

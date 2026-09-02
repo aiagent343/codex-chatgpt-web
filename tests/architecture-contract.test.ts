@@ -13,7 +13,7 @@ const contract = JSON.parse(readFileSync(contractPath, "utf8")) as {
     clientRequestCount: number;
     serverNotificationCount: number;
     serverRequestCount: number;
-    schemaSha256: Record<string, string>;
+    schemaSha256: Record<string, Record<string, string>>;
   };
   invariants: string[];
   deliveryOrder: string[];
@@ -34,9 +34,14 @@ describe("智罗盘 architecture contract", () => {
     expect(contract.codexProtocolBaseline.clientRequestCount).toBe(90);
     expect(contract.codexProtocolBaseline.serverNotificationCount).toBe(70);
     expect(contract.codexProtocolBaseline.serverRequestCount).toBe(10);
-    for (const sha256 of Object.values(contract.codexProtocolBaseline.schemaSha256)) {
-      expect(sha256).toMatch(/^[A-F0-9]{64}$/);
-    }
+    const combined = contract.codexProtocolBaseline.schemaSha256["codex_app_server_protocol.schemas.json"]!;
+    const v2 = contract.codexProtocolBaseline.schemaSha256["codex_app_server_protocol.v2.schemas.json"]!;
+    expect(combined.raw).toMatch(/^[A-F0-9]{64}$/);
+    expect(combined.canonical).toMatch(/^[A-F0-9]{64}$/);
+    expect(combined.rawAuthority).toBe("REQUIRED");
+    expect(v2.observedRaw).toMatch(/^[A-F0-9]{64}$/);
+    expect(v2.canonical).toMatch(/^[A-F0-9]{64}$/);
+    expect(v2.rawAuthority).toBe("OBSERVED_ONLY");
   });
 
   test("keeps the semantic-agent, durability, verification, and UI boundaries explicit", () => {

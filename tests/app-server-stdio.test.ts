@@ -40,6 +40,7 @@ describe("App Server hidden stdio transport", () => {
       responseTimeoutMs: 2_000,
       ...pinnedSchemaPaths(),
       observedCodexVersion: "0.146.1",
+      observedCodexExecutableSha256: "AE9D865F3D346A1A2A60C4E84775622D74E3E7EF53E0DEDE9C68B81EAB306CCA",
     });
     try {
       expect(opened.handshake.state).toBe("INITIALIZED_READ_ONLY");
