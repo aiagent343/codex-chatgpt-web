@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -24,6 +25,9 @@ const options = value => ({
   installedRoot: value.installed,
   requiredRelativePaths: ["Codex Web GPT.exe", "d3dcompiler_47.dll"],
   allowedInstalledExtras: ["Uninstall Codex Web GPT.exe"],
+  expectedInstalledExtraSha256: {
+    "Uninstall Codex Web GPT.exe": crypto.createHash("sha256").update("uninstaller").digest("hex").toUpperCase(),
+  },
 });
 
 test("formal install verifier accepts an exact payload plus the NSIS uninstaller", () => {
@@ -72,5 +76,23 @@ test("formal install verifier rejects byte drift and unknown leftovers", () => {
     });
   } finally {
     fs.rmSync(value.root, { recursive: true, force: true });
+  }
+});
+
+test("formal install verifier rejects a missing or changed installer extra", () => {
+  for (const mode of ["missing", "changed"]) {
+    const value = fixture();
+    try {
+      const uninstaller = path.join(value.installed, "Uninstall Codex Web GPT.exe");
+      if (mode === "missing") fs.rmSync(uninstaller);
+      else fs.writeFileSync(uninstaller, "tampered-uninstaller");
+      assert.throws(() => verifyInstalledPayload(options(value)), error => {
+        assert.equal(error.code, "installed_payload_mismatch");
+        assert.equal(error.details.missingExpectedExtras.length + error.details.mismatchedExpectedExtras.length, 1);
+        return true;
+      });
+    } finally {
+      fs.rmSync(value.root, { recursive: true, force: true });
+    }
   }
 });

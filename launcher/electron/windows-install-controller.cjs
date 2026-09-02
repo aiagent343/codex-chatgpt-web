@@ -228,6 +228,22 @@ function validateContract(input) {
     || !Array.isArray(input.allowedInstalledExtras)) {
     fail("invalid_install_contract", "Process ownership and required module paths must be explicit");
   }
+  if (input.mode === "INSTALL") {
+    requiredString(input.stagedRoot, "stagedRoot");
+    if (!input.expectedInstalledExtraSha256 || typeof input.expectedInstalledExtraSha256 !== "object"
+      || Array.isArray(input.expectedInstalledExtraSha256)) {
+      fail("invalid_install_contract", "expectedInstalledExtraSha256 must bind every allowed installer extra");
+    }
+    const expectedExtraKeys = new Set(Object.keys(input.expectedInstalledExtraSha256)
+      .map(value => value.split("\\").join("/").toLocaleLowerCase("en-US")));
+    const allowedExtraKeys = new Set(input.allowedInstalledExtras
+      .map(value => value.split("\\").join("/").toLocaleLowerCase("en-US")));
+    if (expectedExtraKeys.size !== allowedExtraKeys.size
+      || [...allowedExtraKeys].some(key => !expectedExtraKeys.has(key))
+      || Object.values(input.expectedInstalledExtraSha256).some(value => !/^[A-Fa-f0-9]{64}$/.test(String(value)))) {
+      fail("invalid_install_contract", "Every allowed installer extra must have one exact SHA-256 binding");
+    }
+  }
   return Object.freeze({ ...input, expectedIdentity: Object.freeze({ ...expectedIdentity }) });
 }
 
@@ -236,7 +252,8 @@ async function runWindowsInstallTransaction(rawInput) {
   const adapters = input.adapters ?? {};
   const requiredAdapters = ["preflight", "listProcesses"];
   if (input.mode === "INSTALL") requiredAdapters.push("acquireMaintenanceLock", "releaseMaintenanceLock",
-    "stopProcesses", "waitForProcessExit", "claimOperationIdentity", "runInstaller", "startRuntime",
+    "stopProcesses", "waitForProcessExit", "claimOperationIdentity", "runInstaller", "materializeCandidate",
+    "activateCandidate", "startRuntime",
     "postflight", "restorePreviousRuntime", "verifyPreviousRuntime", "stopNewRuntime", "rollback",
     "verifyRollback");
   for (const name of requiredAdapters) {
@@ -358,11 +375,49 @@ async function runWindowsInstallTransaction(rawInput) {
     }
     transition(history, "INSTALLER_SETTLED", { exitCode: installer.exitCode }, notify);
 
+    transition(history, "STAGING_MATERIALIZING", null, notify);
+    const materialized = await adapters.materializeCandidate({
+      operationIdentity: input.operationIdentity,
+      payloadRoot: input.payloadRoot,
+      installerOutputRoot: input.installedRoot,
+      stagedRoot: input.stagedRoot,
+      expectedInstalledExtraSha256: input.expectedInstalledExtraSha256,
+    });
+    if (!materialized || materialized.ok !== true) {
+      fail("candidate_materialization_failed", "Candidate staging did not return a proved result");
+    }
+    transition(history, "STAGING_MATERIALIZED", null, notify);
+    const stagedPayload = verifyInstalledPayload({
+      payloadRoot: input.payloadRoot,
+      installedRoot: input.stagedRoot,
+      requiredRelativePaths: input.requiredRelativePaths,
+      allowedInstalledExtras: input.allowedInstalledExtras,
+      expectedInstalledExtraSha256: input.expectedInstalledExtraSha256,
+    });
+    if (stagedPayload.payloadFiles !== input.expectedPayloadFiles) {
+      fail("staged_payload_count_mismatch", "Staged payload file count differs from the authorized package", stagedPayload);
+    }
+    transition(history, "STAGING_PAYLOAD_VERIFIED", stagedPayload, notify);
+
+    transition(history, "STAGED_CANDIDATE_ACTIVATING", null, notify);
+    const activated = await adapters.activateCandidate({
+      operationIdentity: input.operationIdentity,
+      payloadRoot: input.payloadRoot,
+      installedRoot: input.installedRoot,
+      stagedRoot: input.stagedRoot,
+      expectedInstalledExtraSha256: input.expectedInstalledExtraSha256,
+    });
+    if (!activated || activated.ok !== true) {
+      fail("candidate_activation_failed", "Staged candidate activation did not return a proved result");
+    }
+    transition(history, "STAGED_CANDIDATE_ACTIVATED", null, notify);
+
     const payload = verifyInstalledPayload({
       payloadRoot: input.payloadRoot,
       installedRoot: input.installedRoot,
       requiredRelativePaths: input.requiredRelativePaths,
       allowedInstalledExtras: input.allowedInstalledExtras,
+      expectedInstalledExtraSha256: input.expectedInstalledExtraSha256,
     });
     if (payload.payloadFiles !== input.expectedPayloadFiles) {
       fail("installed_payload_count_mismatch", "Installed payload file count differs from the authorized package", payload);
@@ -373,7 +428,7 @@ async function runWindowsInstallTransaction(rawInput) {
     transition(history, "NEW_RUNTIME_STARTED", null, notify);
     const postflight = assertPostflight(await adapters.postflight(), input.expectedIdentity);
     transition(history, "POST_INSTALL_VERIFIED", null, notify);
-    result = { payload, postflight, installerDispatchCount };
+    result = { payload, stagedPayload, materialized, activated, postflight, installerDispatchCount };
   } catch (error) {
     failure = error;
     if (installerStarted) {
@@ -464,6 +519,9 @@ async function runWindowsInstallTransaction(rawInput) {
     operationIdentity: input.operationIdentity,
     installerDispatchCount: result.installerDispatchCount,
     payload: result.payload,
+    stagedPayload: result.stagedPayload,
+    materialized: result.materialized,
+    activated: result.activated,
     postflight: result.postflight,
     history: Object.freeze(history),
   });

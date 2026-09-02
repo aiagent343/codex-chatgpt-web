@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -14,6 +15,7 @@ const BUN = "C:\\Users\\PC\\.codex-chatgpt-web\\versions\\2.0.3-win32-x64\\runti
 const D3D = "C:\\Program Files\\ZhiluopanAI\\d3dcompiler_47.dll";
 const PROFILE = "C:\\Users\\PC\\AppData\\Local\\ZhiluopanAI\\ModelBrowserProfile";
 const IDENTITY = Object.freeze({ sourceCommit: "a".repeat(40), buildId: "b".repeat(64), bundleId: "c".repeat(64) });
+const UNINSTALLER_SHA256 = crypto.createHash("sha256").update("uninstaller").digest("hex").toUpperCase();
 
 function readiness(overrides = {}) {
   return {
@@ -64,13 +66,15 @@ function fileFixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "zhiluopan-install-controller-"));
   const payload = path.join(root, "payload");
   const installed = path.join(root, "installed");
+  const staged = path.join(root, "stage-r1");
+  const displaced = path.join(root, "displaced-r1");
   fs.mkdirSync(payload);
   fs.mkdirSync(installed);
   for (const [name, bytes] of [["Codex Web GPT.exe", "electron"], ["d3dcompiler_47.dll", "d3d"], ["manifest.json", "candidate"]]) {
     fs.writeFileSync(path.join(payload, name), bytes);
     fs.writeFileSync(path.join(installed, name), `old-${bytes}`);
   }
-  return { root, payload, installed };
+  return { root, payload, installed, staged, displaced };
 }
 
 function copyPayload(value, { omit = null } = {}) {
@@ -80,6 +84,20 @@ function copyPayload(value, { omit = null } = {}) {
     if (name !== omit) fs.copyFileSync(path.join(value.payload, name), path.join(value.installed, name));
   }
   fs.writeFileSync(path.join(value.installed, "Uninstall Codex Web GPT.exe"), "uninstaller");
+}
+
+function materializePayload(value, { omit = null } = {}) {
+  fs.mkdirSync(value.staged);
+  for (const name of fs.readdirSync(value.payload)) {
+    if (name !== omit) fs.copyFileSync(path.join(value.payload, name), path.join(value.staged, name));
+  }
+  fs.copyFileSync(path.join(value.installed, "Uninstall Codex Web GPT.exe"),
+    path.join(value.staged, "Uninstall Codex Web GPT.exe"));
+}
+
+function activatePayload(value) {
+  fs.renameSync(value.installed, value.displaced);
+  fs.renameSync(value.staged, value.installed);
 }
 
 function controllerFixture(overrides = {}) {
@@ -97,7 +115,9 @@ function controllerFixture(overrides = {}) {
     stopProcesses: async pids => { calls.push(`stop:${pids.join(",")}`); },
     waitForProcessExit: async () => { calls.push("wait"); return []; },
     claimOperationIdentity: async () => { calls.push("claim"); return true; },
-    runInstaller: async () => { calls.push("installer"); copyPayload(files); return { exitCode: 0 }; },
+    runInstaller: async () => { calls.push("installer"); copyPayload(files, { omit: "d3dcompiler_47.dll" }); return { exitCode: 0 }; },
+    materializeCandidate: async () => { calls.push("materialize"); materializePayload(files); return { ok: true }; },
+    activateCandidate: async () => { calls.push("activate"); activatePayload(files); return { ok: true }; },
     startRuntime: async () => { calls.push("start"); },
     postflight: async () => { calls.push("postflight"); return readiness({
       maintenanceLockPresent: true,
@@ -123,8 +143,10 @@ function controllerFixture(overrides = {}) {
     expectedPayloadFiles: 3,
     payloadRoot: files.payload,
     installedRoot: files.installed,
+    stagedRoot: files.staged,
     requiredRelativePaths: ["Codex Web GPT.exe", "d3dcompiler_47.dll"],
     allowedInstalledExtras: ["Uninstall Codex Web GPT.exe"],
+    expectedInstalledExtraSha256: { "Uninstall Codex Web GPT.exe": UNINSTALLER_SHA256 },
     stoppableExecutablePaths: [MAIN, BUN],
     preservedCommandMarkers: [PROFILE],
     requiredModulePaths: [path.join(files.installed, "Codex Web GPT.exe"), path.join(files.installed, "d3dcompiler_47.dll")],
@@ -236,7 +258,7 @@ test("happy install dispatches once, verifies exact bytes, preserves browser, an
     assert.equal(result.payload.payloadFiles, 3);
     assert.deepEqual(value.calls, [
       "preflight:false", "lock", "preflight:true", "audit:before-stop", "stop:10,11,12", "wait",
-      "audit:after-stop", "claim", "installer", "start", "postflight", "unlock",
+      "audit:after-stop", "claim", "installer", "materialize", "activate", "start", "postflight", "unlock",
     ]);
     assert.deepEqual(result.history.slice(-3).map(record => record.state), [
       "POST_INSTALL_VERIFIED", "LOCK_RELEASED", "COMPLETED",
@@ -314,9 +336,13 @@ test("failure before installer dispatch is terminal when the previous runtime ca
   }
 });
 
-test("post-installer payload mismatch stops the new runtime and rolls back exactly once", async () => {
+test("staged payload mismatch stops before activation and rolls back exactly once", async () => {
   const value = controllerFixture({ adapters: {
-    runInstaller: async () => { value.calls.push("installer"); copyPayload(value.files, { omit: "d3dcompiler_47.dll" }); return { exitCode: 0 }; },
+    materializeCandidate: async () => {
+      value.calls.push("materialize");
+      materializePayload(value.files, { omit: "d3dcompiler_47.dll" });
+      return { ok: true };
+    },
   } });
   try {
     await assert.rejects(runWindowsInstallTransaction(value.input), error => {
@@ -326,6 +352,7 @@ test("post-installer payload mismatch stops the new runtime and rolls back exact
       return true;
     });
     assert.equal(value.calls.filter(call => call === "installer").length, 1);
+    assert.equal(value.calls.includes("activate"), false);
     assert.equal(value.calls.filter(call => call === "stop-new").length, 1);
     assert.equal(value.calls.filter(call => call === "rollback").length, 1);
     assert.ok(value.calls.indexOf("stop-new") < value.calls.indexOf("rollback"));

@@ -56,6 +56,7 @@ function verifyInstalledPayload({
   installedRoot,
   requiredRelativePaths = [],
   allowedInstalledExtras = [],
+  expectedInstalledExtraSha256 = {},
 }) {
   const payload = buildFileIndex(payloadRoot);
   const installed = buildFileIndex(installedRoot);
@@ -64,6 +65,10 @@ function verifyInstalledPayload({
   const required = requiredRelativePaths.map(value => value.split("\\").join("/"));
   const allowedExtras = new Set(allowedInstalledExtras.map(value => value.split("\\").join("/")
     .toLocaleLowerCase("en-US")));
+  const expectedExtras = new Map(Object.entries(expectedInstalledExtraSha256).map(([relativePath, sha256]) => [
+    relativePath.split("\\").join("/").toLocaleLowerCase("en-US"),
+    String(sha256).toUpperCase(),
+  ]));
 
   const missingRequired = required.filter(relativePath => !payloadByKey.has(relativePath.toLocaleLowerCase("en-US")));
   if (missingRequired.length > 0) {
@@ -79,12 +84,26 @@ function verifyInstalledPayload({
   });
   const unexpected = installed.filter(record => !payloadByKey.has(record.key) && !allowedExtras.has(record.key))
     .map(record => record.relativePath);
-  if (missing.length > 0 || mismatched.length > 0 || unexpected.length > 0) {
+  const missingExpectedExtras = [...expectedExtras.keys()].filter(key => !installedByKey.has(key));
+  const mismatchedExpectedExtras = [...expectedExtras.entries()].flatMap(([key, expectedSha256]) => {
+    const current = installedByKey.get(key);
+    return current && current.sha256 !== expectedSha256
+      ? [{ relativePath: current.relativePath, expectedSha256, installed: current }]
+      : [];
+  });
+  if (missing.length > 0 || mismatched.length > 0 || unexpected.length > 0
+    || missingExpectedExtras.length > 0 || mismatchedExpectedExtras.length > 0) {
     const error = new Error(
-      `Installed payload mismatch: missing=${missing.length}, mismatched=${mismatched.length}, unexpected=${unexpected.length}`,
+      `Installed payload mismatch: missing=${missing.length}, mismatched=${mismatched.length}, unexpected=${unexpected.length}, missingExtras=${missingExpectedExtras.length}, mismatchedExtras=${mismatchedExpectedExtras.length}`,
     );
     error.code = "installed_payload_mismatch";
-    error.details = Object.freeze({ missing, mismatched, unexpected });
+    error.details = Object.freeze({
+      missing,
+      mismatched,
+      unexpected,
+      missingExpectedExtras,
+      mismatchedExpectedExtras,
+    });
     throw error;
   }
 
