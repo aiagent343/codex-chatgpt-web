@@ -6,7 +6,7 @@ import { acceptanceTargetForRequirement, createAcceptanceContract, type Acceptan
   type VerificationResult, type VerificationStatus } from "./acceptance";
 import type { ArtifactRecord } from "../types";
 import type { MissionRepository } from "./repository";
-import { validateArchitectureMarkdown } from "../../artifacts/semantic-document";
+import { validateMarkdownArtifact } from "../../artifacts/semantic-document";
 import { isOperationTerminal } from "./types";
 import { resolveWindowsKnownFolder, type KnownFolderResolver } from "../known-folders";
 
@@ -308,6 +308,15 @@ function requiredSuccessfulToolEvidence(goal: string): RequiredToolEvidence | nu
     requiresNonEmptyOutput: Boolean(readBasename)
       || /\b(?:read|readback|output)\b|读取|读回|输出/i.test(contractGoal),
     requiresExactlyOne: /\b(?:exactly\s+one|only\s+one|once)\b|恰好一次|仅一次|只允许一(?:个|次)/i.test(contractGoal) };
+}
+
+/**
+ * Shared routing guard for turns that combine an Artifact request with an explicit current tool
+ * contract. Artifact generation may register the final bytes, but it must never replace the
+ * prospective tool operation that the verifier will require as durable completion evidence.
+ */
+export function missionRequiresSuccessfulToolOperation(goal: string): boolean {
+  return requiredSuccessfulToolEvidence(goal) !== null;
 }
 
 function commandReadBasename(command: string): string | null {
@@ -752,7 +761,7 @@ export class MissionVerifier {
             && !readFileSync(artifact.absolutePath).subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04])));
           const invalidMarkdown = ready.some(artifact => {
             if (artifact.type !== "markdown") return false;
-            try { validateArchitectureMarkdown(readFileSync(artifact.absolutePath, "utf8")); return false; }
+            try { validateMarkdownArtifact(readFileSync(artifact.absolutePath, "utf8")); return false; }
             catch { return true; }
           });
           const candidateArtifact = ready.at(-1)!;

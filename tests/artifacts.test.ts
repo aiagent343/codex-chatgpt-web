@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database as BunDatabase } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { ARTIFACT_RESULT_PREFIX, parseArtifactResult } from "../src/artifacts/cli";
 import { generatePptx, powerPointComAvailable, PPTX_MIME, validatePptx } from "../src/artifacts/pptx";
 import { parsePresentationMarkdown, presentationFilename } from "../src/artifacts/semantic-presentation";
-import { architectureDocumentFilename, MARKDOWN_MIME, validateArchitectureMarkdown } from "../src/artifacts/semantic-document";
+import { architectureDocumentFilename, MARKDOWN_MIME, validateArchitectureMarkdown,
+  validateMarkdownArtifact } from "../src/artifacts/semantic-document";
 import type { ArtifactGenerationResult } from "../src/artifacts/types";
 import { ArtifactService, extractPresentationEnvelope } from "../src/workbench/artifacts";
 import { AttachmentService } from "../src/workbench/attachments";
@@ -264,6 +266,65 @@ describe("Markdown architecture artifact generation", () => {
     expect(parsed.validation.sha256).toMatch(/^[a-f0-9]{64}$/);
     expect(architectureDocumentFilename(parsed.title)).toBe("智罗盘AI_架构设计.md");
     expect(() => validateArchitectureMarkdown("# 标题\n\n## 只有一节\n内容")).toThrow("six level-2 sections");
+  });
+
+  test("accepts the byte-exact R0C release record without weakening architecture validation", () => {
+    const r0c = [
+      "# 智罗盘AI R0C 可用版验收",
+      "",
+      "## 交付",
+      "本次任务只在隔离目录创建这一份 Markdown 产物。",
+      "",
+      "## 架构",
+      "Codex Harness 是唯一语义 Agent；Browser ChatGPT 仅作为模型 Provider；SQLite 与 managed storage 保持权威。",
+      "",
+      "## 可靠性",
+      "任务只执行一次文件变更；禁止重复派发和盲目重放未知副作用，FALSE_SUCCESS=0。",
+      "",
+      "## 测试与验收",
+      "源文件、Artifact Ledger 与下载字节的 SHA-256 必须一致。",
+      "",
+    ].join("\n");
+    const parsed = validateMarkdownArtifact(r0c);
+    expect(parsed.validation).toMatchObject({ documentKind: "release-acceptance",
+      architectureSections: ["delivery", "architecture", "reliability", "verification"] });
+    expect(() => validateArchitectureMarkdown(r0c)).toThrow("six level-2 sections");
+    expect(() => validateMarkdownArtifact("# 普通文档\n\n## 交付\n内容\n\n## 架构\n内容\n\n## 可靠性\n内容\n\n## 测试与验收\n内容"))
+      .toThrow("six level-2 sections");
+  });
+
+  test("registers and reads back the byte-exact R0C release record through the Artifact service", async () => {
+    const data = root();
+    const database = new WorkbenchDatabase(join(data, "workbench.sqlite"));
+    const owner = conversation(database);
+    const service = new ArtifactService(database, join(data, "artifacts"));
+    const r0c = [
+      "# 智罗盘AI R0C 可用版验收",
+      "",
+      "## 交付",
+      "本次任务只在隔离目录创建这一份 Markdown 产物。",
+      "",
+      "## 架构",
+      "Codex Harness 是唯一语义 Agent；Browser ChatGPT 仅作为模型 Provider；SQLite 与 managed storage 保持权威。",
+      "",
+      "## 可靠性",
+      "任务只执行一次文件变更；禁止重复派发和盲目重放未知副作用，FALSE_SUCCESS=0。",
+      "",
+      "## 测试与验收",
+      "源文件、Artifact Ledger 与下载字节的 SHA-256 必须一致。",
+      "",
+    ].join("\n");
+    const prepared = service.prepare(owner.id, crypto.randomUUID(), "markdown");
+    const completed = await service.finishFromAssistant(prepared, r0c);
+    const bytes = service.fileBytes(completed.record);
+
+    expect(completed.record).toMatchObject({ type: "markdown", status: "ready",
+      backend: "deterministic-markdown", verificationStatus: "passed" });
+    expect(Buffer.from(bytes).toString("utf8")).toBe(r0c);
+    expect(completed.record.sha256).not.toBeNull();
+    expect(createHash("sha256").update(bytes).digest("hex")).toBe(completed.record.sha256!);
+    expect(database.listArtifacts(owner.id).filter(value => value.status === "ready")).toHaveLength(1);
+    database.close();
   });
 
   test("atomically persists, hashes, reloads, and owns a Markdown artifact", async () => {

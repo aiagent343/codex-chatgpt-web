@@ -464,6 +464,56 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     expect(result.requirements).toContainEqual(expect.objectContaining({ type: "OPERATION_RESOLUTION", status: "PASS" }));
   });
 
+  test("exact R0C r6 end state accepts one successful apply_patch and one byte-exact ready Artifact", () => {
+    const markdown = [
+      "# 智罗盘AI R0C 可用版验收",
+      "",
+      "## 交付",
+      "本次任务只在隔离目录创建这一份 Markdown 产物。",
+      "",
+      "## 架构",
+      "Codex Harness 是唯一语义 Agent；Browser ChatGPT 仅作为模型 Provider；SQLite 与 managed storage 保持权威。",
+      "",
+      "## 可靠性",
+      "任务只执行一次文件变更；禁止重复派发和盲目重放未知副作用，FALSE_SUCCESS=0。",
+      "",
+      "## 测试与验收",
+      "源文件、Artifact Ledger 与下载字节的 SHA-256 必须一致。",
+      "",
+    ].join("\n");
+    const goal = [
+      "这是智罗盘AI R0C r6 完整可用正式版验收，operation identity 为 tp14-r0c-f112227-r6-cc42db8d-73da-496e-b374-acfc315413db。当前工作目录是全新隔离 fixture。请生成一份 Markdown 产物并提供下载，同时严格完成以下唯一任务：使用恰好一次 file_change/apply_patch 文件变更操作，在当前工作目录创建且只创建 UTF-8 文件 R0C_USABLE_RELEASE_ACCEPTANCE_F112227_R6.md，文件内容必须逐字等于下面文档。禁止 shell_command/exec_command、禁止运行任何验证命令、禁止网络、禁止修改其他文件、禁止第二次文件变更、禁止重复副作用 Operation。文件变更成功后，final 必须逐字返回同一份完整 Markdown 文档，不得添加代码围栏、交付说明或额外文字。",
+      "",
+      markdown.trimEnd(),
+    ].join("\n");
+    const item = fixture(goal);
+    const target = join(item.root, "R0C_USABLE_RELEASE_ACCEPTANCE_F112227_R6.md");
+    const bytes = Buffer.from(markdown, "utf8");
+    writeFileSync(target, bytes);
+    completedNamedOperation(item, "apply_patch", { patch: "*** Begin Patch\n*** End Patch" },
+      { success: true, output: "Success. Updated acceptance file." });
+    const artifactId = randomUUID();
+    item.database.createArtifact({ id: artifactId, conversationId: item.conversation.id, turnId: "r6-turn",
+      type: "markdown", filename: "R0C_USABLE_RELEASE_ACCEPTANCE_F112227_R6.md", absolutePath: target,
+      mimeType: "text/markdown; charset=utf-8" });
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    item.database.updateArtifact(artifactId, { status: "ready", sizeBytes: bytes.length, sha256: digest,
+      verificationStatus: "passed" });
+
+    const result = item.verifier.verifyDeterministic(item.context.mission.id, item.root, markdown.trimEnd());
+
+    expect(item.repository.listOperations(item.context.mission.id)).toHaveLength(1);
+    expect(item.database.listArtifacts(item.conversation.id).filter(value => value.status === "ready")).toHaveLength(1);
+    expect(createHash("sha256").update(readFileSync(target)).digest("hex")).toBe(digest);
+    expect(result.requirements.some(value => value.type === "REQUIRED_TOOL_OPERATION_SUCCESS"
+      && value.status === "FAIL")).toBe(false);
+    expect(result.requirements).toContainEqual(expect.objectContaining({ type: "FILE_EXISTS", status: "PASS" }));
+    expect(result.requirements).toContainEqual(expect.objectContaining({ type: "OPERATION_RESOLUTION", status: "PASS" }));
+    expect(result.requirements).toContainEqual(expect.objectContaining({ type: "ARTIFACT_READY", status: "PASS" }));
+    expect(result.requirements.some(value => value.type === "VERIFICATION_COMMAND_SUCCESS")).toBe(false);
+    expect(result.status).toBe("PASS");
+  });
+
   test.each([
     "# 测试与验收\n下载字节 SHA-256 必须一致。",
     "验证正式可用基线能够完成 Markdown 产物交付。",

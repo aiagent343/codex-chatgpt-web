@@ -231,6 +231,8 @@ export interface RunTurnOptions {
   threadId?: string;
   artifactNonce?: string;
   artifactType?: "pptx" | "markdown";
+  /** Authoritative original Mission goal used when Artifact routing wraps a repair prompt. */
+  artifactContractPrompt?: string;
   /** Per-run native Codex compaction threshold for bounded same-thread continuity turns. */
   modelAutoCompactTokenLimit?: number;
 }

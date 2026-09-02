@@ -106,4 +106,67 @@ describe("Workbench Codex runner contract", () => {
     expect(prompt).toContain("目标/范围、组件/模块、数据流/接口、安全/权限、可靠性/恢复、测试/验收");
     expect(prompt).toContain("不要用 shell 写文件");
   });
+
+  test("keeps the exact R0C r6 required-tool contract ahead of Markdown Artifact heuristics", () => {
+    const markdown = [
+      "# 智罗盘AI R0C 可用版验收",
+      "",
+      "## 交付",
+      "本次任务只在隔离目录创建这一份 Markdown 产物。",
+      "",
+      "## 架构",
+      "Codex Harness 是唯一语义 Agent；Browser ChatGPT 仅作为模型 Provider；SQLite 与 managed storage 保持权威。",
+      "",
+      "## 可靠性",
+      "任务只执行一次文件变更；禁止重复派发和盲目重放未知副作用，FALSE_SUCCESS=0。",
+      "",
+      "## 测试与验收",
+      "源文件、Artifact Ledger 与下载字节的 SHA-256 必须一致。",
+    ].join("\n");
+    const contract = [
+      "这是智罗盘AI R0C r6 完整可用正式版验收。当前工作目录是全新隔离 fixture。",
+      "请生成一份 Markdown 产物并提供下载，同时严格完成以下唯一任务：使用恰好一次 file_change/apply_patch 文件变更操作，",
+      "在当前工作目录创建且只创建 UTF-8 文件 R0C_USABLE_RELEASE_ACCEPTANCE_F112227_R6.md，文件内容必须逐字等于下面文档。",
+      "禁止 shell_command/exec_command、禁止运行任何验证命令、禁止网络、禁止修改其他文件、禁止第二次文件变更、禁止重复副作用 Operation。",
+      "文件变更成功后，final 必须逐字返回同一份完整 Markdown 文档，不得添加代码围栏、交付说明或额外文字。",
+      "",
+      markdown,
+    ].join("\n");
+    const prompt = artifactAwarePrompt({ ...base, prompt: contract, artifactContractPrompt: contract,
+      artifactNonce: "a".repeat(43), artifactType: "markdown" });
+
+    expect(prompt).toContain("显式工具操作");
+    expect(prompt).toContain("优先于 Artifact 类型启发式");
+    expect(prompt).toContain("受管登记不能替代用户要求的文件变更");
+    expect(prompt).toContain("使用恰好一次 file_change/apply_patch");
+    expect(prompt).toContain("R0C_USABLE_RELEASE_ACCEPTANCE_F112227_R6.md");
+    expect(prompt).not.toContain("你只负责架构文档的语义内容");
+    expect(prompt).not.toContain("Workbench 会在 final 后原子生成");
+  });
+
+  test("carries the original required-tool contract into a verifier repair prompt", () => {
+    const contract = "当前任务必须恰好一次使用 apply_patch 创建 only.md，成功后 final 返回完整 Markdown。";
+    const repair = "FILE_EXISTS missing; obtain durable evidence without duplicate side effects.";
+    const prompt = artifactAwarePrompt({ ...base, prompt: repair, artifactContractPrompt: contract,
+      artifactNonce: "a".repeat(43), artifactType: "markdown" });
+
+    expect(prompt).toContain(`权威原始用户目标：\n${contract}`);
+    expect(prompt).toContain(`当前修复/继续指令：\n${repair}`);
+    expect(prompt).toContain("不得盲目重复未知或非幂等副作用");
+  });
+
+  test("keeps pure and historical-tool Markdown requests on the deterministic Artifact path", () => {
+    const pure = artifactAwarePrompt({ ...base, prompt: "请生成一份 Markdown 架构文档并提供下载",
+      artifactNonce: "a".repeat(43), artifactType: "markdown" });
+    const finalOnly = artifactAwarePrompt({ ...base,
+      prompt: "上一回合 apply_patch 已成功；禁止调用任何工具，只返回 Markdown final。",
+      artifactContractPrompt: "上一回合 apply_patch 已成功；禁止调用任何工具，只返回 Markdown final。",
+      artifactNonce: "a".repeat(43), artifactType: "markdown" });
+
+    for (const prompt of [pure, finalOnly]) {
+      expect(prompt).toContain("你只负责架构文档的语义内容");
+      expect(prompt).toContain("Workbench 会在 final 后原子生成");
+      expect(prompt).not.toContain("同时包含 Markdown Artifact 与显式工具操作");
+    }
+  });
 });

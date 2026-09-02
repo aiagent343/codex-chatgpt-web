@@ -7,6 +7,8 @@ import { AttachmentService } from "../src/workbench/attachments";
 import { WorkbenchDatabase } from "../src/workbench/database";
 import { WorkbenchLogger } from "../src/workbench/logging";
 import { ConversationManager } from "../src/workbench/manager";
+import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
+import { MissionRepository } from "../src/workbench/mission/repository";
 import type { CodexRunner } from "../src/workbench/types";
 
 const roots: string[] = [];
@@ -15,6 +17,42 @@ afterEach(() => {
 });
 
 describe("Workbench PPTX integration", () => {
+  test("passes the durable original goal to Artifact routing when the current turn requires a tool", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-manager-artifact-contract-"));
+    roots.push(root);
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const artifacts = new ArtifactService(database, join(root, "artifacts"));
+    const repository = new MissionRepository(database);
+    const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "artifact-contract-test" });
+    const goal = [
+      "请生成 Markdown 产物并提供下载。",
+      "本回合必须恰好一次使用 file_change/apply_patch 创建 acceptance.md，成功后返回同一 Markdown。",
+      "禁止 shell_command/exec_command，禁止第二次文件变更。",
+    ].join("\n");
+    let receivedGoal: string | undefined;
+    const runner: CodexRunner = {
+      cliVersion: "0.146.1",
+      async runTurn(options, emit, signal) {
+        receivedGoal = options.artifactContractPrompt;
+        expect(options.artifactType).toBe("markdown");
+        await emit({ type: "thread.started", thread_id: "thread-artifact-contract" });
+        while (!signal.aborted) await Bun.sleep(5);
+        return { exitCode: 1, threadId: "thread-artifact-contract", stderr: "", cancelled: true };
+      },
+    };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(root, "workbench.log")),
+      artifacts, recovery);
+    const owner = manager.createConversation({ cwd: root });
+
+    await manager.submitTurn(owner.id, goal);
+    for (let index = 0; index < 200 && receivedGoal === undefined; index += 1) await Bun.sleep(5);
+    expect(receivedGoal).toBe(goal);
+    expect(manager.stopTurn(owner.id)).toBe(true);
+    for (let index = 0; index < 500 && manager.activeTurnCount(); index += 1) await Bun.sleep(10);
+    expect(repository.latestMissionForConversation(owner.id)?.goal).toBe(goal);
+    database.close();
+  });
+
   test("registers a deterministic PPTX from the nonce-bound assistant semantic envelope", async () => {
     const root = mkdtempSync(join(tmpdir(), "cww-manager-artifact-"));
     roots.push(root);

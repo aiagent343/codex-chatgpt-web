@@ -1066,6 +1066,9 @@ export class ConversationManager {
         ...(conversation.codexThreadId ? { threadId: conversation.codexThreadId } : {}),
         ...(artifact ? { artifactNonce: artifact.request.nonce } : {}),
         ...(artifact ? { artifactType: artifact.type } : {}),
+        ...(artifact ? { artifactContractPrompt: this.active?.runId === runId && this.active.missionId
+          ? this.missionRecovery?.repository.getMission(this.active.missionId)?.goal ?? prompt
+          : prompt } : {}),
         ...(this.active?.runId === runId && this.active.missionId
           ? { modelAutoCompactTokenLimit: this.autonomousMode
             ?.checkpointAutoCompactTokenLimit(this.active.missionId) }

@@ -4,7 +4,7 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { parseArtifactResult } from "../artifacts/cli";
 import { assertArtifactPath, generatePptx, PPTX_MIME, validatePptx } from "../artifacts/pptx";
 import { parsePresentationMarkdown, presentationFilename } from "../artifacts/semantic-presentation";
-import { architectureDocumentFilename, MARKDOWN_MIME, validateArchitectureMarkdown } from "../artifacts/semantic-document";
+import { architectureDocumentFilename, MARKDOWN_MIME, validateMarkdownArtifact } from "../artifacts/semantic-document";
 import type { ArtifactGenerationRequest, ArtifactGenerationResult, ArtifactType } from "../artifacts/types";
 import type { ArtifactRecord, PublicArtifactRecord } from "./types";
 import { WorkbenchDatabase } from "./database";
@@ -370,7 +370,7 @@ export class ArtifactService {
     prepared: PreparedArtifact,
     assistantText: string,
   ): { record: ArtifactRecord; displayText: string } {
-    const parsed = validateArchitectureMarkdown(assistantText);
+    const parsed = validateMarkdownArtifact(assistantText);
     const filename = architectureDocumentFilename(parsed.title);
     const directory = assertArtifactPath(this.root, join(this.root, prepared.request.conversationId, prepared.artifactId));
     mkdirSync(directory, { recursive: true });
@@ -379,10 +379,10 @@ export class ArtifactService {
     try {
       writeFileSync(temporaryPath, parsed.markdown, { encoding: "utf8", mode: 0o600, flag: "wx" });
       renameSync(temporaryPath, absolutePath);
-      const readback = validateArchitectureMarkdown(readFileSync(absolutePath, "utf8"));
+      const readback = validateMarkdownArtifact(readFileSync(absolutePath, "utf8"));
       if (readback.validation.sha256 !== parsed.validation.sha256
         || readback.validation.sizeBytes !== parsed.validation.sizeBytes) {
-        throw new Error("Architecture document failed deterministic UTF-8 readback validation");
+        throw new Error("Markdown document failed deterministic UTF-8 readback validation");
       }
       const record = this.database.updateArtifact(prepared.artifactId, {
         filename,
@@ -399,7 +399,7 @@ export class ArtifactService {
       }, ["verifying"]);
       if (!record) throw new Error("Artifact verification lost its active registry state");
       this.publish(record);
-      return { record, displayText: `Markdown 架构文档已生成：${filename}` };
+      return { record, displayText: `Markdown 文档已生成：${filename}` };
     } catch (error) {
       try { unlinkSync(temporaryPath); } catch {}
       try { unlinkSync(absolutePath); } catch {}
