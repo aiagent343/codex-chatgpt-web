@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 
 const {
+  HEALTH_ENDPOINT,
   MODEL_ENDPOINT,
   ModelCatalogWarmupError,
   warmLocalModelCatalog,
@@ -16,6 +17,17 @@ function response(status, body = null) {
   };
 }
 
+function readyHealth(overrides = {}) {
+  return {
+    status: "ok",
+    provider_ready: true,
+    browser_ready: true,
+    account_ready: true,
+    catalog_ready: true,
+    ...overrides,
+  };
+}
+
 test("model catalog warm-up performs one authenticated read and verifies catalog health", async () => {
   const calls = [];
   const result = await warmLocalModelCatalog({
@@ -24,7 +36,7 @@ test("model catalog warm-up performs one authenticated read and verifies catalog
     fetchImpl: async (url, options) => {
       calls.push({ url, method: options.method, authorization: options.headers?.authorization ?? null });
       if (url.endsWith(MODEL_ENDPOINT)) return response(200);
-      return response(200, { status: "ok", catalog_ready: true });
+      return response(200, readyHealth());
     },
   });
   assert.deepEqual(result, {
@@ -35,11 +47,13 @@ test("model catalog warm-up performs one authenticated read and verifies catalog
     catalogReady: true,
     readOnly: true,
     requestCount: 1,
+    readinessPolls: 1,
   });
-  assert.equal(calls.length, 2);
-  assert.deepEqual(calls.map(call => call.method), ["GET", "GET"]);
-  assert.equal(calls[0].authorization, SECRET);
-  assert.equal(calls[1].authorization, null);
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls.map(call => call.method), ["GET", "GET", "GET"]);
+  assert.equal(calls[0].authorization, null);
+  assert.equal(calls[1].authorization, SECRET);
+  assert.equal(calls[2].authorization, null);
   assert.equal(JSON.stringify(result).includes("codex-secret"), false);
 });
 
@@ -62,7 +76,10 @@ for (const status of [401, 403, 503]) {
     let calls = 0;
     await assert.rejects(warmLocalModelCatalog({
       authorization: SECRET,
-      fetchImpl: async () => { calls += 1; return response(status); },
+      fetchImpl: async url => {
+        calls += 1;
+        return url.endsWith(MODEL_ENDPOINT) ? response(status) : response(200, readyHealth());
+      },
     }), error => {
       assert.ok(error instanceof ModelCatalogWarmupError);
       assert.equal(error.code, "model_catalog_http_failed");
@@ -70,7 +87,7 @@ for (const status of [401, 403, 503]) {
       assert.equal(JSON.stringify(error).includes("codex-secret"), false);
       return true;
     });
-    assert.equal(calls, 1);
+    assert.equal(calls, 2);
   });
 }
 
@@ -78,9 +95,10 @@ test("model catalog warm-up fails closed when health remains catalog false", asy
   let calls = 0;
   await assert.rejects(warmLocalModelCatalog({
     authorization: SECRET,
-    fetchImpl: async () => {
+    fetchImpl: async url => {
       calls += 1;
-      return calls === 1 ? response(200) : response(200, { catalog_ready: false });
+      if (url.endsWith(MODEL_ENDPOINT)) return response(200);
+      return calls === 1 ? response(200, readyHealth()) : response(200, readyHealth({ catalog_ready: false }));
     },
   }), error => {
     assert.ok(error instanceof ModelCatalogWarmupError);
@@ -88,7 +106,7 @@ test("model catalog warm-up fails closed when health remains catalog false", asy
     assert.deepEqual(error.details, { catalogReady: false });
     return true;
   });
-  assert.equal(calls, 2);
+  assert.equal(calls, 3);
 });
 
 test("model catalog warm-up timeout is bounded and redacts credentials", async () => {
@@ -109,6 +127,114 @@ test("model catalog warm-up timeout is bounded and redacts credentials", async (
     assert.equal(String(error).includes("codex-secret"), false);
     return true;
   });
+});
+
+test("model catalog warm-up waits through connection refusal and sends one model request", async () => {
+  const calls = [];
+  let refused = 2;
+  const result = await warmLocalModelCatalog({
+    authorization: SECRET,
+    timeoutMs: 1_000,
+    readinessPollIntervalMs: 1,
+    fetchImpl: async (url, options) => {
+      calls.push({ url, authorization: options.headers?.authorization ?? null });
+      if (url.endsWith(HEALTH_ENDPOINT) && refused > 0) {
+        refused -= 1;
+        throw new TypeError("connect ECONNREFUSED 127.0.0.1:17841");
+      }
+      if (url.endsWith(MODEL_ENDPOINT)) return response(200);
+      return response(200, readyHealth());
+    },
+  });
+  assert.equal(result.readinessPolls, 3);
+  assert.equal(result.requestCount, 1);
+  assert.equal(calls.filter(call => call.url.endsWith(MODEL_ENDPOINT)).length, 1);
+  assert.equal(calls.filter(call => call.authorization === SECRET).length, 1);
+});
+
+test("model catalog warm-up waits for delayed provider readiness before one model request", async () => {
+  const calls = [];
+  let healthPolls = 0;
+  const result = await warmLocalModelCatalog({
+    authorization: SECRET,
+    timeoutMs: 1_000,
+    readinessPollIntervalMs: 1,
+    fetchImpl: async (url, options) => {
+      calls.push({ url, authorization: options.headers?.authorization ?? null });
+      if (url.endsWith(MODEL_ENDPOINT)) return response(200);
+      healthPolls += 1;
+      return response(200, readyHealth({ provider_ready: healthPolls >= 3 }));
+    },
+  });
+  assert.equal(result.readinessPolls, 3);
+  assert.equal(result.requestCount, 1);
+  assert.equal(calls.filter(call => call.url.endsWith(MODEL_ENDPOINT)).length, 1);
+});
+
+for (const [label, health] of [
+  ["provider", { provider_ready: false }],
+  ["browser", { browser_ready: false }],
+  ["account", { account_ready: false }],
+]) {
+  test(`model catalog start readiness fails closed while ${label} remains false`, async () => {
+    let modelCalls = 0;
+    await assert.rejects(warmLocalModelCatalog({
+      authorization: SECRET,
+      timeoutMs: 20,
+      readinessPollIntervalMs: 1,
+      fetchImpl: async url => {
+        if (url.endsWith(MODEL_ENDPOINT)) modelCalls += 1;
+        return response(200, readyHealth(health));
+      },
+    }), error => error instanceof ModelCatalogWarmupError
+      && error.code === "model_catalog_warmup_timeout"
+      && !JSON.stringify(error).includes("codex-secret"));
+    assert.equal(modelCalls, 0);
+  });
+}
+
+test("model catalog start readiness fails closed on persistent non-200 health", async () => {
+  let modelCalls = 0;
+  await assert.rejects(warmLocalModelCatalog({
+    authorization: SECRET,
+    timeoutMs: 20,
+    readinessPollIntervalMs: 1,
+    fetchImpl: async url => {
+      if (url.endsWith(MODEL_ENDPOINT)) modelCalls += 1;
+      return response(503);
+    },
+  }), error => error instanceof ModelCatalogWarmupError
+    && error.code === "model_catalog_warmup_timeout");
+  assert.equal(modelCalls, 0);
+});
+
+test("model catalog start readiness rejects invalid health JSON without a model request", async () => {
+  let modelCalls = 0;
+  await assert.rejects(warmLocalModelCatalog({
+    authorization: SECRET,
+    timeoutMs: 1_000,
+    readinessPollIntervalMs: 1,
+    fetchImpl: async url => {
+      if (url.endsWith(MODEL_ENDPOINT)) modelCalls += 1;
+      return { status: 200, json: async () => { throw new SyntaxError("invalid JSON"); } };
+    },
+  }), error => {
+    assert.ok(error instanceof ModelCatalogWarmupError);
+    assert.equal(error.code, "model_catalog_health_invalid");
+    assert.deepEqual(error.details, { phase: "start-readiness" });
+    return true;
+  });
+  assert.equal(modelCalls, 0);
+});
+
+test("model catalog start readiness rejects an invalid poll interval", async () => {
+  await assert.rejects(warmLocalModelCatalog({
+    authorization: SECRET,
+    timeoutMs: 100,
+    readinessPollIntervalMs: 101,
+    fetchImpl: async () => response(200, readyHealth()),
+  }), error => error instanceof ModelCatalogWarmupError
+    && error.code === "invalid_model_catalog_warmup_contract");
 });
 
 test("model catalog warm-up rejects non-local origins", async () => {

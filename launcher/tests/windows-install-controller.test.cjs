@@ -55,6 +55,7 @@ function catalogWarmup(overrides = {}) {
     catalogReady: true,
     readOnly: true,
     requestCount: 1,
+    readinessPolls: 1,
     ...overrides,
   };
 }

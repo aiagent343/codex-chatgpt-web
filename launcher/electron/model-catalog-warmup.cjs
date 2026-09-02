@@ -1,6 +1,7 @@
 const DEFAULT_BASE_URL = "http://127.0.0.1:17841";
 const MODEL_ENDPOINT = "/v1/models?client_version=0.146.1";
 const HEALTH_ENDPOINT = "/healthz";
+const DEFAULT_READINESS_POLL_INTERVAL_MS = 100;
 
 class ModelCatalogWarmupError extends Error {
   constructor(code, message, details = null) {
@@ -18,6 +19,14 @@ function fail(code, message, details = null) {
 function boundedTimeout(value) {
   if (!Number.isInteger(value) || value < 1 || value > 120_000) {
     fail("invalid_model_catalog_warmup_contract", "timeoutMs must be between 1 and 120000");
+  }
+  return value;
+}
+
+function boundedPollInterval(value, timeoutMs) {
+  if (!Number.isInteger(value) || value < 1 || value > 5_000 || value > timeoutMs) {
+    fail("invalid_model_catalog_warmup_contract",
+      "readinessPollIntervalMs must be between 1 and 5000 and at most timeoutMs");
   }
   return value;
 }
@@ -40,6 +49,7 @@ async function warmLocalModelCatalog({
   authorization,
   baseUrl = DEFAULT_BASE_URL,
   timeoutMs = 30_000,
+  readinessPollIntervalMs,
   fetchImpl = globalThis.fetch,
 } = {}) {
   if (typeof authorization !== "string" || !/^Bearer\s+\S+/i.test(authorization.trim())) {
@@ -50,10 +60,64 @@ async function warmLocalModelCatalog({
   }
   const origin = localBaseUrl(baseUrl);
   const timeout = boundedTimeout(timeoutMs);
+  const pollInterval = boundedPollInterval(
+    readinessPollIntervalMs ?? Math.min(DEFAULT_READINESS_POLL_INTERVAL_MS, timeout), timeout);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   let modelStatus = null;
+  let readinessPolls = 0;
+  let modelRequestCount = 0;
+  const waitForNextReadinessPoll = async () => await new Promise((resolve, reject) => {
+    if (controller.signal.aborted) {
+      const error = new Error("Model catalog start readiness timed out");
+      error.name = "AbortError";
+      reject(error);
+      return;
+    }
+    const waitTimer = setTimeout(() => {
+      controller.signal.removeEventListener("abort", abort);
+      resolve();
+    }, pollInterval);
+    const abort = () => {
+      clearTimeout(waitTimer);
+      const error = new Error("Model catalog start readiness timed out");
+      error.name = "AbortError";
+      reject(error);
+    };
+    controller.signal.addEventListener("abort", abort, { once: true });
+  });
   try {
+    while (true) {
+      readinessPolls += 1;
+      let health;
+      try {
+        health = await fetchImpl(`${origin}${HEALTH_ENDPOINT}`, {
+          method: "GET",
+          signal: controller.signal,
+        });
+      } catch (error) {
+        if (controller.signal.aborted || error?.name === "AbortError") throw error;
+        await waitForNextReadinessPoll();
+        continue;
+      }
+      if (health?.status !== 200) {
+        await waitForNextReadinessPoll();
+        continue;
+      }
+      let healthBody;
+      try {
+        healthBody = await health.json();
+      } catch {
+        fail("model_catalog_health_invalid", "Local model catalog health response is not valid JSON", {
+          phase: "start-readiness",
+        });
+      }
+      if (healthBody?.status === "ok" && healthBody?.provider_ready === true
+        && healthBody?.browser_ready === true && healthBody?.account_ready === true) break;
+      await waitForNextReadinessPoll();
+    }
+
+    modelRequestCount += 1;
     const models = await fetchImpl(`${origin}${MODEL_ENDPOINT}`, {
       method: "GET",
       headers: { authorization: authorization.trim() },
@@ -92,7 +156,8 @@ async function warmLocalModelCatalog({
       httpStatus: 200,
       catalogReady: true,
       readOnly: true,
-      requestCount: 1,
+      requestCount: modelRequestCount,
+      readinessPolls,
     });
   } catch (error) {
     if (error instanceof ModelCatalogWarmupError) throw error;
@@ -106,6 +171,7 @@ async function warmLocalModelCatalog({
 }
 
 module.exports = {
+  DEFAULT_READINESS_POLL_INTERVAL_MS,
   DEFAULT_BASE_URL,
   HEALTH_ENDPOINT,
   MODEL_ENDPOINT,

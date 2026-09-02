@@ -199,6 +199,7 @@ function safeModelCatalogWarmupDetails(value) {
     catalogReady: value?.catalogReady === true,
     readOnly: value?.readOnly === true,
     requestCount: Number.isInteger(value?.requestCount) ? value.requestCount : null,
+    readinessPolls: Number.isInteger(value?.readinessPolls) ? value.readinessPolls : null,
   });
 }
 
@@ -206,7 +207,8 @@ function assertModelCatalogWarmup(value, label) {
   const safe = safeModelCatalogWarmupDetails(value);
   if (!safe.ok || safe.method !== "GET"
     || safe.endpoint !== "/v1/models?client_version=0.146.1"
-    || safe.httpStatus !== 200 || !safe.catalogReady || !safe.readOnly || safe.requestCount !== 1) {
+    || safe.httpStatus !== 200 || !safe.catalogReady || !safe.readOnly || safe.requestCount !== 1
+    || !Number.isInteger(safe.readinessPolls) || safe.readinessPolls < 1) {
     fail("model_catalog_warmup_failed", `${label} model catalog warm-up failed closed`, safe);
   }
   return safe;
