@@ -23,7 +23,11 @@ import {
 } from "./native-relay-frame";
 import { countNativeToolOutputs, nativePatchFormatFailureCallIds, NativeRelayStateMachine,
   type NativeRelayStateEvent } from "./native-relay-state";
-import { nativeRelayFinalDeniesActiveToolCapability, type NativeToolDecision } from "./native-tool-decision";
+import {
+  nativeRelayFinalDeniesActiveToolCapability,
+  NativeToolRelayDecisionError,
+  type NativeToolDecision,
+} from "./native-tool-decision";
 import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity } from "./environment";
 import { resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
 import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt,
@@ -847,6 +851,33 @@ export function createChatGptWebAdapter(
                 if (!(error instanceof NativeToolRelayFrameError)
                   && !(error instanceof NativeToolRelayPreDispatchError)
                   && !(error instanceof PowerShellSyntaxValidatorUnavailableError)) {
+                  if (error instanceof NativeToolRelayDecisionError) {
+                    const rejection = {
+                      traceId,
+                      browserTurnId,
+                      attempt,
+                      retryAttempt,
+                      code: error.code,
+                      phase: error.phase,
+                      parsePosition: error.parsePosition,
+                      frameState: error.frameState,
+                      toolName: error.toolName,
+                      toolDispatched: error.toolDispatched,
+                    };
+                    logNativeResponsesDiagnostic("decision_contract_rejection", rejection);
+                    console.warn(`[chatgpt-web] native relay decision rejected before dispatch ${JSON.stringify(rejection)}`);
+                    relayState.fatal(error.code);
+                    throw new ChatGptWebAdapterError(
+                      `[${error.code}] ChatGPT native tool relay decision violated the completed-input contract; no tool was dispatched`,
+                      {
+                        status: 422,
+                        errorType: "invalid_request_error",
+                        code: error.code,
+                        retryable: false,
+                        metadata: rejection,
+                      },
+                    );
+                  }
                   relayState.fatal(error instanceof ChatGptWebAdapterError
                     ? error.code : error instanceof Error ? error.name : "native_relay_parse_error");
                   throw error;

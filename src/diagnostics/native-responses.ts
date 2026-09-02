@@ -280,6 +280,17 @@ export function summarizeNativeDecisionError(error: unknown): JsonRecord {
   const commandSha256 = typeof metadata.commandSha256 === "string" && /^[a-f0-9]{64}$/.test(metadata.commandSha256)
     ? metadata.commandSha256 : typeof record.commandSha256 === "string" && /^[a-f0-9]{64}$/.test(record.commandSha256)
       ? record.commandSha256 : undefined;
+  const phase = typeof record.phase === "string" && /^(?:decision_validation|frame_parse|pre_dispatch)$/.test(record.phase)
+    ? record.phase : undefined;
+  const parsePosition = typeof record.parsePosition === "number" && Number.isSafeInteger(record.parsePosition)
+    && record.parsePosition >= 0 ? record.parsePosition : undefined;
+  const frameState = typeof record.frameState === "string"
+    && /^(?:STRICT_FRAME_PARSED|FRAME_INCOMPLETE|FRAME_REJECTED)$/.test(record.frameState)
+    ? record.frameState : undefined;
+  const toolName = typeof record.toolName === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(record.toolName)
+    ? record.toolName : undefined;
+  const toolDispatched = record.toolDispatched === true || record.toolDispatched === false
+    ? record.toolDispatched : undefined;
   const lower = message.toLowerCase();
   const category = lower.includes("malformed envelope")
     ? "malformed_envelope"
@@ -300,6 +311,11 @@ export function summarizeNativeDecisionError(error: unknown): JsonRecord {
     ...(safeCode ? { errorCode: safeCode } : {}),
     ...(safeReason ? { reason: safeReason } : {}),
     ...(commandSha256 ? { commandSha256 } : {}),
+    ...(phase ? { phase } : {}),
+    ...(parsePosition !== undefined ? { parsePosition } : {}),
+    ...(frameState ? { frameState } : {}),
+    ...(toolName ? { toolName } : {}),
+    ...(toolDispatched !== undefined ? { toolDispatched } : {}),
     messageChars: message.length,
     messageFingerprint: fingerprint(message),
   };

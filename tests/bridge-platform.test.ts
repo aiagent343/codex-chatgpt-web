@@ -34,11 +34,55 @@ function responseStream(platform: NodeJS.Platform, chunks = 1): ReadableStream<U
   );
 }
 
+function ssePayloads(body: string): Array<Record<string, unknown>> {
+  return body.split("\n")
+    .filter(line => line.startsWith("data: ") && line !== "data: [DONE]")
+    .map(line => JSON.parse(line.slice("data: ".length)) as Record<string, unknown>);
+}
+
 test("Responses SSE completes through the Windows push stream", async () => {
   const body = await new Response(responseStream("win32")).text();
 
   expect(body).toContain("event: response.completed");
   expect(body).toEndWith("data: [DONE]\n\n");
+});
+
+test("freeform preview and completed custom tool call preserve one authoritative r4 patch input", async () => {
+  const input = "\n*** Begin Patch\n*** Add File: exact-r4.txt\n+ok [literal]\n*** End Patch\n";
+  async function* toolEvents(): AsyncGenerator<AdapterEvent> {
+    yield { type: "tool_call_start", id: "call_r4_exact", name: "apply_patch" };
+    yield { type: "tool_call_delta", arguments: JSON.stringify({ input }) };
+    yield { type: "tool_call_end" };
+    yield { type: "done", stopReason: "tool_use", endTurn: false };
+  }
+  const body = await new Response(bridgeToResponsesSSE(
+    toolEvents(),
+    "chatgpt-web/test",
+    undefined,
+    new Set(["apply_patch"]),
+    undefined,
+    undefined,
+    2_000,
+    { streamPlatform: "win32" },
+  )).text();
+  const payloads = ssePayloads(body);
+  const deltas = payloads.filter(value => value.type === "response.custom_tool_call_input.delta");
+  const done = payloads.filter(value => value.type === "response.custom_tool_call_input.done");
+  const items = payloads.filter(value => value.type === "response.output_item.done")
+    .map(value => value.item as Record<string, unknown>)
+    .filter(item => item.type === "custom_tool_call");
+
+  expect(deltas).toHaveLength(1);
+  expect(deltas[0]?.delta).toBe(input);
+  expect(done).toHaveLength(1);
+  expect(done[0]?.input).toBe(input);
+  expect(items).toHaveLength(1);
+  expect(items[0]).toMatchObject({
+    call_id: "call_r4_exact",
+    name: "apply_patch",
+    input,
+    status: "completed",
+  });
 });
 
 test("Responses SSE emits one structured failed terminal frame through the Windows push stream", async () => {

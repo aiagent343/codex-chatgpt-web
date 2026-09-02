@@ -46,6 +46,31 @@ export class NativeToolRelayInvalidJsonError extends Error {
   }
 }
 
+export type NativeToolRelayDecisionErrorCode =
+  | "freeform_input_not_string"
+  | "invalid_freeform_input_contract";
+
+/**
+ * A content-safe decision error raised after the outer relay frame parsed strictly, but before a
+ * tool could be dispatched. Fields are deliberately bounded so diagnostics can distinguish a
+ * contract rejection without persisting the prompt, freeform payload, or an upstream message.
+ */
+export class NativeToolRelayDecisionError extends Error {
+  readonly phase = "decision_validation";
+  readonly parsePosition = 0;
+  readonly frameState = "STRICT_FRAME_PARSED";
+  readonly toolDispatched = false;
+
+  constructor(
+    readonly code: NativeToolRelayDecisionErrorCode,
+    readonly toolName: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "NativeToolRelayDecisionError";
+  }
+}
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -692,11 +717,19 @@ function assertFreeformInputContract(
    * array/object, or strip relay markers here: any byte outside the native patch envelope is a
    * transport failure, not an invitation to guess at the model's intent.
    */
+  /*
+   * Browser protocol-text can put exactly one layout newline between STRING_RAW_BEGIN and the
+   * first payload line. Codex apply_patch accepts that byte sequence, so preserve it verbatim
+   * rather than trimming or reconstructing the completed input. More than one leading newline,
+   * spaces, wrappers, prose, and residual relay markers remain non-executable.
+   */
   const exactPatchEnvelope =
-    /^\*\*\* Begin Patch\r?\n[\s\S]*\r?\n\*\*\* End Patch(?:\r?\n)?$/;
+    /^(?:\r?\n)?\*\*\* Begin Patch\r?\n[\s\S]*\r?\n\*\*\* End Patch(?:\r?\n)?$/;
 
   if (!exactPatchEnvelope.test(input)) {
-    throw new Error(
+    throw new NativeToolRelayDecisionError(
+      "invalid_freeform_input_contract",
+      wireName,
       `Freeform tool ${wireName} requires exact native patch input with no framing bytes`,
     );
   }
@@ -761,7 +794,9 @@ function normalizeCall(
       rawArguments.input;
 
     if (typeof input !== "string") {
-      throw new Error(
+      throw new NativeToolRelayDecisionError(
+        "freeform_input_not_string",
+        wireName,
         `Freeform tool ${wireName} requires arguments.input to be a string`,
       );
     }

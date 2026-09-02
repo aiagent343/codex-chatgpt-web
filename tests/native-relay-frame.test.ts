@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import {
   encodeNativeToolRelayFrame,
   parseNativeToolRelayFrame,
@@ -7,6 +9,7 @@ import {
 import type { CodexParsedRequest } from "../src/types";
 
 const nonce = "0123456789abcdef0123456789abcdef";
+const r4Nonce = "10de38cdc607ce5de97ee3461929cb95";
 
 function parsedWithTools(...names: string[]): CodexParsedRequest {
   return {
@@ -135,6 +138,28 @@ test("strict framed apply_patch input round-trips byte-for-byte including legal 
   });
 });
 
+test("exact frozen R0C r4 strict apply_patch envelope yields one byte-exact executable request", () => {
+  const fixturePath = new URL("./fixtures/native-relay-r4-strict-apply-patch-envelope.txt", import.meta.url);
+  const frame = readFileSync(fixturePath, "utf8").replace(/\r?\n$/u, "");
+  expect(createHash("sha256").update(frame).digest("hex").toUpperCase())
+    .toBe("06D1C349A3B8D0F9EE4C5ED17F9F2232B7556A8D4F44EF7AD4AE02A2381D5262");
+
+  const rawBegin = `[[[STRING_RAW_BEGIN:${r4Nonce}]]]`;
+  const rawEnd = `[[[STRING_RAW_END:${r4Nonce}]]]`;
+  const expectedInput = frame.slice(frame.indexOf(rawBegin) + rawBegin.length, frame.indexOf(rawEnd));
+  const parsed = parseNativeToolRelayFrame(frame, r4Nonce, parsedWithApplyPatch());
+
+  expect(expectedInput.startsWith("\n*** Begin Patch\n")).toBe(true);
+  expect(expectedInput.endsWith("*** End Patch\n")).toBe(true);
+  expect(parsed).toMatchObject({
+    type: "tool_calls",
+    requests: [{ wireName: "apply_patch", freeform: true, input: expectedInput }],
+  });
+  if (parsed.type !== "tool_calls") throw new Error("Expected one tool request");
+  expect(parsed.requests).toHaveLength(1);
+  expect(parsed.requests[0]?.input).toBe(expectedInput);
+});
+
 test("R0C r3 corrupt apply_patch framing fails closed before a tool request is executable", () => {
   const patch = [
     "*** Begin Patch",
@@ -163,6 +188,8 @@ test("apply_patch rejects strict wrappers, trailing frame bytes, and missing-mar
     `[${patch}]`,
     `${patch}[[STRING_RAW_END:${nonce}]]]`,
     JSON.stringify({ input: patch }),
+    `\n\n${patch}\n`,
+    ` ${patch}\n`,
   ]) {
     const frame = encodeNativeToolRelayFrame({
       decision: "tool_call",

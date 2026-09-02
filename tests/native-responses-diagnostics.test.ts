@@ -71,6 +71,33 @@ test("decision-error diagnostics classify and fingerprint without retaining pars
   expect(summary.messageFingerprint).toBeString();
 });
 
+test("decision-error diagnostics retain only allowlisted pre-dispatch frame evidence", () => {
+  const secret = "Bearer PRIVATE_TOOL_SECRET";
+  const error = Object.assign(new Error(secret), {
+    name: "NativeToolRelayDecisionError",
+    code: "invalid_freeform_input_contract",
+    phase: "decision_validation",
+    parsePosition: 0,
+    frameState: "STRICT_FRAME_PARSED",
+    toolName: "apply_patch",
+    toolDispatched: false,
+    unexpected: secret,
+  });
+  const summary = summarizeNativeDecisionError(error);
+
+  expect(summary).toMatchObject({
+    errorName: "NativeToolRelayDecisionError",
+    errorCode: "invalid_freeform_input_contract",
+    phase: "decision_validation",
+    parsePosition: 0,
+    frameState: "STRICT_FRAME_PARSED",
+    toolName: "apply_patch",
+    toolDispatched: false,
+  });
+  expect(JSON.stringify(summary)).not.toContain(secret);
+  expect(JSON.stringify(summary)).not.toContain("unexpected");
+});
+
 test("malformed relay diagnostics persist exact size and SHA-256 with content-safe fragments", () => {
   const secret = "PRIVATE_COMMAND_AND_TOKEN";
   const raw = `{"decision":"tool_call","arguments":{"command":"${secret} -Format "yyyy""}}`;

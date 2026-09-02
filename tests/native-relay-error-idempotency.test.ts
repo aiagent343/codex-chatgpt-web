@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { ChatGptWebAdapterError } from "../src/adapters/chatgpt-web/adapter-error";
 import { ChatGptBrowserWorker, type BrowserTurn } from "../src/adapters/chatgpt-web/browser-worker";
 import { chatGptNativeRelayRuns, createChatGptWebAdapter } from "../src/adapters/chatgpt-web/index";
@@ -55,6 +56,38 @@ function nativeRelayRequest(): CodexParsedRequest {
         type: "message",
         role: "user",
         content: [{ type: "input_text", text: "Inspect the project" }],
+        internal_chat_message_metadata_passthrough: { turn_id: turnId },
+      }],
+    },
+  };
+}
+
+function nativeApplyPatchRequest(): CodexParsedRequest {
+  const unique = `${process.pid}_${Date.now()}`;
+  const threadId = `thread_r4_strict_apply_patch_${unique}`;
+  const turnId = `turn_r4_strict_apply_patch_${unique}`;
+  return {
+    modelId: CHATGPT_WEB_MODEL_ID,
+    stream: true,
+    context: {
+      tools: [{
+        name: "apply_patch",
+        description: "Apply an exact native patch",
+        parameters: {},
+        freeform: true,
+      }],
+      messages: [{ role: "user", content: "Create the isolated acceptance artifact", timestamp: 1 }],
+    },
+    options: { reasoning: "max" },
+    _rawBody: {
+      prompt_cache_key: threadId,
+      client_metadata: {
+        "x-codex-turn-metadata": JSON.stringify({ thread_id: threadId, turn_id: turnId }),
+      },
+      input: [{
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "Create the isolated acceptance artifact" }],
         internal_chat_message_metadata_passthrough: { turn_id: turnId },
       }],
     },
@@ -137,6 +170,117 @@ test("pre-tool Something went wrong opens one fresh BrowserTurn and then reaches
     expect(browserStarts).toBe(2);
     expect(prompts[1]).toBe(prompts[0]);
   } finally {
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+test("exact R0C r4 strict envelope becomes one byte-exact completed apply_patch request", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-r4-strict-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  const frozenNonce = "10de38cdc607ce5de97ee3461929cb95";
+  const fixture = readFileSync(
+    new URL("./fixtures/native-relay-r4-strict-apply-patch-envelope.txt", import.meta.url),
+    "utf8",
+  ).replace(/\r?\n$/u, "");
+  const rawBegin = `[[[STRING_RAW_BEGIN:${frozenNonce}]]]`;
+  const rawEnd = `[[[STRING_RAW_END:${frozenNonce}]]]`;
+  const expectedInput = fixture.slice(fixture.indexOf(rawBegin) + rawBegin.length, fixture.indexOf(rawEnd));
+  let browserStarts = 0;
+
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    browserStarts += 1;
+    const prepared = await turn.prepare();
+    try {
+      const attemptNonce = relayNonceFromPrompt(prepared.text);
+      turn.onStateChange?.("SUBMITTED");
+      turn.onStateChange?.("GENERATING");
+      return fixture.replaceAll(frozenNonce, attemptNonce);
+    } finally {
+      prepared.release();
+    }
+  };
+
+  const events: AdapterEvent[] = [];
+  try {
+    await createChatGptWebAdapter(provider).runTurn!(
+      nativeApplyPatchRequest(),
+      { headers: new Headers() },
+      event => events.push(event),
+    );
+    expect(browserStarts).toBe(1);
+    expect(events.filter(event => event.type === "tool_call_start")).toHaveLength(1);
+    expect(events.filter(event => event.type === "tool_call_delta")).toHaveLength(1);
+    expect(events.filter(event => event.type === "tool_call_end")).toHaveLength(1);
+    expect(events.find(event => event.type === "tool_call_start")).toMatchObject({ name: "apply_patch" });
+    const delta = events.find(
+      (event): event is Extract<AdapterEvent, { type: "tool_call_delta" }> => event.type === "tool_call_delta",
+    );
+    expect(delta).toBeDefined();
+    expect(JSON.parse(delta!.arguments)).toEqual({ input: expectedInput });
+    expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "tool_use", endTurn: false });
+  } finally {
+    chatGptNativeRelayRuns.clear();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+test("invalid apply_patch completed-input contract fails once with bounded redacted evidence", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-invalid-freeform-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let browserStarts = 0;
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    browserStarts += 1;
+    const prepared = await turn.prepare();
+    try {
+      return frameForPrompt(prepared.text, {
+        decision: "tool_call",
+        calls: [{
+          name: "apply_patch",
+          arguments: { input: "\n\n*** Begin Patch\n*** Add File: rejected.txt\n+no\n*** End Patch\n" },
+        }],
+      });
+    } finally {
+      prepared.release();
+    }
+  };
+
+  const events: AdapterEvent[] = [];
+  try {
+    await createChatGptWebAdapter(provider).runTurn!(
+      nativeApplyPatchRequest(),
+      { headers: new Headers() },
+      event => events.push(event),
+    );
+    const error = events.find(
+      (event): event is Extract<AdapterEvent, { type: "error" }> => event.type === "error",
+    );
+    expect(error).toBeDefined();
+    expect(error).toMatchObject({
+      code: "invalid_freeform_input_contract",
+      retryable: false,
+      metadata: {
+        phase: "decision_validation",
+        parsePosition: 0,
+        frameState: "STRICT_FRAME_PARSED",
+        toolName: "apply_patch",
+        toolDispatched: false,
+      },
+    });
+    expect(JSON.stringify(error)).not.toContain("rejected.txt");
+    expect(browserStarts).toBe(1);
+    expect(events.filter(event => event.type === "tool_call_start")).toHaveLength(0);
+  } finally {
+    chatGptNativeRelayRuns.clear();
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
   }
 });
