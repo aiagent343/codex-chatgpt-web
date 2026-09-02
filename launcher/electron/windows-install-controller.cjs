@@ -200,7 +200,90 @@ function safeModelCatalogWarmupDetails(value) {
     readOnly: value?.readOnly === true,
     requestCount: Number.isInteger(value?.requestCount) ? value.requestCount : null,
     readinessPolls: Number.isInteger(value?.readinessPolls) ? value.readinessPolls : null,
+    stableReadySamples: Number.isInteger(value?.stableReadySamples) ? value.stableReadySamples : null,
+    servicePid: Number.isInteger(value?.servicePid) ? value.servicePid : null,
+    serviceUptimeStart: Number.isFinite(value?.serviceUptimeStart) ? value.serviceUptimeStart : null,
+    serviceUptimeEnd: Number.isFinite(value?.serviceUptimeEnd) ? value.serviceUptimeEnd : null,
   });
+}
+
+const SAFE_MODEL_CATALOG_ERROR_CODES = new Set([
+  "invalid_model_catalog_warmup_contract",
+  "model_catalog_credentials_missing",
+  "model_catalog_transport_unavailable",
+  "model_catalog_health_invalid",
+  "model_catalog_health_failed",
+  "model_catalog_http_failed",
+  "model_catalog_generation_changed",
+  "model_catalog_not_ready",
+  "model_catalog_warmup_timeout",
+  "model_catalog_transport_failed",
+]);
+
+function safeModelCatalogWarmupError(error, phase) {
+  const details = error?.details;
+  return Object.freeze({
+    name: error?.name === "ModelCatalogWarmupError" ? "ModelCatalogWarmupError" : "Error",
+    code: SAFE_MODEL_CATALOG_ERROR_CODES.has(error?.code) ? error.code : "model_catalog_adapter_error",
+    phase,
+    adapterPhase: ["start-readiness", "model-request", "post-model-health"].includes(details?.phase)
+      ? details.phase : null,
+    httpStatus: Number.isInteger(details?.httpStatus) ? details.httpStatus : null,
+    readinessPolls: Number.isInteger(details?.readinessPolls) ? details.readinessPolls : null,
+    modelRequestCount: Number.isInteger(details?.modelRequestCount) ? details.modelRequestCount : null,
+    lastHealthStatus: Number.isInteger(details?.lastHealthStatus) ? details.lastHealthStatus : null,
+    lastServicePid: Number.isInteger(details?.lastServicePid) ? details.lastServicePid : null,
+    lastServiceUptime: Number.isFinite(details?.lastServiceUptime) ? details.lastServiceUptime : null,
+    stableReadySamples: Number.isInteger(details?.stableReadySamples) ? details.stableReadySamples : null,
+    requiredStableReadySamples: Number.isInteger(details?.requiredStableReadySamples)
+      ? details.requiredStableReadySamples : null,
+    generationValid: typeof details?.generationValid === "boolean" ? details.generationValid : null,
+    catalogReady: typeof details?.catalogReady === "boolean" ? details.catalogReady : null,
+    readyServicePid: Number.isInteger(details?.readyServicePid) ? details.readyServicePid : null,
+    readyServiceUptime: Number.isFinite(details?.readyServiceUptime) ? details.readyServiceUptime : null,
+  });
+}
+
+function safeStoredModelCatalogWarmupDetails(value) {
+  const phase = ["candidate", "rollback", "previous-runtime"].includes(value?.phase) ? value.phase : null;
+  const adapter = value?.adapterError;
+  return Object.freeze({
+    phase,
+    adapterThrew: value?.adapterThrew === true,
+    adapterError: Object.freeze({
+      name: adapter?.name === "ModelCatalogWarmupError" ? "ModelCatalogWarmupError" : "Error",
+      code: SAFE_MODEL_CATALOG_ERROR_CODES.has(adapter?.code) ? adapter.code : "model_catalog_adapter_error",
+      phase,
+      adapterPhase: ["start-readiness", "model-request", "post-model-health"].includes(adapter?.adapterPhase)
+        ? adapter.adapterPhase : null,
+      httpStatus: Number.isInteger(adapter?.httpStatus) ? adapter.httpStatus : null,
+      readinessPolls: Number.isInteger(adapter?.readinessPolls) ? adapter.readinessPolls : null,
+      modelRequestCount: Number.isInteger(adapter?.modelRequestCount) ? adapter.modelRequestCount : null,
+      lastHealthStatus: Number.isInteger(adapter?.lastHealthStatus) ? adapter.lastHealthStatus : null,
+      lastServicePid: Number.isInteger(adapter?.lastServicePid) ? adapter.lastServicePid : null,
+      lastServiceUptime: Number.isFinite(adapter?.lastServiceUptime) ? adapter.lastServiceUptime : null,
+      stableReadySamples: Number.isInteger(adapter?.stableReadySamples) ? adapter.stableReadySamples : null,
+      requiredStableReadySamples: Number.isInteger(adapter?.requiredStableReadySamples)
+        ? adapter.requiredStableReadySamples : null,
+      generationValid: typeof adapter?.generationValid === "boolean" ? adapter.generationValid : null,
+      catalogReady: typeof adapter?.catalogReady === "boolean" ? adapter.catalogReady : null,
+      readyServicePid: Number.isInteger(adapter?.readyServicePid) ? adapter.readyServicePid : null,
+      readyServiceUptime: Number.isFinite(adapter?.readyServiceUptime) ? adapter.readyServiceUptime : null,
+    }),
+  });
+}
+
+function safeControllerErrorEvidence(error) {
+  if (error instanceof WindowsInstallControllerError) {
+    return Object.freeze({
+      name: "WindowsInstallControllerError",
+      code: typeof error.code === "string" && /^[a-z0-9_]+$/.test(error.code)
+        ? error.code : "install_controller_error",
+      details: error.code === "model_catalog_warmup_failed"
+        ? safeStoredModelCatalogWarmupDetails(error.details) : null,
+    });
+  }
+  return Object.freeze({ name: "Error", code: "adapter_error", details: null });
 }
 
 function assertModelCatalogWarmup(value, label) {
@@ -208,7 +291,11 @@ function assertModelCatalogWarmup(value, label) {
   if (!safe.ok || safe.method !== "GET"
     || safe.endpoint !== "/v1/models?client_version=0.146.1"
     || safe.httpStatus !== 200 || !safe.catalogReady || !safe.readOnly || safe.requestCount !== 1
-    || !Number.isInteger(safe.readinessPolls) || safe.readinessPolls < 1) {
+    || !Number.isInteger(safe.readinessPolls) || safe.readinessPolls < 2
+    || !Number.isInteger(safe.stableReadySamples) || safe.stableReadySamples < 2
+    || !Number.isInteger(safe.servicePid) || safe.servicePid < 1
+    || !Number.isFinite(safe.serviceUptimeStart) || safe.serviceUptimeStart < 0
+    || !Number.isFinite(safe.serviceUptimeEnd) || safe.serviceUptimeEnd < safe.serviceUptimeStart) {
     fail("model_catalog_warmup_failed", `${label} model catalog warm-up failed closed`, safe);
   }
   return safe;
@@ -307,10 +394,11 @@ async function runWindowsInstallTransaction(rawInput) {
         phase,
         operationIdentity: input.operationIdentity,
       }));
-    } catch {
+    } catch (error) {
       fail("model_catalog_warmup_failed", `${phase} model catalog warm-up adapter failed closed`, {
         phase,
         adapterThrew: true,
+        adapterError: safeModelCatalogWarmupError(error, phase),
       });
     }
     return assertModelCatalogWarmup(value, phase);
@@ -501,9 +589,7 @@ async function runWindowsInstallTransaction(rawInput) {
         transition(history, "ROLLBACK_VERIFIED", null, notify);
       } catch (rollbackError) {
         rollbackFailure ??= rollbackError;
-        transition(history, "ROLLBACK_FAILED", {
-          message: rollbackError instanceof Error ? rollbackError.message : String(rollbackError),
-        }, notify);
+        transition(history, "ROLLBACK_FAILED", safeControllerErrorEvidence(rollbackError), notify);
       }
     } else if (runtimeDrainStarted) {
       transition(history, "PREVIOUS_RUNTIME_RESTORE_REQUIRED", {
@@ -524,9 +610,7 @@ async function runWindowsInstallTransaction(rawInput) {
         transition(history, "PREVIOUS_RUNTIME_VERIFIED", null, notify);
       } catch (restoreError) {
         previousRuntimeRestoreFailure = restoreError;
-        transition(history, "PREVIOUS_RUNTIME_RESTORE_FAILED", {
-          message: restoreError instanceof Error ? restoreError.message : String(restoreError),
-        }, notify);
+        transition(history, "PREVIOUS_RUNTIME_RESTORE_FAILED", safeControllerErrorEvidence(restoreError), notify);
       }
     }
   } finally {
@@ -551,17 +635,19 @@ async function runWindowsInstallTransaction(rawInput) {
           ? "maintenance_lock_release_failed"
           : (failure?.code ?? "install_failed");
     const settlementFailure = rollbackFailure ?? previousRuntimeRestoreFailure ?? lockReleaseFailure;
+    const originalError = safeControllerErrorEvidence(failure);
+    const settlementError = settlementFailure ? safeControllerErrorEvidence(settlementFailure) : null;
     const message = settlementFailure
-      ? `Install settlement could not be proved: ${settlementFailure instanceof Error ? settlementFailure.message : String(settlementFailure)}`
-      : (failure instanceof Error ? failure.message : String(failure));
+      ? `Install settlement could not be proved: ${settlementError.code}`
+      : (failure instanceof WindowsInstallControllerError ? failure.message : "Install failed closed");
     throw new WindowsInstallControllerError(code, message, Object.freeze({
       installerDispatchCount,
       history: Object.freeze(history),
       originalCode: failure?.code ?? null,
-      originalDetails: failure?.details ?? null,
-      originalFailure: failure instanceof Error ? failure.message : String(failure),
-      settlementFailure: settlementFailure instanceof Error ? settlementFailure.message
-        : settlementFailure ? String(settlementFailure) : null,
+      originalDetails: originalError.details,
+      originalFailure: originalError.code,
+      settlementFailure: settlementError?.code ?? null,
+      settlementDetails: settlementError?.details ?? null,
     }));
   }
 
@@ -587,4 +673,6 @@ module.exports = {
   planOwnedProcesses,
   probeRenameRoundTrip,
   runWindowsInstallTransaction,
+  safeControllerErrorEvidence,
+  safeModelCatalogWarmupError,
 };

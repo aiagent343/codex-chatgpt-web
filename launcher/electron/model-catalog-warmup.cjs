@@ -2,6 +2,7 @@ const DEFAULT_BASE_URL = "http://127.0.0.1:17841";
 const MODEL_ENDPOINT = "/v1/models?client_version=0.146.1";
 const HEALTH_ENDPOINT = "/healthz";
 const DEFAULT_READINESS_POLL_INTERVAL_MS = 100;
+const REQUIRED_STABLE_READY_SAMPLES = 2;
 
 class ModelCatalogWarmupError extends Error {
   constructor(code, message, details = null) {
@@ -67,6 +68,25 @@ async function warmLocalModelCatalog({
   let modelStatus = null;
   let readinessPolls = 0;
   let modelRequestCount = 0;
+  let transportPhase = "start-readiness";
+  let lastHealthStatus = null;
+  let lastServicePid = null;
+  let lastServiceUptime = null;
+  let stableReadySamples = 0;
+  let readyServicePid = null;
+  let readyServiceUptime = null;
+  const diagnosticDetails = (phase = transportPhase, extra = {}) => ({
+    phase,
+    httpStatus: modelStatus,
+    readinessPolls,
+    modelRequestCount,
+    lastHealthStatus,
+    lastServicePid,
+    lastServiceUptime,
+    stableReadySamples,
+    requiredStableReadySamples: REQUIRED_STABLE_READY_SAMPLES,
+    ...extra,
+  });
   const waitForNextReadinessPoll = async () => await new Promise((resolve, reject) => {
     if (controller.signal.aborted) {
       const error = new Error("Model catalog start readiness timed out");
@@ -97,10 +117,13 @@ async function warmLocalModelCatalog({
         });
       } catch (error) {
         if (controller.signal.aborted || error?.name === "AbortError") throw error;
+        stableReadySamples = 0;
         await waitForNextReadinessPoll();
         continue;
       }
-      if (health?.status !== 200) {
+      lastHealthStatus = Number.isInteger(health?.status) ? health.status : null;
+      if (lastHealthStatus !== 200) {
+        stableReadySamples = 0;
         await waitForNextReadinessPoll();
         continue;
       }
@@ -109,14 +132,38 @@ async function warmLocalModelCatalog({
         healthBody = await health.json();
       } catch {
         fail("model_catalog_health_invalid", "Local model catalog health response is not valid JSON", {
-          phase: "start-readiness",
+          ...diagnosticDetails("start-readiness"),
         });
       }
-      if (healthBody?.status === "ok" && healthBody?.provider_ready === true
-        && healthBody?.browser_ready === true && healthBody?.account_ready === true) break;
+      const servicePid = healthBody?.pid;
+      const serviceUptime = healthBody?.uptime;
+      if (!Number.isInteger(servicePid) || servicePid < 1
+        || !Number.isFinite(serviceUptime) || serviceUptime < 0) {
+        fail("model_catalog_health_invalid", "Local model catalog health lacks a valid service generation", {
+          ...diagnosticDetails("start-readiness"),
+          generationValid: false,
+        });
+      }
+      const ready = healthBody?.status === "ok" && healthBody?.provider_ready === true
+        && healthBody?.browser_ready === true && healthBody?.account_ready === true;
+      const sameGeneration = servicePid === lastServicePid
+        && lastServiceUptime !== null && serviceUptime >= lastServiceUptime;
+      lastServicePid = servicePid;
+      lastServiceUptime = serviceUptime;
+      if (ready) {
+        stableReadySamples = sameGeneration ? stableReadySamples + 1 : 1;
+        readyServicePid = servicePid;
+        readyServiceUptime = serviceUptime;
+        if (stableReadySamples >= REQUIRED_STABLE_READY_SAMPLES) break;
+      } else {
+        stableReadySamples = 0;
+        readyServicePid = null;
+        readyServiceUptime = null;
+      }
       await waitForNextReadinessPoll();
     }
 
+    transportPhase = "model-request";
     modelRequestCount += 1;
     const models = await fetchImpl(`${origin}${MODEL_ENDPOINT}`, {
       method: "GET",
@@ -126,26 +173,49 @@ async function warmLocalModelCatalog({
     modelStatus = Number.isInteger(models?.status) ? models.status : null;
     if (modelStatus !== 200) {
       fail("model_catalog_http_failed", "Local model catalog warm-up returned a non-200 status", {
-        httpStatus: modelStatus,
+        ...diagnosticDetails("model-request"),
       });
     }
+    transportPhase = "post-model-health";
     const health = await fetchImpl(`${origin}${HEALTH_ENDPOINT}`, {
       method: "GET",
       signal: controller.signal,
     });
-    if (health?.status !== 200) {
+    lastHealthStatus = Number.isInteger(health?.status) ? health.status : null;
+    if (lastHealthStatus !== 200) {
       fail("model_catalog_health_failed", "Local model catalog health read returned a non-200 status", {
-        httpStatus: Number.isInteger(health?.status) ? health.status : null,
+        ...diagnosticDetails("post-model-health"),
       });
     }
     let healthBody;
     try {
       healthBody = await health.json();
     } catch {
-      fail("model_catalog_health_invalid", "Local model catalog health response is not valid JSON");
+      fail("model_catalog_health_invalid", "Local model catalog health response is not valid JSON", {
+        ...diagnosticDetails("post-model-health"),
+      });
+    }
+    const finalServicePid = healthBody?.pid;
+    const finalServiceUptime = healthBody?.uptime;
+    if (!Number.isInteger(finalServicePid) || finalServicePid < 1
+      || !Number.isFinite(finalServiceUptime) || finalServiceUptime < 0) {
+      fail("model_catalog_health_invalid", "Local model catalog health lacks a valid service generation", {
+        ...diagnosticDetails("post-model-health"),
+        generationValid: false,
+      });
+    }
+    lastServicePid = finalServicePid;
+    lastServiceUptime = finalServiceUptime;
+    if (finalServicePid !== readyServicePid || finalServiceUptime < readyServiceUptime) {
+      fail("model_catalog_generation_changed", "Local model catalog generation changed after its single request", {
+        ...diagnosticDetails("post-model-health"),
+        readyServicePid,
+        readyServiceUptime,
+      });
     }
     if (healthBody?.catalog_ready !== true) {
       fail("model_catalog_not_ready", "Local model catalog did not become ready", {
+        ...diagnosticDetails("post-model-health"),
         catalogReady: false,
       });
     }
@@ -158,13 +228,17 @@ async function warmLocalModelCatalog({
       readOnly: true,
       requestCount: modelRequestCount,
       readinessPolls,
+      stableReadySamples,
+      servicePid: finalServicePid,
+      serviceUptimeStart: readyServiceUptime,
+      serviceUptimeEnd: finalServiceUptime,
     });
   } catch (error) {
     if (error instanceof ModelCatalogWarmupError) throw error;
     const timedOut = controller.signal.aborted || error?.name === "AbortError";
     fail(timedOut ? "model_catalog_warmup_timeout" : "model_catalog_transport_failed",
       timedOut ? "Local model catalog warm-up timed out" : "Local model catalog warm-up transport failed",
-      { httpStatus: modelStatus });
+      diagnosticDetails(transportPhase));
   } finally {
     clearTimeout(timer);
   }
@@ -175,6 +249,7 @@ module.exports = {
   DEFAULT_BASE_URL,
   HEALTH_ENDPOINT,
   MODEL_ENDPOINT,
+  REQUIRED_STABLE_READY_SAMPLES,
   ModelCatalogWarmupError,
   warmLocalModelCatalog,
 };

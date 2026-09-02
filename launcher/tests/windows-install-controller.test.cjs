@@ -8,6 +8,8 @@ const {
   planOwnedProcesses,
   probeRenameRoundTrip,
   runWindowsInstallTransaction,
+  safeControllerErrorEvidence,
+  safeModelCatalogWarmupError,
 } = require("../electron/windows-install-controller.cjs");
 
 const MAIN = "C:\\Program Files\\ZhiluopanAI\\Codex Web GPT.exe";
@@ -55,7 +57,11 @@ function catalogWarmup(overrides = {}) {
     catalogReady: true,
     readOnly: true,
     requestCount: 1,
-    readinessPolls: 1,
+    readinessPolls: 2,
+    stableReadySamples: 2,
+    servicePid: 4242,
+    serviceUptimeStart: 10,
+    serviceUptimeEnd: 11,
     ...overrides,
   };
 }
@@ -446,6 +452,8 @@ test("model catalog warm-up timeout redacts adapter secrets and still verifies o
   try {
     await assert.rejects(runWindowsInstallTransaction(value.input), error => {
       assert.equal(error.code, "model_catalog_warmup_failed");
+      assert.equal(error.details.history.find(record => record.state === "ROLLBACK_REQUIRED")?.details.code,
+        "model_catalog_warmup_failed");
       assert.equal(JSON.stringify(error).includes(secret), false);
       assert.equal(JSON.stringify(error.details).includes(secret), false);
       return true;
@@ -453,6 +461,186 @@ test("model catalog warm-up timeout redacts adapter secrets and still verifies o
     assert.equal(value.calls.filter(call => call === "installer").length, 1);
     assert.equal(value.calls.filter(call => call === "rollback").length, 1);
     assert.equal(value.calls.filter(call => call === "verify-rollback").length, 1);
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("model catalog adapter preserves only allowlisted diagnostic evidence", async () => {
+  const secret = "Bearer tp14-secret-must-not-appear";
+  const value = controllerFixture({ adapters: {
+    warmModelCatalog: async input => {
+      value.calls.push(`warm:${input.phase}`);
+      if (input.phase !== "candidate") return catalogWarmup();
+      const error = new Error(`transport reset ${secret}`);
+      error.name = "ModelCatalogWarmupError";
+      error.code = "model_catalog_transport_failed";
+      error.details = {
+        phase: "model-request",
+        httpStatus: null,
+        readinessPolls: 17,
+        modelRequestCount: 1,
+        lastHealthStatus: 200,
+        lastServicePid: 4242,
+        lastServiceUptime: 12.5,
+        stableReadySamples: 2,
+        requiredStableReadySamples: 2,
+        authorization: secret,
+        unknownSecretField: secret,
+      };
+      throw error;
+    },
+  } });
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "model_catalog_warmup_failed");
+      const required = error.details.history.find(record => record.state === "ROLLBACK_REQUIRED");
+      assert.equal(required.details.code, "model_catalog_warmup_failed");
+      assert.equal(JSON.stringify(error).includes(secret), false);
+      return true;
+    });
+    assert.equal(value.calls.filter(call => call === "installer").length, 1);
+    assert.equal(value.calls.filter(call => call === "rollback").length, 1);
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("model catalog diagnostic sanitizer preserves bounded fields and drops messages and unknown secrets", () => {
+  const secret = "Bearer diagnostic-secret";
+  const error = new Error(`transport ${secret}`);
+  error.name = "ModelCatalogWarmupError";
+  error.code = "model_catalog_transport_failed";
+  error.details = {
+    phase: "model-request",
+    httpStatus: 503,
+    readinessPolls: 17,
+    modelRequestCount: 1,
+    lastHealthStatus: 200,
+    lastServicePid: 4242,
+    lastServiceUptime: 12.5,
+    stableReadySamples: 2,
+    requiredStableReadySamples: 2,
+    readyServicePid: 4242,
+    readyServiceUptime: 12,
+    authorization: secret,
+    unknownSecretField: secret,
+  };
+  const safe = safeModelCatalogWarmupError(error, "candidate");
+  assert.deepEqual(safe, {
+    name: "ModelCatalogWarmupError",
+    code: "model_catalog_transport_failed",
+    phase: "candidate",
+    adapterPhase: "model-request",
+    httpStatus: 503,
+    readinessPolls: 17,
+    modelRequestCount: 1,
+    lastHealthStatus: 200,
+    lastServicePid: 4242,
+    lastServiceUptime: 12.5,
+    stableReadySamples: 2,
+    requiredStableReadySamples: 2,
+    generationValid: null,
+    catalogReady: null,
+    readyServicePid: 4242,
+    readyServiceUptime: 12,
+  });
+  assert.equal(JSON.stringify(safe).includes(secret), false);
+});
+
+test("model catalog diagnostic sanitizer collapses unknown codes and invalid fields", () => {
+  const safe = safeModelCatalogWarmupError({
+    name: "UnexpectedError",
+    code: "unknown-secret-code",
+    details: { phase: "other", httpStatus: "200", readinessPolls: -1, token: "secret" },
+  }, "rollback");
+  assert.equal(safe.name, "Error");
+  assert.equal(safe.code, "model_catalog_adapter_error");
+  assert.equal(safe.phase, "rollback");
+  assert.equal(safe.adapterPhase, null);
+  assert.equal(safe.httpStatus, null);
+  assert.equal(JSON.stringify(safe).includes("secret"), false);
+});
+
+test("controller settlement sanitizer exposes only already-sanitized model warm-up evidence", () => {
+  const secret = "Bearer settlement-secret";
+  const error = new (require("../electron/windows-install-controller.cjs").WindowsInstallControllerError)(
+    "model_catalog_warmup_failed", `secret ${secret}`, {
+      phase: "rollback",
+      adapterThrew: true,
+      adapterError: { name: "ModelCatalogWarmupError", code: "model_catalog_http_failed", httpStatus: 503,
+        adapterPhase: "model-request", unknownSecret: secret },
+    });
+  const safe = safeControllerErrorEvidence(error);
+  assert.equal(safe.code, "model_catalog_warmup_failed");
+  assert.equal(safe.details.adapterError.httpStatus, 503);
+  assert.equal(JSON.stringify(safe).includes(secret), false);
+  const unknown = safeControllerErrorEvidence(new Error(`secret ${secret}`));
+  assert.deepEqual(unknown, { name: "Error", code: "adapter_error", details: null });
+});
+
+test("previous-runtime model catalog failure preserves bounded evidence without starting installer", async () => {
+  let audits = 0;
+  const value = controllerFixture({ adapters: {
+    listProcesses: async input => {
+      value.calls.push(`audit:${input.phase}`);
+      audits += 1;
+      if (audits === 1) return processAudit();
+      const audit = processAudit({ afterStop: true });
+      audit.processes.push({ pid: 99, parentPid: 1, createdAtMs: 300,
+        executablePath: "C:\\Other\\observer.exe", commandLine: "observer", modules: value.input.requiredModulePaths });
+      return audit;
+    },
+    warmModelCatalog: async input => {
+      value.calls.push(`warm:${input.phase}`);
+      const error = new Error("redacted transport");
+      error.name = "ModelCatalogWarmupError";
+      error.code = "model_catalog_transport_failed";
+      error.details = { phase: "start-readiness", readinessPolls: 9, modelRequestCount: 0,
+        lastHealthStatus: null, lastServicePid: null, lastServiceUptime: null,
+        stableReadySamples: 0, requiredStableReadySamples: 2 };
+      throw error;
+    },
+  } });
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "previous_runtime_restore_failed");
+      assert.equal(error.details.settlementFailure, "model_catalog_warmup_failed");
+      assert.equal(error.details.settlementDetails.phase, "previous-runtime");
+      assert.equal(error.details.settlementDetails.adapterError.code, "model_catalog_transport_failed");
+      return true;
+    });
+    assert.equal(value.calls.includes("installer"), false);
+    assert.equal(value.calls.filter(call => call === "warm:previous-runtime").length, 1);
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("rollback model catalog adapter error remains bounded in settlement evidence", async () => {
+  const value = controllerFixture({ adapters: {
+    warmModelCatalog: async input => {
+      value.calls.push(`warm:${input.phase}`);
+      if (input.phase === "candidate") return catalogWarmup({ ok: false, httpStatus: 503, catalogReady: false });
+      const error = new Error("redacted rollback transport");
+      error.name = "ModelCatalogWarmupError";
+      error.code = "model_catalog_transport_failed";
+      error.details = { phase: "model-request", readinessPolls: 11, modelRequestCount: 1,
+        lastHealthStatus: 200, lastServicePid: 4242, lastServiceUptime: 10,
+        stableReadySamples: 2, requiredStableReadySamples: 2 };
+      throw error;
+    },
+  } });
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "rollback_failed");
+      assert.equal(error.details.settlementFailure, "model_catalog_warmup_failed");
+      assert.equal(error.details.settlementDetails.phase, "rollback");
+      assert.equal(error.details.settlementDetails.adapterError.modelRequestCount, 1);
+      return true;
+    });
+    assert.equal(value.calls.filter(call => call === "installer").length, 1);
+    assert.equal(value.calls.filter(call => call === "rollback").length, 1);
   } finally {
     fs.rmSync(value.files.root, { recursive: true, force: true });
   }
