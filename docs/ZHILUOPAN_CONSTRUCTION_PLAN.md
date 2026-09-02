@@ -86,7 +86,7 @@
 
 ### P3 — App Server 只读影子适配器
 
-状态：`NEXT`
+状态：`IN_PROGRESS`
 
 范围：
 
@@ -94,6 +94,8 @@
 - 影子读取 thread/list/read、turn/item/status、model/list 和 fs/watch。
 - 将 App Server 事件归一为当前内部事件，但不驱动副作用。
 - 对同一隔离任务比较 `exec --json` 与 App Server 的 thread/turn/item/tool/diff/plan 完整性。
+- Windows 施工和验证以当前受信任的 Codex Desktop 原生任务为执行面：只读审计其已落盘 rollout，并要求同一稳定 turn 的 tool/diff/plan 证据齐全；审计器不得启动额外 Codex 进程、不得触发 sandbox setup/UAC，也不得完成正式 Mission。
+- `exec --json` 继续作为固定 `0.146.1` 协议兼容基线和历史证据，但外部 elevated helper 不是 P3 的安装前置条件；失败的 R4e 仅保留为不可重放证据。
 
 退出门：影子层不改变正式任务；事件丢失/重排/重复均为 0；schema 不匹配 fail closed；`exec resume` 回滚路径保持绿色。
 
