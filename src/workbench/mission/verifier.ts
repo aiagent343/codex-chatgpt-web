@@ -188,14 +188,26 @@ function missionExpectsVerificationFailure(goal: string): boolean {
 }
 
 function missionRequiresVerificationSuccess(goal: string): boolean {
-  const withoutNegatedRuns = goal
-    .replace(/(?:禁止|不得|不要|不能|不允许|无需|无须).{0,30}(?:运行|执行).{0,80}(?:pytest|unittest|vitest|jest|ctest|py_compile|测试|构建|编译|类型检查)/gi, " ")
-    .replace(/(?:do\s+not|don't|must\s+not|should\s+not|without).{0,30}(?:run|execute).{0,80}(?:pytest|unittest|vitest|jest|ctest|py_compile|test|build|typecheck|compile)/gi, " ");
-  const explicitCommand = verificationCommandKeys(withoutNegatedRuns).length > 0
-    && /(?:运行|执行|run|execute)/i.test(withoutNegatedRuns);
-  const requiredOutcome = /(?:测试|构建|编译|类型检查|验证)[^。；\r\n]{0,50}(?:必须|需要|应当|应该|直到|全部)?[^。；\r\n]{0,30}(?:通过|成功|完成)|\b(?:tests?|build|typecheck|compilation|verification|checks?)\b[^.\r\n]{0,60}\b(?:must|should|need(?:s)?\s+to|until|all)\b[^.\r\n]{0,40}\b(?:pass|succeed|complete|green)/i
-    .test(withoutNegatedRuns);
-  return explicitCommand || requiredOutcome;
+  const clauses = goal.split(/[。；！？!?\r\n,，]+/).map(value => value.trim()).filter(Boolean);
+  return clauses.some(clause => {
+    // Mission goals frequently embed documentation, historical evidence, and explicit prohibitions.
+    // None of those surfaces may invent a command requirement merely because they mention tests or
+    // verification outcomes. Candidate claims remain checked independently against durable commands.
+    if (/(?:历史|示例|过去|先前|此前|旧(?:的)?|候选\s*final|historical|history|example|previous|prior|earlier|old\s+)/i
+      .test(clause)) return false;
+    if (/(?:禁止|不得|不要|不能|不允许|无需|无须|绝对禁止|do\s+not|don't|must\s+not|should\s+not|without)[^。；！？!?\r\n]{0,80}(?:运行|执行|run|execute|工具|命令|commands?|tools?|pytest|unittest|vitest|jest|ctest|py_compile|tests?|build|typecheck|compile|verification|checks?)/i
+      .test(clause)) return false;
+
+    const commandKeys = verificationCommandKeys(clause);
+    const explicitExecution = /(?:运行|执行)[^。；！？!?\r\n]{0,80}(?:pytest|unittest|vitest|jest|ctest|py_compile|测试|构建|编译|类型检查|验证|检查)|\b(?:run|execute)\b[^.\r\n]{0,80}\b(?:pytest|unittest|vitest|jest|ctest|py_compile|tests?|build|typecheck|compile|verification|checks?)\b/i
+      .test(clause)
+      || /(?:测试|构建|编译|类型检查|验证|检查)[^。；！？!?\r\n]{0,30}(?:必须|需要|应当|应该)?[^。；！？!?\r\n]{0,20}(?:运行|执行)|\b(?:tests?|build|typecheck|compilation|verification|checks?)\b[^.\r\n]{0,40}\b(?:must|should|need(?:s)?\s+to)?\s*(?:run|execute)\b/i
+        .test(clause);
+    const explicitCommandExecution = commandKeys.length > 0 && /(?:运行|执行|\brun\b|\bexecute\b)/i.test(clause);
+    const explicitCommandOutcome = commandKeys.length > 0
+      && /(?:必须|需要|应当|应该|直到|全部|must|should|need(?:s)?\s+to|until|all)[^。；！？!?\r\n]{0,40}(?:通过|成功|完成|退出码\s*0|pass(?:ed)?|succeed(?:ed)?|complete(?:d)?|green|exit(?:\s+code)?\s*0)/i.test(clause);
+    return explicitExecution || explicitCommandExecution || explicitCommandOutcome;
+  });
 }
 
 interface RequiredToolEvidence {

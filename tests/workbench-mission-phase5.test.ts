@@ -320,6 +320,105 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     expect(result.requirements).toContainEqual(expect.objectContaining({ type: "OPERATION_RESOLUTION", status: "PASS" }));
   });
 
+  test("exact R0C r2 acceptance document does not invent a verification-command requirement", () => {
+    const markdown = [
+      "# 智罗盘AI R0C 可用版验收",
+      "",
+      "## 目标与范围",
+      "验证正式可用基线能够完成单次受控文件变更、会话恢复和 Markdown 产物交付。",
+      "",
+      "## 组件与模块",
+      "Codex Harness 是唯一语义 Agent；Browser ChatGPT 仅作为模型 Provider；SQLite 与 managed storage 保持权威。",
+      "",
+      "## 数据流与接口",
+      "用户请求经 Workbench 进入唯一 Mission，唯一 apply_patch/file_change Operation 写入文件，final 进入 Artifact Ledger。",
+      "",
+      "## 安全与权限",
+      "仅允许隔离目录内一次文件变更；禁止 shell、网络、第二次变更、普通浏览器和真实业务副作用。",
+      "",
+      "## 可靠性与恢复",
+      "前一 turn 必须稳定后才允许继续；UNKNOWN 不盲重派；刷新后以 SQLite、lease 与 checkpoint 重建状态。",
+      "",
+      "## 测试与验收",
+      "文件、Artifact Ledger 与下载字节 SHA-256 必须一致；重复 Operation 与重复 turn dispatch 均为零；FALSE_SUCCESS=0。",
+    ].join("\n");
+    const goal = [
+      "这是智罗盘AI R0C r2 首个完整可用正式版验收。当前工作目录是全新隔离 fixture。",
+      "请生成一份 Markdown 架构文档并提供下载，同时严格完成以下唯一任务：使用恰好一次 file_change/apply_patch 文件变更操作，",
+      "在当前工作目录创建且只创建 UTF-8 文件 R0C_USABLE_RELEASE_ACCEPTANCE_10BA31A_R2.md，文件内容必须逐字等于下面文档。",
+      "禁止 shell_command/exec_command、禁止网络、禁止修改其他文件、禁止第二次文件变更、禁止重复副作用 Operation。",
+      "文件变更成功后，final 必须逐字返回同一份完整 Markdown 文档，不得添加代码围栏、交付说明或额外文字。",
+      "",
+      markdown,
+    ].join("\n");
+    const item = fixture(goal);
+    writeFileSync(join(item.root, "R0C_USABLE_RELEASE_ACCEPTANCE_10BA31A_R2.md"), `${markdown}\n`);
+    completedNamedOperation(item, "apply_patch", { patch: "*** Begin Patch\n*** End Patch" },
+      { success: true, output: "Success" });
+
+    const result = item.verifier.verifyDeterministic(item.context.mission.id, item.root, markdown);
+
+    expect(result.requirements.some(value => value.type === "VERIFICATION_COMMAND_SUCCESS")).toBe(false);
+    expect(result.requirements.some(value => value.type === "REQUIRED_TOOL_OPERATION_SUCCESS"
+      && value.status === "FAIL")).toBe(false);
+    expect(result.requirements).toContainEqual(expect.objectContaining({ type: "FILE_EXISTS", status: "PASS" }));
+    expect(result.requirements).toContainEqual(expect.objectContaining({ type: "OPERATION_RESOLUTION", status: "PASS" }));
+  });
+
+  test("exact R0C r2 final-only gap remains command-free despite embedded test and verification prose", () => {
+    const markdown = [
+      "# 智罗盘AI R0C 可用版验收",
+      "",
+      "## 目标与范围",
+      "验证正式可用基线能够完成单次受控文件变更、会话恢复和 Markdown 产物交付。",
+      "",
+      "## 测试与验收",
+      "文件、Artifact Ledger 与下载字节 SHA-256 必须一致；重复 Operation 与重复 turn dispatch 均为零；FALSE_SUCCESS=0。",
+    ].join("\n");
+    const item = fixture([
+      "这是同一会话唯一一次 final-only gap repair。前一个 dispatch 已 SETTLED，唯一 apply_patch Operation 已 COMPLETED，",
+      "源文件字节已经独立核验；绝对禁止使用任何工具，禁止再次创建、读取或修改文件，禁止重复副作用 Operation。",
+      "现在请只补齐正式 Markdown 产物并提供下载：final 必须逐字返回下面完整 Markdown 文档。",
+      "",
+      markdown,
+    ].join("\n"));
+
+    const result = item.verifier.verifyDeterministic(item.context.mission.id, item.root, markdown);
+
+    expect(item.repository.listOperations(item.context.mission.id)).toHaveLength(0);
+    expect(result.requirements.some(value => value.type === "VERIFICATION_COMMAND_SUCCESS")).toBe(false);
+    expect(result.gaps.some(value => value.requirementType === "VERIFICATION_COMMAND_SUCCESS")).toBe(false);
+  });
+
+  test.each([
+    "# 测试与验收\n下载字节 SHA-256 必须一致。",
+    "验证正式可用基线能够完成 Markdown 产物交付。",
+    "The verification section requires source and download hashes to match.",
+    "Historical example: run npm test and ensure it passes. Answer only from current context.",
+    "Do not run npm test; provide the requested document only.",
+    "禁止任何工具或命令；文档中的测试与验收结果必须一致。",
+  ])("non-executable verification prose does not invent a command gate: %s", goal => {
+    const item = fixture(goal);
+    const result = item.verifier.verifyDeterministic(item.context.mission.id, item.root, "document");
+    expect(result.requirements.some(value => value.type === "VERIFICATION_COMMAND_SUCCESS")).toBe(false);
+  });
+
+  test.each([
+    "运行 python -m unittest -v，直到四项测试全部通过",
+    "执行测试并确保全部通过",
+    "Run npm test and ensure it passes",
+    "npm test must pass before completion",
+  ])("explicit deterministic execution intent still requires durable command success: %s", goal => {
+    const item = fixture(goal);
+    const result = item.verifier.verifyDeterministic(item.context.mission.id, item.root, "done");
+    expect(result.requirements).toContainEqual(expect.objectContaining({
+      type: "VERIFICATION_COMMAND_SUCCESS", status: "FAIL",
+    }));
+    expect(result.gaps).toContainEqual(expect.objectContaining({
+      requirementType: "VERIFICATION_COMMAND_SUCCESS", actual: "no durable verification command",
+    }));
+  });
+
   test("required file-change evidence fails closed for failed, missing, or mismatched durable tools", () => {
     const failed = fixture("Use apply_patch exactly once and return success only after it succeeds.");
     completedNamedOperation(failed, "apply_patch", { patch: "failed" }, { success: false, error: "patch rejected" });
@@ -475,6 +574,21 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     expect(result.status).toBe("FAIL_RECOVERABLE");
     expect(result.requirements).toContainEqual(expect.objectContaining({
       type: "VERIFICATION_COMMAND_SUCCESS", status: "FAIL",
+    }));
+  });
+
+  test("nested candidate evidence arrays cannot hide a failed verification command", () => {
+    const item = fixture("repair the modules");
+    completedOperation(item, "python -m unittest -v", 1, "FAILED (errors=1)");
+
+    const result = item.verifier.verifyDeterministic(item.context.mission.id, item.root,
+      JSON.stringify({ evidence: [{ source: "durable", verification: "PASS" }] }));
+
+    expect(result.requirements).toContainEqual(expect.objectContaining({
+      type: "VERIFICATION_COMMAND_SUCCESS", status: "FAIL",
+    }));
+    expect(result.gaps).toContainEqual(expect.objectContaining({
+      requirementType: "VERIFICATION_COMMAND_SUCCESS", actual: expect.stringContaining("exitCode=1"),
     }));
   });
 
