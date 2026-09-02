@@ -388,6 +388,80 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     expect(item.repository.listOperations(item.context.mission.id)).toHaveLength(0);
     expect(result.requirements.some(value => value.type === "VERIFICATION_COMMAND_SUCCESS")).toBe(false);
     expect(result.gaps.some(value => value.requirementType === "VERIFICATION_COMMAND_SUCCESS")).toBe(false);
+    expect(result.requirements.some(value => value.type === "REQUIRED_TOOL_OPERATION_SUCCESS")).toBe(false);
+    expect(result.gaps.some(value => value.requirementType === "REQUIRED_TOOL_OPERATION_SUCCESS")).toBe(false);
+  });
+
+  test("exact R0C r5 final-only gap treats the prior successful apply_patch as history", () => {
+    const markdown = [
+      "# 智罗盘AI R0C 可用版验收",
+      "",
+      "## 交付",
+      "本次任务只在隔离目录创建这一份 Markdown 产物。",
+      "",
+      "## 架构",
+      "Codex Harness 是唯一语义 Agent；Browser ChatGPT 仅作为模型 Provider；SQLite 与 managed storage 保持权威。",
+      "",
+      "## 可靠性",
+      "任务只执行一次文件变更；禁止重复派发和盲目重放未知副作用，FALSE_SUCCESS=0。",
+      "",
+      "## 测试与验收",
+      "源文件、Artifact Ledger 与下载字节的 SHA-256 必须一致。",
+    ].join("\n");
+    const item = fixture([
+      "这是一次由已稳定前一回合和明确 final/Artifact 缺口驱动的 R0C r5 final-only gap repair，identity 为 tp14-r0c-ae0a707-r5-final-only-gap-68402732-3d23-4a70-bbca-b5f01fffa638。上一回合唯一 apply_patch Operation 已真实成功，目标文件存在且字节已由外部只读核验；不要恢复、重派或重复它。禁止调用任何工具，禁止修改任何文件，禁止运行任何命令，禁止网络，禁止产生新的副作用 Operation。请只在 final 中逐字返回下面完整 Markdown，不得添加代码围栏、前言、后记、交付说明或额外文字。",
+      "",
+      markdown,
+    ].join("\n"));
+
+    const result = item.verifier.verifyDeterministic(item.context.mission.id, item.root, markdown);
+
+    expect(item.repository.listOperations(item.context.mission.id)).toHaveLength(0);
+    expect(result.requirements.some(value => value.type === "REQUIRED_TOOL_OPERATION_SUCCESS")).toBe(false);
+    expect(result.gaps.some(value => value.requirementType === "REQUIRED_TOOL_OPERATION_SUCCESS")).toBe(false);
+    expect(result.requirements.some(value => value.type === "VERIFICATION_COMMAND_SUCCESS")).toBe(false);
+  });
+
+  test("exact R0C r5 primary prompt still requires and accepts one successful apply_patch", () => {
+    const markdown = [
+      "# 智罗盘AI R0C 可用版验收",
+      "",
+      "## 交付",
+      "本次任务只在隔离目录创建这一份 Markdown 产物。",
+      "",
+      "## 架构",
+      "Codex Harness 是唯一语义 Agent；Browser ChatGPT 仅作为模型 Provider；SQLite 与 managed storage 保持权威。",
+      "",
+      "## 可靠性",
+      "任务只执行一次文件变更；禁止重复派发和盲目重放未知副作用，FALSE_SUCCESS=0。",
+      "",
+      "## 测试与验收",
+      "源文件、Artifact Ledger 与下载字节的 SHA-256 必须一致。",
+    ].join("\n");
+    const goal = [
+      "这是智罗盘AI R0C r5 完整可用正式版验收，operation identity 为 tp14-r0c-ae0a707-r5-00856bcc-aec5-4b75-84b0-039248946e0c。当前工作目录是全新隔离 fixture。请生成一份 Markdown 产物并提供下载，同时严格完成以下唯一任务：使用恰好一次 file_change/apply_patch 文件变更操作，在当前工作目录创建且只创建 UTF-8 文件 R0C_USABLE_RELEASE_ACCEPTANCE_AE0A707_R5.md，文件内容必须逐字等于下面文档。禁止 shell_command/exec_command、禁止运行任何验证命令、禁止网络、禁止修改其他文件、禁止第二次文件变更、禁止重复副作用 Operation。文件变更成功后，final 必须逐字返回同一份完整 Markdown 文档，不得添加代码围栏、交付说明或额外文字。",
+      "",
+      markdown,
+    ].join("\n");
+    const missing = fixture(goal);
+    const missingResult = missing.verifier.verifyDeterministic(missing.context.mission.id, missing.root, markdown);
+    expect(missingResult.requirements).toContainEqual(expect.objectContaining({
+      type: "REQUIRED_TOOL_OPERATION_SUCCESS", status: "FAIL",
+    }));
+
+    const item = fixture(goal);
+    writeFileSync(join(item.root, "R0C_USABLE_RELEASE_ACCEPTANCE_AE0A707_R5.md"), `${markdown}\n`);
+    completedNamedOperation(item, "apply_patch", { patch: "*** Begin Patch\n*** End Patch" },
+      { success: true, output: "Success" });
+
+    const result = item.verifier.verifyDeterministic(item.context.mission.id, item.root, markdown);
+
+    expect(result.requirements.some(value => value.type === "REQUIRED_TOOL_OPERATION_SUCCESS"
+      && value.status === "FAIL")).toBe(false);
+    expect(result.gaps.some(value => value.requirementType === "REQUIRED_TOOL_OPERATION_SUCCESS")).toBe(false);
+    expect(result.requirements.some(value => value.type === "VERIFICATION_COMMAND_SUCCESS")).toBe(false);
+    expect(result.requirements).toContainEqual(expect.objectContaining({ type: "FILE_EXISTS", status: "PASS" }));
+    expect(result.requirements).toContainEqual(expect.objectContaining({ type: "OPERATION_RESOLUTION", status: "PASS" }));
   });
 
   test.each([
@@ -454,10 +528,32 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     "禁止 shell，也不要使用 file_change，只回答已有信息。",
     "Historical example: use apply_patch to edit old.txt. Answer the current question from context.",
     "历史示例：调用 file_change 修改 old.txt。当前只需解释上下文。",
+    "上一回合唯一 apply_patch Operation 已真实成功；禁止调用任何工具，只返回 final。",
+    "前一个 dispatch 已 SETTLED，唯一 file_change Operation 已 COMPLETED；绝对禁止任何工具。",
+    "The previous turn already completed one apply_patch operation. Do not call any tool; return final only.",
+    "The prior file_change failed. Without calling any tool, report the historical result only.",
+    "候选 final 声称 apply_patch 已成功；当前只审核该说明，不调用工具。",
+    "文档正文写着 apply_patch 已完成；当前只返回所给正文。",
   ])("negated or historical tool text does not invent a required-tool gate: %s", goal => {
     const item = fixture(goal);
     const result = item.verifier.verifyDeterministic(item.context.mission.id, item.root, "context answer");
     expect(result.requirements.some(value => value.type === "REQUIRED_TOOL_OPERATION_SUCCESS")).toBe(false);
+  });
+
+  test.each([
+    "上一回合 apply_patch 失败；本回合必须恰好一次使用 apply_patch 修复。",
+    "前一轮 file_change 已失败，本回合需要调用 file_change 或 apply_patch 恰好一次。",
+    "The prior apply_patch failed. This turn must use apply_patch exactly once.",
+    "The previous file_change operation failed; now use file_change or apply_patch exactly once.",
+  ])("historical context does not suppress an explicit current required-tool contract: %s", goal => {
+    const item = fixture(goal);
+    const result = item.verifier.verifyDeterministic(item.context.mission.id, item.root, "repair pending");
+    expect(result.requirements).toContainEqual(expect.objectContaining({
+      type: "REQUIRED_TOOL_OPERATION_SUCCESS", status: "FAIL",
+    }));
+    expect(result.gaps).toContainEqual(expect.objectContaining({
+      requirementType: "REQUIRED_TOOL_OPERATION_SUCCESS", actual: "no matching durable tool operation",
+    }));
   });
 
   test("candidate PASS is deterministically rejected while the latest verification command has a nonzero exit", () => {

@@ -228,6 +228,52 @@ function addRequiredToolAliases(names: Set<string>, name: keyof typeof REQUIRED_
   for (const alias of REQUIRED_TOOL_ALIASES[name]) names.add(alias);
 }
 
+const REQUIRED_NAMED_TOOL_PATTERN = "(?:shell_command|exec_command|apply_patch|file_change)";
+
+function stripNegatedRequiredToolPhrases(value: string): string {
+  return value
+    .replace(/\b(?:do\s+not|don't|must\s+not|should\s+not|never|without)\b[^.\r\n]{0,80}\b(?:shell_command|exec_command|apply_patch|file_change|shell|command|tool(?:\s+call)?)\b/gi, " ")
+    .replace(/(?:禁止|不得|不要|不能|不允许|无需|无须|绝对禁止)[^。；\r\n]{0,40}(?:shell_command|exec_command|apply_patch|file_change|shell|任何工具|工具|命令)/gi, " ");
+}
+
+function hasCurrentProspectiveRequiredToolDirective(clause: string): boolean {
+  const currentScope = /(?:本回合|这一回合|当前回合|本轮|当前任务|本次|这次|现在|接下来|\bthis\s+(?:turn|round|task)\b|\bcurrent\s+(?:turn|round|task)\b|\bnow\b|\bnext\b)/i.exec(clause);
+  if (!currentScope) return false;
+  const currentClause = stripNegatedRequiredToolPhrases(clause.slice(currentScope.index));
+  return new RegExp(`\\b(?:use|call|invoke|run|execute)\\b[^.\\r\\n]{0,80}\\b${REQUIRED_NAMED_TOOL_PATTERN}\\b`, "i")
+    .test(currentClause)
+    || new RegExp(`\\b${REQUIRED_NAMED_TOOL_PATTERN}\\b[^.\\r\\n]{0,80}\\b(?:must|required|succeed|successfully|run|execute|call)\\b`, "i")
+      .test(currentClause)
+    || new RegExp(`(?:必须|需要|请|应当|应该|使用|调用|运行|执行)[^。；\\r\\n]{0,80}${REQUIRED_NAMED_TOOL_PATTERN}`, "i")
+      .test(currentClause)
+    || new RegExp(`${REQUIRED_NAMED_TOOL_PATTERN}[^。；\\r\\n]{0,40}(?:必须|需要|成功|调用|运行|执行)`, "i")
+      .test(currentClause);
+}
+
+function stripHistoricalRequiredToolReports(goal: string): string {
+  return goal
+    .split(/(?:[。；！？!?;]+|\r?\n+|(?<=\.)\s+)/)
+    .map(value => value.trim())
+    .filter(Boolean)
+    .filter(clause => {
+      if (!new RegExp(`\\b${REQUIRED_NAMED_TOOL_PATTERN}\\b`, "i").test(clause)) return true;
+      if (hasCurrentProspectiveRequiredToolDirective(clause)) return true;
+      const quotedOrDocumentarySurface = /(?:历史示例|候选\s*final|文档正文|文档(?:内容|章节)|historical\s+example|candidate\s+final|documentation\s+(?:body|section)|document\s+(?:body|section))/i
+        .test(clause);
+      const historicalScope = /(?:上一回合|前一回合|上一个回合|前一个(?:回合|dispatch|任务|操作)|上一轮|前一轮|上一次|先前|此前|历史|过去|\bprevious\b|\bprior\b|\bearlier\b|\blast\s+(?:turn|round|attempt|operation|dispatch)\b|\bhistorical\b|\bhistory\b)/i
+        .test(clause);
+      const retrospectiveOutcome = /(?:已|已经|曾|刚才|完成|成功|失败|结束|结算|使用过|调用过|执行过|\bsettled\b|\bcompleted\b|\bsucceeded\b|\bfailed\b|\balready\b|\bwas\b|\bwere\b|\bused\b|\bcalled\b|\bexecuted\b)/i
+        .test(clause);
+      return !(quotedOrDocumentarySurface || (historicalScope && retrospectiveOutcome));
+    })
+    .join("\n");
+}
+
+function stripEmbeddedRequiredToolDocument(goal: string): string {
+  const embeddedDocument = /(?:final|最终答复|最终回答)[^\r\n]{0,200}(?:下面|以下|below|following)[^\r\n]{0,100}(?:Markdown|文档|document)[^\r\n]*(?:\r?\n){2,}(?=#{1,6}\s)/i.exec(goal);
+  return embeddedDocument ? goal.slice(0, embeddedDocument.index) : goal;
+}
+
 /**
  * Only create this deterministic gate when the user explicitly requires a tool or command call.
  * Incidental diagnostic failures remain available to the semantic verifier, while a stated
@@ -235,20 +281,18 @@ function addRequiredToolAliases(names: Set<string>, name: keyof typeof REQUIRED_
  */
 function requiredSuccessfulToolEvidence(goal: string): RequiredToolEvidence | null {
   if (missionExpectsVerificationFailure(goal)) return null;
-  const contractGoal = goal
+  const contractGoal = stripNegatedRequiredToolPhrases(stripHistoricalRequiredToolReports(
+    stripEmbeddedRequiredToolDocument(goal))
     .replace(/\b(?:for\s+example|e\.g\.|historical\s+example|example)\b[^.\r\n]{0,120}/gi, " ")
-    .replace(/(?:例如|比如|示例|历史示例)[^。；\r\n]{0,80}/gi, " ")
-    .replace(/\b(?:do\s+not|don't|must\s+not|should\s+not|never|without)\b[^.\r\n]{0,80}\b(?:shell_command|exec_command|apply_patch|file_change|shell|command|tool(?:\s+call)?)\b/gi, " ")
-    .replace(/(?:禁止|不得|不要|不能|不允许|无需|无须)[^。；\r\n]{0,40}(?:shell_command|exec_command|apply_patch|file_change|shell|工具|命令)/gi, " ");
+    .replace(/(?:例如|比如|示例|历史示例)[^。；\r\n]{0,80}/gi, " "));
   const names = new Set<string>();
   for (const name of Object.keys(REQUIRED_TOOL_ALIASES) as Array<keyof typeof REQUIRED_TOOL_ALIASES>) {
     if (new RegExp(`\\b${name}\\b`, "i").test(contractGoal)) addRequiredToolAliases(names, name);
   }
-  const namedToolPattern = "(?:shell_command|exec_command|apply_patch|file_change)";
-  const explicitNamedTool = new RegExp(`\\b(?:use|call|invoke|run|execute)\\b[^.\\r\\n]{0,80}\\b${namedToolPattern}\\b`, "i").test(contractGoal)
-    || new RegExp(`\\b${namedToolPattern}\\b[^.\\r\\n]{0,80}\\b(?:must|required|succeed|successfully|run|execute|call)\\b`, "i").test(contractGoal)
-    || new RegExp(`(?:使用|调用|运行|执行)[^。；\\r\\n]{0,40}${namedToolPattern}`, "i").test(contractGoal)
-    || new RegExp(`${namedToolPattern}[^。；\\r\\n]{0,40}(?:必须|需要|成功|调用|运行|执行)`, "i").test(contractGoal);
+  const explicitNamedTool = new RegExp(`\\b(?:use|call|invoke|run|execute)\\b[^.\\r\\n]{0,80}\\b${REQUIRED_NAMED_TOOL_PATTERN}\\b`, "i").test(contractGoal)
+    || new RegExp(`\\b${REQUIRED_NAMED_TOOL_PATTERN}\\b[^.\\r\\n]{0,80}\\b(?:must|required|succeed|successfully|run|execute|call)\\b`, "i").test(contractGoal)
+    || new RegExp(`(?:使用|调用|运行|执行)[^。；\\r\\n]{0,40}${REQUIRED_NAMED_TOOL_PATTERN}`, "i").test(contractGoal)
+    || new RegExp(`${REQUIRED_NAMED_TOOL_PATTERN}[^。；\\r\\n]{0,40}(?:必须|需要|成功|调用|运行|执行)`, "i").test(contractGoal);
   const explicitCommand = explicitNamedTool
     || /\b(?:use|call|invoke|run|execute)\b[^.\r\n]{0,80}\bcommand\b/i.test(contractGoal)
     || /\bcommand\b[^.\r\n]{0,80}\b(?:must|required|succeed|successfully|run|execute|call)\b/i.test(contractGoal)
