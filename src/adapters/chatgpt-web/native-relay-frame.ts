@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import type { CodexParsedRequest } from "../../types";
+import { namespacedToolName, type CodexParsedRequest } from "../../types";
 import {
   normalizeNativeToolDecision,
   type NativeToolDecision,
@@ -511,6 +511,19 @@ function generateRepairCandidates(source: string, error: NativeToolRelayFrameErr
   }).slice(0, MAX_TOLERANT_CANDIDATES_PER_LEVEL);
 }
 
+function decisionUsesGrammarBackedFreeformTool(
+  decision: NativeToolDecision,
+  parsed: CodexParsedRequest,
+): boolean {
+  if (decision.type !== "tool_calls") return false;
+  const strictWireNames = new Set(
+    (parsed.context.tools ?? [])
+      .filter(tool => tool.freeform && tool.name === "apply_patch")
+      .map(tool => namespacedToolName(tool.namespace, tool.name)),
+  );
+  return decision.requests.some(request => strictWireNames.has(request.wireName));
+}
+
 /**
  * Strict-first compatibility parsing for small, deterministic framing mistakes. A repair is
  * accepted only when the complete repaired envelope passes the strict parser and every successful
@@ -556,6 +569,15 @@ export function parseNativeToolRelayFrameTolerant(
         }
         if (semantics.size === 1) {
           const recovered = semantics.values().next().value as typeof successes[number];
+          if (decisionUsesGrammarBackedFreeformTool(recovered.decision, parsed)) {
+            throw new NativeToolRelayFrameError(
+              "grammar-backed freeform tool input cannot be recovered by editing transport framing",
+              "freeform_recovery_forbidden",
+              strictError.parsePosition,
+              strictError.expected,
+              strictError.actual,
+            );
+          }
           return { ...recovered, recovered: true, strictError };
         }
         throw new NativeToolRelayFrameError(

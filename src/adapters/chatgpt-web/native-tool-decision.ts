@@ -679,6 +679,29 @@ function toolChoiceRequiresCall(
   );
 }
 
+function assertFreeformInputContract(
+  tool: CodexTool,
+  wireName: string,
+  input: string,
+): void {
+  if (tool.name !== "apply_patch") return;
+
+  /*
+   * apply_patch is a grammar-backed freeform tool. Its completed input is executable authority,
+   * so it must already be the exact patch payload advertised by Codex. Do not trim, unwrap an
+   * array/object, or strip relay markers here: any byte outside the native patch envelope is a
+   * transport failure, not an invitation to guess at the model's intent.
+   */
+  const exactPatchEnvelope =
+    /^\*\*\* Begin Patch\r?\n[\s\S]*\r?\n\*\*\* End Patch(?:\r?\n)?$/;
+
+  if (!exactPatchEnvelope.test(input)) {
+    throw new Error(
+      `Freeform tool ${wireName} requires exact native patch input with no framing bytes`,
+    );
+  }
+}
+
 function normalizeCall(
   parsed: CodexParsedRequest,
   available: Map<string, CodexTool>,
@@ -742,6 +765,12 @@ function normalizeCall(
         `Freeform tool ${wireName} requires arguments.input to be a string`,
       );
     }
+
+    assertFreeformInputContract(
+      tool,
+      wireName,
+      input,
+    );
 
     return {
       callId,

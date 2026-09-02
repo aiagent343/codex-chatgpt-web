@@ -23,6 +23,22 @@ function parsedWithTools(...names: string[]): CodexParsedRequest {
   } as unknown as CodexParsedRequest;
 }
 
+function parsedWithApplyPatch(): CodexParsedRequest {
+  return {
+    context: {
+      tools: [{
+        type: "custom",
+        name: "apply_patch",
+        description: "Apply an exact native patch",
+        parameters: {},
+        freeform: true,
+      }],
+      messages: [],
+    },
+    options: { toolChoice: "auto", parallelToolCalls: true },
+  } as unknown as CodexParsedRequest;
+}
+
 function commandFromFrame(frame: string): string {
   const decision = parseNativeToolRelayFrame(frame, nonce, parsedWithTools("shell_command"));
   expect(decision.type).toBe("tool_calls");
@@ -97,6 +113,71 @@ test("v4 raw strings preserve multiline patches, quotes, and backslashes without
   expect(parsed.recovered).toBe(false);
   expect((parsed.decision as Extract<typeof parsed.decision, { type: "tool_calls" }>)
     .requests[0]?.arguments?.command).toBe(command);
+});
+
+test("strict framed apply_patch input round-trips byte-for-byte including legal brackets and unicode", () => {
+  const patch = [
+    "*** Begin Patch",
+    "*** Add File: bracket-fixture.txt",
+    "+合法内容 [array] [[marker-like]] 中文",
+    "*** End Patch",
+  ].join("\n");
+  const frame = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name: "apply_patch", arguments: { input: patch } }],
+  }, nonce);
+  const parsed = parseNativeToolRelayFrameTolerant(frame, nonce, parsedWithApplyPatch());
+
+  expect(parsed.recovered).toBe(false);
+  expect(parsed.decision).toMatchObject({
+    type: "tool_calls",
+    requests: [{ wireName: "apply_patch", freeform: true, input: patch }],
+  });
+});
+
+test("R0C r3 corrupt apply_patch framing fails closed before a tool request is executable", () => {
+  const patch = [
+    "*** Begin Patch",
+    "*** Add File: R0C_USABLE_RELEASE_ACCEPTANCE_4C9BF25_R3.md",
+    "+# 智罗盘AI 可用基线验收",
+    "*** End Patch",
+  ].join("\n");
+  const valid = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name: "apply_patch", arguments: { input: patch } }],
+  }, nonce);
+  const rawBegin = `[[[STRING_RAW_BEGIN:${nonce}]]]`;
+  const rawEnd = `[[[STRING_RAW_END:${nonce}]]]`;
+  const corrupt = valid
+    .replace(`${rawBegin}${patch}${rawEnd}`, `${rawBegin}[${patch}[[STRING_RAW_END:${nonce}]]]`);
+
+  expect(() => parseNativeToolRelayFrame(corrupt, nonce, parsedWithApplyPatch()))
+    .toThrow("missing [[[STRING_RAW_END");
+  expect(() => parseNativeToolRelayFrameTolerant(corrupt, nonce, parsedWithApplyPatch()))
+    .toThrow("malformed envelope");
+});
+
+test("apply_patch rejects strict wrappers, trailing frame bytes, and missing-marker recovery", () => {
+  const patch = "*** Begin Patch\n*** Add File: exact.txt\n+exact\n*** End Patch";
+  for (const polluted of [
+    `[${patch}]`,
+    `${patch}[[STRING_RAW_END:${nonce}]]]`,
+    JSON.stringify({ input: patch }),
+  ]) {
+    const frame = encodeNativeToolRelayFrame({
+      decision: "tool_call",
+      calls: [{ name: "apply_patch", arguments: { input: polluted } }],
+    }, nonce);
+    expect(() => parseNativeToolRelayFrame(frame, nonce, parsedWithApplyPatch()))
+      .toThrow("exact native patch input");
+  }
+
+  const missingClose = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name: "apply_patch", arguments: { input: patch } }],
+  }, nonce).replace(`[[[STRING_RAW_END:${nonce}]]]`, "");
+  expect(() => parseNativeToolRelayFrameTolerant(missingClose, nonce, parsedWithApplyPatch()))
+    .toThrow("cannot be recovered by editing transport framing");
 });
 
 test("v4 encoder rejects an exact nonce-delimiter collision instead of truncating a raw string", () => {
