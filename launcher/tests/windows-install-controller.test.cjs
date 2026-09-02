@@ -1,0 +1,354 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const test = require("node:test");
+const {
+  planOwnedProcesses,
+  probeRenameRoundTrip,
+  runWindowsInstallTransaction,
+} = require("../electron/windows-install-controller.cjs");
+
+const MAIN = "C:\\Program Files\\ZhiluopanAI\\Codex Web GPT.exe";
+const BUN = "C:\\Users\\PC\\.codex-chatgpt-web\\versions\\2.0.3-win32-x64\\runtime\\bun.exe";
+const D3D = "C:\\Program Files\\ZhiluopanAI\\d3dcompiler_47.dll";
+const PROFILE = "C:\\Users\\PC\\AppData\\Local\\ZhiluopanAI\\ModelBrowserProfile";
+const IDENTITY = Object.freeze({ sourceCommit: "a".repeat(40), buildId: "b".repeat(64), bundleId: "c".repeat(64) });
+
+function readiness(overrides = {}) {
+  return {
+    providerReady: true,
+    workbenchReady: true,
+    browserReady: true,
+    authReady: true,
+    modelReady: true,
+    dedicatedBrowserReady: true,
+    sqliteIntegrity: "ok",
+    sourceProvenanceReady: true,
+    packageProvenanceReady: true,
+    rollbackReady: true,
+    schemaReady: true,
+    maintenanceLockPresent: false,
+    activeTurns: 0,
+    activeMissions: 0,
+    activeRecoveries: 0,
+    staleLeases: 0,
+    orphanAttempts: 0,
+    activeAttempts: 0,
+    validLeases: 0,
+    outbox: 0,
+    currentUnknown: 0,
+    currentAmbiguous: 0,
+    visibleOwnedWindowCount: 0,
+    ...overrides,
+  };
+}
+
+function processAudit({ afterStop = false, mapped = false } = {}) {
+  return {
+    queryCompleted: true,
+    moduleAuditComplete: true,
+    processes: [
+      ...afterStop ? [] : [
+        { pid: 10, parentPid: 1, createdAtMs: 100, executablePath: MAIN, commandLine: `"${MAIN}" --hidden`, modules: mapped ? [MAIN, D3D] : [] },
+        { pid: 11, parentPid: 10, createdAtMs: 110, executablePath: BUN, commandLine: `"${BUN}" serve`, modules: [] },
+        { pid: 12, parentPid: 11, createdAtMs: 120, executablePath: "C:\\Windows\\System32\\conhost.exe", commandLine: "conhost", modules: [] },
+      ],
+      { pid: 20, parentPid: 1, createdAtMs: 200, executablePath: "C:\\Program Files\\Google\\Chrome\\chrome.exe", commandLine: `chrome --user-data-dir=${PROFILE}`, modules: [] },
+      { pid: 21, parentPid: 20, createdAtMs: 210, executablePath: "C:\\Program Files\\Google\\Chrome\\chrome.exe", commandLine: "chrome --type=renderer", modules: [] },
+    ],
+  };
+}
+
+function fileFixture() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zhiluopan-install-controller-"));
+  const payload = path.join(root, "payload");
+  const installed = path.join(root, "installed");
+  fs.mkdirSync(payload);
+  fs.mkdirSync(installed);
+  for (const [name, bytes] of [["Codex Web GPT.exe", "electron"], ["d3dcompiler_47.dll", "d3d"], ["manifest.json", "candidate"]]) {
+    fs.writeFileSync(path.join(payload, name), bytes);
+    fs.writeFileSync(path.join(installed, name), `old-${bytes}`);
+  }
+  return { root, payload, installed };
+}
+
+function copyPayload(value, { omit = null } = {}) {
+  fs.rmSync(value.installed, { recursive: true, force: true });
+  fs.mkdirSync(value.installed);
+  for (const name of fs.readdirSync(value.payload)) {
+    if (name !== omit) fs.copyFileSync(path.join(value.payload, name), path.join(value.installed, name));
+  }
+  fs.writeFileSync(path.join(value.installed, "Uninstall Codex Web GPT.exe"), "uninstaller");
+}
+
+function controllerFixture(overrides = {}) {
+  const files = fileFixture();
+  const calls = [];
+  let audits = 0;
+  const adapters = {
+    preflight: async input => {
+      calls.push(`preflight:${input.locked}`);
+      return readiness({ maintenanceLockPresent: input.locked, maintenanceLockOwned: input.locked });
+    },
+    listProcesses: async input => { calls.push(`audit:${input.phase}`); audits += 1; return processAudit({ afterStop: audits > 1 }); },
+    acquireMaintenanceLock: async () => { calls.push("lock"); },
+    releaseMaintenanceLock: async () => { calls.push("unlock"); },
+    stopProcesses: async pids => { calls.push(`stop:${pids.join(",")}`); },
+    waitForProcessExit: async () => { calls.push("wait"); return []; },
+    claimOperationIdentity: async () => { calls.push("claim"); return true; },
+    runInstaller: async () => { calls.push("installer"); copyPayload(files); return { exitCode: 0 }; },
+    startRuntime: async () => { calls.push("start"); },
+    postflight: async () => { calls.push("postflight"); return readiness({
+      maintenanceLockPresent: true,
+      maintenanceLockOwned: true,
+      installedManifest: IDENTITY,
+      managedManifest: IDENTITY,
+      manifestsMatch: true,
+    }); },
+    restorePreviousRuntime: async () => { calls.push("restore-previous"); },
+    verifyPreviousRuntime: async () => {
+      calls.push("verify-previous");
+      return { restored: true, readiness: readiness({ maintenanceLockPresent: true, maintenanceLockOwned: true }) };
+    },
+    stopNewRuntime: async () => { calls.push("stop-new"); },
+    rollback: async () => { calls.push("rollback"); },
+    verifyRollback: async () => { calls.push("verify-rollback"); return { restored: true }; },
+    ...overrides.adapters,
+  };
+  const input = {
+    mode: "INSTALL",
+    operationIdentity: "tp14-controller-fixture-r1",
+    expectedIdentity: IDENTITY,
+    expectedPayloadFiles: 3,
+    payloadRoot: files.payload,
+    installedRoot: files.installed,
+    requiredRelativePaths: ["Codex Web GPT.exe", "d3dcompiler_47.dll"],
+    allowedInstalledExtras: ["Uninstall Codex Web GPT.exe"],
+    stoppableExecutablePaths: [MAIN, BUN],
+    preservedCommandMarkers: [PROFILE],
+    requiredModulePaths: [path.join(files.installed, "Codex Web GPT.exe"), path.join(files.installed, "d3dcompiler_47.dll")],
+    adapters,
+    ...overrides.input,
+  };
+  return { files, calls, input };
+}
+
+test("process ownership follows descendants while preserving the dedicated browser tree", () => {
+  const plan = planOwnedProcesses({
+    processes: processAudit(),
+    stoppableExecutablePaths: [MAIN, BUN],
+    preservedCommandMarkers: [PROFILE],
+  });
+  assert.deepEqual(plan.stoppable.map(record => record.pid), [10, 11, 12]);
+  assert.deepEqual(plan.preserved.map(record => record.pid), [20, 21]);
+});
+
+test("process ownership rejects a child older than its claimed parent pid", () => {
+  const audit = processAudit();
+  audit.processes.find(record => record.pid === 11).createdAtMs = 90;
+  assert.throws(() => planOwnedProcesses({
+    processes: audit,
+    stoppableExecutablePaths: [MAIN, BUN],
+    preservedCommandMarkers: [PROFILE],
+  }), error => {
+    assert.equal(error.code, "process_audit_invalid");
+    return true;
+  });
+});
+
+test("dry-run records the exact stop plan without lock, stop, rename, claim, install, or rollback", async () => {
+  const value = controllerFixture({ input: { mode: "DRY_RUN" } });
+  try {
+    const result = await runWindowsInstallTransaction(value.input);
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.stoppablePids, [10, 11, 12]);
+    assert.deepEqual(result.preservedPids, [20, 21]);
+    assert.deepEqual(value.calls, ["preflight:false", "audit:dry-run"]);
+    assert.equal(result.history.at(-1).state, "DRY_RUN_READY");
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("current UNKNOWN blocks before lock or process enumeration", async () => {
+  const value = controllerFixture({ adapters: {
+    preflight: async () => { value.calls.push("preflight:false"); return readiness({ currentUnknown: 1 }); },
+  } });
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "install_readiness_failed");
+      assert.equal(error.details.installerDispatchCount, 0);
+      return true;
+    });
+    assert.deepEqual(value.calls, ["preflight:false"]);
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("an incomplete module audit fails closed in dry-run", async () => {
+  const value = controllerFixture({ input: { mode: "DRY_RUN" }, adapters: {
+    listProcesses: async () => ({ queryCompleted: true, moduleAuditComplete: false, processes: [] }),
+  } });
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "process_audit_incomplete");
+      return true;
+    });
+    assert.equal(value.calls.includes("lock"), false);
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("rename probe proves and restores each required file", () => {
+  const value = fileFixture();
+  try {
+    const required = [path.join(value.installed, "Codex Web GPT.exe"), path.join(value.installed, "d3dcompiler_47.dll")];
+    assert.deepEqual(probeRenameRoundTrip(required).map(record => record.released), [true, true]);
+    for (const filePath of required) assert.equal(fs.existsSync(filePath), true);
+    assert.deepEqual(fs.readdirSync(value.installed).filter(name => name.includes("install-probe")), []);
+  } finally {
+    fs.rmSync(value.root, { recursive: true, force: true });
+  }
+});
+
+test("rename probe rejects a missing required file with a stable fail-closed code", () => {
+  const value = fileFixture();
+  try {
+    const missing = path.join(value.installed, "missing.dll");
+    assert.throws(() => probeRenameRoundTrip([missing]), error => {
+      assert.equal(error.code, "file_lock_probe_failed");
+      return true;
+    });
+  } finally {
+    fs.rmSync(value.root, { recursive: true, force: true });
+  }
+});
+
+test("happy install dispatches once, verifies exact bytes, preserves browser, and releases the lock", async () => {
+  const value = controllerFixture();
+  try {
+    const result = await runWindowsInstallTransaction(value.input);
+    assert.equal(result.ok, true);
+    assert.equal(result.installerDispatchCount, 1);
+    assert.equal(result.payload.payloadFiles, 3);
+    assert.deepEqual(value.calls, [
+      "preflight:false", "lock", "preflight:true", "audit:before-stop", "stop:10,11,12", "wait",
+      "audit:after-stop", "claim", "installer", "start", "postflight", "unlock",
+    ]);
+    assert.deepEqual(result.history.slice(-3).map(record => record.state), [
+      "POST_INSTALL_VERIFIED", "LOCK_RELEASED", "COMPLETED",
+    ]);
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("mapped required module fails closed before claim or installer dispatch", async () => {
+  let audits = 0;
+  const value = controllerFixture({ adapters: {
+    listProcesses: async () => { audits += 1; return audits === 1 ? processAudit() : processAudit({ afterStop: true, mapped: true }); },
+  } });
+  value.input.adapters.listProcesses = async input => {
+    value.calls.push(`audit:${input.phase}`);
+    audits += 1;
+    if (audits === 1) return processAudit();
+    const audit = processAudit({ afterStop: true });
+    audit.processes.push({ pid: 99, parentPid: 1, createdAtMs: 300, executablePath: "C:\\Other\\observer.exe", commandLine: "observer", modules: value.input.requiredModulePaths });
+    return audit;
+  };
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "module_quiescence_failed");
+      assert.equal(error.details.installerDispatchCount, 0);
+      return true;
+    });
+    assert.equal(value.calls.includes("claim"), false);
+    assert.equal(value.calls.includes("installer"), false);
+    assert.equal(value.calls.includes("rollback"), false);
+    assert.equal(value.calls.filter(call => call === "restore-previous").length, 1);
+    assert.equal(value.calls.filter(call => call === "verify-previous").length, 1);
+    assert.equal(value.calls.at(-1), "unlock");
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("duplicate operation identity cannot start the installer", async () => {
+  const value = controllerFixture({ adapters: {
+    claimOperationIdentity: async () => { value.calls.push("claim"); return false; },
+  } });
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "duplicate_installer_operation");
+      assert.equal(error.details.installerDispatchCount, 0);
+      return true;
+    });
+    assert.equal(value.calls.includes("installer"), false);
+    assert.equal(value.calls.includes("rollback"), false);
+    assert.equal(value.calls.filter(call => call === "restore-previous").length, 1);
+    assert.equal(value.calls.filter(call => call === "verify-previous").length, 1);
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("failure before installer dispatch is terminal when the previous runtime cannot be restored", async () => {
+  const value = controllerFixture({ adapters: {
+    claimOperationIdentity: async () => { value.calls.push("claim"); return false; },
+    verifyPreviousRuntime: async () => { value.calls.push("verify-previous"); return { restored: false }; },
+  } });
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "previous_runtime_restore_failed");
+      assert.equal(error.details.history.at(-1).state, "FAILED_CLOSED");
+      return true;
+    });
+    assert.equal(value.calls.includes("installer"), false);
+    assert.equal(value.calls.filter(call => call === "restore-previous").length, 1);
+    assert.equal(value.calls.filter(call => call === "rollback").length, 0);
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("post-installer payload mismatch stops the new runtime and rolls back exactly once", async () => {
+  const value = controllerFixture({ adapters: {
+    runInstaller: async () => { value.calls.push("installer"); copyPayload(value.files, { omit: "d3dcompiler_47.dll" }); return { exitCode: 0 }; },
+  } });
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "installed_payload_mismatch");
+      assert.equal(error.details.installerDispatchCount, 1);
+      assert.equal(error.details.history.at(-1).state, "FAILED_CLOSED");
+      return true;
+    });
+    assert.equal(value.calls.filter(call => call === "installer").length, 1);
+    assert.equal(value.calls.filter(call => call === "stop-new").length, 1);
+    assert.equal(value.calls.filter(call => call === "rollback").length, 1);
+    assert.ok(value.calls.indexOf("stop-new") < value.calls.indexOf("rollback"));
+    assert.equal(value.calls.at(-1), "unlock");
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("an unproved rollback remains fail closed and is never described as restored", async () => {
+  const value = controllerFixture({ adapters: {
+    runInstaller: async () => { value.calls.push("installer"); return { exitCode: 9 }; },
+    verifyRollback: async () => { value.calls.push("verify-rollback"); return { restored: false }; },
+  } });
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "rollback_failed");
+      assert.equal(error.details.history.at(-1).state, "FAILED_CLOSED");
+      return true;
+    });
+    assert.equal(value.calls.filter(call => call === "installer").length, 1);
+    assert.equal(value.calls.filter(call => call === "rollback").length, 1);
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});

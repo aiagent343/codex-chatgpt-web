@@ -1,0 +1,478 @@
+const fs = require("node:fs");
+const path = require("node:path");
+const { verifyInstalledPayload } = require("./install-integrity.cjs");
+
+const ZERO_GATES = Object.freeze([
+  "activeTurns",
+  "activeMissions",
+  "activeRecoveries",
+  "staleLeases",
+  "orphanAttempts",
+  "activeAttempts",
+  "validLeases",
+  "outbox",
+  "currentUnknown",
+  "currentAmbiguous",
+  "visibleOwnedWindowCount",
+]);
+
+class WindowsInstallControllerError extends Error {
+  constructor(code, message, details = null) {
+    super(message);
+    this.name = "WindowsInstallControllerError";
+    this.code = code;
+    this.details = details;
+  }
+}
+
+function fail(code, message, details = null) {
+  throw new WindowsInstallControllerError(code, message, details);
+}
+
+function requiredString(value, label) {
+  if (typeof value !== "string" || !value.trim()) fail("invalid_install_contract", `${label} is required`);
+  return value.trim();
+}
+
+function windowsPathKey(value, label = "path") {
+  const pathname = requiredString(value, label);
+  if (!path.win32.isAbsolute(pathname)) fail("invalid_install_contract", `${label} must be an absolute Windows path`);
+  return path.win32.normalize(pathname).toLocaleLowerCase("en-US");
+}
+
+function normalizeProcessAudit(value) {
+  if (!value || value.queryCompleted !== true || value.moduleAuditComplete !== true
+    || !Array.isArray(value.processes)) {
+    fail("process_audit_incomplete", "Windows process and module audit must complete without omissions");
+  }
+  const seen = new Set();
+  const processes = value.processes.map((record, index) => {
+    if (!record || !Number.isInteger(record.pid) || record.pid < 1
+      || !Number.isInteger(record.parentPid) || record.parentPid < 0
+      || !Number.isFinite(record.createdAtMs) || record.createdAtMs < 0) {
+      fail("process_audit_invalid", `Process audit row ${index} has an invalid identity`);
+    }
+    if (seen.has(record.pid)) fail("process_audit_invalid", `Duplicate process id ${record.pid}`);
+    seen.add(record.pid);
+    return Object.freeze({
+      pid: record.pid,
+      parentPid: record.parentPid,
+      createdAtMs: record.createdAtMs,
+      executablePath: typeof record.executablePath === "string" ? record.executablePath : "",
+      commandLine: typeof record.commandLine === "string" ? record.commandLine : "",
+      modules: Object.freeze(Array.isArray(record.modules) ? record.modules.map(String) : []),
+    });
+  });
+  return Object.freeze(processes);
+}
+
+function descendantsOf(processes, seedPids) {
+  const selected = new Set(seedPids);
+  const byPid = new Map(processes.map(process => [process.pid, process]));
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const process of processes) {
+      if (selected.has(process.parentPid) && !selected.has(process.pid)) {
+        const parent = byPid.get(process.parentPid);
+        if (!parent || process.createdAtMs < parent.createdAtMs) {
+          fail("process_audit_invalid", `Process ${process.pid} has a stale or impossible parent identity`);
+        }
+        selected.add(process.pid);
+        changed = true;
+      }
+    }
+  }
+  for (const process of processes) {
+    if (!selected.has(process.pid) || !selected.has(process.parentPid)) continue;
+    const parent = byPid.get(process.parentPid);
+    if (!parent || process.createdAtMs < parent.createdAtMs) {
+      fail("process_audit_invalid", `Process ${process.pid} has a stale or impossible parent identity`);
+    }
+  }
+  return selected;
+}
+
+function planOwnedProcesses({ processes: audit, stoppableExecutablePaths, preservedCommandMarkers }) {
+  const processes = normalizeProcessAudit(audit);
+  const executableKeys = new Set(stoppableExecutablePaths.map((value, index) =>
+    windowsPathKey(value, `stoppableExecutablePaths[${index}]`)));
+  const markers = preservedCommandMarkers.map((value, index) =>
+    requiredString(value, `preservedCommandMarkers[${index}]`).toLocaleLowerCase("en-US"));
+  const stoppableSeeds = processes.filter(record => record.executablePath
+    && executableKeys.has(windowsPathKey(record.executablePath, "process executable"))).map(record => record.pid);
+  const preservedSeeds = processes.filter(record => markers.some(marker =>
+    record.commandLine.toLocaleLowerCase("en-US").includes(marker))).map(record => record.pid);
+  const stoppablePids = descendantsOf(processes, stoppableSeeds);
+  const preservedPids = descendantsOf(processes, preservedSeeds);
+  const overlap = [...stoppablePids].filter(pid => preservedPids.has(pid));
+  if (overlap.length > 0) {
+    fail("process_ownership_overlap", "Stoppable runtime and preserved browser trees overlap", { pids: overlap });
+  }
+  const select = pids => Object.freeze(processes.filter(record => pids.has(record.pid))
+    .sort((left, right) => left.pid - right.pid));
+  return Object.freeze({
+    stoppable: select(stoppablePids),
+    preserved: select(preservedPids),
+  });
+}
+
+function mappedModuleOwners(processes, requiredModulePaths) {
+  const required = new Set(requiredModulePaths.map((value, index) =>
+    windowsPathKey(value, `requiredModulePaths[${index}]`)));
+  return Object.freeze(processes.flatMap(process => process.modules.flatMap(modulePath => {
+    let key;
+    try {
+      key = windowsPathKey(modulePath, "mapped module path");
+    } catch {
+      return [];
+    }
+    return required.has(key) ? [{ pid: process.pid, modulePath }] : [];
+  })));
+}
+
+function probeRenameRoundTrip(filePaths, io = fs) {
+  const records = [];
+  for (const [index, filePath] of filePaths.entries()) {
+    const source = path.resolve(requiredString(filePath, `filePaths[${index}]`));
+    let stat;
+    try {
+      stat = io.lstatSync(source);
+    } catch (error) {
+      fail("file_lock_probe_failed", `Required install file is missing: ${source}`, {
+        cause: error instanceof Error ? error.message : String(error),
+      });
+    }
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      fail("file_lock_probe_failed", `Required install path is not a regular file: ${source}`);
+    }
+    const probe = `${source}.zhiluopan-install-probe-${process.pid}-${index}`;
+    if (io.existsSync(probe)) fail("file_lock_probe_failed", `Install probe path already exists: ${probe}`);
+    let moved = false;
+    try {
+      io.renameSync(source, probe);
+      moved = true;
+      io.renameSync(probe, source);
+      moved = false;
+      records.push(Object.freeze({ path: source, released: true }));
+    } catch (error) {
+      if (moved) {
+        try {
+          io.renameSync(probe, source);
+          moved = false;
+        } catch (restoreError) {
+          fail("file_lock_probe_restore_failed", `Install file probe could not restore ${source}`, {
+            probe,
+            cause: restoreError instanceof Error ? restoreError.message : String(restoreError),
+          });
+        }
+      }
+      fail("file_lock_probe_failed", `Install file is still mapped or locked: ${source}`, {
+        cause: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  return Object.freeze(records);
+}
+
+function assertReadiness(value, label, { lockExpected = false } = {}) {
+  if (!value || value.providerReady !== true || value.workbenchReady !== true
+    || value.browserReady !== true || value.authReady !== true || value.modelReady !== true
+    || value.dedicatedBrowserReady !== true || value.sqliteIntegrity !== "ok"
+    || value.sourceProvenanceReady !== true || value.packageProvenanceReady !== true
+    || value.rollbackReady !== true || value.schemaReady !== true
+    || value.maintenanceLockPresent !== lockExpected
+    || (lockExpected && value.maintenanceLockOwned !== true)) {
+    fail("install_readiness_failed", `${label} readiness gate failed`, value ?? null);
+  }
+  const nonZero = ZERO_GATES.filter(key => value[key] !== 0);
+  if (nonZero.length > 0) fail("install_readiness_failed", `${label} is not idle`, { nonZero });
+  return Object.freeze({ ...value });
+}
+
+function assertPostflight(value, expectedIdentity) {
+  assertReadiness(value, "post-install", { lockExpected: true });
+  const installed = value.installedManifest;
+  const managed = value.managedManifest;
+  if (!installed || !managed || value.manifestsMatch !== true) {
+    fail("post_install_provenance_failed", "Installed and managed manifests are not identical");
+  }
+  for (const [key, expected] of Object.entries(expectedIdentity)) {
+    if (installed[key] !== expected || managed[key] !== expected) {
+      fail("post_install_provenance_failed", `Installed ${key} does not match the authorized candidate`);
+    }
+  }
+  return Object.freeze({ ...value });
+}
+
+function transition(history, state, details, onStateChange) {
+  const record = Object.freeze({ ordinal: history.length + 1, state, ...(details ? { details } : {}) });
+  history.push(record);
+  if (onStateChange) onStateChange(record);
+}
+
+function validateContract(input) {
+  if (!input || (input.mode !== "DRY_RUN" && input.mode !== "INSTALL")) {
+    fail("invalid_install_contract", "mode must be DRY_RUN or INSTALL");
+  }
+  requiredString(input.operationIdentity, "operationIdentity");
+  const expectedIdentity = input.expectedIdentity;
+  for (const key of ["sourceCommit", "buildId", "bundleId"]) requiredString(expectedIdentity?.[key], `expectedIdentity.${key}`);
+  if (!Number.isInteger(input.expectedPayloadFiles) || input.expectedPayloadFiles < 1) {
+    fail("invalid_install_contract", "expectedPayloadFiles must be a positive integer");
+  }
+  if (!Array.isArray(input.stoppableExecutablePaths) || input.stoppableExecutablePaths.length === 0
+    || !Array.isArray(input.preservedCommandMarkers) || input.preservedCommandMarkers.length === 0
+    || !Array.isArray(input.requiredModulePaths) || input.requiredModulePaths.length === 0
+    || !Array.isArray(input.requiredRelativePaths) || input.requiredRelativePaths.length === 0
+    || !Array.isArray(input.allowedInstalledExtras)) {
+    fail("invalid_install_contract", "Process ownership and required module paths must be explicit");
+  }
+  return Object.freeze({ ...input, expectedIdentity: Object.freeze({ ...expectedIdentity }) });
+}
+
+async function runWindowsInstallTransaction(rawInput) {
+  const input = validateContract(rawInput);
+  const adapters = input.adapters ?? {};
+  const requiredAdapters = ["preflight", "listProcesses"];
+  if (input.mode === "INSTALL") requiredAdapters.push("acquireMaintenanceLock", "releaseMaintenanceLock",
+    "stopProcesses", "waitForProcessExit", "claimOperationIdentity", "runInstaller", "startRuntime",
+    "postflight", "restorePreviousRuntime", "verifyPreviousRuntime", "stopNewRuntime", "rollback",
+    "verifyRollback");
+  for (const name of requiredAdapters) {
+    if (typeof adapters[name] !== "function") fail("invalid_install_contract", `adapters.${name} is required`);
+  }
+
+  const history = [];
+  const notify = input.onStateChange;
+  let lockAcquired = false;
+  let runtimeDrainStarted = false;
+  let installerStarted = false;
+  let installerDispatchCount = 0;
+  let failure = null;
+  let rollbackFailure = null;
+  let previousRuntimeRestoreFailure = null;
+  let lockReleaseFailure = null;
+  let result = null;
+  transition(history, "CREATED", { mode: input.mode, operationIdentity: input.operationIdentity }, notify);
+
+  try {
+    assertReadiness(await adapters.preflight({ mode: input.mode, locked: false }), "pre-install");
+    transition(history, "PREFLIGHT_VERIFIED", null, notify);
+
+    if (input.mode === "DRY_RUN") {
+      const audit = await adapters.listProcesses({ phase: "dry-run" });
+      const plan = planOwnedProcesses({
+        processes: audit,
+        stoppableExecutablePaths: input.stoppableExecutablePaths,
+        preservedCommandMarkers: input.preservedCommandMarkers,
+      });
+      if (plan.stoppable.length === 0 || plan.preserved.length === 0) {
+        fail("process_ownership_incomplete", "Dry-run must observe both stoppable runtime and preserved browser trees");
+      }
+      transition(history, "PROCESS_SNAPSHOT_CAPTURED", {
+        stoppablePids: plan.stoppable.map(record => record.pid),
+        preservedPids: plan.preserved.map(record => record.pid),
+      }, notify);
+      transition(history, "DRY_RUN_READY", null, notify);
+      return Object.freeze({
+        ok: true,
+        mode: input.mode,
+        operationIdentity: input.operationIdentity,
+        stoppablePids: Object.freeze(plan.stoppable.map(record => record.pid)),
+        preservedPids: Object.freeze(plan.preserved.map(record => record.pid)),
+        history: Object.freeze(history),
+      });
+    }
+
+    await adapters.acquireMaintenanceLock(input.operationIdentity);
+    lockAcquired = true;
+    transition(history, "LOCK_ACQUIRED", null, notify);
+    assertReadiness(await adapters.preflight({ mode: input.mode, locked: true }), "locked pre-install",
+      { lockExpected: true });
+    transition(history, "LOCKED_PREFLIGHT_VERIFIED", null, notify);
+
+    const audit = await adapters.listProcesses({ phase: "before-stop" });
+    const plan = planOwnedProcesses({
+      processes: audit,
+      stoppableExecutablePaths: input.stoppableExecutablePaths,
+      preservedCommandMarkers: input.preservedCommandMarkers,
+    });
+    if (plan.stoppable.length === 0 || plan.preserved.length === 0) {
+      fail("process_ownership_incomplete", "Install must observe both stoppable runtime and preserved browser trees");
+    }
+    const stoppablePids = plan.stoppable.map(record => record.pid);
+    transition(history, "PROCESS_SNAPSHOT_CAPTURED", {
+      stoppablePids,
+      preservedPids: plan.preserved.map(record => record.pid),
+    }, notify);
+
+    runtimeDrainStarted = true;
+    await adapters.stopProcesses(Object.freeze([...stoppablePids]));
+    transition(history, "DRAIN_REQUESTED", { pids: stoppablePids }, notify);
+    const remaining = await adapters.waitForProcessExit(Object.freeze([...stoppablePids]), input.processExitTimeoutMs ?? 20_000);
+    if (!Array.isArray(remaining) || remaining.length > 0) {
+      fail("process_quiescence_failed", "Owned runtime processes did not stop within the bound", { remaining });
+    }
+    transition(history, "OWNED_PROCESSES_STOPPED", null, notify);
+
+    const afterStopAudit = await adapters.listProcesses({ phase: "after-stop" });
+    const afterStopProcesses = normalizeProcessAudit(afterStopAudit);
+    const afterStopPlan = planOwnedProcesses({
+      processes: afterStopAudit,
+      stoppableExecutablePaths: input.stoppableExecutablePaths,
+      preservedCommandMarkers: input.preservedCommandMarkers,
+    });
+    if (afterStopPlan.stoppable.length > 0) {
+      fail("process_quiescence_failed", "Owned runtime processes reappeared after the stop barrier", {
+        pids: afterStopPlan.stoppable.map(record => record.pid),
+      });
+    }
+    if (afterStopPlan.preserved.length === 0) {
+      fail("preserved_browser_lost", "Dedicated browser tree disappeared during launcher quiescence");
+    }
+    const moduleOwners = mappedModuleOwners(afterStopProcesses, input.requiredModulePaths);
+    if (moduleOwners.length > 0) {
+      fail("module_quiescence_failed", "Required installer files are still mapped", { owners: moduleOwners });
+    }
+    transition(history, "MODULES_RELEASED", null, notify);
+
+    const renameProbe = input.probeRenameRoundTrip ?? probeRenameRoundTrip;
+    const probeResult = await renameProbe(input.requiredModulePaths);
+    if (!Array.isArray(probeResult) || probeResult.length !== input.requiredModulePaths.length
+      || probeResult.some(record => record?.released !== true)) {
+      fail("file_lock_probe_failed", "Required installer files did not pass the rename round-trip");
+    }
+    transition(history, "FILE_LOCKS_PROVED", null, notify);
+
+    const claimed = await adapters.claimOperationIdentity(input.operationIdentity);
+    if (claimed !== true) fail("duplicate_installer_operation", "Installer operation identity was already claimed");
+    transition(history, "OPERATION_CLAIMED", { operationIdentity: input.operationIdentity }, notify);
+    if (installerDispatchCount !== 0) fail("duplicate_installer_dispatch", "Installer dispatch count is not zero");
+    installerDispatchCount += 1;
+    installerStarted = true;
+    transition(history, "INSTALLER_DISPATCHING", { dispatchCount: installerDispatchCount }, notify);
+    const installer = await adapters.runInstaller({ operationIdentity: input.operationIdentity });
+    if (!installer || installer.exitCode !== 0) {
+      fail("installer_failed", `Silent installer exited with ${installer?.exitCode ?? "unknown"}`);
+    }
+    transition(history, "INSTALLER_SETTLED", { exitCode: installer.exitCode }, notify);
+
+    const payload = verifyInstalledPayload({
+      payloadRoot: input.payloadRoot,
+      installedRoot: input.installedRoot,
+      requiredRelativePaths: input.requiredRelativePaths,
+      allowedInstalledExtras: input.allowedInstalledExtras,
+    });
+    if (payload.payloadFiles !== input.expectedPayloadFiles) {
+      fail("installed_payload_count_mismatch", "Installed payload file count differs from the authorized package", payload);
+    }
+    transition(history, "PAYLOAD_VERIFIED", payload, notify);
+
+    await adapters.startRuntime({ hidden: true });
+    transition(history, "NEW_RUNTIME_STARTED", null, notify);
+    const postflight = assertPostflight(await adapters.postflight(), input.expectedIdentity);
+    transition(history, "POST_INSTALL_VERIFIED", null, notify);
+    result = { payload, postflight, installerDispatchCount };
+  } catch (error) {
+    failure = error;
+    if (installerStarted) {
+      transition(history, "ROLLBACK_REQUIRED", {
+        code: error?.code ?? "install_failed",
+        message: error instanceof Error ? error.message : String(error),
+      }, notify);
+      try {
+        await adapters.stopNewRuntime();
+        transition(history, "NEW_RUNTIME_STOPPED", null, notify);
+      } catch (stopError) {
+        rollbackFailure = stopError;
+        transition(history, "NEW_RUNTIME_STOP_FAILED", null, notify);
+      }
+      try {
+        await adapters.rollback({ operationIdentity: input.operationIdentity });
+        transition(history, "ROLLBACK_APPLIED", null, notify);
+        const verified = await adapters.verifyRollback();
+        if (!verified || verified.restored !== true) fail("rollback_verification_failed", "Rollback was not verified");
+        transition(history, "ROLLBACK_VERIFIED", null, notify);
+      } catch (rollbackError) {
+        rollbackFailure ??= rollbackError;
+        transition(history, "ROLLBACK_FAILED", {
+          message: rollbackError instanceof Error ? rollbackError.message : String(rollbackError),
+        }, notify);
+      }
+    } else if (runtimeDrainStarted) {
+      transition(history, "PREVIOUS_RUNTIME_RESTORE_REQUIRED", {
+        code: error?.code ?? "install_failed",
+        message: error instanceof Error ? error.message : String(error),
+      }, notify);
+      try {
+        await adapters.restorePreviousRuntime({ hidden: true });
+        transition(history, "PREVIOUS_RUNTIME_STARTED", null, notify);
+        const restored = await adapters.verifyPreviousRuntime();
+        if (!restored || restored.restored !== true) {
+          fail("previous_runtime_verification_failed", "Previous formal runtime was not restored");
+        }
+        assertReadiness(restored.readiness, "restored previous runtime", { lockExpected: true });
+        transition(history, "PREVIOUS_RUNTIME_VERIFIED", null, notify);
+      } catch (restoreError) {
+        previousRuntimeRestoreFailure = restoreError;
+        transition(history, "PREVIOUS_RUNTIME_RESTORE_FAILED", {
+          message: restoreError instanceof Error ? restoreError.message : String(restoreError),
+        }, notify);
+      }
+    }
+  } finally {
+    if (lockAcquired) {
+      try {
+        await adapters.releaseMaintenanceLock(input.operationIdentity);
+        transition(history, "LOCK_RELEASED", null, notify);
+      } catch (releaseError) {
+        lockReleaseFailure = releaseError;
+        transition(history, "LOCK_RELEASE_FAILED", null, notify);
+      }
+    }
+  }
+
+  if (failure || rollbackFailure || previousRuntimeRestoreFailure || lockReleaseFailure) {
+    transition(history, "FAILED_CLOSED", null, notify);
+    const code = rollbackFailure
+      ? "rollback_failed"
+      : previousRuntimeRestoreFailure
+        ? "previous_runtime_restore_failed"
+        : lockReleaseFailure
+          ? "maintenance_lock_release_failed"
+          : (failure?.code ?? "install_failed");
+    const settlementFailure = rollbackFailure ?? previousRuntimeRestoreFailure ?? lockReleaseFailure;
+    const message = settlementFailure
+      ? `Install settlement could not be proved: ${settlementFailure instanceof Error ? settlementFailure.message : String(settlementFailure)}`
+      : (failure instanceof Error ? failure.message : String(failure));
+    throw new WindowsInstallControllerError(code, message, Object.freeze({
+      installerDispatchCount,
+      history: Object.freeze(history),
+      originalCode: failure?.code ?? null,
+      originalDetails: failure?.details ?? null,
+      originalFailure: failure instanceof Error ? failure.message : String(failure),
+      settlementFailure: settlementFailure instanceof Error ? settlementFailure.message
+        : settlementFailure ? String(settlementFailure) : null,
+    }));
+  }
+
+  transition(history, "COMPLETED", null, notify);
+  return Object.freeze({
+    ok: true,
+    mode: input.mode,
+    operationIdentity: input.operationIdentity,
+    installerDispatchCount: result.installerDispatchCount,
+    payload: result.payload,
+    postflight: result.postflight,
+    history: Object.freeze(history),
+  });
+}
+
+module.exports = {
+  WindowsInstallControllerError,
+  mappedModuleOwners,
+  planOwnedProcesses,
+  probeRenameRoundTrip,
+  runWindowsInstallTransaction,
+};
