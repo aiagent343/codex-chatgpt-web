@@ -97,6 +97,8 @@
 - Windows 施工和验证以当前受信任的 Codex Desktop 原生任务为执行面：只读审计其已落盘 rollout，并要求同一稳定 turn 的 tool/diff/plan 证据齐全；审计器不得启动额外 Codex 进程、不得触发 sandbox setup/UAC，也不得完成正式 Mission。
 - `exec --json` 继续作为固定 `0.146.1` 协议兼容基线和历史证据，但外部 elevated helper 不是 P3 的安装前置条件；失败的 R4e 仅保留为不可重放证据。
 
+有界施工证据：`TP14-DESKTOP-NATIVE-PARITY r1` 已把稳定 Desktop turn `01a05f82-1acd-7a90-a14b-802c6c481d8b` 的 324 个事件、56/56 工具调用/结果、5 个计划更新和 4 个 diff 应用绑定到 source `7c9788c813093fec5b006746d2bfcdc747356dea`。随后 `TP14-DESKTOP-SCHEMA-SHADOW-BINDING r1` 将该 turn identity 与固定 `0.146.1` 两套 schema 的 raw/canonical 指纹及确定性只读 shadow 序列封装为不可变证据；六维 coverage 完整，duplicate/reordered 均为 0，schema/身份/coverage 错配均 fail closed，且不会创建 Mission、dispatch 或 operation。以上仍是待正式安装的 P3 候选证据，不改变正式完成度。
+
 退出门：影子层不改变正式任务；事件丢失/重排/重复均为 0；schema 不匹配 fail closed；`exec resume` 回滚路径保持绿色。
 
 ### P4 — App Server 受控执行、审批与恢复
