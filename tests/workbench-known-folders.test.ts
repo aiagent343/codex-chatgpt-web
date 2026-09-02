@@ -97,7 +97,8 @@ describe("Workbench Windows Known Folder resolver", () => {
   test("a real timed-out PowerShell tree is terminated and does not survive", async () => {
     if (process.platform !== "win32") return;
     const result = await runBoundedWindowsCommand("powershell.exe",
-      ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Write-Output $PID; Start-Sleep -Seconds 30"], 1_000);
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+        "[Console]::Out.WriteLine($PID); [Console]::Out.Flush(); Start-Sleep -Seconds 30"], 1_000);
     expect(result.timedOut).toBe(true);
     const pid = Number(/\d+/.exec(result.stdout)?.[0]);
     expect(Number.isInteger(pid)).toBe(true);

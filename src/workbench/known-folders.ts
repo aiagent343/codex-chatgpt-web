@@ -108,10 +108,16 @@ export async function runBoundedWindowsCommand(command: string, args: string[], 
       clearTimeout(timer);
       reject(error);
     });
-    child.once("exit", finish);
+    // `exit` can precede the final stdout/stderr drain. Waiting for `close`
+    // preserves diagnostics emitted immediately before a timeout while still
+    // resolving only after every inherited pipe handle has been released.
+    child.once("close", finish);
     const timer = setTimeout(() => {
       timedOut = true;
-      void terminateWindowsTree(child).finally(() => finish(child.exitCode, child.signalCode));
+      void terminateWindowsTree(child).catch(() => {
+        // The child `close` event remains authoritative. A failed taskkill is
+        // surfaced by the still-live process rather than by truncating output.
+      });
     }, timeoutMs);
     timer.unref?.();
   });

@@ -96,6 +96,7 @@ function transient(kind: "stall" | "capacity" | "temporary" | "transport"): Chat
 
 describe("Phase 3 native relay post-tool recovery", () => {
   const windowsPowerShellTest = process.platform === "win32" ? test : test.skip;
+  const WINDOWS_EXTERNAL_PROCESS_TEST_TIMEOUT_MS = 30_000;
 
   windowsPowerShellTest("invalid PowerShell creates zero durable Operations before corrected dispatch", async () => {
     const { repository, context } = harness();
@@ -127,7 +128,7 @@ describe("Phase 3 native relay post-tool recovery", () => {
       toolName: "shell_command",
       input: { command: validCommand },
     });
-  });
+  }, WINDOWS_EXTERNAL_PROCESS_TEST_TIMEOUT_MS);
 
   test("awaits an asynchronous PowerShell validator before durable prepare and dispatch", async () => {
     const { repository, context } = harness();
@@ -408,7 +409,7 @@ describe("Phase 3 native relay post-tool recovery", () => {
     expect(handoff?.operationIds).toEqual([operations[0]!.id]);
     expect(repository.getMission(context.mission.id)?.status).not.toBe("WAITING_USER");
     database.close();
-  });
+  }, WINDOWS_EXTERNAL_PROCESS_TEST_TIMEOUT_MS);
 
   test("third patch-format attempt yields to same-thread repair without physical dispatch", async () => {
     const { database, repository, context } = harness();

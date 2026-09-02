@@ -196,6 +196,7 @@ test("parallel calls forbidden by Codex regenerate before any tool dispatch", as
 });
 
 const windowsPowerShellTest = process.platform === "win32" ? test : test.skip;
+const WINDOWS_EXTERNAL_PROCESS_TEST_TIMEOUT_MS = 30_000;
 
 windowsPowerShellTest("invalid PowerShell regenerates before any durable tool dispatch", async () => {
   const provider: CodexProviderConfig = {
@@ -250,7 +251,7 @@ windowsPowerShellTest("invalid PowerShell regenerates before any durable tool di
     chatGptNativeRelayRuns.clear();
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
   }
-});
+}, WINDOWS_EXTERNAL_PROCESS_TEST_TIMEOUT_MS);
 
 windowsPowerShellTest("valid PowerShell bracket syntax is preserved byte-for-byte", async () => {
   const provider: CodexProviderConfig = {
@@ -296,7 +297,7 @@ windowsPowerShellTest("valid PowerShell bracket syntax is preserved byte-for-byt
     chatGptNativeRelayRuns.clear();
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
   }
-});
+}, WINDOWS_EXTERNAL_PROCESS_TEST_TIMEOUT_MS);
 
 windowsPowerShellTest("repeated invalid PowerShell fails closed without tool dispatch", async () => {
   const provider: CodexProviderConfig = {
@@ -345,7 +346,7 @@ windowsPowerShellTest("repeated invalid PowerShell fails closed without tool dis
     chatGptNativeRelayRuns.clear();
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
   }
-});
+}, WINDOWS_EXTERNAL_PROCESS_TEST_TIMEOUT_MS);
 
 test("candidate-specific PowerShell parser timeout regenerates before one tool dispatch", async () => {
   const provider: CodexProviderConfig = {
@@ -1521,4 +1522,4 @@ test("failed PowerShell output continues to a corrected call and final answer", 
     chatGptNativeRelayRuns.clear();
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
   }
-});
+}, WINDOWS_EXTERNAL_PROCESS_TEST_TIMEOUT_MS);

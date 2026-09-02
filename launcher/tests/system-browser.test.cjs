@@ -18,6 +18,24 @@ const {
   waitForLoopbackCdp,
 } = require("../electron/system-browser.cjs");
 
+const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+
+async function removeTransientBrowserProfile(directory, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError;
+  do {
+    try {
+      await fs.promises.rm(directory, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      lastError = error;
+      if (!["EBUSY", "EPERM", "EACCES", "ENOTEMPTY"].includes(error?.code)) throw error;
+      await sleep(250);
+    }
+  } while (Date.now() < deadline);
+  throw lastError;
+}
+
 test("system browser discovery prefers Chrome Stable and explicitly falls back to Edge", () => {
   const candidates = [
     { family: "chrome", executable: "C:\\Chrome\\chrome.exe" },
@@ -50,6 +68,7 @@ test("system browser arguments are visible, loopback-only, persistent, and navig
 
 test("WMI-launched dedicated Chrome is outside the caller job and survives its Electron creator exit on Windows", {
   skip: process.platform !== "win32",
+  timeout: 60_000,
 }, async context => {
   const browser = findSystemBrowser();
   const electron = path.join(__dirname, "..", "node_modules", "electron", "dist", "electron.exe");
@@ -63,6 +82,8 @@ test("WMI-launched dedicated Chrome is outside the caller job and survives its E
       'const { launchWindowsProcessOutsideJob } = require(modulePath);',
       "const child = launchWindowsProcessOutsideJob(executable, [",
       '  "--headless=new", "--no-first-run", "--disable-background-mode",',
+      '  "--disable-background-networking", "--disable-component-update", "--disable-sync",',
+      '  "--disable-breakpad", "--disable-crash-reporter", "--disable-extensions",',
       '  "--remote-debugging-address=127.0.0.1", `--remote-debugging-port=${port}`,',
       '  `--user-data-dir=${profile}`, "about:blank",',
       "]);",
@@ -112,7 +133,7 @@ test("WMI-launched dedicated Chrome is outside the caller job and survives its E
     // taskkill can return before Chrome's profile handles have fully drained on Windows.
     // Keep cleanup bounded, but give the process tree enough time to release those handles
     // so a transient EBUSY cannot corrupt the surrounding serial test run.
-    await fs.promises.rm(profile, { recursive: true, force: true, maxRetries: 100, retryDelay: 100 });
+    await removeTransientBrowserProfile(profile);
   }
 });
 
