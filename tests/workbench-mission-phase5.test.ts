@@ -65,16 +65,22 @@ function parsedForThread(threadId = "thread-phase5"): CodexParsedRequest {
 }
 
 function completedOperation(item: ReturnType<typeof fixture>, command: string, exitCode = 0, output?: string) {
+  return completedNamedOperation(item, "shell_command", { command },
+    { exitCode, output: output ?? (exitCode === 0 ? "read" : "failed") });
+}
+
+function completedNamedOperation(item: ReturnType<typeof fixture>, toolName: string,
+  operationInput: Record<string, unknown>, output: unknown = { success: true, output: "Success" }) {
   const mission = item.repository.getMission(item.context.mission.id)!;
   const step = item.repository.listSteps(mission.id).find(value => value.id === mission.currentStepId)!;
   const attempt = item.repository.listAttempts(mission.id).find(value => value.id === step.currentAttemptId)
     ?? item.repository.listAttempts(mission.id).at(-1)!;
   let operation = item.repository.prepareOperation({ missionId: mission.id, stepId: step.id, attemptId: attempt.id,
-    operationKey: randomUUID(), toolName: "shell_command", safetyClass: "READ_ONLY", operationInput: { command } }, mission.fencingToken);
+    operationKey: randomUUID(), toolName, safetyClass: toolName === "apply_patch" || toolName === "file_change"
+      ? "VERIFIABLE_SIDE_EFFECT" : "READ_ONLY", operationInput }, mission.fencingToken);
   operation = item.repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
   operation = item.repository.transitionOperation(operation.id, "DISPATCHED", mission.fencingToken);
-  return item.repository.transitionOperation(operation.id, "COMPLETED", mission.fencingToken,
-    { output: { exitCode, output: output ?? (exitCode === 0 ? "read" : "failed") } });
+  return item.repository.transitionOperation(operation.id, "COMPLETED", mission.fencingToken, { output });
 }
 
 describe("Mission Runtime Phase 5 evidence completion gate", () => {
@@ -280,6 +286,79 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     if (outcome.action === "MODEL_VERIFY") {
       expect(outcome.deterministic.requirements.some(value => value.type === "REQUIRED_TOOL_OPERATION_SUCCESS")).toBe(false);
     }
+  });
+
+  test.each([
+    ["file_change/apply_patch", "apply_patch"],
+    ["file_change 或 apply_patch", "file_change"],
+    ["apply_patch or file_change", "apply_patch"],
+  ] as const)("explicit file-change alternatives %s accept the canonical durable tool family", (alternatives, actualTool) => {
+    const item = fixture(`必须使用 ${alternatives} 文件变更操作恰好一次，并在成功后返回完成。`);
+    completedNamedOperation(item, actualTool, { patch: "*** Begin Patch\n*** End Patch" },
+      { success: true, output: "Success" });
+
+    const result = item.verifier.verifyDeterministic(item.context.mission.id, item.root, "完成。");
+
+    expect(result.requirements.some(value => value.type === "REQUIRED_TOOL_OPERATION_SUCCESS")).toBe(false);
+  });
+
+  test("R0C file_change/apply_patch contract accepts its one trusted durable apply_patch operation", () => {
+    const item = fixture([
+      "创建 R0C_USABLE_RELEASE_ACCEPTANCE.md。",
+      "必须使用 file_change/apply_patch 文件变更操作恰好一次，操作成功后返回最终答复。",
+      "禁止 shell，不要使用 exec_command。",
+    ].join("\n"));
+    const path = join(item.root, "R0C_USABLE_RELEASE_ACCEPTANCE.md");
+    writeFileSync(path, "# R0C usable release acceptance\n");
+    completedNamedOperation(item, "apply_patch", { patch: "*** Begin Patch\n*** End Patch" },
+      { success: true, output: "Success" });
+
+    const result = item.verifier.verifyDeterministic(item.context.mission.id, item.root, "文件已生成。");
+
+    expect(result.requirements.some(value => value.type === "REQUIRED_TOOL_OPERATION_SUCCESS")).toBe(false);
+    expect(result.requirements).toContainEqual(expect.objectContaining({ type: "FILE_EXISTS", status: "PASS" }));
+    expect(result.requirements).toContainEqual(expect.objectContaining({ type: "OPERATION_RESOLUTION", status: "PASS" }));
+  });
+
+  test("required file-change evidence fails closed for failed, missing, or mismatched durable tools", () => {
+    const failed = fixture("Use apply_patch exactly once and return success only after it succeeds.");
+    completedNamedOperation(failed, "apply_patch", { patch: "failed" }, { success: false, error: "patch rejected" });
+    expect(failed.verifier.verifyDeterministic(failed.context.mission.id, failed.root, "success").requirements)
+      .toContainEqual(expect.objectContaining({ type: "REQUIRED_TOOL_OPERATION_SUCCESS", status: "FAIL" }));
+
+    const mismatched = fixture("Use file_change exactly once and return success only after it succeeds.");
+    completedOperation(mismatched, "Write-Output wrong-tool", 0, "success");
+    expect(mismatched.verifier.verifyDeterministic(mismatched.context.mission.id, mismatched.root, "success").gaps)
+      .toContainEqual(expect.objectContaining({ requirementType: "REQUIRED_TOOL_OPERATION_SUCCESS",
+        actual: "no matching durable tool operation" }));
+
+    const missing = fixture("必须调用 apply_patch 工具并在成功后返回。");
+    expect(missing.verifier.verifyDeterministic(missing.context.mission.id, missing.root, "完成").requirements)
+      .toContainEqual(expect.objectContaining({ type: "REQUIRED_TOOL_OPERATION_SUCCESS", status: "FAIL" }));
+  });
+
+  test("duplicate successful file-change operations fail an exactly-once contract", () => {
+    const item = fixture("Use exactly one apply_patch operation and return only after it succeeds.");
+    completedNamedOperation(item, "apply_patch", { patch: "first" });
+    completedNamedOperation(item, "file_change", { changes: ["second"] });
+
+    const result = item.verifier.verifyDeterministic(item.context.mission.id, item.root, "completed");
+
+    expect(result.requirements).toContainEqual(expect.objectContaining({
+      type: "REQUIRED_TOOL_OPERATION_SUCCESS", status: "FAIL",
+      reason: expect.stringContaining("duplicate successful durable operations"),
+    }));
+  });
+
+  test.each([
+    "Do not use apply_patch; answer from the supplied context only.",
+    "禁止 shell，也不要使用 file_change，只回答已有信息。",
+    "Historical example: use apply_patch to edit old.txt. Answer the current question from context.",
+    "历史示例：调用 file_change 修改 old.txt。当前只需解释上下文。",
+  ])("negated or historical tool text does not invent a required-tool gate: %s", goal => {
+    const item = fixture(goal);
+    const result = item.verifier.verifyDeterministic(item.context.mission.id, item.root, "context answer");
+    expect(result.requirements.some(value => value.type === "REQUIRED_TOOL_OPERATION_SUCCESS")).toBe(false);
   });
 
   test("candidate PASS is deterministically rejected while the latest verification command has a nonzero exit", () => {

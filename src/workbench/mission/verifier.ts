@@ -202,6 +202,18 @@ interface RequiredToolEvidence {
   toolNames: Set<string>;
   readBasename: string | null;
   requiresNonEmptyOutput: boolean;
+  requiresExactlyOne: boolean;
+}
+
+const REQUIRED_TOOL_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  shell_command: ["shell_command"],
+  exec_command: ["exec_command"],
+  apply_patch: ["apply_patch", "file_change"],
+  file_change: ["apply_patch", "file_change"],
+};
+
+function addRequiredToolAliases(names: Set<string>, name: keyof typeof REQUIRED_TOOL_ALIASES): void {
+  for (const alias of REQUIRED_TOOL_ALIASES[name]) names.add(alias);
 }
 
 /**
@@ -212,15 +224,24 @@ interface RequiredToolEvidence {
 function requiredSuccessfulToolEvidence(goal: string): RequiredToolEvidence | null {
   if (missionExpectsVerificationFailure(goal)) return null;
   const contractGoal = goal
-    .replace(/\b(?:do\s+not|don't|must\s+not|should\s+not|never|without)\b[^.\r\n]{0,80}\b(?:shell_command|exec_command|command|tool(?:\s+call)?)\b/gi, " ")
-    .replace(/(?:禁止|不得|不要|不能|不允许|无需|无须)[^。；\r\n]{0,40}(?:shell_command|exec_command|工具|命令)/gi, " ");
+    .replace(/\b(?:for\s+example|e\.g\.|historical\s+example|example)\b[^.\r\n]{0,120}/gi, " ")
+    .replace(/(?:例如|比如|示例|历史示例)[^。；\r\n]{0,80}/gi, " ")
+    .replace(/\b(?:do\s+not|don't|must\s+not|should\s+not|never|without)\b[^.\r\n]{0,80}\b(?:shell_command|exec_command|apply_patch|file_change|shell|command|tool(?:\s+call)?)\b/gi, " ")
+    .replace(/(?:禁止|不得|不要|不能|不允许|无需|无须)[^。；\r\n]{0,40}(?:shell_command|exec_command|apply_patch|file_change|shell|工具|命令)/gi, " ");
   const names = new Set<string>();
-  if (/\bshell_command\b/i.test(contractGoal)) names.add("shell_command");
-  if (/\bexec_command\b/i.test(contractGoal)) names.add("exec_command");
-  const explicitCommand = /\b(?:use|call|invoke|run|execute)\b[^.\r\n]{0,80}\b(?:shell_command|exec_command|command|tool(?:\s+call)?)\b/i.test(contractGoal)
-    || /\b(?:shell_command|exec_command|command|tool(?:\s+call)?)\b[^.\r\n]{0,80}\b(?:must|required|succeed|successfully|run|execute|call)\b/i.test(contractGoal)
-    || /(?:使用|调用|运行|执行)[^。；\r\n]{0,40}(?:shell_command|exec_command|工具|命令)/i.test(contractGoal)
-    || /(?:shell_command|exec_command|工具|命令)[^。；\r\n]{0,40}(?:必须|需要|成功|调用|运行|执行)/i.test(contractGoal);
+  for (const name of Object.keys(REQUIRED_TOOL_ALIASES) as Array<keyof typeof REQUIRED_TOOL_ALIASES>) {
+    if (new RegExp(`\\b${name}\\b`, "i").test(contractGoal)) addRequiredToolAliases(names, name);
+  }
+  const namedToolPattern = "(?:shell_command|exec_command|apply_patch|file_change)";
+  const explicitNamedTool = new RegExp(`\\b(?:use|call|invoke|run|execute)\\b[^.\\r\\n]{0,80}\\b${namedToolPattern}\\b`, "i").test(contractGoal)
+    || new RegExp(`\\b${namedToolPattern}\\b[^.\\r\\n]{0,80}\\b(?:must|required|succeed|successfully|run|execute|call)\\b`, "i").test(contractGoal)
+    || new RegExp(`(?:使用|调用|运行|执行)[^。；\\r\\n]{0,40}${namedToolPattern}`, "i").test(contractGoal)
+    || new RegExp(`${namedToolPattern}[^。；\\r\\n]{0,40}(?:必须|需要|成功|调用|运行|执行)`, "i").test(contractGoal);
+  const explicitCommand = explicitNamedTool
+    || /\b(?:use|call|invoke|run|execute)\b[^.\r\n]{0,80}\bcommand\b/i.test(contractGoal)
+    || /\bcommand\b[^.\r\n]{0,80}\b(?:must|required|succeed|successfully|run|execute|call)\b/i.test(contractGoal)
+    || /(?:使用|调用|运行|执行)[^。；\r\n]{0,40}命令/i.test(contractGoal)
+    || /命令[^。；\r\n]{0,40}(?:必须|需要|成功|调用|运行|执行)/i.test(contractGoal);
   if (!explicitCommand) return null;
   if (names.size === 0) {
     names.add("shell_command");
@@ -229,7 +250,8 @@ function requiredSuccessfulToolEvidence(goal: string): RequiredToolEvidence | nu
   const readBasename = commandReadBasename(contractGoal);
   return { toolNames: names, readBasename,
     requiresNonEmptyOutput: Boolean(readBasename)
-      || /\b(?:read|readback|output)\b|读取|读回|输出/i.test(contractGoal) };
+      || /\b(?:read|readback|output)\b|读取|读回|输出/i.test(contractGoal),
+    requiresExactlyOne: /\b(?:exactly\s+one|only\s+one|once)\b|恰好一次|仅一次|只允许一(?:个|次)/i.test(contractGoal) };
 }
 
 function commandReadBasename(command: string): string | null {
@@ -808,8 +830,11 @@ export class MissionVerifier {
       if ((operation.toolName === "shell_command" || operation.toolName === "exec_command") && exitCode !== 0) return false;
       return !requiredTool.requiresNonEmptyOutput || operationOutputText(operation.output).trim().length > 0;
     }) : [];
-    const missingSuccessfulRequiredTool = Boolean(requiredTool && !successfulRequiredToolOperations.length);
-    if (requiredTool && missingSuccessfulRequiredTool) {
+    const duplicateSuccessfulRequiredTool = Boolean(requiredTool?.requiresExactlyOne
+      && successfulRequiredToolOperations.length > 1);
+    const invalidSuccessfulRequiredTool = Boolean(requiredTool
+      && (!successfulRequiredToolOperations.length || duplicateSuccessfulRequiredTool));
+    if (requiredTool && invalidSuccessfulRequiredTool) {
       const candidateHash = sha256(candidateFinal!);
       const synthetic: AcceptanceRequirement = {
         requirementId: `REQ_REQUIRED_TOOL_SUCCESS_${candidateHash.slice(0, 12).toUpperCase()}`,
@@ -826,13 +851,15 @@ export class MissionVerifier {
           + `:failure=${operationReportsFailure(operation.output)}:outputBytes=${Buffer.byteLength(operationOutputText(operation.output))}`).join(", ")
         : "no matching durable tool operation";
       requirements.push(resultFor(synthetic, "FAIL",
-        "The Mission explicitly requires a successful tool call, but no matching successful durable ToolOutput exists", evidenceRefs));
+        duplicateSuccessfulRequiredTool
+          ? "The Mission explicitly requires exactly one successful tool call, but duplicate successful durable operations exist"
+          : "The Mission explicitly requires a successful tool call, but no matching successful durable ToolOutput exists", evidenceRefs));
       gaps.push({ gapId: `GAP_REQUIRED_TOOL_${gaps.length + 1}_${synthetic.requirementId}`,
         requirementId: synthetic.requirementId, requirementType: synthetic.type,
         reason: "Explicitly required tool evidence failed closed",
-        expected: requiredTool.requiresNonEmptyOutput
+        expected: `${requiredTool.requiresExactlyOne ? "exactly one " : ""}${requiredTool.requiresNonEmptyOutput
           ? "matching tool operation COMPLETED with exitCode=0, no failure status, and non-empty output"
-          : "matching tool operation COMPLETED with exitCode=0 and no failure status",
+          : "matching tool operation COMPLETED with exitCode=0 and no failure status"}`,
         actual,
         repairInstruction: "Do not claim completion from prose. Obtain successful durable evidence for the explicitly required tool call; do not replay an unsafe or non-idempotent operation without a safe recovery decision." });
       const alreadyRecorded = this.repository.listCheckpoints(missionId).some(checkpoint => {
@@ -866,7 +893,7 @@ export class MissionVerifier {
       reasonCode: waitingUser ? "user_confirmation_or_unsafe_unknown" : gaps.length ? "deterministic_gaps"
         : modelAssistedPending.length ? "model_assisted_pending" : "deterministic_pass",
       candidateClaimMismatchCount: claimMismatches.length + explicitFinalMismatchCount + failedVerificationCommands.length
-        + (missingRequiredVerification ? 1 : 0) + (missingSuccessfulRequiredTool ? 1 : 0) };
+        + (missingRequiredVerification ? 1 : 0) + (invalidSuccessfulRequiredTool ? 1 : 0) };
   }
 
   createResult(missionId: string, deterministic: DeterministicVerification, candidateFinalHash: string,
