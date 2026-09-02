@@ -46,6 +46,19 @@ function readiness(overrides = {}) {
   };
 }
 
+function catalogWarmup(overrides = {}) {
+  return {
+    ok: true,
+    method: "GET",
+    endpoint: "/v1/models?client_version=0.146.1",
+    httpStatus: 200,
+    catalogReady: true,
+    readOnly: true,
+    requestCount: 1,
+    ...overrides,
+  };
+}
+
 function processAudit({ afterStop = false, mapped = false } = {}) {
   return {
     queryCompleted: true,
@@ -119,6 +132,7 @@ function controllerFixture(overrides = {}) {
     materializeCandidate: async () => { calls.push("materialize"); materializePayload(files); return { ok: true }; },
     activateCandidate: async () => { calls.push("activate"); activatePayload(files); return { ok: true }; },
     startRuntime: async () => { calls.push("start"); },
+    warmModelCatalog: async input => { calls.push(`warm:${input.phase}`); return catalogWarmup(); },
     postflight: async () => { calls.push("postflight"); return readiness({
       maintenanceLockPresent: true,
       maintenanceLockOwned: true,
@@ -256,9 +270,11 @@ test("happy install dispatches once, verifies exact bytes, preserves browser, an
     assert.equal(result.ok, true);
     assert.equal(result.installerDispatchCount, 1);
     assert.equal(result.payload.payloadFiles, 3);
+    assert.deepEqual(result.catalogWarmup, catalogWarmup());
     assert.deepEqual(value.calls, [
       "preflight:false", "lock", "preflight:true", "audit:before-stop", "stop:10,11,12", "wait",
-      "audit:after-stop", "claim", "installer", "materialize", "activate", "start", "postflight", "unlock",
+      "audit:after-stop", "claim", "installer", "materialize", "activate", "start", "warm:candidate",
+      "postflight", "unlock",
     ]);
     assert.deepEqual(result.history.slice(-3).map(record => record.state), [
       "POST_INSTALL_VERIFIED", "LOCK_RELEASED", "COMPLETED",
@@ -291,6 +307,7 @@ test("mapped required module fails closed before claim or installer dispatch", a
     assert.equal(value.calls.includes("installer"), false);
     assert.equal(value.calls.includes("rollback"), false);
     assert.equal(value.calls.filter(call => call === "restore-previous").length, 1);
+    assert.equal(value.calls.filter(call => call === "warm:previous-runtime").length, 1);
     assert.equal(value.calls.filter(call => call === "verify-previous").length, 1);
     assert.equal(value.calls.at(-1), "unlock");
   } finally {
@@ -311,6 +328,7 @@ test("duplicate operation identity cannot start the installer", async () => {
     assert.equal(value.calls.includes("installer"), false);
     assert.equal(value.calls.includes("rollback"), false);
     assert.equal(value.calls.filter(call => call === "restore-previous").length, 1);
+    assert.equal(value.calls.filter(call => call === "warm:previous-runtime").length, 1);
     assert.equal(value.calls.filter(call => call === "verify-previous").length, 1);
   } finally {
     fs.rmSync(value.files.root, { recursive: true, force: true });
@@ -375,6 +393,87 @@ test("an unproved rollback remains fail closed and is never described as restore
     });
     assert.equal(value.calls.filter(call => call === "installer").length, 1);
     assert.equal(value.calls.filter(call => call === "rollback").length, 1);
+    assert.equal(value.calls.filter(call => call === "warm:rollback").length, 1);
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+for (const [label, warmup] of [
+  ["401", catalogWarmup({ ok: false, httpStatus: 401, catalogReady: false })],
+  ["403", catalogWarmup({ ok: false, httpStatus: 403, catalogReady: false })],
+  ["5xx", catalogWarmup({ ok: false, httpStatus: 503, catalogReady: false })],
+  ["missing credentials", catalogWarmup({ ok: false, httpStatus: null, catalogReady: false })],
+  ["catalog false", catalogWarmup({ catalogReady: false })],
+  ["duplicate request", catalogWarmup({ requestCount: 2 })],
+]) {
+  test(`candidate model catalog warm-up rejects ${label} and rolls back without installer replay`, async () => {
+    const value = controllerFixture({ adapters: {
+      warmModelCatalog: async input => {
+        value.calls.push(`warm:${input.phase}`);
+        return input.phase === "candidate" ? warmup : catalogWarmup();
+      },
+    } });
+    try {
+      await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+        assert.equal(error.code, "model_catalog_warmup_failed");
+        assert.equal(error.details.installerDispatchCount, 1);
+        assert.equal(error.details.history.at(-1).state, "FAILED_CLOSED");
+        return true;
+      });
+      assert.equal(value.calls.filter(call => call === "installer").length, 1);
+      assert.equal(value.calls.filter(call => call === "warm:candidate").length, 1);
+      assert.equal(value.calls.filter(call => call === "rollback").length, 1);
+      assert.equal(value.calls.filter(call => call === "warm:rollback").length, 1);
+      assert.equal(value.calls.filter(call => call === "verify-rollback").length, 1);
+      assert.equal(value.calls.includes("postflight"), false);
+    } finally {
+      fs.rmSync(value.files.root, { recursive: true, force: true });
+    }
+  });
+}
+
+test("model catalog warm-up timeout redacts adapter secrets and still verifies one rollback", async () => {
+  const secret = "Bearer tp14-secret-must-not-appear";
+  const value = controllerFixture({ adapters: {
+    warmModelCatalog: async input => {
+      value.calls.push(`warm:${input.phase}`);
+      if (input.phase === "candidate") throw new Error(`timeout ${secret}`);
+      return catalogWarmup();
+    },
+  } });
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "model_catalog_warmup_failed");
+      assert.equal(JSON.stringify(error).includes(secret), false);
+      assert.equal(JSON.stringify(error.details).includes(secret), false);
+      return true;
+    });
+    assert.equal(value.calls.filter(call => call === "installer").length, 1);
+    assert.equal(value.calls.filter(call => call === "rollback").length, 1);
+    assert.equal(value.calls.filter(call => call === "verify-rollback").length, 1);
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("rollback model catalog warm-up failure remains rollback_failed and never replays the installer", async () => {
+  const value = controllerFixture({ adapters: {
+    warmModelCatalog: async input => {
+      value.calls.push(`warm:${input.phase}`);
+      return catalogWarmup({ ok: false, httpStatus: input.phase === "candidate" ? 503 : 401, catalogReady: false });
+    },
+  } });
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "rollback_failed");
+      assert.equal(error.details.installerDispatchCount, 1);
+      assert.equal(error.details.history.at(-1).state, "FAILED_CLOSED");
+      return true;
+    });
+    assert.equal(value.calls.filter(call => call === "installer").length, 1);
+    assert.equal(value.calls.filter(call => call === "rollback").length, 1);
+    assert.equal(value.calls.filter(call => call === "verify-rollback").length, 0);
   } finally {
     fs.rmSync(value.files.root, { recursive: true, force: true });
   }

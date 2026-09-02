@@ -190,6 +190,28 @@ function assertReadiness(value, label, { lockExpected = false } = {}) {
   return Object.freeze({ ...value });
 }
 
+function safeModelCatalogWarmupDetails(value) {
+  return Object.freeze({
+    ok: value?.ok === true,
+    method: typeof value?.method === "string" ? value.method : null,
+    endpoint: typeof value?.endpoint === "string" ? value.endpoint : null,
+    httpStatus: Number.isInteger(value?.httpStatus) ? value.httpStatus : null,
+    catalogReady: value?.catalogReady === true,
+    readOnly: value?.readOnly === true,
+    requestCount: Number.isInteger(value?.requestCount) ? value.requestCount : null,
+  });
+}
+
+function assertModelCatalogWarmup(value, label) {
+  const safe = safeModelCatalogWarmupDetails(value);
+  if (!safe.ok || safe.method !== "GET"
+    || safe.endpoint !== "/v1/models?client_version=0.146.1"
+    || safe.httpStatus !== 200 || !safe.catalogReady || !safe.readOnly || safe.requestCount !== 1) {
+    fail("model_catalog_warmup_failed", `${label} model catalog warm-up failed closed`, safe);
+  }
+  return safe;
+}
+
 function assertPostflight(value, expectedIdentity) {
   assertReadiness(value, "post-install", { lockExpected: true });
   const installed = value.installedManifest;
@@ -253,7 +275,7 @@ async function runWindowsInstallTransaction(rawInput) {
   const requiredAdapters = ["preflight", "listProcesses"];
   if (input.mode === "INSTALL") requiredAdapters.push("acquireMaintenanceLock", "releaseMaintenanceLock",
     "stopProcesses", "waitForProcessExit", "claimOperationIdentity", "runInstaller", "materializeCandidate",
-    "activateCandidate", "startRuntime",
+    "activateCandidate", "startRuntime", "warmModelCatalog",
     "postflight", "restorePreviousRuntime", "verifyPreviousRuntime", "stopNewRuntime", "rollback",
     "verifyRollback");
   for (const name of requiredAdapters) {
@@ -271,6 +293,26 @@ async function runWindowsInstallTransaction(rawInput) {
   let previousRuntimeRestoreFailure = null;
   let lockReleaseFailure = null;
   let result = null;
+  const catalogWarmupPhases = new Set();
+  const warmModelCatalog = async phase => {
+    if (catalogWarmupPhases.has(phase)) {
+      fail("duplicate_model_catalog_warmup", `${phase} model catalog warm-up was already dispatched`);
+    }
+    catalogWarmupPhases.add(phase);
+    let value;
+    try {
+      value = await adapters.warmModelCatalog(Object.freeze({
+        phase,
+        operationIdentity: input.operationIdentity,
+      }));
+    } catch {
+      fail("model_catalog_warmup_failed", `${phase} model catalog warm-up adapter failed closed`, {
+        phase,
+        adapterThrew: true,
+      });
+    }
+    return assertModelCatalogWarmup(value, phase);
+  };
   transition(history, "CREATED", { mode: input.mode, operationIdentity: input.operationIdentity }, notify);
 
   try {
@@ -426,9 +468,12 @@ async function runWindowsInstallTransaction(rawInput) {
 
     await adapters.startRuntime({ hidden: true });
     transition(history, "NEW_RUNTIME_STARTED", null, notify);
+    transition(history, "MODEL_CATALOG_WARMUP_REQUESTING", null, notify);
+    const catalogWarmup = await warmModelCatalog("candidate");
+    transition(history, "MODEL_CATALOG_WARMUP_VERIFIED", catalogWarmup, notify);
     const postflight = assertPostflight(await adapters.postflight(), input.expectedIdentity);
     transition(history, "POST_INSTALL_VERIFIED", null, notify);
-    result = { payload, stagedPayload, materialized, activated, postflight, installerDispatchCount };
+    result = { payload, stagedPayload, materialized, activated, catalogWarmup, postflight, installerDispatchCount };
   } catch (error) {
     failure = error;
     if (installerStarted) {
@@ -446,6 +491,9 @@ async function runWindowsInstallTransaction(rawInput) {
       try {
         await adapters.rollback({ operationIdentity: input.operationIdentity });
         transition(history, "ROLLBACK_APPLIED", null, notify);
+        transition(history, "ROLLBACK_MODEL_CATALOG_WARMUP_REQUESTING", null, notify);
+        const rollbackCatalogWarmup = await warmModelCatalog("rollback");
+        transition(history, "ROLLBACK_MODEL_CATALOG_WARMUP_VERIFIED", rollbackCatalogWarmup, notify);
         const verified = await adapters.verifyRollback();
         if (!verified || verified.restored !== true) fail("rollback_verification_failed", "Rollback was not verified");
         transition(history, "ROLLBACK_VERIFIED", null, notify);
@@ -463,6 +511,9 @@ async function runWindowsInstallTransaction(rawInput) {
       try {
         await adapters.restorePreviousRuntime({ hidden: true });
         transition(history, "PREVIOUS_RUNTIME_STARTED", null, notify);
+        transition(history, "PREVIOUS_RUNTIME_MODEL_CATALOG_WARMUP_REQUESTING", null, notify);
+        const previousCatalogWarmup = await warmModelCatalog("previous-runtime");
+        transition(history, "PREVIOUS_RUNTIME_MODEL_CATALOG_WARMUP_VERIFIED", previousCatalogWarmup, notify);
         const restored = await adapters.verifyPreviousRuntime();
         if (!restored || restored.restored !== true) {
           fail("previous_runtime_verification_failed", "Previous formal runtime was not restored");
@@ -522,6 +573,7 @@ async function runWindowsInstallTransaction(rawInput) {
     stagedPayload: result.stagedPayload,
     materialized: result.materialized,
     activated: result.activated,
+    catalogWarmup: result.catalogWarmup,
     postflight: result.postflight,
     history: Object.freeze(history),
   });
