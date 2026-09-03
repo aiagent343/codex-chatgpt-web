@@ -23,6 +23,7 @@ test("proxies official /models auth and query, then appends the fixed ChatGPT We
         supported_in_api: true,
         supported_reasoning_levels: [],
         tool_mode: "code_mode_only",
+        apply_patch_tool_type: "freeform",
       }],
     }, { headers: { etag: "native-etag" } });
   }, () => ({ model: "gpt-5.6-sol", contextWindow: 371_851 }));

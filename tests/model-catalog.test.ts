@@ -27,6 +27,7 @@ function source(): Record<string, unknown> {
           { effort: "xhigh", description: "Extra high native" },
         ],
         tool_mode: "code_mode_only",
+        apply_patch_tool_type: "freeform",
         context_window: 300_000,
         max_context_window: 320_000,
         auto_compact_token_limit: 270_000,
@@ -109,6 +110,7 @@ describe("native /models augmentation", () => {
       CHATGPT_WEB_MODEL_ROUTES.filter(route => !route.requiresPro).map(route => route.slug),
     );
     expect(web.every(model => model.tool_mode === null)).toBe(true);
+    expect(web.every(model => model.apply_patch_tool_type === "freeform")).toBe(true);
     expect(web.every(model => model.multi_agent_version === "v1")).toBe(true);
     expect(web.every(model => (model.supported_reasoning_levels as unknown[]).length === 1)).toBe(true);
     expect(web.map(model => ({
@@ -170,6 +172,7 @@ describe("native /models augmentation", () => {
       visibility: "list",
       supported_in_api: true,
       tool_mode: "code_mode_only",
+      apply_patch_tool_type: "freeform",
       supported_reasoning_levels: [{ effort: "high", description: "High" }],
       shell_type: "shell_command",
     });
@@ -180,6 +183,35 @@ describe("native /models augmentation", () => {
     expect(web.length).toBe(4);
     expect(web.every(model => model.shell_type === "shell_command")).toBe(true);
     expect(web.every(model => model.tool_mode === "code_mode_only")).toBe(true);
+  });
+
+  test("browser-only keeps native freeform apply_patch metadata and skips an incompatible earlier model", () => {
+    const native = source();
+    const sourceModels = native.models as Array<Record<string, unknown>>;
+    Object.assign(sourceModels[0]!, {
+      visibility: "list",
+      supported_in_api: true,
+      supported_reasoning_levels: [{ effort: "medium", description: "Medium" }],
+      shell_type: "shell_command",
+      tool_mode: null,
+      apply_patch_tool_type: "freeform",
+      comp_hash: "read-only-contract",
+      base_instructions: "read-only fallback metadata",
+    });
+    Object.assign(sourceModels[1]!, {
+      comp_hash: "3000",
+      base_instructions: "native Codex Harness metadata",
+    });
+
+    const result = augmentNativeModelCatalog(native, defaultConfig("browser-only"));
+    const web = (result.models as Array<Record<string, unknown>>)
+      .filter(model => String(model.slug).startsWith("chatgpt-web/"));
+
+    expect(web).toHaveLength(4);
+    expect(web.every(model => model.tool_mode === null)).toBe(true);
+    expect(web.every(model => model.apply_patch_tool_type === "freeform")).toBe(true);
+    expect(web.every(model => model.comp_hash === "3000")).toBe(true);
+    expect(web.every(model => model.base_instructions === "native Codex Harness metadata")).toBe(true);
   });
 
   test("follows official catalog order instead of preferring a named paid-tier model", () => {
@@ -207,8 +239,19 @@ describe("native /models augmentation", () => {
         visibility: "list",
         supported_in_api: true,
         supported_reasoning_levels: [],
-        tool_mode: null,
+        tool_mode: "code_mode_only",
+        apply_patch_tool_type: "function",
       }],
     }, defaultConfig("full"))).toThrow("no list-visible, API-supported, tool-capable model");
+    expect(() => augmentNativeModelCatalog({
+      models: [{
+        slug: "other",
+        visibility: "list",
+        supported_in_api: true,
+        supported_reasoning_levels: [],
+        tool_mode: "code_mode_only",
+        apply_patch_tool_type: "function",
+      }],
+    }, defaultConfig("browser-only"))).toThrow("no list-visible, API-supported, tool-capable model");
   });
 });

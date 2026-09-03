@@ -33,25 +33,24 @@ function reasoningLevel(template: JsonObject, effort: string, description: strin
   return { ...(source ? structuredClone(source) : {}), effort, description };
 }
 
-function nativeTemplateCandidate(value: unknown, requireTools: boolean): value is JsonObject {
+function nativeTemplateCandidate(value: unknown): value is JsonObject {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const model = value as JsonObject;
   const modelSlug = slug(model);
   if (!modelSlug || modelSlug.startsWith(CHATGPT_WEB_MODEL_PREFIX)) return false;
   if (model.visibility !== "list" || model.supported_in_api !== true) return false;
   if (!Array.isArray(model.supported_reasoning_levels)) return false;
-  return !requireTools || (typeof model.tool_mode === "string" && model.tool_mode.length > 0);
+  return typeof model.tool_mode === "string"
+    && model.tool_mode.length > 0
+    && model.apply_patch_tool_type === "freeform";
 }
 
-function selectNativeTemplate(models: unknown[], config: AppConfig): JsonObject {
-  const requireTools = config.mode === "full";
-  const candidates = models.filter(model => nativeTemplateCandidate(model, requireTools)) as JsonObject[];
+function selectNativeTemplate(models: unknown[]): JsonObject {
+  const candidates = models.filter(nativeTemplateCandidate) as JsonObject[];
   const template = candidates[0];
   if (template) return template;
   throw new Error(
-    requireTools
-      ? "Native Codex models response has no list-visible, API-supported, tool-capable model with reasoning metadata"
-      : "Native Codex models response has no list-visible, API-supported model with reasoning metadata",
+    "Native Codex models response has no list-visible, API-supported, tool-capable model with reasoning metadata",
   );
 }
 
@@ -81,9 +80,9 @@ export function buildChatGptWebModel(
     // provider cannot decrypt that cross-backend payload, so every routed Web model must stay on
     // the native V1 surface where `message` and `fork_context` remain ordinary Codex context.
     multi_agent_version: "v1",
-    // Keep every routed Web model inside Codex's native code-mode and subagent model registry.
-    // Pro's lack of local computer tools is enforced by the adapter runtime; `requiresPro` is only
-    // an account-entitlement gate and must not make the model disappear from native orchestration.
+    // `browser-only` disables Browser-side connector/tunnel execution. Codex still activates its
+    // native apply_patch from `apply_patch_tool_type`; copying `code_mode_only` here would instead
+    // opt the routed model into a separate Codex execution mode that this provider does not own.
     tool_mode: config.mode === "full" ? template.tool_mode : null,
     upgrade: null,
     default_reasoning_level: route.codexEffort,
@@ -122,7 +121,7 @@ export function augmentNativeModelCatalog(
   const nativeModels = structuredClone(
     catalog.models.filter(model => !slug(model)?.startsWith(CHATGPT_WEB_MODEL_PREFIX)),
   );
-  const template = selectNativeTemplate(nativeModels, config);
+  const template = selectNativeTemplate(nativeModels);
   if (contextOverride) {
     // model_context_window is a single top-level Codex setting, not a per-model one. Binding it to
     // the model named in the config makes it vanish the moment that line names a ChatGPT Web slug,

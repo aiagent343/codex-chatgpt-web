@@ -7,7 +7,7 @@ import { ChatGptTextFeed, ChatGptTraceFeed, chatGptTurnSessions } from "../src/a
 import { callTurnBroker, closeTurnBrokers } from "../src/adapters/chatgpt-web/turn-broker";
 import { defaultBrokerEndpoint, defaultConfig } from "../src/config";
 import { bridgeToResponsesSSE } from "../src/bridge";
-import { HttpTurnCounter, startServer } from "../src/server";
+import { HttpTurnCounter, modelCatalogTurnAdmission, startServer } from "../src/server";
 import type { AdapterEvent } from "../src/types";
 
 async function waitForTurnCount(turns: HttpTurnCounter, expected: number): Promise<void> {
@@ -380,6 +380,7 @@ test("health proves that Codex received a successful augmented model catalog", a
         supported_in_api: true,
         supported_reasoning_levels: [],
         tool_mode: "code_mode_only",
+        apply_patch_tool_type: "freeform",
       }],
     }),
   });
@@ -390,6 +391,9 @@ test("health proves that Codex received a successful augmented model catalog", a
       browser_ready: null,
       account_ready: null,
       catalog_ready: false,
+      model_catalog_tool_capable: false,
+      model_catalog_source: null,
+      model_catalog_fallback_count: 0,
       last_model_catalog_http_status: null,
       successful_model_catalog_requests: 0,
       last_successful_model_catalog_request_at: null,
@@ -405,9 +409,140 @@ test("health proves that Codex received a successful augmented model catalog", a
     expect(health.browser_ready).toBeNull();
     expect(health.account_ready).toBe(true);
     expect(health.catalog_ready).toBe(true);
+    expect(health.model_catalog_tool_capable).toBe(true);
+    expect(health.model_catalog_source).toBe("upstream");
+    expect(health.model_catalog_fallback_count).toBe(0);
     expect(health.last_model_catalog_http_status).toBe(200);
     expect(health.successful_model_catalog_requests).toBe(1);
     expect(typeof health.last_successful_model_catalog_request_at).toBe("string");
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("a transient native catalog failure reuses only the current generation's verified tool-capable catalog", async () => {
+  const config = { ...defaultConfig("browser-only"), port: 0 };
+  let requestCount = 0;
+  const server = startServer(config, {
+    fetchUpstream: async () => {
+      requestCount += 1;
+      if (requestCount > 1) {
+        return Response.json({ error: { message: "temporary upstream failure" } }, { status: 503 });
+      }
+      return Response.json({
+        models: [
+          {
+            slug: "gpt-5.5",
+            display_name: "5.5",
+            visibility: "list",
+            supported_in_api: true,
+            supported_reasoning_levels: [{ effort: "medium", description: "Medium" }],
+            tool_mode: null,
+          },
+          {
+            slug: "gpt-5.6-sol",
+            display_name: "5.6 Sol",
+            visibility: "list",
+            supported_in_api: true,
+            supported_reasoning_levels: [{ effort: "high", description: "High" }],
+            tool_mode: "code_mode_only",
+            apply_patch_tool_type: "freeform",
+            comp_hash: "3000",
+          },
+        ],
+      });
+    },
+  });
+  const endpoint = `http://127.0.0.1:${server.port}`;
+  const request = () => fetch(`${endpoint}/v1/models?client_version=0.146.1`, {
+    headers: { authorization: "Bearer test-codex-session" },
+  });
+  try {
+    const first = await request();
+    expect(first.status).toBe(200);
+    expect(first.headers.get("x-codex-model-catalog-source")).toBe("upstream");
+    const firstModels = (await first.json() as { models: Array<Record<string, unknown>> }).models;
+    expect(firstModels.find(model => model.slug === "chatgpt-web/high")).toMatchObject({
+      tool_mode: null,
+      apply_patch_tool_type: "freeform",
+      comp_hash: "3000",
+    });
+
+    const second = await request();
+    expect(second.status).toBe(200);
+    expect(second.headers.get("x-codex-model-catalog-source")).toBe("last-known-good");
+    expect((await second.json() as { models: Array<Record<string, unknown>> }).models
+      .find(model => model.slug === "chatgpt-web/high")).toMatchObject({
+        tool_mode: null,
+        apply_patch_tool_type: "freeform",
+        comp_hash: "3000",
+      });
+
+    expect(await (await fetch(`${endpoint}/healthz`)).json()).toMatchObject({
+      catalog_ready: true,
+      model_catalog_tool_capable: true,
+      model_catalog_source: "last-known-good",
+      model_catalog_fallback_count: 1,
+      successful_model_catalog_requests: 2,
+    });
+    expect(await modelCatalogTurnAdmission({ host: "127.0.0.1", port: server.port! })).toEqual({ ready: true });
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("catalog admission and cache fail closed before a valid tool-capable catalog and permanently invalidate it on auth rejection", async () => {
+  const config = { ...defaultConfig("browser-only"), port: 0 };
+  let upstreamState: "authenticated" | "rejected" | "unavailable" = "authenticated";
+  const server = startServer(config, {
+    fetchUpstream: async () => upstreamState === "authenticated"
+      ? Response.json({
+        models: [{
+          slug: "gpt-5.6-sol",
+          display_name: "5.6 Sol",
+          visibility: "list",
+          supported_in_api: true,
+          supported_reasoning_levels: [{ effort: "high", description: "High" }],
+          tool_mode: "code_mode_only",
+          apply_patch_tool_type: "freeform",
+        }],
+      })
+      : upstreamState === "rejected"
+        ? Response.json({ error: { message: "expired" } }, { status: 401 })
+        : Response.json({ error: { message: "temporary failure after rejection" } }, { status: 503 }),
+  });
+  const endpoint = `http://127.0.0.1:${server.port}`;
+  try {
+    expect(await modelCatalogTurnAdmission({ host: "127.0.0.1", port: server.port! })).toMatchObject({
+      ready: false,
+      code: "codex_model_catalog_not_ready",
+    });
+    expect((await fetch(`${endpoint}/v1/models?client_version=0.146.1`, {
+      headers: { authorization: "Bearer valid" },
+    })).status).toBe(200);
+    upstreamState = "rejected";
+    expect((await fetch(`${endpoint}/v1/models?client_version=0.146.1`, {
+      headers: { authorization: "Bearer expired" },
+    })).status).toBe(401);
+    expect(await modelCatalogTurnAdmission({ host: "127.0.0.1", port: server.port! })).toMatchObject({
+      ready: false,
+      code: "codex_model_catalog_not_ready",
+    });
+    expect(await (await fetch(`${endpoint}/healthz`)).json()).toMatchObject({
+      catalog_ready: false,
+      model_catalog_tool_capable: false,
+      model_catalog_source: null,
+      model_catalog_fallback_count: 0,
+      last_model_catalog_http_status: 401,
+    });
+    upstreamState = "unavailable";
+    expect((await fetch(`${endpoint}/v1/models?client_version=0.146.1`, {
+      headers: { authorization: "Bearer expired" },
+    })).status).toBe(503);
+    expect(await modelCatalogTurnAdmission({ host: "127.0.0.1", port: server.port! })).toMatchObject({
+      ready: false,
+      code: "codex_model_catalog_not_ready",
+    });
   } finally {
     await server.stop(true);
   }
@@ -470,6 +605,7 @@ test("health does not let a cached successful catalog mask missing browser authe
         supported_in_api: true,
         supported_reasoning_levels: [],
         tool_mode: "code_mode_only",
+        apply_patch_tool_type: "freeform",
       }],
     }),
   });

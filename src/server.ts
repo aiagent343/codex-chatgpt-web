@@ -176,32 +176,111 @@ export function routeChatGptWebRequest(parsed: CodexParsedRequest, config: AppCo
   return route;
 }
 
+interface NativeModelCatalogCache {
+  nativeCatalog?: Record<string, unknown>;
+}
+
+const MODEL_CATALOG_SOURCE_HEADER = "x-codex-model-catalog-source";
+
+function augmentedModelCatalogResponse(
+  nativeCatalog: Record<string, unknown>,
+  config: AppConfig,
+  contextOverride: (() => CodexModelContextOverride | undefined) | undefined,
+  source: "upstream" | "last-known-good",
+  upstream?: Response,
+): Response {
+  const catalog = augmentNativeModelCatalog(nativeCatalog, config, contextOverride?.());
+  const body = JSON.stringify(catalog);
+  const headers = upstream ? new Headers(upstream.headers) : new Headers();
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+  headers.set("content-type", "application/json");
+  headers.set("cache-control", "no-store");
+  headers.set(MODEL_CATALOG_SOURCE_HEADER, source);
+  headers.set("etag", `W/\"${createHash("sha256").update(body).digest("base64url")}\"`);
+  return new Response(body, {
+    status: 200,
+    statusText: source === "upstream" ? upstream?.statusText : "OK",
+    headers,
+  });
+}
+
 export async function modelsRequest(
   req: Request,
   config: AppConfig,
   fetchUpstream?: NativeFetch,
   contextOverride?: () => CodexModelContextOverride | undefined,
+  cache?: NativeModelCatalogCache,
 ): Promise<Response> {
   let upstream: Response;
   try {
     upstream = await forwardNativeCodexRequest(req, "models", fetchUpstream);
   } catch (error) {
+    if (cache?.nativeCatalog) {
+      try {
+        return augmentedModelCatalogResponse(cache.nativeCatalog, config, contextOverride, "last-known-good");
+      } catch (cacheError) {
+        return formatErrorResponse(
+          502,
+          "invalid_response_error",
+          cacheError instanceof Error ? cacheError.message : String(cacheError),
+        );
+      }
+    }
     return formatErrorResponse(502, "upstream_error", error instanceof Error ? error.message : String(error));
   }
-  if (!upstream.ok) return upstream;
-  let catalog: Record<string, unknown>;
+  if (!upstream.ok) {
+    if (upstream.status >= 500 && cache?.nativeCatalog) {
+      try {
+        return augmentedModelCatalogResponse(cache.nativeCatalog, config, contextOverride, "last-known-good");
+      } catch (error) {
+        return formatErrorResponse(502, "invalid_response_error", error instanceof Error ? error.message : String(error));
+      }
+    }
+    if (upstream.status >= 400 && upstream.status < 500 && cache) {
+      // Authentication, authorization, and request-contract failures invalidate the generation's
+      // fallback authority. A later transport failure must not revive metadata obtained before a
+      // definitive native-account rejection.
+      delete cache.nativeCatalog;
+    }
+    return upstream;
+  }
+  let nativeCatalog: Record<string, unknown>;
   try {
-    catalog = augmentNativeModelCatalog(await upstream.json(), config, contextOverride?.());
+    const decoded = await upstream.json();
+    if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) {
+      throw new Error("Native Codex models response must be a JSON object");
+    }
+    nativeCatalog = decoded as Record<string, unknown>;
+    const response = augmentedModelCatalogResponse(nativeCatalog, config, contextOverride, "upstream", upstream);
+    if (cache) cache.nativeCatalog = structuredClone(nativeCatalog);
+    return response;
   } catch (error) {
     return formatErrorResponse(502, "invalid_response_error", error instanceof Error ? error.message : String(error));
   }
-  const body = JSON.stringify(catalog);
-  const headers = new Headers(upstream.headers);
-  headers.delete("content-encoding");
-  headers.delete("content-length");
-  headers.set("content-type", "application/json");
-  headers.set("etag", `W/\"${createHash("sha256").update(body).digest("base64url")}\"`);
-  return new Response(body, { status: upstream.status, statusText: upstream.statusText, headers });
+}
+
+export async function modelCatalogTurnAdmission(
+  config: Pick<AppConfig, "host" | "port">,
+  fetchHealth: typeof fetch = fetch,
+): Promise<{ ready: boolean; code?: string; message?: string }> {
+  try {
+    const response = await fetchHealth(`http://${config.host}:${config.port}/healthz`, {
+      headers: { accept: "application/json" },
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const health = await response.json() as Record<string, unknown>;
+    if (health.catalog_ready === true && health.model_catalog_tool_capable === true) {
+      return { ready: true };
+    }
+  } catch {
+    // The structured fail-closed result below is intentionally independent of transport details.
+  }
+  return {
+    ready: false,
+    code: "codex_model_catalog_not_ready",
+    message: "Codex tool-capable model metadata is not ready; retry after the model catalog refreshes.",
+  };
 }
 
 export async function nativeSearchRequest(
@@ -474,6 +553,9 @@ export function startServer(
   let successfulModelCatalogRequests = 0;
   let lastSuccessfulModelCatalogRequestAt: string | null = null;
   let lastModelCatalogHttpStatus: number | null = null;
+  let lastModelCatalogSource: "upstream" | "last-known-good" | null = null;
+  let modelCatalogFallbackCount = 0;
+  const modelCatalogCache: NativeModelCatalogCache = {};
   const httpTurns = new HttpTurnCounter();
   const activity = () => {
     const activeSessionTurns = chatGptTurnSessions.activeCount();
@@ -524,6 +606,12 @@ export function startServer(
             && lastModelCatalogHttpStatus !== null
             && lastModelCatalogHttpStatus >= 200
             && lastModelCatalogHttpStatus < 300,
+          model_catalog_tool_capable: lastModelCatalogHttpStatus !== null
+            && lastModelCatalogHttpStatus >= 200
+            && lastModelCatalogHttpStatus < 300
+            && Boolean(modelCatalogCache.nativeCatalog),
+          model_catalog_source: lastModelCatalogSource,
+          model_catalog_fallback_count: modelCatalogFallbackCount,
           last_model_catalog_http_status: lastModelCatalogHttpStatus,
           successful_model_catalog_requests: successfulModelCatalogRequests,
           last_successful_model_catalog_request_at: lastSuccessfulModelCatalogRequestAt,
@@ -570,11 +658,17 @@ export function startServer(
             config,
             dependencies.fetchUpstream,
             readCodexModelContextOverride,
+            modelCatalogCache,
           );
           lastModelCatalogHttpStatus = response.status;
           if (response.ok) {
+            const source = response.headers.get(MODEL_CATALOG_SOURCE_HEADER);
+            lastModelCatalogSource = source === "last-known-good" ? source : "upstream";
+            if (source === "last-known-good") modelCatalogFallbackCount += 1;
             successfulModelCatalogRequests += 1;
             lastSuccessfulModelCatalogRequestAt = new Date().toISOString();
+          } else {
+            lastModelCatalogSource = null;
           }
           return response;
         }, req.signal);
