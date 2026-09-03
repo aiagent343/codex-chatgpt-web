@@ -118,6 +118,7 @@ interface ArtifactRow {
   verification_status: ArtifactRecord["verificationStatus"];
   download_disposition: ArtifactRecord["downloadDisposition"];
   lineage_json: string;
+  exact_source_key: string | null;
   error: string | null;
   created_at: string;
   updated_at: string;
@@ -252,6 +253,7 @@ CREATE TABLE IF NOT EXISTS artifacts (
   verification_status TEXT NOT NULL DEFAULT 'pending' CHECK (verification_status IN ('pending','passed','failed')),
   download_disposition TEXT NOT NULL DEFAULT 'attachment' CHECK (download_disposition IN ('attachment','inline')),
   lineage_json TEXT NOT NULL DEFAULT '{}',
+  exact_source_key TEXT,
   error TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -444,6 +446,7 @@ export class WorkbenchDatabase {
     }
     this.sqlite.exec(SCHEMA);
     this.upgradeArtifactLedger();
+    this.upgradeExactSourceArtifactIdempotency();
     this.sqlite.transaction(() => {
       this.sqlite.exec(MISSION_SCHEMA);
       this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('schema_version', ?)")
@@ -522,6 +525,22 @@ export class WorkbenchDatabase {
         CREATE INDEX idx_artifacts_conversation ON artifacts(conversation_id, created_at);
       `);
       this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('artifact_schema_version', '2')").run();
+    })();
+  }
+
+  private upgradeExactSourceArtifactIdempotency(): void {
+    const columns = new Set((this.sqlite.query("PRAGMA table_info(artifacts)").all() as Array<{ name: string }>)
+      .map(column => column.name));
+    this.sqlite.transaction(() => {
+      if (!columns.has("exact_source_key")) {
+        // Historical rows intentionally remain NULL. Their evidence is immutable, while every new
+        // exact-source finalization must claim a key before it can become visible as ready.
+        this.sqlite.exec("ALTER TABLE artifacts ADD COLUMN exact_source_key TEXT");
+      }
+      this.sqlite.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_artifacts_exact_source_active
+        ON artifacts(exact_source_key)
+        WHERE exact_source_key IS NOT NULL AND status IN ('verifying','ready')`);
+      this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('artifact_idempotency_schema_version', '1')").run();
     })();
   }
 
@@ -874,6 +893,50 @@ export class WorkbenchDatabase {
     ).run(...entries.map(([, value]) => value), id, ...(expectedStatuses ?? []));
     if (expectedStatuses?.length && result.changes === 0) return null;
     return this.getArtifact(id);
+  }
+
+  claimExactSourceArtifact(input: {
+    artifactId: string;
+    exactSourceKey: string;
+    lineage: ArtifactRecord["lineage"];
+  }): { disposition: "CLAIMED" | "REUSED_READY" | "CONFLICT_ACTIVE"; record: ArtifactRecord } {
+    if (!/^[a-f0-9]{64}$/.test(input.exactSourceKey)) {
+      throw new Error("Exact-source Artifact idempotency key is invalid");
+    }
+    const claim = this.sqlite.transaction(() => {
+      const current = this.getArtifact(input.artifactId);
+      if (!current || current.status !== "verifying") {
+        throw new Error("Exact-source Artifact claim lost its verifying registry owner");
+      }
+      const existingRow = this.sqlite.query(`SELECT * FROM artifacts
+        WHERE exact_source_key = ? AND id <> ? AND status IN ('verifying','ready')
+        ORDER BY CASE status WHEN 'ready' THEN 0 ELSE 1 END, created_at ASC LIMIT 1`)
+        .get(input.exactSourceKey, input.artifactId) as ArtifactRow | null;
+      if (existingRow) {
+        return { disposition: existingRow.status === "ready" ? "REUSED_READY" as const : "CONFLICT_ACTIVE" as const,
+          record: artifactFromRow(existingRow) };
+      }
+      const result = this.sqlite.query(`UPDATE artifacts
+        SET exact_source_key = ?, lineage_json = ?, updated_at = ?
+        WHERE id = ? AND status = 'verifying' AND (exact_source_key IS NULL OR exact_source_key = ?)`)
+        .run(input.exactSourceKey, JSON.stringify(input.lineage), now(), input.artifactId, input.exactSourceKey);
+      if (result.changes !== 1) throw new Error("Exact-source Artifact claim changed concurrently");
+      return { disposition: "CLAIMED" as const, record: this.getArtifact(input.artifactId)! };
+    });
+    try {
+      return claim();
+    } catch (error) {
+      if (!(error instanceof Error) || !/UNIQUE constraint failed: artifacts\.exact_source_key/i.test(error.message)) {
+        throw error;
+      }
+      const existingRow = this.sqlite.query(`SELECT * FROM artifacts
+        WHERE exact_source_key = ? AND id <> ? AND status IN ('verifying','ready')
+        ORDER BY CASE status WHEN 'ready' THEN 0 ELSE 1 END, created_at ASC LIMIT 1`)
+        .get(input.exactSourceKey, input.artifactId) as ArtifactRow | null;
+      if (!existingRow) throw error;
+      return { disposition: existingRow.status === "ready" ? "REUSED_READY" : "CONFLICT_ACTIVE",
+        record: artifactFromRow(existingRow) };
+    }
   }
 
   getArtifact(id: string): ArtifactRecord | null {

@@ -8,6 +8,7 @@ import { WorkbenchDatabase } from "../src/workbench/database";
 import { WorkbenchLogger } from "../src/workbench/logging";
 import { ConversationManager } from "../src/workbench/manager";
 import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
+import { encodeCodexAgentLoopHandoff } from "../src/workbench/mission/agent-loop-handoff";
 import { MissionRepository } from "../src/workbench/mission/repository";
 import type { CodexRunner } from "../src/workbench/types";
 
@@ -105,6 +106,93 @@ Codex Harness 是唯一语义 Agent；Browser ChatGPT 仅作为模型 Provider�
     expect(artifact).toMatchObject({ status: "ready", generator: "exact-source-copy", filename });
     expect(readFileSync(artifact.absolutePath, "utf8")).toBe(markdown);
     expect(repository.listOperations(repository.latestMissionForConversation(owner.id)!.id)).toHaveLength(1);
+    database.close();
+  });
+
+  test("exact R9 post-tool final continuation reuses one ready Artifact identity", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-manager-r9-artifact-idempotency-"));
+    roots.push(root);
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const artifacts = new ArtifactService(database, join(root, "artifacts"));
+    const repository = new MissionRepository(database);
+    const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "artifact-r9-idempotency-test" });
+    const filename = "R0C_USABLE_RELEASE_ACCEPTANCE_85C8860_R9.md";
+    const markdown = `# 智罗盘AI R0C 可用版验收
+
+## 交付
+本次任务只在隔离目录创建这一份 Markdown 产物。
+
+## 架构
+Codex Harness 是唯一语义 Agent；Browser ChatGPT 仅作为模型 Provider；SQLite 与 managed storage 保持权威。
+
+## 可靠性
+任务只执行一次文件变更；禁止重复派发和盲目重放未知副作用，FALSE_SUCCESS=0。
+
+## 测试与验收
+源文件、Artifact Ledger 与下载字节的 SHA-256 必须一致。
+`;
+    const goal = [
+      "请生成一份 Markdown 产物并提供下载，同时严格完成以下唯一任务：",
+      `使用恰好一次 file_change/apply_patch 文件变更操作，在当前工作目录创建且只创建 UTF-8 文件 ${filename}，文件内容必须逐字等于下面文档。`,
+      "禁止 shell_command/exec_command、禁止运行任何验证命令、禁止网络、禁止修改其他文件、禁止第二次文件变更、禁止重复副作用 Operation。",
+      "文件变更成功后，final 必须逐字返回同一份完整 Markdown 文档，不得添加代码围栏、交付说明或额外文字。",
+      "",
+      markdown,
+    ].join("\n");
+    const prompts: string[] = [];
+    const threadId = "01a0656f-3940-78c3-9eae-cbe9e6dbca64";
+    const runner: CodexRunner = {
+      cliVersion: "0.146.1",
+      async runTurn(options, emit) {
+        prompts.push(options.prompt);
+        await emit({ type: "thread.started", thread_id: threadId });
+        const mission = repository.latestMissionForConversation(owner.id)!;
+        if (prompts.length === 1) {
+          const step = repository.listSteps(mission.id).find(value => value.id === mission.currentStepId)!;
+          const attempt = repository.listAttempts(mission.id).find(value => value.id === step.currentAttemptId)!;
+          let operation = repository.prepareOperation({ missionId: mission.id, stepId: step.id, attemptId: attempt.id,
+            operationKey: "r9-exact-source", toolName: "apply_patch", safetyClass: "VERIFIABLE_SIDE_EFFECT",
+            operationInput: { input: `*** Begin Patch\n*** Add File: ${filename}\n+content\n*** End Patch` } }, mission.fencingToken);
+          operation = repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
+          operation = repository.transitionOperation(operation.id, "DISPATCHED", mission.fencingToken);
+          operation = repository.transitionOperation(operation.id, "COMPLETED", mission.fencingToken,
+            { output: { success: true, output: "Success. Updated the following files" } });
+          writeFileSync(join(root, filename), markdown, "utf8");
+          await emit({ type: "item.completed", item: { id: "r9-handoff", type: "agent_message",
+            text: encodeCodexAgentLoopHandoff({ schemaVersion: 1, kind: "COMPLETED_OPERATION_RECONCILIATION",
+              missionId: mission.id, operationIds: [operation.id], traceId: "r9-idempotency-trace" }) } });
+        } else if (prompts.length === 2) {
+          expect(options.threadId).toBe(threadId);
+          await emit({ type: "item.completed", item: { id: "r9-final", type: "agent_message", text: markdown } });
+        } else if (prompts.length === 3) {
+          const nonce = /<ZLP_VERIFY nonce="([a-f0-9]{32})">/.exec(options.prompt)?.[1];
+          if (!nonce) throw new Error("R9 verifier nonce missing");
+          await emit({ type: "item.completed", item: { id: "r9-verifier", type: "agent_message",
+            text: `<ZLP_VERIFY nonce="${nonce}"><RESULT>PASS</RESULT><REASON_CODE>verified</REASON_CODE><GAPS>NONE</GAPS></ZLP_VERIFY nonce="${nonce}">` } });
+        } else throw new Error("R9 exact-source closure dispatched an unexpected extra turn");
+        await emit({ type: "turn.completed" });
+        return { exitCode: 0, threadId, stderr: "", cancelled: false };
+      },
+    };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(root, "workbench.log")),
+      artifacts, recovery);
+    const owner = manager.createConversation({ cwd: root });
+    await manager.submitTurn(owner.id, goal);
+    for (let index = 0; index < 800 && manager.activeTurnCount(); index += 1) await Bun.sleep(10);
+
+    const mission = repository.latestMissionForConversation(owner.id)!;
+    const records = database.listArtifacts(owner.id);
+    const ready = records.filter(value => value.status === "ready");
+    expect(prompts).toHaveLength(3);
+    expect(mission.status).toBe("COMPLETED");
+    expect(repository.listOperations(mission.id)).toHaveLength(1);
+    expect(ready).toHaveLength(1);
+    expect(ready[0]).toMatchObject({ filename, sizeBytes: 456,
+      sha256: "db58e5611646c773e1c83bc1b1a3c7370d20cdbb240e4610b73fbe4750dc9f68",
+      generator: "exact-source-copy", verificationStatus: "passed" });
+    expect(records.filter(value => value.status === "failed")).toHaveLength(1);
+    expect(readFileSync(ready[0]!.absolutePath, "utf8")).toBe(markdown);
+    expect(database.listMessages(owner.id).filter(value => value.eventType === "ASSISTANT")).toHaveLength(1);
     database.close();
   });
 

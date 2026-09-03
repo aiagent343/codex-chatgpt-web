@@ -124,6 +124,8 @@ export type ArtifactDownloadDisposition = "attachment" | "inline";
 export interface ArtifactLineage {
   conversationId: string;
   turnId: string;
+  /** Mission whose current output contract caused this Artifact materialization. */
+  artifactMissionId?: string | null;
   threadId?: string | null;
   missionId?: string | null;
   attemptId?: string | null;

@@ -96,6 +96,7 @@ function exactBinding(sourcePath: string, workspaceRoot: string, bytes = readFil
     expectedFilename: sourcePath.split(/[\\/]/).at(-1)!,
     expectedSizeBytes: bytes.byteLength,
     expectedSha256: createHash("sha256").update(bytes).digest("hex"),
+    artifactMissionId: "artifact-mission",
     sourceMissionId: "source-mission",
     sourceAttemptId: "source-attempt",
     operationId: "source-operation",
@@ -404,6 +405,114 @@ describe("Markdown architecture artifact generation", () => {
     expect(Buffer.from(service.fileBytes(completed.record)).equals(Buffer.from(source))).toBe(true);
     expect(service.toPublic(completed.record).lineage).not.toHaveProperty("sourcePath");
     expect(readFileSync(completed.record.absolutePath, "utf8")).not.toContain("## 交付\n\n");
+    database.close();
+  });
+
+  test("idempotently reuses one R9 exact-source Artifact across final continuation and repair", async () => {
+    const data = root();
+    const workspace = join(data, "fixture");
+    mkdirSync(workspace);
+    const filename = "R0C_USABLE_RELEASE_ACCEPTANCE_85C8860_R9.md";
+    const sourcePath = join(workspace, filename);
+    const source = r0cMarkdown();
+    writeFileSync(sourcePath, source, "utf8");
+    const database = new WorkbenchDatabase(join(data, "workbench.sqlite"));
+    const owner = database.createConversation({ cwd: workspace, model: "chatgpt-web/medium", effort: "high" });
+    const service = new ArtifactService(database, join(data, "artifacts"));
+    const binding = { ...exactBinding(sourcePath, workspace), artifactMissionId: "r9-mission",
+      sourceMissionId: "r9-mission", sourceAttemptId: "r9-attempt", operationId: "r9-operation" };
+
+    const primary = service.prepare(owner.id, "r9-primary", "markdown");
+    const authoritative = await service.finishFromAssistant(primary, source, binding);
+    const continuation = service.prepare(owner.id, "r9-final-continuation", "markdown");
+    const continued = await service.finishFromAssistant(continuation, source, binding);
+    const repair = service.prepareRepairForPrompt(owner.id, "r9-repair",
+      "请生成 Markdown 架构文档", authoritative.record.id)!;
+    const repaired = await service.finishFromAssistant(repair, source, binding);
+
+    expect(continued.record.id).toBe(authoritative.record.id);
+    expect(repaired.record.id).toBe(authoritative.record.id);
+    expect(database.getArtifact(authoritative.record.id)).toMatchObject({ status: "ready",
+      verificationStatus: "passed", generator: "exact-source-copy" });
+    expect(database.getArtifact(continuation.artifactId)).toMatchObject({ status: "failed",
+      error: expect.stringContaining(`Reused authoritative exact-source Artifact ${authoritative.record.id}`) });
+    expect(database.getArtifact(repair.artifactId)).toMatchObject({ status: "failed",
+      error: expect.stringContaining(`Reused authoritative exact-source Artifact ${authoritative.record.id}`) });
+    expect(database.listArtifacts(owner.id).filter(value => value.status === "ready")).toHaveLength(1);
+    expect(Buffer.from(service.fileBytes(authoritative.record)).equals(Buffer.from(source))).toBe(true);
+    expect(database.getMeta("artifact_idempotency_schema_version")).toBe("1");
+    database.close();
+  });
+
+  test("fails closed on an active exact-source race and permits distinct Mission lineages", async () => {
+    const data = root();
+    const workspace = join(data, "fixture");
+    mkdirSync(workspace);
+    const sourcePath = join(workspace, "race.md");
+    writeFileSync(sourcePath, r0cMarkdown(), "utf8");
+    const database = new WorkbenchDatabase(join(data, "workbench.sqlite"));
+    const owner = database.createConversation({ cwd: workspace, model: "chatgpt-web/medium", effort: "high" });
+    const service = new ArtifactService(database, join(data, "artifacts"));
+    const first = service.prepare(owner.id, "race-first", "markdown");
+    const second = service.prepare(owner.id, "race-second", "markdown");
+    database.updateArtifact(first.artifactId, { status: "verifying" }, ["generating"]);
+    database.updateArtifact(second.artifactId, { status: "verifying" }, ["generating"]);
+    const key = "a".repeat(64);
+    const lineage = { conversationId: owner.id, turnId: first.request.turnId,
+      artifactMissionId: "mission-a", missionId: "mission-a", attemptId: "attempt-a",
+      operationId: "operation-a", sourcePath, sourceFilename: "race.md",
+      sourceSizeBytes: readFileSync(sourcePath).byteLength,
+      sourceSha256: createHash("sha256").update(readFileSync(sourcePath)).digest("hex") };
+    expect(database.claimExactSourceArtifact({ artifactId: first.artifactId, exactSourceKey: key, lineage }))
+      .toMatchObject({ disposition: "CLAIMED", record: { id: first.artifactId } });
+    expect(database.claimExactSourceArtifact({ artifactId: second.artifactId, exactSourceKey: key,
+      lineage: { ...lineage, turnId: second.request.turnId } }))
+      .toMatchObject({ disposition: "CONFLICT_ACTIVE", record: { id: first.artifactId } });
+    database.updateArtifact(first.artifactId, { status: "failed", verificationStatus: "failed" }, ["verifying"]);
+    expect(database.claimExactSourceArtifact({ artifactId: second.artifactId, exactSourceKey: key,
+      lineage: { ...lineage, turnId: second.request.turnId } }))
+      .toMatchObject({ disposition: "CLAIMED", record: { id: second.artifactId } });
+
+    const missionA = service.prepare(owner.id, "mission-a-final", "markdown");
+    const readyA = await service.finishFromAssistant(missionA, r0cMarkdown(), {
+      ...exactBinding(sourcePath, workspace), artifactMissionId: "mission-a", operationId: "operation-a-ready",
+    });
+    const missionB = service.prepare(owner.id, "mission-b-final", "markdown");
+    const readyB = await service.finishFromAssistant(missionB, r0cMarkdown(), {
+      ...exactBinding(sourcePath, workspace), artifactMissionId: "mission-b", operationId: "operation-a-ready",
+    });
+    expect(readyB.record.id).not.toBe(readyA.record.id);
+    expect(database.listArtifacts(owner.id).filter(value => value.status === "ready")).toHaveLength(2);
+    database.close();
+  });
+
+  test("releases an interrupted exact-source claim only after restart reconciliation", () => {
+    const data = root();
+    const databasePath = join(data, "workbench.sqlite");
+    let database = new WorkbenchDatabase(databasePath);
+    const owner = conversation(database);
+    const firstId = crypto.randomUUID();
+    database.createArtifact({ id: firstId, conversationId: owner.id, turnId: "crash-first", type: "markdown",
+      filename: "crash.md", absolutePath: join(data, "artifacts", owner.id, firstId, "crash.md"),
+      mimeType: MARKDOWN_MIME });
+    database.updateArtifact(firstId, { status: "verifying" }, ["generating"]);
+    const key = "b".repeat(64);
+    const lineage = { conversationId: owner.id, turnId: "crash-first", artifactMissionId: "crash-mission",
+      missionId: "crash-mission", attemptId: "crash-attempt", operationId: "crash-operation" };
+    expect(database.claimExactSourceArtifact({ artifactId: firstId, exactSourceKey: key, lineage }))
+      .toMatchObject({ disposition: "CLAIMED" });
+    database.close();
+
+    database = new WorkbenchDatabase(databasePath);
+    expect(database.getArtifact(firstId)).toMatchObject({ status: "failed", verificationStatus: "failed" });
+    const retryId = crypto.randomUUID();
+    database.createArtifact({ id: retryId, conversationId: owner.id, turnId: "crash-retry", type: "markdown",
+      filename: "crash.md", absolutePath: join(data, "artifacts", owner.id, retryId, "crash.md"),
+      mimeType: MARKDOWN_MIME });
+    database.updateArtifact(retryId, { status: "verifying" }, ["generating"]);
+    expect(database.claimExactSourceArtifact({ artifactId: retryId, exactSourceKey: key,
+      lineage: { ...lineage, turnId: "crash-retry" } }))
+      .toMatchObject({ disposition: "CLAIMED", record: { id: retryId } });
     database.close();
   });
 

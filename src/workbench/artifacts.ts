@@ -75,6 +75,7 @@ export interface ExactMarkdownSourceBinding {
   expectedFilename: string;
   expectedSizeBytes: number;
   expectedSha256: string;
+  artifactMissionId?: string;
   sourceMissionId: string;
   sourceAttemptId: string;
   operationId: string;
@@ -210,6 +211,7 @@ export function resolveExactMarkdownSourceBinding(input: {
       expectedFilename: basename(sourcePath),
       expectedSizeBytes: bytes.byteLength,
       expectedSha256: createHash("sha256").update(bytes).digest("hex"),
+      artifactMissionId: input.currentMissionId,
       sourceMissionId: candidate.mission.id,
       sourceAttemptId: operation.attemptId,
       operationId: operation.id,
@@ -393,7 +395,7 @@ export class ArtifactService {
       ? artifacts.find(record => record.id === previousArtifactId && record.type === type)
       : [...artifacts].reverse().find(record => record.type === type && record.status !== "removed");
     const sourceAttachmentIds = previous?.sourceAttachmentIds ?? [];
-    if (previous?.status === "ready") {
+    if (previous?.status === "ready" && previous.generator !== "exact-source-copy") {
       const failed = this.database.updateArtifact(previous.id, {
         status: "failed",
         verificationStatus: "failed",
@@ -591,6 +593,57 @@ export class ArtifactService {
     binding: ExactMarkdownSourceBinding,
   ): { record: ArtifactRecord; displayText: string } {
     const filename = binding.expectedFilename;
+    const artifactMissionId = binding.artifactMissionId ?? binding.sourceMissionId;
+    if (!artifactMissionId) throw new Error("Exact Markdown Artifact mission binding is missing");
+    const current = this.database.getArtifact(prepared.artifactId);
+    if (!current) throw new Error("Artifact registry row disappeared during exact-source registration");
+    const lineage = {
+      ...current.lineage,
+      artifactMissionId,
+      missionId: binding.sourceMissionId,
+      attemptId: binding.sourceAttemptId,
+      operationId: binding.operationId,
+      sourcePath: binding.sourcePath,
+      sourceFilename: filename,
+      sourceSizeBytes: binding.expectedSizeBytes,
+      sourceSha256: binding.expectedSha256,
+    };
+    const exactSourceKey = createHash("sha256").update(JSON.stringify({
+      schemaVersion: 1,
+      conversationId: prepared.request.conversationId,
+      artifactMissionId,
+      operationId: binding.operationId,
+      sourcePath: pathIdentity(binding.sourcePath),
+      filename,
+      sizeBytes: binding.expectedSizeBytes,
+      sha256: binding.expectedSha256,
+    })).digest("hex");
+    let claim = this.database.claimExactSourceArtifact({
+      artifactId: prepared.artifactId,
+      exactSourceKey,
+      lineage,
+    });
+    if (claim.disposition === "REUSED_READY") {
+      try {
+        this.fileBytes(claim.record);
+      } catch {
+        claim = this.database.claimExactSourceArtifact({ artifactId: prepared.artifactId, exactSourceKey, lineage });
+      }
+    }
+    if (claim.disposition === "CONFLICT_ACTIVE") {
+      throw new Error("Exact-source Artifact finalization is already active for this durable lineage");
+    }
+    if (claim.disposition === "REUSED_READY") {
+      const failed = this.database.updateArtifact(prepared.artifactId, {
+        status: "failed",
+        verificationStatus: "failed",
+        error: `Reused authoritative exact-source Artifact ${claim.record.id}.`,
+      }, ["verifying"]);
+      if (!failed) throw new Error("Duplicate exact-source Artifact candidate changed before reuse");
+      this.publish(failed);
+      return { record: claim.record,
+        displayText: `Markdown 文档已复用权威源文件登记：${claim.record.filename}` };
+    }
     const directory = assertArtifactPath(this.root, join(this.root, prepared.request.conversationId, prepared.artifactId));
     mkdirSync(directory, { recursive: true });
     const rootReal = realpathSync(this.root);
@@ -626,8 +679,6 @@ export class ArtifactService {
         || !managed.equals(sourceBefore.bytes)) {
         throw new Error("Exact Markdown source and managed bytes diverged during registration");
       }
-      const current = this.database.getArtifact(prepared.artifactId);
-      if (!current) throw new Error("Artifact registry row disappeared during exact-source registration");
       const record = this.database.updateArtifact(prepared.artifactId, {
         filename,
         absolutePath,
@@ -638,16 +689,7 @@ export class ArtifactService {
         generator: "exact-source-copy",
         generatorVersion: "1",
         verificationStatus: "passed",
-        lineage: {
-          ...current.lineage,
-          missionId: binding.sourceMissionId,
-          attemptId: binding.sourceAttemptId,
-          operationId: binding.operationId,
-          sourcePath: binding.sourcePath,
-          sourceFilename: filename,
-          sourceSizeBytes: binding.expectedSizeBytes,
-          sourceSha256: binding.expectedSha256,
-        },
+        lineage,
         slideCount: null,
         error: null,
       }, ["verifying"]);
