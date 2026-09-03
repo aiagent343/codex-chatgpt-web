@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database as BunDatabase } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { ARTIFACT_RESULT_PREFIX, parseArtifactResult } from "../src/artifacts/cli";
@@ -10,9 +10,18 @@ import { parsePresentationMarkdown, presentationFilename } from "../src/artifact
 import { architectureDocumentFilename, MARKDOWN_MIME, validateArchitectureMarkdown,
   validateMarkdownArtifact } from "../src/artifacts/semantic-document";
 import type { ArtifactGenerationResult } from "../src/artifacts/types";
-import { ArtifactService, extractPresentationEnvelope } from "../src/workbench/artifacts";
+import {
+  ArtifactService,
+  exactMarkdownSourceBindingRequired,
+  extractPresentationEnvelope,
+  resolveExactMarkdownSourceBinding,
+  type ExactMarkdownSourceBinding,
+  type ExactMarkdownSourceCandidate,
+} from "../src/workbench/artifacts";
 import { AttachmentService } from "../src/workbench/attachments";
 import { WorkbenchDatabase } from "../src/workbench/database";
+import type { MissionAcceptanceContract } from "../src/workbench/mission/acceptance";
+import type { MissionOperationRecord, MissionRecord } from "../src/workbench/mission/types";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -59,6 +68,38 @@ Mission 从 checkpoint 在同一 thread 恢复，不重复不可重放 operation
 ## 测试与验收
 确定性 oracle 与独立 verifier 必须同时通过。
 `;
+}
+
+function r0cMarkdown(newline = "\n", bom = ""): string {
+  return bom + [
+    "# 智罗盘AI R0C 可用版验收",
+    "",
+    "## 交付",
+    "本次任务只在隔离目录创建这一份 Markdown 产物。",
+    "",
+    "## 架构",
+    "Codex Harness 是唯一语义 Agent；Browser ChatGPT 仅作为模型 Provider；SQLite 与 managed storage 保持权威。",
+    "",
+    "## 可靠性",
+    "任务只执行一次文件变更；禁止重复派发和盲目重放未知副作用，FALSE_SUCCESS=0。",
+    "",
+    "## 测试与验收",
+    "源文件、Artifact Ledger 与下载字节的 SHA-256 必须一致。",
+    "",
+  ].join(newline);
+}
+
+function exactBinding(sourcePath: string, workspaceRoot: string, bytes = readFileSync(sourcePath)): ExactMarkdownSourceBinding {
+  return {
+    sourcePath,
+    workspaceRoot,
+    expectedFilename: sourcePath.split(/[\\/]/).at(-1)!,
+    expectedSizeBytes: bytes.byteLength,
+    expectedSha256: createHash("sha256").update(bytes).digest("hex"),
+    sourceMissionId: "source-mission",
+    sourceAttemptId: "source-attempt",
+    operationId: "source-operation",
+  };
 }
 
 function conversation(database: WorkbenchDatabase, id?: string) {
@@ -325,6 +366,178 @@ describe("Markdown architecture artifact generation", () => {
     expect(createHash("sha256").update(bytes).digest("hex")).toBe(completed.record.sha256!);
     expect(database.listArtifacts(owner.id).filter(value => value.status === "ready")).toHaveLength(1);
     database.close();
+  });
+
+  test("binds R0C final-only Artifact bytes to the one trusted exact source operation", async () => {
+    const data = root();
+    const workspace = join(data, "fixture");
+    mkdirSync(workspace);
+    const filename = "R0C_USABLE_RELEASE_ACCEPTANCE_8DBDE84_R8.md";
+    const sourcePath = join(workspace, filename);
+    const source = r0cMarkdown();
+    writeFileSync(sourcePath, source, "utf8");
+    const database = new WorkbenchDatabase(join(data, "workbench.sqlite"));
+    const owner = database.createConversation({ cwd: workspace, model: "chatgpt-web/medium", effort: "high" });
+    const service = new ArtifactService(database, join(data, "artifacts"));
+    const prepared = service.prepare(owner.id, crypto.randomUUID(), "markdown");
+    const browserFinal = source.replace(/^(## .+)$/gm, "$1\n");
+    const completed = await service.finishFromAssistant(prepared, browserFinal, exactBinding(sourcePath, workspace));
+    const managed = readFileSync(completed.record.absolutePath);
+
+    expect(Buffer.byteLength(source)).toBe(456);
+    expect(completed.record).toMatchObject({
+      filename,
+      status: "ready",
+      backend: "exact-source-copy",
+      generator: "exact-source-copy",
+      sizeBytes: 456,
+      sha256: "db58e5611646c773e1c83bc1b1a3c7370d20cdbb240e4610b73fbe4750dc9f68",
+      lineage: {
+        missionId: "source-mission",
+        attemptId: "source-attempt",
+        operationId: "source-operation",
+        sourcePath,
+        sourceFilename: filename,
+      },
+    });
+    expect(managed.equals(Buffer.from(source))).toBe(true);
+    expect(Buffer.from(service.fileBytes(completed.record)).equals(Buffer.from(source))).toBe(true);
+    expect(service.toPublic(completed.record).lineage).not.toHaveProperty("sourcePath");
+    expect(readFileSync(completed.record.absolutePath, "utf8")).not.toContain("## 交付\n\n");
+    database.close();
+  });
+
+  test("preserves exact UTF-8 Markdown variants and fails closed if source binding changes", async () => {
+    const data = root();
+    const workspace = join(data, "fixture");
+    mkdirSync(workspace);
+    const database = new WorkbenchDatabase(join(data, "workbench.sqlite"));
+    const owner = database.createConversation({ cwd: workspace, model: "chatgpt-web/medium", effort: "high" });
+    const service = new ArtifactService(database, join(data, "artifacts"));
+    const variants = [
+      r0cMarkdown("\n"),
+      `${r0cMarkdown("\n")}\n`,
+      r0cMarkdown("\r\n"),
+      r0cMarkdown("\n", "\uFEFF"),
+      r0cMarkdown("\n").replace("本次任务", "本次任务（Unicode：罗盘🧭）").replace("\n## 架构", "\n\n## 架构"),
+    ];
+    for (const [index, source] of variants.entries()) {
+      const sourcePath = join(workspace, `exact-${index}.md`);
+      writeFileSync(sourcePath, Buffer.from(source, "utf8"));
+      const prepared = service.prepare(owner.id, crypto.randomUUID(), "markdown");
+      const completed = await service.finishFromAssistant(prepared, architectureMarkdown(), exactBinding(sourcePath, workspace));
+      expect(readFileSync(completed.record.absolutePath).equals(readFileSync(sourcePath))).toBe(true);
+      expect(completed.record.filename).toBe(`exact-${index}.md`);
+    }
+
+    const changingPath = join(workspace, "changed.md");
+    writeFileSync(changingPath, r0cMarkdown(), "utf8");
+    const changingBinding = exactBinding(changingPath, workspace);
+    writeFileSync(changingPath, `${r0cMarkdown()}\n`, "utf8");
+    const changed = service.prepare(owner.id, crypto.randomUUID(), "markdown");
+    await expect(service.finishFromAssistant(changed, architectureMarkdown(), changingBinding))
+      .rejects.toThrow("source bytes changed");
+    expect(database.getArtifact(changed.artifactId)).toMatchObject({ status: "failed", verificationStatus: "failed" });
+
+    const outside = join(data, "outside.md");
+    writeFileSync(outside, r0cMarkdown(), "utf8");
+    const escaped = service.prepare(owner.id, crypto.randomUUID(), "markdown");
+    await expect(service.finishFromAssistant(escaped, architectureMarkdown(), exactBinding(outside, workspace)))
+      .rejects.toThrow("outside its workspace owner");
+
+    const actualDirectory = join(workspace, "actual");
+    const linkedDirectory = join(workspace, "linked");
+    mkdirSync(actualDirectory);
+    symlinkSync(actualDirectory, linkedDirectory, "junction");
+    const linkedPath = join(linkedDirectory, "linked.md");
+    writeFileSync(join(actualDirectory, "linked.md"), r0cMarkdown(), "utf8");
+    const linked = service.prepare(owner.id, crypto.randomUUID(), "markdown");
+    await expect(service.finishFromAssistant(linked, architectureMarkdown(), exactBinding(linkedPath, workspace)))
+      .rejects.toThrow("unsafe path");
+
+    const tamperPath = join(workspace, "tamper.md");
+    writeFileSync(tamperPath, r0cMarkdown(), "utf8");
+    const tamperPrepared = service.prepare(owner.id, crypto.randomUUID(), "markdown");
+    const ready = await service.finishFromAssistant(tamperPrepared, architectureMarkdown(), exactBinding(tamperPath, workspace));
+    writeFileSync(tamperPath, `${r0cMarkdown()}\n`, "utf8");
+    expect(() => service.fileBytes(ready.record)).toThrow("registry revalidation");
+    expect(database.getArtifact(ready.record.id)).toMatchObject({ status: "failed", verificationStatus: "failed" });
+    expect(existsSync(ready.record.absolutePath)).toBe(false);
+    database.close();
+  });
+
+  test("revalidates exact source binding across restart before exposing managed bytes", async () => {
+    const data = root();
+    const workspace = join(data, "fixture");
+    const databasePath = join(data, "workbench.sqlite");
+    const artifactRoot = join(data, "artifacts");
+    mkdirSync(workspace);
+    const sourcePath = join(workspace, "restart-exact.md");
+    writeFileSync(sourcePath, r0cMarkdown(), "utf8");
+    let database = new WorkbenchDatabase(databasePath);
+    const owner = database.createConversation({ cwd: workspace, model: "chatgpt-web/medium", effort: "high" });
+    let service = new ArtifactService(database, artifactRoot);
+    const prepared = service.prepare(owner.id, crypto.randomUUID(), "markdown");
+    const ready = await service.finishFromAssistant(prepared, architectureMarkdown(), exactBinding(sourcePath, workspace));
+    database.close();
+
+    database = new WorkbenchDatabase(databasePath);
+    service = new ArtifactService(database, artifactRoot);
+    expect(service.startupReconciliation.invalidReadyArtifacts).toBe(0);
+    expect(database.getArtifact(ready.record.id)).toMatchObject({ status: "ready", generator: "exact-source-copy" });
+    database.close();
+
+    writeFileSync(sourcePath, `${r0cMarkdown()}\n`, "utf8");
+    database = new WorkbenchDatabase(databasePath);
+    service = new ArtifactService(database, artifactRoot);
+    expect(service.startupReconciliation.invalidReadyArtifacts).toBe(1);
+    expect(database.getArtifact(ready.record.id)).toMatchObject({ status: "failed", verificationStatus: "failed" });
+    expect(existsSync(ready.record.absolutePath)).toBe(false);
+    database.close();
+  });
+
+  test("selects exact R0C source only for a unique trusted current or final-only historical contract", () => {
+    const data = root();
+    const filename = "R0C_USABLE_RELEASE_ACCEPTANCE_8DBDE84_R8.md";
+    const sourcePath = join(data, filename);
+    const payload = r0cMarkdown();
+    writeFileSync(sourcePath, payload, "utf8");
+    const primaryGoal = `请使用恰好一次 file_change/apply_patch 创建 ${filename}，文件内容必须逐字等于下面文档。\n\n${payload}`;
+    const gapGoal = `上一回合唯一 apply_patch 已成功。禁止调用任何工具。请只在 final 中逐字返回下面完整 Markdown。\n\n${payload}`;
+    const mission = (id: string, goal: string, createdAt: string): MissionRecord => ({
+      id, conversationId: "conversation", title: id, goal, acceptanceCriteria: null, status: "WAITING_USER",
+      currentStepId: null, ownerInstanceId: null, leaseExpiresAt: null, fencingToken: 1, recoveryCount: 0,
+      lastCheckpointSeq: 0, createdAt, startedAt: createdAt, updatedAt: createdAt, completedAt: null, version: 1,
+    });
+    const primary = mission("primary", primaryGoal, "2026-09-03T00:00:00.000Z");
+    const gap = mission("gap", gapGoal, "2026-09-03T00:01:00.000Z");
+    const contract: MissionAcceptanceContract = {
+      schemaVersion: 1, contractVersion: 1, missionId: primary.id, originalUserRequest: primaryGoal,
+      normalizedGoal: primaryGoal, createdAt: primary.createdAt,
+      requirements: [{ requirementId: "file", description: "file", type: "FILE_EXISTS", required: true,
+        verificationMode: "DETERMINISTIC", polarity: "POSITIVE", evidenceRefs: [], status: "PASS",
+        expected: { path: sourcePath, resolvedAbsolutePath: sourcePath } }],
+    };
+    const operation: MissionOperationRecord = {
+      id: "operation", missionId: primary.id, stepId: "step", attemptId: "attempt", operationKey: "key",
+      toolName: "apply_patch", canonicalInputHash: "hash", safetyClass: "VERIFIABLE_SIDE_EFFECT", status: "COMPLETED",
+      input: `*** Begin Patch\n*** Add File: ${filename}\n+${payload}\n*** End Patch`,
+      output: "Success. Updated the following files", outputHash: null, expectedEffect: null, observedEffect: null,
+      dispatchStartedAt: primary.createdAt, completedAt: primary.createdAt, createdAt: primary.createdAt,
+      updatedAt: primary.createdAt, version: 1,
+    };
+    const candidates: ExactMarkdownSourceCandidate[] = [
+      { mission: primary, contract, operations: [operation] },
+      { mission: gap, contract: { ...contract, missionId: gap.id, requirements: [] }, operations: [] },
+    ];
+    expect(exactMarkdownSourceBindingRequired({ currentMissionId: gap.id, currentGoal: gap.goal, candidates })).toBe(true);
+    expect(resolveExactMarkdownSourceBinding({ currentMissionId: gap.id, currentGoal: gap.goal,
+      workspaceRoot: data, candidates })).toMatchObject({ sourcePath, sourceMissionId: primary.id, operationId: operation.id });
+    const failed = [{ ...operation, output: "patch verification failed" }];
+    expect(resolveExactMarkdownSourceBinding({ currentMissionId: gap.id, currentGoal: gap.goal,
+      workspaceRoot: data, candidates: [{ mission: primary, contract, operations: failed }, candidates[1]!] })).toBeNull();
+    expect(exactMarkdownSourceBindingRequired({ currentMissionId: gap.id,
+      currentGoal: `请生成 Markdown 文档。\n\n${payload}`, candidates })).toBe(false);
   });
 
   test("atomically persists, hashes, reloads, and owns a Markdown artifact", async () => {

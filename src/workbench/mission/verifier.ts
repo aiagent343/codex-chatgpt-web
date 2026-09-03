@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, readdirSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 import { acceptanceTargetForRequirement, createAcceptanceContract, type AcceptanceRequirement, type MissionAcceptanceContract,
   type VerificationEvidence, type VerificationGap, type VerificationRequirementResult,
   type VerificationResult, type VerificationStatus } from "./acceptance";
@@ -9,6 +10,13 @@ import type { MissionRepository } from "./repository";
 import { validateMarkdownArtifact } from "../../artifacts/semantic-document";
 import { isOperationTerminal } from "./types";
 import { resolveWindowsKnownFolder, type KnownFolderResolver } from "../known-folders";
+import {
+  durableToolFailureSignal,
+  missionOperationTrustedForVerification,
+  operationExitCode,
+  operationOutputText,
+  operationReportsFailure,
+} from "./tool-evidence";
 
 export const PHASE5_VERIFICATION_REPAIR_BUDGET = 3;
 export const MISSION_VERIFIER_CLOSURE_TYPES = new Set([
@@ -18,20 +26,68 @@ export const MISSION_VERIFIER_CLOSURE_TYPES = new Set([
 ]);
 
 function sha256(value: string | Uint8Array): string { return createHash("sha256").update(value).digest("hex"); }
+
+function childOf(root: string, target: string): boolean {
+  const child = relative(resolve(root), resolve(target));
+  return child === "" || (!child.startsWith(`..${sep}`) && child !== ".." && !isAbsolute(child));
+}
+
+function exactSourceArtifactFailure(repository: MissionRepository, artifact: ArtifactRecord): string | null {
+  if (artifact.generator !== "exact-source-copy") return null;
+  const lineage = artifact.lineage;
+  if (!lineage.sourcePath || !lineage.sourceFilename || typeof lineage.sourceSizeBytes !== "number"
+    || !lineage.sourceSha256 || !lineage.missionId || !lineage.attemptId || !lineage.operationId) {
+    return "Exact-source Artifact lineage is incomplete";
+  }
+  if (artifact.filename !== lineage.sourceFilename || basename(lineage.sourcePath) !== lineage.sourceFilename
+    || artifact.sizeBytes !== lineage.sourceSizeBytes || artifact.sha256 !== lineage.sourceSha256) {
+    return "Exact-source Artifact registry metadata does not match source lineage";
+  }
+  const sourceMission = repository.getMission(lineage.missionId);
+  const sourceContract = repository.getAcceptanceContract(lineage.missionId);
+  const sourceOperation = repository.getOperation(lineage.operationId);
+  const conversation = sourceMission ? repository.database.getConversation(sourceMission.conversationId) : null;
+  if (!sourceMission || !sourceContract || !sourceOperation || !conversation
+    || sourceMission.conversationId !== artifact.conversationId
+    || sourceOperation.missionId !== sourceMission.id || sourceOperation.attemptId !== lineage.attemptId
+    || !["apply_patch", "file_change"].includes(sourceOperation.toolName.toLowerCase())
+    || !missionOperationTrustedForVerification(sourceOperation)) {
+    return "Exact-source Artifact is not bound to one trusted durable file operation";
+  }
+  const targetPaths = sourceContract.requirements.flatMap(requirement => {
+    if (requirement.type !== "FILE_EXISTS" || requirement.polarity === "NEGATIVE") return [];
+    const path = requirement.expected?.resolvedAbsolutePath ?? requirement.expected?.path;
+    return typeof path === "string" ? [resolve(path)] : [];
+  });
+  const targetIdentities = new Set(targetPaths.map(path => process.platform === "win32" ? path.toLowerCase() : path));
+  const sourceIdentity = process.platform === "win32"
+    ? resolve(lineage.sourcePath).toLowerCase() : resolve(lineage.sourcePath);
+  if (targetIdentities.size !== 1 || !targetIdentities.has(sourceIdentity)) {
+    return "Exact-source Artifact path does not match its durable acceptance target";
+  }
+  try {
+    const rootReal = realpathSync(conversation.cwd);
+    const sourcePath = resolve(lineage.sourcePath);
+    const sourceStats = lstatSync(sourcePath);
+    const sourceReal = realpathSync(sourcePath);
+    const samePath = process.platform === "win32"
+      ? sourceReal.toLowerCase() === sourcePath.toLowerCase() : sourceReal === sourcePath;
+    if (!childOf(rootReal, sourcePath) || !childOf(rootReal, sourceReal) || !samePath
+      || !sourceStats.isFile() || sourceStats.isSymbolicLink()) {
+      return "Exact-source Artifact source path ownership is invalid";
+    }
+    const bytes = readFileSync(sourcePath);
+    if (bytes.byteLength !== lineage.sourceSizeBytes || sha256(bytes) !== lineage.sourceSha256) {
+      return "Exact-source Artifact source bytes no longer match lineage";
+    }
+  } catch {
+    return "Exact-source Artifact source file is unavailable";
+  }
+  return null;
+}
 function bounded(value: unknown, limit = 1_000): string {
   const text = typeof value === "string" ? value : JSON.stringify(value) ?? String(value);
   return text.length <= limit ? text : `${text.slice(0, limit)}…`;
-}
-
-function operationExitCode(output: unknown): number | null {
-  if (typeof output === "string") {
-    const parsed = /^Exit code:\s*(-?\d+)/im.exec(output)?.[1];
-    return parsed === undefined ? null : Number(parsed);
-  }
-  if (!output || typeof output !== "object" || Array.isArray(output)) return null;
-  const value = (output as Record<string, unknown>).exitCode;
-  if (typeof value === "number") return value;
-  return operationExitCode((output as Record<string, unknown>).output);
 }
 
 function resultFor(requirement: AcceptanceRequirement, status: VerificationRequirementResult["status"], reason: string,
@@ -52,36 +108,6 @@ function operationCommand(input: unknown): string {
   if (!input || typeof input !== "object" || Array.isArray(input)) return "";
   const record = input as Record<string, unknown>;
   return typeof record.command === "string" ? record.command : typeof record.input === "string" ? record.input : "";
-}
-
-function operationOutputText(output: unknown): string {
-  if (typeof output === "string") return output;
-  if (!output || typeof output !== "object" || Array.isArray(output)) return "";
-  const value = (output as Record<string, unknown>).output;
-  return typeof value === "string" ? value : operationOutputText(value);
-}
-
-/**
- * Strong, shell-agnostic failure markers that cannot be overridden by a trailing exit code 0.
- * PowerShell writes many non-terminating errors while leaving $LASTEXITCODE/its host status at 0;
- * those ErrorRecord markers must therefore fail closed as completion evidence.
- */
-function durableToolFailureSignal(output: string): string | null {
-  const match = /(?:Traceback \(most recent call last\):|\b(?:Indentation|Syntax|Compilation)Error:|^FAILED(?:\s*\([^\r\n)]*(?:failures|errors)=\d+[^\r\n)]*\))?|^ERRORS?!?\b|\b[1-9]\d*\s+failed\b|\btests?\s+failed\b|npm ERR!|\bELIFECYCLE\b|\berror TS\d+:|\b(?:ParserError|CommandNotFoundException|ParameterBinding(?:Exception|ValidationException|ArgumentTransformationException)|PropertyNotFoundException|RuntimeException|InvalidOperationException|ItemNotFoundException)\b|(?:^|\r?\n)(?:ParserError|InvalidOperation|ObjectNotFound|WriteError|OperationStopped)\s*:|\b(?:CategoryInfo|FullyQualifiedErrorId)\s*:|\bAt line:\d+\s+char:\d+)/im.exec(output);
-  return match?.[0]?.trim() ?? null;
-}
-
-function operationReportsFailure(output: unknown): boolean {
-  if (Array.isArray(output)) return output.some(operationReportsFailure);
-  if (typeof output === "string") return durableToolFailureSignal(output) !== null;
-  if (!output || typeof output !== "object") return false;
-  const record = output as Record<string, unknown>;
-  if (typeof record.exitCode === "number" && record.exitCode !== 0) return true;
-  if (typeof record.success === "boolean" && !record.success) return true;
-  if (typeof record.ok === "boolean" && !record.ok) return true;
-  if (typeof record.status === "string"
-    && /^(?:fail(?:ed|ure)?|error|cancel(?:led|ed)?|timed[_ -]?out|timeout)$/i.test(record.status.trim())) return true;
-  return operationReportsFailure(record.output);
 }
 
 interface FailedVerificationCommand {
@@ -530,10 +556,7 @@ export class MissionVerifier {
     const evidence: VerificationEvidence[] = [workspaceEvidence, ...operations.map(operation => {
       const exitCode = operationExitCode(operation.output);
       const failureSignal = durableToolFailureSignal(operationOutputText(operation.output));
-      const shellExitFailed = (operation.toolName === "shell_command" || operation.toolName === "exec_command")
-        && exitCode !== 0;
-      const trusted = operation.status === "COMPLETED" && !shellExitFailed
-        && !operationReportsFailure(operation.output);
+      const trusted = missionOperationTrustedForVerification(operation);
       return {
         evidenceId: `operation:${operation.id}`, kind: "TOOL_OPERATION", sourceId: operation.id,
         summary: `${operation.toolName} ${operation.status}; exitCode=${exitCode ?? "unknown"}; trusted=${trusted}; `
@@ -764,6 +787,10 @@ export class MissionVerifier {
             try { validateMarkdownArtifact(readFileSync(artifact.absolutePath, "utf8")); return false; }
             catch { return true; }
           });
+          const exactSourceFailures = ready.flatMap(artifact => {
+            const failure = exactSourceArtifactFailure(this.repository, artifact);
+            return failure ? [failure] : [];
+          });
           const candidateArtifact = ready.at(-1)!;
           const missingSourceLineage = missionSourceAttachmentIds
             .filter(attachmentId => !candidateArtifact.sourceAttachmentIds.includes(attachmentId));
@@ -773,6 +800,12 @@ export class MissionVerifier {
             gaps.push(gap(gaps.length + 1, requirement, "valid PPTX/ZIP signature", "invalid")); }
           else if (invalidMarkdown) { current = resultFor(requirement, "FAIL", "Markdown architecture structure is invalid", evidenceRefs);
             gaps.push(gap(gaps.length + 1, requirement, "valid architecture Markdown structure", "invalid")); }
+          else if (exactSourceFailures.length) {
+            current = resultFor(requirement, "FAIL", exactSourceFailures[0]!, evidenceRefs);
+            gaps.push(gap(gaps.length + 1, requirement,
+              "source, managed storage, and durable file-operation lineage are byte-identical",
+              exactSourceFailures.join("; ")));
+          }
           else if (missingSourceLineage.length) {
             current = resultFor(requirement, "FAIL", "Artifact source attachment lineage is incomplete", evidenceRefs);
             gaps.push(gap(gaps.length + 1, requirement,
@@ -890,9 +923,7 @@ export class MissionVerifier {
         === requiredTool.readBasename.toLowerCase();
     }) : [];
     const successfulRequiredToolOperations = requiredTool ? matchingRequiredToolOperations.filter(operation => {
-      if (operation.status !== "COMPLETED" || operationReportsFailure(operation.output)) return false;
-      const exitCode = operationExitCode(operation.output);
-      if ((operation.toolName === "shell_command" || operation.toolName === "exec_command") && exitCode !== 0) return false;
+      if (!missionOperationTrustedForVerification(operation)) return false;
       return !requiredTool.requiresNonEmptyOutput || operationOutputText(operation.output).trim().length > 0;
     }) : [];
     const duplicateSuccessfulRequiredTool = Boolean(requiredTool?.requiresExactlyOne

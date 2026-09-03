@@ -129,6 +129,10 @@ export interface ArtifactLineage {
   attemptId?: string | null;
   operationId?: string | null;
   verificationId?: string | null;
+  sourcePath?: string | null;
+  sourceFilename?: string | null;
+  sourceSizeBytes?: number | null;
+  sourceSha256?: string | null;
 }
 
 export interface ArtifactRecord {
@@ -158,7 +162,8 @@ export interface ArtifactRecord {
   updatedAt: string;
 }
 
-export interface PublicArtifactRecord extends Omit<ArtifactRecord, "absolutePath"> {
+export interface PublicArtifactRecord extends Omit<ArtifactRecord, "absolutePath" | "lineage"> {
+  lineage: Omit<ArtifactLineage, "sourcePath">;
   exists: boolean;
 }
 

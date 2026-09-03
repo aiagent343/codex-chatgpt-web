@@ -1,6 +1,9 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import {
+  existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, readdirSync, renameSync, statSync, unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArtifactResult } from "../artifacts/cli";
 import { assertArtifactPath, generatePptx, PPTX_MIME, validatePptx } from "../artifacts/pptx";
 import { parsePresentationMarkdown, presentationFilename } from "../artifacts/semantic-presentation";
@@ -8,6 +11,9 @@ import { architectureDocumentFilename, MARKDOWN_MIME, validateMarkdownArtifact }
 import type { ArtifactGenerationRequest, ArtifactGenerationResult, ArtifactType } from "../artifacts/types";
 import type { ArtifactRecord, PublicArtifactRecord } from "./types";
 import { WorkbenchDatabase } from "./database";
+import type { MissionAcceptanceContract } from "./mission/acceptance";
+import type { MissionOperationRecord, MissionRecord } from "./mission/types";
+import { missionOperationTrustedForVerification } from "./mission/tool-evidence";
 
 const ARTIFACT_ACTION = /(?:生成|创建|编写|撰写|制作|输出|交付|做成|导出(?:为|成)?|转换为|需要|想要|请(?:帮我)?|write|create|generate|produce|deliver|make|build|export|convert|need|want|please|require(?:s|d)?|must)/giu;
 const PRESENTATION_TARGET = /(?:\bpptx?\b|power\s*point|幻灯片|演示文稿)/giu;
@@ -61,6 +67,170 @@ export interface ExtractedPresentationEnvelope {
 export interface ArtifactStorageReconciliation {
   removedFiles: number;
   invalidReadyArtifacts: number;
+}
+
+export interface ExactMarkdownSourceBinding {
+  sourcePath: string;
+  workspaceRoot: string;
+  expectedFilename: string;
+  expectedSizeBytes: number;
+  expectedSha256: string;
+  sourceMissionId: string;
+  sourceAttemptId: string;
+  operationId: string;
+}
+
+export interface ExactMarkdownSourceCandidate {
+  mission: MissionRecord;
+  contract: MissionAcceptanceContract;
+  operations: MissionOperationRecord[];
+}
+
+const EXACT_MARKDOWN_DIRECTIVE = /(?:逐字(?:等于|返回)|字节(?:完全|精确)?一致|byte[- ]?for[- ]?byte|byte[- ]?exact|exact(?:ly)?\s+(?:equal|match|return))/iu;
+const CURRENT_FILE_TOOL_CONTRACT = /(?:恰好|只能|仅能|必须|务必|exactly|must|shall)[^。；\r\n]{0,100}(?:file_change|apply_patch)/iu;
+const CURRENT_TOOL_PROHIBITION = /(?:禁止|不得|不要|无需|无须|without|do\s+not|must\s+not)[^。；\r\n]{0,80}(?:调用|使用|call|use)?[^。；\r\n]{0,30}(?:任何)?(?:工具|tool)/iu;
+
+export function exactMarkdownPayload(goal: string): string | null {
+  const directive = EXACT_MARKDOWN_DIRECTIVE.exec(goal);
+  if (!directive || directive.index === undefined) return null;
+  const after = goal.slice(directive.index + directive[0].length);
+  const separator = /\r?\n\r?\n/.exec(after);
+  if (!separator || separator.index === undefined) return null;
+  const payload = after.slice(separator.index + separator[0].length);
+  return /^#\s+\S/m.test(payload) ? payload : null;
+}
+
+function operationInputText(input: unknown): string {
+  if (typeof input === "string") return input;
+  if (!input || typeof input !== "object" || Array.isArray(input)) return "";
+  const record = input as Record<string, unknown>;
+  return typeof record.input === "string" ? record.input
+    : typeof record.patch === "string" ? record.patch : JSON.stringify(input);
+}
+
+function lexicalChild(root: string, target: string): boolean {
+  const child = relative(resolve(root), resolve(target));
+  return child === "" || (!child.startsWith(`..${sep}`) && child !== ".." && !isAbsolute(child));
+}
+
+function pathIdentity(path: string): string {
+  const value = resolve(path);
+  return process.platform === "win32" ? value.toLowerCase() : value;
+}
+
+function statIdentity(path: string): string {
+  const value = statSync(path);
+  return `${value.dev}:${value.ino}:${value.size}:${value.mtimeMs}:${value.ctimeMs}`;
+}
+
+function readExactMarkdownSource(binding: ExactMarkdownSourceBinding): { bytes: Buffer; statIdentity: string } {
+  if (basename(binding.expectedFilename) !== binding.expectedFilename
+    || !binding.expectedFilename.toLowerCase().endsWith(".md")
+    || !/^[a-f0-9]{64}$/.test(binding.expectedSha256)) {
+    throw new Error("Exact Markdown source binding metadata is invalid");
+  }
+  const workspaceRoot = realpathSync(resolve(binding.workspaceRoot));
+  const sourcePath = resolve(binding.sourcePath);
+  if (!lexicalChild(workspaceRoot, sourcePath) || basename(sourcePath) !== binding.expectedFilename) {
+    throw new Error("Exact Markdown source is outside its workspace owner");
+  }
+  const sourceStats = lstatSync(sourcePath);
+  if (!sourceStats.isFile() || sourceStats.isSymbolicLink()) {
+    throw new Error("Exact Markdown source must be a regular non-symlink file");
+  }
+  const realSource = realpathSync(sourcePath);
+  if (!lexicalChild(workspaceRoot, realSource) || pathIdentity(realSource) !== pathIdentity(sourcePath)) {
+    throw new Error("Exact Markdown source resolved through an unsafe path");
+  }
+  const bytes = readFileSync(sourcePath);
+  const hash = createHash("sha256").update(bytes).digest("hex");
+  if (bytes.byteLength !== binding.expectedSizeBytes || hash !== binding.expectedSha256) {
+    throw new Error("Exact Markdown source bytes changed before registration");
+  }
+  let text: string;
+  try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+  catch { throw new Error("Exact Markdown source is not valid UTF-8"); }
+  validateMarkdownArtifact(text);
+  return { bytes, statIdentity: statIdentity(sourcePath) };
+}
+
+function sourceRequirementPath(contract: MissionAcceptanceContract): string | null {
+  const paths = contract.requirements.flatMap(requirement => {
+    if (requirement.type !== "FILE_EXISTS" || requirement.polarity === "NEGATIVE") return [];
+    const path = requirement.expected?.resolvedAbsolutePath ?? requirement.expected?.path;
+    return typeof path === "string" && path.toLowerCase().endsWith(".md") ? [resolve(path)] : [];
+  });
+  return new Set(paths.map(path => process.platform === "win32" ? path.toLowerCase() : path)).size === 1
+    ? paths[0]! : null;
+}
+
+/** Selects a unique, already-executed exact source contract; it never guesses or dispatches a tool. */
+export function resolveExactMarkdownSourceBinding(input: {
+  currentMissionId: string;
+  currentGoal: string;
+  workspaceRoot: string;
+  candidates: ExactMarkdownSourceCandidate[];
+}): ExactMarkdownSourceBinding | null {
+  const currentPayload = exactMarkdownPayload(input.currentGoal);
+  if (!currentPayload) return null;
+  const current = input.candidates.find(candidate => candidate.mission.id === input.currentMissionId);
+  const currentFileOperations = current?.operations.filter(operation =>
+    ["apply_patch", "file_change"].includes(operation.toolName.toLowerCase())) ?? [];
+  const prospectiveCurrent = CURRENT_FILE_TOOL_CONTRACT.test(input.currentGoal);
+  const historicalFinalOnly = !prospectiveCurrent && CURRENT_TOOL_PROHIBITION.test(input.currentGoal)
+    && currentFileOperations.length === 0;
+  if (!prospectiveCurrent && !historicalFinalOnly) return null;
+
+  const matches: ExactMarkdownSourceBinding[] = [];
+  for (const candidate of input.candidates) {
+    if (candidate.mission.id !== input.currentMissionId && !historicalFinalOnly) continue;
+    if (candidate.mission.id !== input.currentMissionId
+      && Date.parse(candidate.mission.createdAt) > Date.parse(current?.mission.createdAt ?? "")) continue;
+    if (!CURRENT_FILE_TOOL_CONTRACT.test(candidate.mission.goal)) continue;
+    const candidatePayload = exactMarkdownPayload(candidate.mission.goal);
+    if (candidatePayload !== currentPayload) continue;
+    const sourcePath = sourceRequirementPath(candidate.contract);
+    if (!sourcePath || !lexicalChild(input.workspaceRoot, sourcePath)) continue;
+    const fileOperations = candidate.operations.filter(operation =>
+      ["apply_patch", "file_change"].includes(operation.toolName.toLowerCase()));
+    if (fileOperations.length !== 1) continue;
+    const operation = fileOperations[0]!;
+    if (!missionOperationTrustedForVerification(operation)
+      || !operationInputText(operation.input).includes(basename(sourcePath))) continue;
+    let bytes: Buffer;
+    try { bytes = readFileSync(sourcePath); } catch { continue; }
+    let text: string;
+    try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { continue; }
+    // apply_patch represents text files as complete lines and therefore materializes one terminal
+    // line ending even when the prompt's enclosing transport trimmed it. No other normalization is accepted.
+    if (text !== candidatePayload && text !== `${candidatePayload}\n` && text !== `${candidatePayload}\r\n`) continue;
+    matches.push({
+      sourcePath,
+      workspaceRoot: input.workspaceRoot,
+      expectedFilename: basename(sourcePath),
+      expectedSizeBytes: bytes.byteLength,
+      expectedSha256: createHash("sha256").update(bytes).digest("hex"),
+      sourceMissionId: candidate.mission.id,
+      sourceAttemptId: operation.attemptId,
+      operationId: operation.id,
+    });
+  }
+  return matches.length === 1 ? matches[0]! : null;
+}
+
+export function exactMarkdownSourceBindingRequired(input: {
+  currentMissionId: string;
+  currentGoal: string;
+  candidates: ExactMarkdownSourceCandidate[];
+}): boolean {
+  const currentPayload = exactMarkdownPayload(input.currentGoal);
+  if (!currentPayload) return false;
+  if (CURRENT_FILE_TOOL_CONTRACT.test(input.currentGoal)) return true;
+  if (!CURRENT_TOOL_PROHIBITION.test(input.currentGoal)) return false;
+  return input.candidates.some(candidate => candidate.mission.id !== input.currentMissionId
+    && CURRENT_FILE_TOOL_CONTRACT.test(candidate.mission.goal)
+    && exactMarkdownPayload(candidate.mission.goal) === currentPayload
+    && sourceRequirementPath(candidate.contract) !== null);
 }
 
 type ArtifactSubscriber = (artifact: PublicArtifactRecord) => void;
@@ -134,6 +304,10 @@ export class ArtifactService {
       try {
         const stats = lstatSync(absolutePath);
         if (!stats.isSymbolicLink() && stats.isFile()) {
+          if (record.generator === "exact-source-copy") {
+            try { this.fileBytes(record); }
+            catch { invalidReadyArtifacts += 1; continue; }
+          }
           readyPaths.add(absolutePath);
           continue;
         }
@@ -323,13 +497,16 @@ export class ArtifactService {
   async finishFromAssistant(
     prepared: PreparedArtifact,
     assistantText: string,
+    exactSourceBinding?: ExactMarkdownSourceBinding | null,
   ): Promise<{ record: ArtifactRecord; displayText: string }> {
     let generatedPath: string | null = null;
     let verificationOwned = false;
     try {
       this.beginVerification(prepared);
       verificationOwned = true;
-      if (prepared.type === "markdown") return this.finishMarkdownFromAssistant(prepared, assistantText);
+      if (prepared.type === "markdown") {
+        return this.finishMarkdownFromAssistant(prepared, assistantText, exactSourceBinding ?? null);
+      }
       const extracted = extractPresentationEnvelope(assistantText, prepared.request.nonce);
       writeFileSync(prepared.specPath, `${extracted.markdown}\n`, { encoding: "utf8", mode: 0o600 });
       const spec = parsePresentationMarkdown(extracted.markdown);
@@ -369,7 +546,9 @@ export class ArtifactService {
   private finishMarkdownFromAssistant(
     prepared: PreparedArtifact,
     assistantText: string,
+    exactSourceBinding: ExactMarkdownSourceBinding | null,
   ): { record: ArtifactRecord; displayText: string } {
+    if (exactSourceBinding) return this.finishMarkdownFromExactSource(prepared, exactSourceBinding);
     const parsed = validateMarkdownArtifact(assistantText);
     const filename = architectureDocumentFilename(parsed.title);
     const directory = assertArtifactPath(this.root, join(this.root, prepared.request.conversationId, prepared.artifactId));
@@ -400,6 +579,81 @@ export class ArtifactService {
       if (!record) throw new Error("Artifact verification lost its active registry state");
       this.publish(record);
       return { record, displayText: `Markdown 文档已生成：${filename}` };
+    } catch (error) {
+      try { unlinkSync(temporaryPath); } catch {}
+      try { unlinkSync(absolutePath); } catch {}
+      throw error;
+    }
+  }
+
+  private finishMarkdownFromExactSource(
+    prepared: PreparedArtifact,
+    binding: ExactMarkdownSourceBinding,
+  ): { record: ArtifactRecord; displayText: string } {
+    const filename = binding.expectedFilename;
+    const directory = assertArtifactPath(this.root, join(this.root, prepared.request.conversationId, prepared.artifactId));
+    mkdirSync(directory, { recursive: true });
+    const rootReal = realpathSync(this.root);
+    const directoryReal = realpathSync(directory);
+    if (!lexicalChild(rootReal, directoryReal) || pathIdentity(directoryReal) !== pathIdentity(directory)) {
+      throw new Error("Exact Markdown managed directory resolved through an unsafe path");
+    }
+    const absolutePath = assertArtifactPath(this.root, resolve(directory, filename));
+    const temporaryPath = assertArtifactPath(this.root, resolve(directory, `.${filename}.${prepared.request.nonce}.tmp`));
+    try {
+      const sourceBefore = readExactMarkdownSource(binding);
+      writeFileSync(temporaryPath, sourceBefore.bytes, { mode: 0o600, flag: "wx" });
+      const staged = readFileSync(temporaryPath);
+      const stagedHash = createHash("sha256").update(staged).digest("hex");
+      if (staged.byteLength !== binding.expectedSizeBytes || stagedHash !== binding.expectedSha256
+        || !staged.equals(sourceBefore.bytes)) {
+        throw new Error("Exact Markdown staged copy did not match source bytes");
+      }
+      const sourceAfterStage = readExactMarkdownSource(binding);
+      if (sourceAfterStage.statIdentity !== sourceBefore.statIdentity || !sourceAfterStage.bytes.equals(sourceBefore.bytes)) {
+        throw new Error("Exact Markdown source changed while it was copied");
+      }
+      renameSync(temporaryPath, absolutePath);
+      const managedStats = lstatSync(absolutePath);
+      if (!managedStats.isFile() || managedStats.isSymbolicLink()) {
+        throw new Error("Exact Markdown managed copy is not a regular file");
+      }
+      const managed = readFileSync(absolutePath);
+      const managedHash = createHash("sha256").update(managed).digest("hex");
+      const sourceAfterCommit = readExactMarkdownSource(binding);
+      if (sourceAfterCommit.statIdentity !== sourceBefore.statIdentity || !sourceAfterCommit.bytes.equals(sourceBefore.bytes)
+        || managed.byteLength !== binding.expectedSizeBytes || managedHash !== binding.expectedSha256
+        || !managed.equals(sourceBefore.bytes)) {
+        throw new Error("Exact Markdown source and managed bytes diverged during registration");
+      }
+      const current = this.database.getArtifact(prepared.artifactId);
+      if (!current) throw new Error("Artifact registry row disappeared during exact-source registration");
+      const record = this.database.updateArtifact(prepared.artifactId, {
+        filename,
+        absolutePath,
+        sizeBytes: binding.expectedSizeBytes,
+        sha256: binding.expectedSha256,
+        status: "ready",
+        backend: "exact-source-copy",
+        generator: "exact-source-copy",
+        generatorVersion: "1",
+        verificationStatus: "passed",
+        lineage: {
+          ...current.lineage,
+          missionId: binding.sourceMissionId,
+          attemptId: binding.sourceAttemptId,
+          operationId: binding.operationId,
+          sourcePath: binding.sourcePath,
+          sourceFilename: filename,
+          sourceSizeBytes: binding.expectedSizeBytes,
+          sourceSha256: binding.expectedSha256,
+        },
+        slideCount: null,
+        error: null,
+      }, ["verifying"]);
+      if (!record) throw new Error("Artifact verification lost its active registry state");
+      this.publish(record);
+      return { record, displayText: `Markdown 文档已从权威源文件注册：${filename}` };
     } catch (error) {
       try { unlinkSync(temporaryPath); } catch {}
       try { unlinkSync(absolutePath); } catch {}
@@ -464,8 +718,9 @@ export class ArtifactService {
       this.assertRegisteredPath(record);
       available = record.status === "ready" && existsSync(record.absolutePath);
     } catch {}
-    const { absolutePath: _path, ...publicRecord } = record;
-    return { ...publicRecord, exists: available };
+    const { absolutePath: _path, lineage, ...publicRecord } = record;
+    const { sourcePath: _sourcePath, ...publicLineage } = lineage;
+    return { ...publicRecord, lineage: publicLineage, exists: available };
   }
 
   fileBytes(record: ArtifactRecord): Uint8Array {
@@ -473,13 +728,41 @@ export class ArtifactService {
     if (record.status !== "ready" || !existsSync(record.absolutePath)) throw new Error("Artifact file is unavailable");
     const bytes = readFileSync(record.absolutePath);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
-    if (record.sizeBytes === null || record.sha256 === null
+    let sourceMismatch = false;
+    if (record.generator === "exact-source-copy") {
+      const conversation = this.database.getConversation(record.conversationId);
+      const sourcePath = record.lineage.sourcePath;
+      const sourceFilename = record.lineage.sourceFilename;
+      const sourceSizeBytes = record.lineage.sourceSizeBytes;
+      const sourceSha256 = record.lineage.sourceSha256;
+      if (!conversation || !sourcePath || !sourceFilename || typeof sourceSizeBytes !== "number" || !sourceSha256) {
+        sourceMismatch = true;
+      } else {
+        try {
+          const source = readExactMarkdownSource({
+            sourcePath,
+            workspaceRoot: conversation.cwd,
+            expectedFilename: sourceFilename,
+            expectedSizeBytes: sourceSizeBytes,
+            expectedSha256: sourceSha256,
+            sourceMissionId: record.lineage.missionId ?? "",
+            sourceAttemptId: record.lineage.attemptId ?? "",
+            operationId: record.lineage.operationId ?? "",
+          });
+          sourceMismatch = source.bytes.byteLength !== bytes.byteLength || !source.bytes.equals(bytes)
+            || sourceSha256 !== record.sha256 || sourceSizeBytes !== record.sizeBytes;
+        } catch { sourceMismatch = true; }
+      }
+    }
+    if (record.sizeBytes === null || record.sha256 === null || sourceMismatch
       || bytes.byteLength !== record.sizeBytes || sha256 !== record.sha256) {
       try { unlinkSync(record.absolutePath); } catch {}
       const failed = this.database.updateArtifact(record.id, {
         status: "failed",
         verificationStatus: "failed",
-        error: "Artifact download revalidation did not match the registered bytes.",
+        error: sourceMismatch
+          ? "Artifact source, managed storage, and download binding no longer match."
+          : "Artifact download revalidation did not match the registered bytes.",
       }, ["ready"]);
       if (failed) this.publish(failed);
       throw new Error("Artifact bytes failed registry revalidation");

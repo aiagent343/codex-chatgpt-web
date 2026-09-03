@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ArtifactService } from "../src/workbench/artifacts";
@@ -50,6 +50,61 @@ describe("Workbench PPTX integration", () => {
     expect(manager.stopTurn(owner.id)).toBe(true);
     for (let index = 0; index < 500 && manager.activeTurnCount(); index += 1) await Bun.sleep(10);
     expect(repository.latestMissionForConversation(owner.id)?.goal).toBe(goal);
+    database.close();
+  });
+
+  test("manager registers the trusted exact source instead of Browser-normalized Markdown", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-manager-exact-source-"));
+    roots.push(root);
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const artifacts = new ArtifactService(database, join(root, "artifacts"));
+    const repository = new MissionRepository(database);
+    const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "artifact-exact-source-test" });
+    const filename = "R0C_USABLE_RELEASE_ACCEPTANCE_8DBDE84_R8.md";
+    const markdown = `# 智罗盘AI R0C 可用版验收
+
+## 交付
+本次任务只在隔离目录创建这一份 Markdown 产物。
+
+## 架构
+Codex Harness 是唯一语义 Agent；Browser ChatGPT 仅作为模型 Provider；SQLite 与 managed storage 保持权威。
+
+## 可靠性
+任务只执行一次文件变更；禁止重复派发和盲目重放未知副作用，FALSE_SUCCESS=0。
+
+## 测试与验收
+源文件、Artifact Ledger 与下载字节的 SHA-256 必须一致。
+`;
+    const goal = `请生成一份 Markdown 产物并提供下载，必须恰好一次使用 file_change/apply_patch 创建 ${filename}，文件内容必须逐字等于下面文档。\n\n${markdown}`;
+    const runner: CodexRunner = {
+      cliVersion: "0.146.1",
+      async runTurn(_options, emit) {
+        await emit({ type: "thread.started", thread_id: "thread-exact-source" });
+        const mission = repository.latestMissionForConversation(owner.id)!;
+        const step = repository.listSteps(mission.id).find(value => value.id === mission.currentStepId)!;
+        const attempt = repository.listAttempts(mission.id).find(value => value.id === step.currentAttemptId)!;
+        let operation = repository.prepareOperation({ missionId: mission.id, stepId: step.id, attemptId: attempt.id,
+          operationKey: "exact-source", toolName: "apply_patch", safetyClass: "VERIFIABLE_SIDE_EFFECT",
+          operationInput: { input: `*** Begin Patch\n*** Add File: ${filename}\n+content\n*** End Patch` } }, mission.fencingToken);
+        operation = repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
+        operation = repository.transitionOperation(operation.id, "DISPATCHED", mission.fencingToken);
+        repository.transitionOperation(operation.id, "COMPLETED", mission.fencingToken,
+          { output: { success: true, output: "Success. Updated the following files" } });
+        writeFileSync(join(root, filename), markdown, "utf8");
+        await emit({ type: "item.completed", item: { id: "answer", type: "agent_message",
+          text: markdown.replace(/^(## .+)$/gm, "$1\n") } });
+        return { exitCode: 0, threadId: "thread-exact-source", stderr: "", cancelled: false };
+      },
+    };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(root, "workbench.log")),
+      artifacts, recovery);
+    const owner = manager.createConversation({ cwd: root });
+    await manager.submitTurn(owner.id, goal);
+    for (let index = 0; index < 500 && manager.activeTurnCount(); index += 1) await Bun.sleep(10);
+    const artifact = database.listArtifacts(owner.id)[0]!;
+    expect(artifact).toMatchObject({ status: "ready", generator: "exact-source-copy", filename });
+    expect(readFileSync(artifact.absolutePath, "utf8")).toBe(markdown);
+    expect(repository.listOperations(repository.latestMissionForConversation(owner.id)!.id)).toHaveLength(1);
     database.close();
   });
 

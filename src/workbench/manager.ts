@@ -7,7 +7,14 @@ import {
   codexEffortForChatGptWebModel,
   resolveChatGptWebContextLimits,
 } from "../chatgpt-web-models";
-import { ArtifactService, type PreparedArtifact } from "./artifacts";
+import {
+  ArtifactService,
+  exactMarkdownSourceBindingRequired,
+  resolveExactMarkdownSourceBinding,
+  type ExactMarkdownSourceCandidate,
+  type ExactMarkdownSourceBinding,
+  type PreparedArtifact,
+} from "./artifacts";
 import type { PostToolRecoveryCoordinator } from "./mission/post-tool-recovery";
 import type { MissionRecoveryCoordinator } from "./mission/recovery";
 import { classifyMissionFailure } from "./mission/phase4-recovery";
@@ -1166,7 +1173,31 @@ export class ConversationManager {
           const activeMissionId = this.active?.runId === runId ? this.active.missionId : undefined;
           const framedPlan = activeMissionId ? this.autonomousMode?.isFramedPlan(activeMissionId, assistantText) : false;
           if (!framedPlan && artifact && this.artifacts) {
-            const completion = await this.artifacts.finishFromAssistant(artifact, assistantText);
+            let exactSourceBinding: ExactMarkdownSourceBinding | null = null;
+            if (artifact.type === "markdown" && activeMissionId && this.missionRecovery) {
+              const repository = this.missionRecovery.repository;
+              const currentMission = repository.getMission(activeMissionId);
+              if (currentMission) {
+                const candidates = repository.listMissionsForConversation(conversation.id).flatMap(mission => {
+                  const contract = repository.getAcceptanceContract(mission.id);
+                  return contract ? [{ mission, contract, operations: repository.listOperations(mission.id) }] : [];
+                }) as ExactMarkdownSourceCandidate[];
+                exactSourceBinding = resolveExactMarkdownSourceBinding({
+                  currentMissionId: currentMission.id,
+                  currentGoal: currentMission.goal,
+                  workspaceRoot: conversation.cwd,
+                  candidates,
+                });
+                if (!exactSourceBinding && exactMarkdownSourceBindingRequired({
+                  currentMissionId: currentMission.id,
+                  currentGoal: currentMission.goal,
+                  candidates,
+                })) {
+                  throw new Error("Exact Markdown source contract could not be bound to one trusted durable file operation");
+                }
+              }
+            }
+            const completion = await this.artifacts.finishFromAssistant(artifact, assistantText, exactSourceBinding);
             // A Markdown artifact is also the requested final output contract. Keep its original
             // semantic bytes for Mission verification and publication; the short display marker is
             // only appropriate for binary artifacts such as PPTX.

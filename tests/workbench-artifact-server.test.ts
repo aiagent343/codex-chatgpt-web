@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -126,6 +127,49 @@ Checkpoint 支持同线程恢复。
     expect((await fetch(
       `${handle.url}/api/conversations/${owner.id}/artifacts/${markdownPrepared.artifactId}/download`, { headers },
     )).status).toBe(410);
+    const exactOwner = database.createConversation({ cwd: root, model: "chatgpt-web/medium", effort: "high" });
+    const exactFilename = "R0C_USABLE_RELEASE_ACCEPTANCE_8DBDE84_R8.md";
+    const exactPath = join(root, exactFilename);
+    const exactText = `# 智罗盘AI R0C 可用版验收
+
+## 交付
+本次任务只在隔离目录创建这一份 Markdown 产物。
+
+## 架构
+Codex Harness 是唯一语义 Agent；Browser ChatGPT 仅作为模型 Provider；SQLite 与 managed storage 保持权威。
+
+## 可靠性
+任务只执行一次文件变更；禁止重复派发和盲目重放未知副作用，FALSE_SUCCESS=0。
+
+## 测试与验收
+源文件、Artifact Ledger 与下载字节的 SHA-256 必须一致。
+`;
+    const exactBytes = Buffer.from(exactText, "utf8");
+    writeFileSync(exactPath, exactBytes);
+    const exactPrepared = handle.artifacts.prepare(exactOwner.id, crypto.randomUUID(), "markdown");
+    const exact = await handle.artifacts.finishFromAssistant(
+      exactPrepared,
+      exactText.replace(/^(## .+)$/gm, "$1\n"),
+      { sourcePath: exactPath, workspaceRoot: root, expectedFilename: exactFilename,
+        expectedSizeBytes: exactBytes.byteLength,
+        expectedSha256: createHash("sha256").update(exactBytes).digest("hex"),
+        sourceMissionId: "mission", sourceAttemptId: "attempt", operationId: "operation" },
+    );
+    const exactPayload = await (await fetch(
+      `${handle.url}/api/conversations/${exactOwner.id}`, { headers },
+    )).json();
+    expect(JSON.stringify(exactPayload)).not.toContain(exactPath);
+    const exactDownload = await fetch(
+      `${handle.url}/api/conversations/${exactOwner.id}/artifacts/${exactPrepared.artifactId}/download`, { headers },
+    );
+    expect(exactDownload.status).toBe(200);
+    expect(Buffer.from(await exactDownload.arrayBuffer()).equals(exactBytes)).toBe(true);
+    expect(exact.record.sizeBytes).toBe(456);
+    writeFileSync(exactPath, `${exactText}\n`, "utf8");
+    expect((await fetch(
+      `${handle.url}/api/conversations/${exactOwner.id}/artifacts/${exactPrepared.artifactId}/download`, { headers },
+    )).status).toBe(410);
+    expect(database.getArtifact(exactPrepared.artifactId)).toMatchObject({ status: "failed", verificationStatus: "failed" });
     const app = await (await fetch(`${handle.url}/assets/app.js`)).text();
     expect(app).toContain("文件已移除；登记与哈希保留供审计");
     expect(app).toContain('addEventListener("artifact"');

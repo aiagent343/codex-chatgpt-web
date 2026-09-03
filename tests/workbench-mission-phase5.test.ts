@@ -984,6 +984,57 @@ Deterministic and independent verification.
     expect(item.verifier.verifyDeterministic(mission.id, item.root).status).toBe("PASS");
   });
 
+  test("exact-source Artifact ready gate binds source bytes, managed bytes, target, and trusted file operation", () => {
+    const filename = "R0C_USABLE_RELEASE_ACCEPTANCE_8DBDE84_R8.md";
+    const goal = `请使用恰好一次 apply_patch 创建 ${filename}，文件内容必须逐字等于下面文档。`;
+    const item = fixture(goal);
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const sourcePath = join(item.root, filename);
+    const source = Buffer.from(`# 智罗盘AI R0C 可用版验收
+
+## 交付
+一份产物。
+
+## 架构
+Harness 与 Provider 分层。
+
+## 可靠性
+不重复执行。
+
+## 测试与验收
+三段字节一致。
+`, "utf8");
+    writeFileSync(sourcePath, source);
+    const operation = completedNamedOperation(item, "apply_patch", {
+      input: `*** Begin Patch\n*** Add File: ${filename}\n+content\n*** End Patch`,
+    }, { success: true, output: "Success. Updated the following files" });
+    const contract = item.repository.getAcceptanceContract(mission.id)!;
+    contract.requirements = [
+      requirement("REQ_FILE", "FILE_EXISTS", { path: sourcePath, resolvedAbsolutePath: sourcePath }),
+      requirement("REQ_ARTIFACT", "ARTIFACT_READY", { artifactType: "markdown", count: 1 }),
+    ];
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+    const managedPath = join(item.root, "managed-exact.md");
+    writeFileSync(managedPath, source);
+    const artifactId = randomUUID();
+    item.database.createArtifact({
+      id: artifactId, conversationId: item.conversation.id, turnId: "exact-turn", type: "markdown",
+      filename, absolutePath: managedPath, mimeType: "text/markdown; charset=utf-8",
+      lineage: { conversationId: item.conversation.id, turnId: "exact-turn", missionId: mission.id,
+        attemptId: operation.attemptId, operationId: operation.id, sourcePath, sourceFilename: filename,
+        sourceSizeBytes: source.byteLength, sourceSha256: createHash("sha256").update(source).digest("hex") },
+    });
+    item.database.updateArtifact(artifactId, {
+      status: "ready", verificationStatus: "passed", generator: "exact-source-copy", backend: "exact-source-copy",
+      sizeBytes: source.byteLength, sha256: createHash("sha256").update(source).digest("hex"),
+    });
+    expect(item.verifier.verifyDeterministic(mission.id, item.root).status).toBe("PASS");
+    writeFileSync(sourcePath, Buffer.concat([source, Buffer.from("\n")]));
+    const failed = item.verifier.verifyDeterministic(mission.id, item.root);
+    expect(failed.status).toBe("FAIL_RECOVERABLE");
+    expect(failed.gaps.some(value => value.actual.includes("source bytes no longer match"))).toBe(true);
+  });
+
   test("UNKNOWN non-idempotent side effect enters WAITING_USER", () => {
     const item = fixture("perform action"); const mission = item.repository.getMission(item.context.mission.id)!;
     const operation = item.repository.prepareOperation({ missionId: mission.id, stepId: item.context.step.id,
