@@ -100,10 +100,16 @@ test("packaged smoke executes the relocated runtime instead of only checking cop
   assert.match(smoke, /marker\.runtimeVerified\s*!==\s*true/);
   assert.match(smoke, /launcherManifest\.build\.executableName/);
   assert.match(smoke, /getPath7za/);
+  assert.match(smoke, /planWindowsFreshGate/);
+  assert.match(smoke, /mode:\s*"archive_only"/);
+  assert.match(smoke, /assertFormalInvariantUnchanged/);
+  assert.match(smoke, /assertFormalSnapshotHealthy/);
+  assert.match(smoke, /installerDispatchCount:\s*0/);
   assert.match(smoke, /\["x", "-bd", installer, `-o\$\{stage\}`, "-y"\]/);
   assert.match(smoke, /maxRetries:\s*10/);
   assert.match(smoke, /retryDelay:\s*200/);
   assert.doesNotMatch(smoke, /run\(installer, \["\/S"\]/);
+  assert.doesNotMatch(smoke, /run\(installer,/);
   assert.doesNotMatch(smoke, /"Programs",\s*"Codex Web GPT"/);
 });
 

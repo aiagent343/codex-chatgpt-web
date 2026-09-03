@@ -3,6 +3,13 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 const { getPath7za } = require("app-builder-lib/out/toolsets/7zip");
+const {
+  assertArchiveOnlyReleaseEvidence,
+  assertFormalInvariantUnchanged,
+  assertFormalSnapshotHealthy,
+  captureWindowsFormalInvariantSnapshot,
+  planWindowsFreshGate,
+} = require("../electron/windows-release-integrity.cjs");
 
 const launcherRoot = path.resolve(__dirname, "..");
 const artifactsDirectory = path.join(launcherRoot, "artifacts");
@@ -51,6 +58,8 @@ function smokeEnvironment() {
 }
 
 async function main() {
+let formalSnapshot = null;
+let windowsArchiveExtracted = false;
 try {
   let executable;
   let command;
@@ -72,11 +81,23 @@ try {
     args = ["-a", executable, "--launcher-smoke-test"];
     env.APPIMAGE_EXTRACT_AND_RUN = "1";
   } else if (process.platform === "win32") {
+    formalSnapshot = await captureWindowsFormalInvariantSnapshot({
+      version: expectedVersion,
+      displayName: launcherManifest.build.productName,
+    });
+    assertFormalSnapshotHealthy(formalSnapshot);
+    planWindowsFreshGate({
+      mode: "archive_only",
+      installerExecutionRequested: false,
+      formal: { present: formalSnapshot.formalPresent },
+      candidate: { appId: launcherManifest.build.appId },
+    });
     const installer = artifact(/-win-x64\.exe$/, "Windows installer");
     const stage = path.join(scratch, "win-unpacked");
     fs.mkdirSync(stage);
     const sevenZip = await getPath7za();
     run(sevenZip, ["x", "-bd", installer, `-o${stage}`, "-y"], { timeout: 120_000 });
+    windowsArchiveExtracted = true;
     executable = path.join(stage, `${launcherManifest.build.executableName}.exe`);
     command = executable;
     args = ["--launcher-smoke-test"];
@@ -110,8 +131,23 @@ try {
     || !/^[a-f0-9]{64}$/.test(installedManifest.bundleId)) {
     throw new Error(`Packaged launcher installed the wrong durable runtime: ${JSON.stringify(installedManifest)}`);
   }
+  if (process.platform === "win32") {
+    assertArchiveOnlyReleaseEvidence({
+      scope: "packaged_smoke",
+      archiveExtracted: windowsArchiveExtracted,
+      packagedLauncherSmoke: true,
+      installerDispatchCount: 0,
+    });
+  }
   process.stdout.write(`PACKAGED_LAUNCHER_SMOKE_OK ${process.platform}/${process.arch}\n`);
 } finally {
+  if (formalSnapshot) {
+    const formalSnapshotAfter = await captureWindowsFormalInvariantSnapshot({
+      version: expectedVersion,
+      displayName: launcherManifest.build.productName,
+    });
+    assertFormalInvariantUnchanged(formalSnapshot, formalSnapshotAfter);
+  }
   // Electron, signing helpers, and virus scanners can briefly retain handles
   // after the packaged launcher exits on Windows. Keep cleanup bounded while
   // tolerating that transient EBUSY/EPERM race.
