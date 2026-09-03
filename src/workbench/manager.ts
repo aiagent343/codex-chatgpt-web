@@ -1333,6 +1333,10 @@ export class ConversationManager {
         provider: "browser_chatgpt", model: conversation.model,
       });
       const content = redactWorkbenchText(normalizedFailure.message);
+      // A prepared Artifact belongs to this attempt. Once the turn lacks an authoritative final or
+      // successful Tool Result, every recovery branch must see it as failed/non-ready; otherwise a
+      // durable safety return can strand a generating row with no active attempt or lease.
+      if (artifact && this.artifacts) this.artifacts.failIfPending(artifact, content);
       const activeMissionId = this.active?.runId === runId ? this.active.missionId : undefined;
       if (activeMissionId && this.missionRecovery?.repository.isMissionPaused(activeMissionId)) {
         this.database.updateConversation(conversation.id, { status: "idle" });
@@ -1586,7 +1590,6 @@ export class ConversationManager {
           });
         }
       }
-      if (artifact && this.artifacts) this.artifacts.failIfPending(artifact, content);
       this.database.updateConversation(conversation.id, { status: "error" });
       const message = this.database.appendMessage(conversation.id, "ERROR", content, {
         role: "system", metadata: {

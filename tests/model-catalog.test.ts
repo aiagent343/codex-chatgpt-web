@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { defaultConfig } from "../src/config";
-import { CHATGPT_WEB_MODEL_ROUTES, resolveChatGptWebContextLimits } from "../src/chatgpt-web-models";
+import {
+  codexModelIdForChatGptWebRoute,
+  isChatGptWebCodexModelAlias,
+  CHATGPT_WEB_MODEL_ROUTES,
+  resolveChatGptWebContextLimits,
+} from "../src/chatgpt-web-models";
 import {
   augmentNativeModelCatalog,
   CHATGPT_WEB_MODEL_PRIORITY,
@@ -9,7 +14,29 @@ import {
 function source(): Record<string, unknown> {
   return {
     models: [
-      { slug: "gpt-5.5", display_name: "5.5", priority: 1 },
+      {
+        slug: "gpt-5.5",
+        display_name: "5.5",
+        description: "native direct-tool family",
+        priority: 1,
+        shell_type: "shell_command",
+        visibility: "list",
+        supported_in_api: true,
+        multi_agent_version: "v1",
+        base_instructions: "native direct-tool harness",
+        supported_reasoning_levels: [
+          { effort: "low", description: "Low" },
+          { effort: "medium", description: "Medium" },
+          { effort: "high", description: "High" },
+          { effort: "xhigh", description: "Extra high" },
+        ],
+        tool_mode: null,
+        apply_patch_tool_type: "freeform",
+        context_window: 300_000,
+        max_context_window: 320_000,
+        auto_compact_token_limit: 270_000,
+        comp_hash: "native-compaction-contract",
+      },
       {
         slug: "gpt-5.6-sol",
         display_name: "5.6 Sol",
@@ -53,15 +80,17 @@ describe("native /models augmentation", () => {
     expect(native).toEqual(nativeSnapshot);
     expect(models.slice(0, 3)).toEqual(nativeSnapshot.models as Array<Record<string, unknown>>);
     const web = models.slice(3);
-    expect(web.map(model => model.slug)).toEqual(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
+    expect(web.map(model => model.slug)).toEqual(
+      CHATGPT_WEB_MODEL_ROUTES.map(route => codexModelIdForChatGptWebRoute(route.slug)),
+    );
     expect(web.map(model => model.display_name)).toEqual(CHATGPT_WEB_MODEL_ROUTES.map(route => route.displayName));
     for (const [index, model] of web.entries()) {
       const route = CHATGPT_WEB_MODEL_ROUTES[index]!;
       const limits = resolveChatGptWebContextLimits(route.adapterEffort);
       expect(model).toMatchObject({
-        slug: route.slug,
+        slug: codexModelIdForChatGptWebRoute(route.slug),
         display_name: route.displayName,
-        tool_mode: "code_mode_only",
+        tool_mode: null,
         default_reasoning_level: route.codexEffort,
         supported_reasoning_levels: [{ effort: route.codexEffort, description: route.displayName }],
         multi_agent_version: "v1",
@@ -91,7 +120,9 @@ describe("native /models augmentation", () => {
       .slice(0, 5)
       .map(model => model.slug);
 
-    expect(spawnOverrides).toEqual(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
+    expect(spawnOverrides).toEqual(
+      CHATGPT_WEB_MODEL_ROUTES.map(route => codexModelIdForChatGptWebRoute(route.slug)),
+    );
   });
 
   test("owns only its namespace, is idempotent, and omits Pro-only modes when unavailable", () => {
@@ -105,9 +136,10 @@ describe("native /models augmentation", () => {
     const first = augmentNativeModelCatalog(polluted, config);
     const second = augmentNativeModelCatalog(first, config);
     const models = second.models as Array<Record<string, unknown>>;
-    const web = models.filter(model => String(model.slug).startsWith("chatgpt-web/"));
+    const web = models.filter(model => isChatGptWebCodexModelAlias(String(model.slug)));
     expect(web.map(model => model.slug)).toEqual(
-      CHATGPT_WEB_MODEL_ROUTES.filter(route => !route.requiresPro).map(route => route.slug),
+      CHATGPT_WEB_MODEL_ROUTES.filter(route => !route.requiresPro)
+        .map(route => codexModelIdForChatGptWebRoute(route.slug)),
     );
     expect(web.every(model => model.tool_mode === null)).toBe(true);
     expect(web.every(model => model.apply_patch_tool_type === "freeform")).toBe(true);
@@ -164,28 +196,15 @@ describe("native /models augmentation", () => {
     expect((result.models as Array<Record<string, unknown>>)[0]!.max_context_window).toBe(1_000_000);
   });
 
-  test("uses an available compatible official model when an account exposes a smaller catalog", () => {
+  test("fails closed when the verified direct-tool family is absent from a smaller catalog", () => {
     const native = source();
     const models = native.models as Array<Record<string, unknown>>;
-    models.splice(1, 1);
-    Object.assign(models[1]!, {
-      visibility: "list",
-      supported_in_api: true,
-      tool_mode: "code_mode_only",
-      apply_patch_tool_type: "freeform",
-      supported_reasoning_levels: [{ effort: "high", description: "High" }],
-      shell_type: "shell_command",
-    });
-
-    const result = augmentNativeModelCatalog(native, defaultConfig("full"));
-    const web = (result.models as Array<Record<string, unknown>>)
-      .filter(model => String(model.slug).startsWith("chatgpt-web/"));
-    expect(web.length).toBe(4);
-    expect(web.every(model => model.shell_type === "shell_command")).toBe(true);
-    expect(web.every(model => model.tool_mode === "code_mode_only")).toBe(true);
+    models.splice(0, 1);
+    expect(() => augmentNativeModelCatalog(native, defaultConfig("full")))
+      .toThrow("no verified gpt-5.5 direct custom-freeform apply_patch template");
   });
 
-  test("browser-only keeps native freeform apply_patch metadata and skips an incompatible earlier model", () => {
+  test("browser-only keeps metadata from the verified direct custom-freeform family", () => {
     const native = source();
     const sourceModels = native.models as Array<Record<string, unknown>>;
     Object.assign(sourceModels[0]!, {
@@ -195,26 +214,21 @@ describe("native /models augmentation", () => {
       shell_type: "shell_command",
       tool_mode: null,
       apply_patch_tool_type: "freeform",
-      comp_hash: "read-only-contract",
-      base_instructions: "read-only fallback metadata",
-    });
-    Object.assign(sourceModels[1]!, {
       comp_hash: "3000",
-      base_instructions: "native Codex Harness metadata",
+      base_instructions: "native direct apply_patch metadata",
     });
-
     const result = augmentNativeModelCatalog(native, defaultConfig("browser-only"));
     const web = (result.models as Array<Record<string, unknown>>)
-      .filter(model => String(model.slug).startsWith("chatgpt-web/"));
+      .filter(model => isChatGptWebCodexModelAlias(String(model.slug)));
 
     expect(web).toHaveLength(4);
     expect(web.every(model => model.tool_mode === null)).toBe(true);
     expect(web.every(model => model.apply_patch_tool_type === "freeform")).toBe(true);
     expect(web.every(model => model.comp_hash === "3000")).toBe(true);
-    expect(web.every(model => model.base_instructions === "native Codex Harness metadata")).toBe(true);
+    expect(web.every(model => model.base_instructions === "native direct apply_patch metadata")).toBe(true);
   });
 
-  test("follows official catalog order instead of preferring a named paid-tier model", () => {
+  test("does not let a newer code-mode-only model override the verified direct-tool family", () => {
     const native = source();
     const sourceModels = native.models as Array<Record<string, unknown>>;
     const sol = sourceModels[1]!;
@@ -228,8 +242,8 @@ describe("native /models augmentation", () => {
 
     const result = augmentNativeModelCatalog(native, defaultConfig("full"));
     const web = (result.models as Array<Record<string, unknown>>)
-      .filter(model => String(model.slug).startsWith("chatgpt-web/"));
-    expect(web.every(model => model.shell_type === "terra-shell")).toBe(true);
+      .filter(model => isChatGptWebCodexModelAlias(String(model.slug)));
+    expect(web.every(model => model.shell_type === "shell_command")).toBe(true);
   });
 
   test("fails closed when no official model satisfies the harness contract", () => {
@@ -242,7 +256,7 @@ describe("native /models augmentation", () => {
         tool_mode: "code_mode_only",
         apply_patch_tool_type: "function",
       }],
-    }, defaultConfig("full"))).toThrow("no list-visible, API-supported, tool-capable model");
+    }, defaultConfig("full"))).toThrow("no verified gpt-5.5 direct custom-freeform apply_patch template");
     expect(() => augmentNativeModelCatalog({
       models: [{
         slug: "other",
@@ -252,6 +266,6 @@ describe("native /models augmentation", () => {
         tool_mode: "code_mode_only",
         apply_patch_tool_type: "function",
       }],
-    }, defaultConfig("browser-only"))).toThrow("no list-visible, API-supported, tool-capable model");
+    }, defaultConfig("browser-only"))).toThrow("no verified gpt-5.5 direct custom-freeform apply_patch template");
   });
 });

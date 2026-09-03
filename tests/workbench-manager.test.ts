@@ -13,6 +13,7 @@ import { MissionRecoveryCoordinator } from "../src/workbench/mission/recovery";
 import { AutonomousModeController } from "../src/workbench/autonomous/controller";
 import type { CodexJsonEvent, CodexRunResult, CodexRunner, RunTurnOptions } from "../src/workbench/types";
 import { DurableWorkTurnCoordinator } from "../src/workbench/runtime/durable-work-turn";
+import { ArtifactService } from "../src/workbench/artifacts";
 
 type Script = (options: RunTurnOptions, emit: (event: CodexJsonEvent) => Promise<void>, signal: AbortSignal) => Promise<CodexRunResult>;
 
@@ -274,11 +275,13 @@ describe("ConversationManager", () => {
       return { exitCode: 1, threadId: "thread-durable-failure-gate", stderr: "disconnected", cancelled: false };
     } };
     const durableWorkTurns = new DurableWorkTurnCoordinator(database.sqlite, repository);
+    const artifacts = new ArtifactService(database, join(path, "artifacts"));
     const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(path, "workbench.log")),
-      undefined, recovery, undefined, undefined, undefined, undefined, durableWorkTurns);
+      artifacts, recovery, undefined, undefined, undefined, undefined, durableWorkTurns);
     const conversation = manager.createConversation({ cwd: path, model: "chatgpt-web/high" });
 
-    await manager.submitTurn(conversation.id, "Do not replay this turn after an uncertain provider failure.");
+    await manager.submitTurn(conversation.id,
+      "Generate a Markdown architecture document, but do not replay this turn after an uncertain provider failure.");
     await waitFor(() => manager.activeTurnCount() === 0, 4_000);
 
     expect(runnerCalls).toBe(1);
@@ -287,6 +290,11 @@ describe("ConversationManager", () => {
     expect(database.sqlite.query("SELECT state FROM dispatch_attempts").all()).toEqual([{ state: "SETTLED" }]);
     expect(database.listMessages(conversation.id)
       .some(message => message.metadata.code === "durable_work_turn_recovery_blocked")).toBe(true);
+    expect(database.listArtifacts(conversation.id)).toHaveLength(1);
+    expect(database.listArtifacts(conversation.id)[0]).toMatchObject({
+      status: "failed",
+      verificationStatus: "failed",
+    });
     database.close();
   });
 

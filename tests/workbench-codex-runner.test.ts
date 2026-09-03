@@ -23,7 +23,9 @@ describe("Workbench Codex runner contract", () => {
 
   test("places global sandbox options before exec and reads the prompt from stdin", () => {
     const args = buildCodexArguments(base);
-    expect(args.slice(0, 6)).toEqual(["-m", "chatgpt-web/medium", "-a", "never", "-s", "danger-full-access"]);
+    expect(args.slice(0, 6)).toEqual([
+      "-m", "gpt-5.5-chatgpt-web-medium", "-a", "never", "-s", "danger-full-access",
+    ]);
     expect(args).toContain("exec");
     expect(args.at(-1)).toBe("-");
     expect(args).not.toContain(base.prompt);

@@ -3,6 +3,11 @@ import { join } from "node:path";
 import type { CodexJsonEvent, CodexRunResult, CodexRunner, RunTurnOptions } from "./types";
 import { isolatedCodexHome } from "./paths";
 import { missionRequiresSuccessfulToolOperation } from "./mission/verifier";
+import {
+  codexModelIdForChatGptWebRoute,
+  isChatGptWebCodexModelAlias,
+  isChatGptWebModelSlug,
+} from "../chatgpt-web-models";
 
 const MAX_STDERR_CHARS = 128 * 1024;
 const SUPPORTED_CODEX_VERSION = "0.146.1";
@@ -110,7 +115,9 @@ export function buildCodexArguments(
     throw new Error("modelAutoCompactTokenLimit must be a positive integer");
   }
   return [
-    "-m", options.model,
+    "-m", isChatGptWebModelSlug(options.model) && !isChatGptWebCodexModelAlias(options.model)
+      ? codexModelIdForChatGptWebRoute(options.model)
+      : options.model,
     "-a", "never",
     "-s", sandbox,
     "-C", options.cwd,

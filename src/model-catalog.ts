@@ -2,6 +2,8 @@ import type { AppConfig } from "./config";
 import type { CodexModelContextOverride } from "./codex-integration";
 import {
   availableChatGptWebModelRoutes,
+  codexModelIdForChatGptWebRoute,
+  CHATGPT_WEB_CODEX_MODEL_PREFIX,
   CHATGPT_WEB_MODEL_PREFIX,
   resolveChatGptWebContextLimits,
   type ChatGptWebModelRoute,
@@ -37,12 +39,21 @@ function nativeTemplateCandidate(value: unknown): value is JsonObject {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const model = value as JsonObject;
   const modelSlug = slug(model);
-  if (!modelSlug || modelSlug.startsWith(CHATGPT_WEB_MODEL_PREFIX)) return false;
+  if (!modelSlug || modelSlug.startsWith(CHATGPT_WEB_MODEL_PREFIX)
+    || modelSlug.startsWith(CHATGPT_WEB_CODEX_MODEL_PREFIX)) return false;
   if (model.visibility !== "list" || model.supported_in_api !== true) return false;
   if (!Array.isArray(model.supported_reasoning_levels)) return false;
-  return typeof model.tool_mode === "string"
-    && model.tool_mode.length > 0
+  // The pinned Codex 0.146.1 binary exposes direct custom-freeform apply_patch for this native
+  // family. Newer code-mode-only families do not become equivalent when their metadata is copied.
+  return modelSlug === "gpt-5.5"
+    && (model.tool_mode === undefined || model.tool_mode === null)
     && model.apply_patch_tool_type === "freeform";
+}
+
+export function nativeCatalogSupportsChatGptWebDirectApplyPatch(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const models = (value as JsonObject).models;
+  return Array.isArray(models) && models.some(nativeTemplateCandidate);
 }
 
 function selectNativeTemplate(models: unknown[]): JsonObject {
@@ -50,7 +61,7 @@ function selectNativeTemplate(models: unknown[]): JsonObject {
   const template = candidates[0];
   if (template) return template;
   throw new Error(
-    "Native Codex models response has no list-visible, API-supported, tool-capable model with reasoning metadata",
+    "Native Codex models response has no verified gpt-5.5 direct custom-freeform apply_patch template",
   );
 }
 
@@ -67,7 +78,7 @@ export function buildChatGptWebModel(
   const limits = resolveChatGptWebContextLimits(route.adapterEffort);
   const model: JsonObject = {
     ...structuredClone(template),
-    slug: route.slug,
+    slug: codexModelIdForChatGptWebRoute(route.slug),
     display_name: route.displayName,
     description: route.description,
     input_modalities: ["text", "image"],
@@ -119,7 +130,11 @@ export function augmentNativeModelCatalog(
     throw new Error("Native Codex models response is missing a models array");
   }
   const nativeModels = structuredClone(
-    catalog.models.filter(model => !slug(model)?.startsWith(CHATGPT_WEB_MODEL_PREFIX)),
+    catalog.models.filter(model => {
+      const modelSlug = slug(model);
+      return !modelSlug?.startsWith(CHATGPT_WEB_MODEL_PREFIX)
+        && !modelSlug?.startsWith(CHATGPT_WEB_CODEX_MODEL_PREFIX);
+    }),
   );
   const template = selectNativeTemplate(nativeModels);
   if (contextOverride) {

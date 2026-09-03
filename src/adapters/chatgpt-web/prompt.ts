@@ -111,6 +111,17 @@ export function nativeRelayToolAvailabilityManifest(
   };
 }
 
+/** Actual, post-tool_choice authority used immediately before a Browser Provider dispatch. */
+export function hasActiveCustomFreeformFileChangeTool(parsed: CodexParsedRequest): boolean {
+  const activeNames = new Set(activeNativeRelayToolWireNames(parsed));
+  return (parsed.context.tools ?? []).some(tool => {
+    if (!tool.freeform || tool.namespace) return false;
+    const name = tool.name.toLowerCase();
+    return (name === "apply_patch" || name === "file_change")
+      && activeNames.has(namespacedToolName(tool.namespace, tool.name));
+  });
+}
+
 const RETIRED_TURN_HANDLE = /\b(turn|binding)_[A-Za-z0-9_-]{24,}/g;
 
 /**

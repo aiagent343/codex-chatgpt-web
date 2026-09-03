@@ -374,12 +374,12 @@ test("health proves that Codex received a successful augmented model catalog", a
   const server = startServer(config, {
     fetchUpstream: async () => Response.json({
       models: [{
-        slug: "gpt-5.6-sol",
-        display_name: "5.6 Sol",
+        slug: "gpt-5.5",
+        display_name: "5.5",
         visibility: "list",
         supported_in_api: true,
         supported_reasoning_levels: [],
-        tool_mode: "code_mode_only",
+        tool_mode: null,
         apply_patch_tool_type: "freeform",
       }],
     }),
@@ -438,6 +438,8 @@ test("a transient native catalog failure reuses only the current generation's ve
             supported_in_api: true,
             supported_reasoning_levels: [{ effort: "medium", description: "Medium" }],
             tool_mode: null,
+            apply_patch_tool_type: "freeform",
+            comp_hash: "3000",
           },
           {
             slug: "gpt-5.6-sol",
@@ -462,7 +464,7 @@ test("a transient native catalog failure reuses only the current generation's ve
     expect(first.status).toBe(200);
     expect(first.headers.get("x-codex-model-catalog-source")).toBe("upstream");
     const firstModels = (await first.json() as { models: Array<Record<string, unknown>> }).models;
-    expect(firstModels.find(model => model.slug === "chatgpt-web/high")).toMatchObject({
+    expect(firstModels.find(model => model.slug === "gpt-5.5-chatgpt-web-high")).toMatchObject({
       tool_mode: null,
       apply_patch_tool_type: "freeform",
       comp_hash: "3000",
@@ -472,7 +474,7 @@ test("a transient native catalog failure reuses only the current generation's ve
     expect(second.status).toBe(200);
     expect(second.headers.get("x-codex-model-catalog-source")).toBe("last-known-good");
     expect((await second.json() as { models: Array<Record<string, unknown>> }).models
-      .find(model => model.slug === "chatgpt-web/high")).toMatchObject({
+      .find(model => model.slug === "gpt-5.5-chatgpt-web-high")).toMatchObject({
         tool_mode: null,
         apply_patch_tool_type: "freeform",
         comp_hash: "3000",
@@ -498,12 +500,12 @@ test("catalog admission and cache fail closed before a valid tool-capable catalo
     fetchUpstream: async () => upstreamState === "authenticated"
       ? Response.json({
         models: [{
-          slug: "gpt-5.6-sol",
-          display_name: "5.6 Sol",
+          slug: "gpt-5.5",
+          display_name: "5.5",
           visibility: "list",
           supported_in_api: true,
           supported_reasoning_levels: [{ effort: "high", description: "High" }],
-          tool_mode: "code_mode_only",
+          tool_mode: null,
           apply_patch_tool_type: "freeform",
         }],
       })
@@ -599,12 +601,12 @@ test("health does not let a cached successful catalog mask missing browser authe
   const server = startServer(config, {
     fetchUpstream: async () => Response.json({
       models: [{
-        slug: "gpt-5.6-sol",
-        display_name: "5.6 Sol",
+        slug: "gpt-5.5",
+        display_name: "5.5",
         visibility: "list",
         supported_in_api: true,
         supported_reasoning_levels: [],
-        tool_mode: "code_mode_only",
+        tool_mode: null,
         apply_patch_tool_type: "freeform",
       }],
     }),

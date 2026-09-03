@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   availableChatGptWebModelRoutes,
   backendModelIdForChatGptWebRoute,
+  codexModelIdForChatGptWebRoute,
   CHATGPT_WEB_BACKEND_MODEL,
   CHATGPT_WEB_FALLBACK_BACKEND_MODEL,
   CHATGPT_WEB_MODEL_ROUTES,
@@ -37,6 +38,8 @@ describe("fixed ChatGPT Web model routes", () => {
       .toEqual(new Set([CHATGPT_WEB_BACKEND_MODEL, CHATGPT_WEB_FALLBACK_BACKEND_MODEL]));
     expect(backendModelIdForChatGptWebRoute("chatgpt-web/high")).toBe(CHATGPT_WEB_BACKEND_MODEL);
     expect(backendModelIdForChatGptWebRoute("chatgpt-web/gpt-5.5")).toBe(CHATGPT_WEB_FALLBACK_BACKEND_MODEL);
+    expect(codexModelIdForChatGptWebRoute("chatgpt-web/high")).toBe("gpt-5.5-chatgpt-web-high");
+    expect(requireChatGptWebModelRoute("gpt-5.5-chatgpt-web-high", false).slug).toBe("chatgpt-web/high");
   });
 
   test("exposes only Plus-eligible routes without the Pro account capability", () => {

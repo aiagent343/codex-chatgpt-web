@@ -4,6 +4,7 @@ import {
   CHATGPT_WEB_MODEL_PRIORITY,
 } from "../src/model-catalog";
 import { CHATGPT_WEB_MODEL_ROUTES, resolveChatGptWebContextLimits } from "../src/chatgpt-web-models";
+import { codexModelIdForChatGptWebRoute } from "../src/chatgpt-web-models";
 import { modelsRequest } from "../src/server";
 
 test("proxies official /models auth and query, then appends the fixed ChatGPT Web models", async () => {
@@ -17,12 +18,12 @@ test("proxies official /models auth and query, then appends the fixed ChatGPT We
     upstream = input;
     return Response.json({
       models: [{
-        slug: "gpt-5.6-sol",
-        display_name: "5.6 Sol",
+        slug: "gpt-5.5",
+        display_name: "5.5",
         visibility: "list",
         supported_in_api: true,
         supported_reasoning_levels: [],
-        tool_mode: "code_mode_only",
+        tool_mode: null,
         apply_patch_tool_type: "freeform",
       }],
     }, { headers: { etag: "native-etag" } });
@@ -44,12 +45,8 @@ test("proxies official /models auth and query, then appends the fixed ChatGPT We
     }>;
   };
   expect(body.models.map(model => model.slug)).toEqual([
-    "gpt-5.6-sol",
-    "chatgpt-web/light",
-    "chatgpt-web/medium",
-    "chatgpt-web/high",
-    "chatgpt-web/gpt-5.5",
-    "chatgpt-web/extra-high",
+    "gpt-5.5",
+    ...CHATGPT_WEB_MODEL_ROUTES.map(route => codexModelIdForChatGptWebRoute(route.slug)),
   ]);
   expect(body.models[0]!.max_context_window).toBe(371_851);
   for (const [index, model] of body.models.slice(1).entries()) {

@@ -14,10 +14,15 @@ import { providerConfig } from "./config";
 import { AsyncEventQueue } from "./event-queue";
 import { readJsonRequestBody } from "./http-body";
 import { httpStatusFromTerminalError } from "./lib/errors";
-import { augmentNativeModelCatalog } from "./model-catalog";
+import {
+  augmentNativeModelCatalog,
+  nativeCatalogSupportsChatGptWebDirectApplyPatch,
+} from "./model-catalog";
+import { hasActiveCustomFreeformFileChangeTool } from "./adapters/chatgpt-web/prompt";
 import { readCodexModelContextOverride, type CodexModelContextOverride } from "./codex-integration";
 import {
   isChatGptWebModelSlug,
+  isChatGptWebCodexModelAlias,
   requireChatGptWebModelRoute,
   type ChatGptWebModelRoute,
 } from "./chatgpt-web-models";
@@ -370,6 +375,19 @@ export async function responseRequest(
     parsed.context.messages.push({ role: "user", content: COMPACT_PROMPT, timestamp: Date.now() });
   }
 
+  // The compatibility alias is used only by the nested Codex Harness. Before any Browser-side
+  // physical send, prove that this exact request's post-tool_choice surface still contains the
+  // native custom-freeform file tool. Catalog metadata and a tool count are not execution proof.
+  if (!compaction && typeof requestedModel === "string"
+    && isChatGptWebCodexModelAlias(requestedModel)
+    && !hasActiveCustomFreeformFileChangeTool(parsed)) {
+    return formatErrorResponse(
+      409,
+      "codex_active_custom_freeform_apply_patch_unavailable",
+      "The actual Codex turn does not expose an active custom-freeform apply_patch/file_change tool; Browser dispatch was refused.",
+    );
+  }
+
   const adapter = adapterFactory(providerConfig(config));
   const requestId = `req_${randomUUID().replaceAll("-", "")}`;
   const responseId = `resp_${randomUUID().replaceAll("-", "")}`;
@@ -609,7 +627,7 @@ export function startServer(
           model_catalog_tool_capable: lastModelCatalogHttpStatus !== null
             && lastModelCatalogHttpStatus >= 200
             && lastModelCatalogHttpStatus < 300
-            && Boolean(modelCatalogCache.nativeCatalog),
+            && nativeCatalogSupportsChatGptWebDirectApplyPatch(modelCatalogCache.nativeCatalog),
           model_catalog_source: lastModelCatalogSource,
           model_catalog_fallback_count: modelCatalogFallbackCount,
           last_model_catalog_http_status: lastModelCatalogHttpStatus,
