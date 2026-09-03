@@ -20,20 +20,59 @@ export type NativeToolDecision =
   | { type: "final"; content: string }
   | { type: "tool_calls"; requests: NativeToolRelayRequest[] };
 
+export function activeNativeRelayToolWireNames(parsed: CodexParsedRequest): string[] {
+  const tools = parsed.context.tools ?? [];
+  const choice = parsed.options.toolChoice;
+  if (choice === "none") return [];
+  if (choice && typeof choice === "object" && "name" in choice) {
+    const required = resolveToolChoiceWireName(tools, choice.name);
+    return tools
+      .map(tool => namespacedToolName(tool.namespace, tool.name))
+      .filter(name => name === required);
+  }
+  if (isAllowedToolChoice(choice)) {
+    const allowed = new Set(choice.allowedTools);
+    return tools
+      .filter(tool => toolAllowedByChoice(tool, allowed))
+      .map(tool => namespacedToolName(tool.namespace, tool.name));
+  }
+  return tools.map(tool => namespacedToolName(tool.namespace, tool.name));
+}
+
 /**
  * A native-relay FINAL cannot truthfully claim that the current response has no local tools: the
  * branch is entered only when Codex supplied a non-empty tool schema and the outer harness is
- * waiting to execute the semantic decision. Match only blanket current-environment denials, not a
- * specific Tool Result such as access denied or an unavailable executable.
+ * waiting to execute the semantic decision. Match only blanket current-environment denials or a
+ * denial of a tool that is provably active under tool_choice, not a policy refusal or a specific
+ * Tool Result such as access denied or an unavailable executable.
  */
-export function nativeRelayFinalDeniesActiveToolCapability(content: string): boolean {
+export function nativeRelayFinalDeniesActiveToolCapability(
+  content: string,
+  parsed?: CodexParsedRequest,
+): boolean {
   const normalized = content.replace(/\s+/g, " ").trim();
+  const clauses = normalized.split(
+    /[。；\n]|，(?:而|但|不过|然而)|,\s*(?:but|while|whereas)\b/i,
+  );
   const chineseCurrentEnvironmentDenial = /(?:当前|本轮|本会话|当前回复)(?:的)?(?:环境|会话|响应)[^。；\n]{0,120}(?:没有|未提供|不具备|无法|不能|缺少)[^。；\n]{0,120}(?:本地(?:执行)?环境|本地(?:文件|工具|命令|shell)|shell|文件访问工具|工具访问|访问权限)/i;
   const chineseMissingLocalRuntime = /(?:没有|缺少|未提供)[^。；\n]{0,80}(?:可执行的|实际的|能够直接访问并修改的)?(?:本地执行环境|本地工具环境|文件访问工具)/i;
   const englishCurrentEnvironmentDenial = /(?:current|this)\s+(?:response\s+)?(?:environment|session|turn)[^.\n]{0,140}(?:has no|does not (?:have|provide)|lacks|cannot|can't|is unable to)[^.\n]{0,140}(?:local (?:shell|file|tool|command|execution|computer)|shell access|file access|tool access)/i;
-  return chineseCurrentEnvironmentDenial.test(normalized)
-    || chineseMissingLocalRuntime.test(normalized)
-    || englishCurrentEnvironmentDenial.test(normalized);
+  const chineseCurrentToolListDenial = /(?:当前|本轮|本会话|当前回复)[^。；\n]{0,80}(?:可用)?工具(?:列表)?(?:中)?[^。；\n]{0,80}(?:没有|不含|未列出|未提供|缺少|不可用)[^。；\n]{0,160}(?:工具|file_change|apply_patch|shell_command|exec_command)/i;
+  const englishCurrentToolListDenial = /(?:current|this)\s+(?:turn|response|session)?[^.\n]{0,80}(?:available\s+)?tool(?:\s+list)?[^.\n]{0,80}(?:does not include|doesn't include|has no|lacks|omits|is unavailable)[^.\n]{0,160}(?:tool|file_change|apply_patch|shell_command|exec_command)/i;
+  const blanketDenial = clauses.some(clause => chineseCurrentEnvironmentDenial.test(clause)
+    || chineseMissingLocalRuntime.test(clause)
+    || englishCurrentEnvironmentDenial.test(clause));
+  const currentToolListDenialClauses = clauses.filter(clause =>
+    chineseCurrentToolListDenial.test(clause) || englishCurrentToolListDenial.test(clause));
+  const currentToolListDenial = currentToolListDenialClauses.length > 0;
+  if (!parsed) return blanketDenial || currentToolListDenial;
+
+  const activeNames = activeNativeRelayToolWireNames(parsed);
+  if (activeNames.length === 0) return false;
+  if (blanketDenial) return true;
+  if (!currentToolListDenial) return false;
+  return activeNames.some(name => currentToolListDenialClauses
+    .some(clause => clause.toLowerCase().includes(name.toLowerCase())));
 }
 
 export class NativeToolRelayInvalidJsonError extends Error {

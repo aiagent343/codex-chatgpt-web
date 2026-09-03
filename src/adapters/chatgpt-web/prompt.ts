@@ -1,7 +1,15 @@
-import { namespacedToolName, type CodexAssistantContentPart, type CodexContentPart, type CodexMessage, type CodexParsedRequest } from "../../types";
+import { createHash } from "node:crypto";
+import {
+  namespacedToolName,
+  type CodexAssistantContentPart,
+  type CodexContentPart,
+  type CodexMessage,
+  type CodexParsedRequest,
+} from "../../types";
 import { isOnePixelPngDataUrl, isReadableCompactionSummaryText } from "../../responses/compaction";
 import { resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
 import { nativeRelayFrameMarkers } from "./native-relay-frame";
+import { activeNativeRelayToolWireNames } from "./native-tool-decision";
 
 export interface ChatGptWebPromptImage {
   ref: string;
@@ -21,6 +29,86 @@ export interface ChatGptWebContextTransport {
   originalContextChars: number;
   finalContextChars: number;
   compactedToolResults: number;
+}
+
+export interface NativeRelayToolAvailabilityManifest {
+  version: 1;
+  frameVersion: 4;
+  relayNonce: string;
+  toolCount: number;
+  activeToolCount: number;
+  fullToolSchemaSha256: string;
+  detailedSchemaLocation: "codex_context_json.tools";
+  activeTools: Array<{
+    name: string;
+    kind: "function" | "tool_search" | "custom_freeform";
+    description?: string;
+    parameters?: Record<string, unknown>;
+    inputContract?: "OBJECT.input=STRING_RAW";
+    grammar?: { begin: "*** Begin Patch"; end: "*** End Patch" };
+  }>;
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    return `{${Object.entries(value as Record<string, unknown>)
+      .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+      .map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+/**
+ * Produce an explicit, controller-derived view of the tools that the Browser Provider may select.
+ * The full schemas remain in codex_context_json.tools; this bounded manifest makes availability and
+ * custom-freeform semantics unambiguous without granting the Browser any local execution ability.
+ */
+export function nativeRelayToolAvailabilityManifest(
+  parsed: CodexParsedRequest,
+  relayNonce: string,
+): NativeRelayToolAvailabilityManifest {
+  const tools = (parsed.context.tools ?? []).map(tool => ({
+    name: namespacedToolName(tool.namespace, tool.name),
+    description: tool.description,
+    parameters: tool.parameters,
+    ...(tool.strict !== undefined ? { strict: tool.strict } : {}),
+    ...(tool.freeform ? { freeform: true } : {}),
+    ...(tool.toolSearch ? { toolSearch: true } : {}),
+  }));
+  const activeNames = new Set(activeNativeRelayToolWireNames(parsed));
+  const activeTools = (parsed.context.tools ?? [])
+    .filter(tool => activeNames.has(namespacedToolName(tool.namespace, tool.name)))
+    .map(tool => {
+      const name = namespacedToolName(tool.namespace, tool.name);
+      if (tool.freeform) {
+        return {
+          name,
+          kind: "custom_freeform" as const,
+          description: tool.description,
+          parameters: tool.parameters,
+          inputContract: "OBJECT.input=STRING_RAW" as const,
+          ...(tool.name.toLowerCase() === "apply_patch"
+            ? { grammar: { begin: "*** Begin Patch" as const, end: "*** End Patch" as const } }
+            : {}),
+        };
+      }
+      return {
+        name,
+        kind: tool.toolSearch ? "tool_search" as const : "function" as const,
+      };
+    });
+  return {
+    version: 1,
+    frameVersion: 4,
+    relayNonce,
+    toolCount: tools.length,
+    activeToolCount: activeTools.length,
+    fullToolSchemaSha256: createHash("sha256").update(canonicalJson(tools)).digest("hex"),
+    detailedSchemaLocation: "codex_context_json.tools",
+    activeTools,
+  };
 }
 
 const RETIRED_TURN_HANDLE = /\b(turn|binding)_[A-Za-z0-9_-]{24,}/g;
@@ -222,6 +310,9 @@ export function compileChatGptWebPrompt(
       ...(tool.freeform ? { freeform: true } : {}),
     }))
     : undefined;
+  const toolAvailability = relayEnabled
+    ? nativeRelayToolAvailabilityManifest(parsed, nativeRelayNonce!)
+    : undefined;
   const envelope = {
     version: 3,
     system,
@@ -326,6 +417,11 @@ export function compileChatGptWebPrompt(
       "</codex_transport_resume>",
     ];
   const contextTransport = [
+    ...(toolAvailability ? [
+      "<codex_native_tool_availability_json>",
+      JSON.stringify(toolAvailability),
+      "</codex_native_tool_availability_json>",
+    ] : []),
     "<codex_context_json>",
     envelopeJson,
     "</codex_context_json>",
@@ -421,7 +517,7 @@ export function compileNativeRelayCapabilityCorrectionPrompt(
   const instruction = [
     "<native_relay_capability_correction>",
     `Protocol correction attempt ${retryAttempt}. The preceding FINAL contradicted the active Codex relay by claiming that local tools or local execution were unavailable.`,
-    "codex_context_json.tools is non-empty and every listed tool is callable now through the outer Codex harness, even though it is not installed as a ChatGPT plugin.",
+    "Every tool named in codex_native_tool_availability_json.activeTools is callable now through the outer Codex harness, even though it is not installed as a ChatGPT plugin. Its exact detailed schema remains in codex_context_json.tools.",
     "Re-evaluate the same complete Codex task context. If unfinished work requires a listed tool, return a nonce-framed TOOL_CALL decision. Return FINAL only when the task is actually complete from authoritative evidence or when a real Tool Result establishes a specific blocker.",
     "Do not repeat the capability-denial claim, do not mention the transport manifest, and do not choose a command or strategy merely because of this correction.",
     `Use only the new nonce ${nativeRelayNonce} and return exactly one complete framed envelope.`,

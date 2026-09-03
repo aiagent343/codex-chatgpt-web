@@ -33,7 +33,7 @@ import { resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model
 import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt,
   compileNativeRelayCapabilityCorrectionPrompt, compileNativeRelayRegenerationPrompt,
   compileNativeRelayPatchStrategyCorrectionPrompt, compileNativeRelayPowerShellSyntaxCorrectionPrompt,
-  compilePostToolContinuationRecoveryPrompt } from "./prompt";
+  compilePostToolContinuationRecoveryPrompt, nativeRelayToolAvailabilityManifest } from "./prompt";
 import { TurnBroker, type BrokerToolRequest, type BrokerToolResult } from "./turn-broker";
 import { ChatGptBrowserProgressFeed, ChatGptNativeRelayRuns, ChatGptTextFeed, ChatGptTraceFeed, chatGptCompactionSourceExecutionKey, chatGptNativeRelayExecutionKey, chatGptTurnExecutionKey, chatGptTurnSessions, type ChatGptBrowserOutcome, type ChatGptTraceEvent, type ChatGptTurnRuntime, type ChatGptTurnSession } from "./turn-execution";
 import { estimateChatGptWebUsage } from "./usage";
@@ -692,7 +692,7 @@ export function createChatGptWebAdapter(
                 }
                 if (decision.type === "final"
                   && (parsed.context.tools?.length ?? 0) > 0
-                  && nativeRelayFinalDeniesActiveToolCapability(decision.content)) {
+                  && nativeRelayFinalDeniesActiveToolCapability(decision.content, parsed)) {
                   const contradiction = {
                     traceId,
                     browserTurnId,
@@ -998,10 +998,17 @@ export function createChatGptWebAdapter(
         const entry = run.entry;
 
         if (run.created) {
+          const availability = nativeRelayToolAvailabilityManifest(
+            parsed,
+            "00000000000000000000000000000000",
+          );
           console.info(
             `[chatgpt-web] native Responses tool relay start`
             + ` trace=${traceId}`
-            + ` tools=${parsed.context.tools?.length ?? 0}`,
+            + ` tools=${availability.toolCount}`
+            + ` activeTools=${availability.activeToolCount}`
+            + ` customFreeform=${availability.activeTools.filter(tool => tool.kind === "custom_freeform").length}`
+            + ` toolSchemaSha256=${availability.fullToolSchemaSha256}`,
           );
         }
         else {

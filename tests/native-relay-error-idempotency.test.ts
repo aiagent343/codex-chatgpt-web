@@ -1289,9 +1289,57 @@ test("blanket local-tool capability denial is corrected once and reaches a real 
     await adapter.runTurn!(nativeRelayRequest(), { headers: new Headers() }, event => events.push(event));
     expect(prompts).toHaveLength(2);
     expect(prompts[1]).toContain("native_relay_capability_correction");
-    expect(prompts[1]).toContain("every listed tool is callable now through the outer Codex harness");
+    expect(prompts[1]).toContain("codex_native_tool_availability_json.activeTools is callable now through the outer Codex harness");
     expect(events.find(event => event.type === "tool_call_start")).toMatchObject({ name: "exec_command" });
     expect(events.some(event => event.type === "text_delta")).toBe(false);
+  } finally {
+    chatGptNativeRelayRuns.clear();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+test("exact frozen R0C r7 current-tool-list denial is corrected once into one apply_patch request", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://native-relay-r7-capability-correction-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  const prompts: string[] = [];
+  const patch = "*** Begin Patch\n*** Add File: r7-availability.md\n+available\n*** End Patch";
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    const prepared = await turn.prepare();
+    prompts.push(prepared.text);
+    prepared.release();
+    if (prompts.length === 1) {
+      return frameForPrompt(prepared.text, { decision: "final", content:
+        "无法完成：本轮可用工具列表中没有 `file_change`/`apply_patch` 文件变更工具，而原始目标明确禁止使用 `shell_command`/`exec_command`。因此我未执行任何文件变更或其他副作用，也不能声称目标文件已成功创建。" });
+    }
+    return frameForPrompt(prepared.text, {
+      decision: "tool_call",
+      calls: [{ name: "apply_patch", arguments: { input: patch } }],
+    });
+  };
+  const events: AdapterEvent[] = [];
+  try {
+    await createChatGptWebAdapter(provider).runTurn!(
+      nativeApplyPatchRequest(),
+      { headers: new Headers() },
+      event => events.push(event),
+    );
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0]).toContain("<codex_native_tool_availability_json>");
+    expect(prompts[0]).toContain('"name":"apply_patch","kind":"custom_freeform"');
+    expect(prompts[1]).toContain("native_relay_capability_correction");
+    expect(events.filter(event => event.type === "tool_call_start")).toHaveLength(1);
+    expect(events.find(event => event.type === "tool_call_start")).toMatchObject({ name: "apply_patch" });
+    const delta = events.find(
+      (event): event is Extract<AdapterEvent, { type: "tool_call_delta" }> => event.type === "tool_call_delta",
+    );
+    expect(JSON.parse(delta!.arguments)).toEqual({ input: patch });
+    expect(events.filter(event => event.type === "text_delta")).toHaveLength(0);
+    expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "tool_use", endTurn: false });
   } finally {
     chatGptNativeRelayRuns.clear();
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
@@ -1305,6 +1353,40 @@ test("capability denial detector ignores a specific authoritative Tool Result bl
   expect(nativeRelayFinalDeniesActiveToolCapability(
     "当前环境未提供 Codex 上下文中声明的本地 shell/文件访问工具。",
   )).toBe(true);
+
+  const exactR7 = "无法完成：本轮可用工具列表中没有 `file_change`/`apply_patch` 文件变更工具，而原始目标明确禁止使用 `shell_command`/`exec_command`。因此我未执行任何文件变更或其他副作用，也不能声称目标文件已成功创建。";
+  const patchRequest = nativeApplyPatchRequest();
+  expect(nativeRelayFinalDeniesActiveToolCapability(exactR7, patchRequest)).toBe(true);
+
+  const absent = nativeRelayRequest();
+  expect(nativeRelayFinalDeniesActiveToolCapability(exactR7, absent)).toBe(false);
+
+  patchRequest.options.toolChoice = "none";
+  expect(nativeRelayFinalDeniesActiveToolCapability(exactR7, patchRequest)).toBe(false);
+
+  const allowedAway = nativeApplyPatchRequest();
+  allowedAway.context.tools!.push({
+    name: "exec_command",
+    description: "Run a command",
+    parameters: { type: "object" },
+  });
+  allowedAway.options.toolChoice = { allowedTools: ["exec_command"], mode: "auto" };
+  expect(nativeRelayFinalDeniesActiveToolCapability(exactR7, allowedAway)).toBe(false);
+
+  const englishDenial = "The current available tool list does not include apply_patch.";
+  expect(nativeRelayFinalDeniesActiveToolCapability(englishDenial, nativeApplyPatchRequest())).toBe(true);
+
+  expect(nativeRelayFinalDeniesActiveToolCapability(
+    "I will not call apply_patch because the current policy forbids file changes.",
+    nativeApplyPatchRequest(),
+  )).toBe(false);
+  expect(nativeRelayFinalDeniesActiveToolCapability(
+    "I cannot complete the request safely without changing files.",
+    nativeApplyPatchRequest(),
+  )).toBe(false);
+
+  const specificResult = "apply_patch 已调用，但 Tool Result 明确返回此目标文件不可用。";
+  expect(nativeRelayFinalDeniesActiveToolCapability(specificResult, nativeApplyPatchRequest())).toBe(false);
 });
 
 test("a uniquely recoverable completed relay frame dispatches one tool without regeneration", async () => {

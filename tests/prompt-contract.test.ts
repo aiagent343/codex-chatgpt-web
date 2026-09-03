@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { compileChatGptWebPrompt } from "../src/adapters/chatgpt-web/prompt";
 import { CHATGPT_WEB_MODEL_ID } from "../src/adapters/chatgpt-web/model";
+import { parseRequest } from "../src/responses/parser";
 import type { CodexParsedRequest } from "../src/types";
 
 function request(reasoning: "low" | "high" | "max"): CodexParsedRequest {
@@ -106,6 +107,100 @@ test("native relay gives freeform apply_patch its exact structural grammar", () 
   expect(compiled.text).toContain("the first line is *** Begin Patch");
   expect(compiled.text).toContain("the final line is *** End Patch");
   expect(compiled.text).toContain("Never send an empty patch or a prose-only hunk");
+
+  const manifestText = compiled.text.match(
+    /<codex_native_tool_availability_json>\n([^\n]+)\n<\/codex_native_tool_availability_json>/,
+  )?.[1];
+  expect(manifestText).toBeDefined();
+  const manifest = JSON.parse(manifestText!) as Record<string, any>;
+  expect(manifest).toMatchObject({
+    version: 1,
+    frameVersion: 4,
+    relayNonce: "0123456789abcdef0123456789abcdef",
+    toolCount: 1,
+    activeToolCount: 1,
+    detailedSchemaLocation: "codex_context_json.tools",
+    activeTools: [{
+      name: "apply_patch",
+      kind: "custom_freeform",
+      description: "Patch files",
+      parameters: {},
+      inputContract: "OBJECT.input=STRING_RAW",
+      grammar: { begin: "*** Begin Patch", end: "*** End Patch" },
+    }],
+  });
+  expect(manifest.fullToolSchemaSha256).toMatch(/^[a-f0-9]{64}$/);
+  expect(compiled.text.indexOf("<codex_native_tool_availability_json>"))
+    .toBeLessThan(compiled.text.indexOf("<codex_context_json>"));
+});
+
+test("native relay availability manifest respects tool_choice none without hiding the detailed schema", () => {
+  const relay = request("high");
+  relay.context.tools = [{ name: "apply_patch", description: "Patch files", parameters: {}, freeform: true }];
+  relay.options.toolChoice = "none";
+  const compiled = compileChatGptWebPrompt(
+    relay,
+    { localToolsEnabled: false, proAvailable: true },
+    undefined,
+    true,
+    "fedcba9876543210fedcba9876543210",
+  );
+  const manifestText = compiled.text.match(
+    /<codex_native_tool_availability_json>\n([^\n]+)\n<\/codex_native_tool_availability_json>/,
+  )?.[1];
+  const manifest = JSON.parse(manifestText!) as Record<string, any>;
+  expect(manifest).toMatchObject({ toolCount: 1, activeToolCount: 0, activeTools: [] });
+  expect(compiled.text).toContain('"tools":[{"name":"apply_patch"');
+  expect(compiled.text).toContain('"tool_choice":"none"');
+});
+
+test("App Server custom tool projects byte-exact freeform availability into the Browser prompt", () => {
+  const parsed = parseRequest({
+    model: CHATGPT_WEB_MODEL_ID,
+    stream: true,
+    input: "Create the requested file with apply_patch.",
+    tools: [{
+      type: "custom",
+      name: "apply_patch",
+      description: "Apply an exact native patch",
+      format: { type: "grammar", syntax: "lark", definition: "start: /[\\s\\S]+/" },
+    }],
+    tool_choice: { type: "custom", name: "apply_patch" },
+  });
+  expect(parsed.context.tools).toEqual([{
+    name: "apply_patch",
+    description: "Apply an exact native patch",
+    parameters: {
+      type: "object",
+      properties: { input: { type: "string", description: expect.any(String) } },
+      required: ["input"],
+    },
+    freeform: true,
+  }]);
+
+  const compiled = compileChatGptWebPrompt(
+    parsed,
+    { localToolsEnabled: false, proAvailable: true },
+    undefined,
+    true,
+    "00112233445566778899aabbccddeeff",
+  );
+  const manifestText = compiled.text.match(
+    /<codex_native_tool_availability_json>\n([^\n]+)\n<\/codex_native_tool_availability_json>/,
+  )?.[1];
+  const manifest = JSON.parse(manifestText!) as Record<string, any>;
+  expect(manifest).toMatchObject({
+    toolCount: 1,
+    activeToolCount: 1,
+    activeTools: [{
+      name: "apply_patch",
+      kind: "custom_freeform",
+      description: "Apply an exact native patch",
+      inputContract: "OBJECT.input=STRING_RAW",
+      grammar: { begin: "*** Begin Patch", end: "*** End Patch" },
+    }],
+  });
+  expect(compiled.text).toContain('"tool_choice":{"name":"apply_patch"}');
 });
 
 test("compaction prompts are isolated summarization turns without local or native tool instructions", () => {
