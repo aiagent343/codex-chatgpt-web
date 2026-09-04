@@ -391,10 +391,14 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
         if (req.method === "GET" && url.pathname === "/assets/tool-view.js") {
           return new Response(readFileSync(join(assets, "tool-view.js")), { headers: securityHeaders("text/javascript; charset=utf-8") });
         }
+        if (req.method === "GET" && url.pathname === "/assets/mission-state.js") {
+          return new Response(readFileSync(join(assets, "mission-state.js")), { headers: securityHeaders("text/javascript; charset=utf-8") });
+        }
         if (req.method === "GET" && url.pathname === "/assets/styles.css") {
           return new Response(readFileSync(join(assets, "styles.css")), { headers: securityHeaders("text/css; charset=utf-8") });
         }
         if (req.method === "GET" && url.pathname === "/api/bootstrap") {
+          const activeConversationId = manager.activeConversationId();
           return json({
             version: VERSION,
             host,
@@ -409,7 +413,8 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
             })),
             efforts: ["low", "medium", "high", "xhigh", "ultra"],
             limits: WORKBENCH_LIMITS,
-            activeConversationId: manager.activeConversationId(),
+            activeConversationId,
+            activeMission: activeConversationId ? manager.missionState(activeConversationId) : null,
             autonomousEngineerMode: manager.autonomousEngineerModeEnabled(),
             maintenance: database.latestMaintenanceProgress(),
             health: health(),

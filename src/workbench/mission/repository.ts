@@ -204,6 +204,33 @@ export class MissionRepository {
   latestMissionForConversation(conversationId: string): MissionRecord | null {
     return this.listMissionsForConversation(conversationId).at(-1) ?? null;
   }
+  missionLeaseVisibility(missionId: string, at = new Date()): {
+    leaseActive: boolean;
+    threadLeaseActive: boolean | null;
+    threadLeaseExpiresAt: string | null;
+  } {
+    const row = this.database.sqlite.query(`SELECT
+      CASE WHEN m.owner_instance_id IS NOT NULL AND m.lease_expires_at IS NOT NULL
+        AND datetime(m.lease_expires_at) > datetime(?) THEN 1 ELSE 0 END AS lease_active,
+      CASE WHEN tl.thread_id IS NULL THEN NULL
+        WHEN tl.mission_id=m.id AND tl.owner_instance_id=m.owner_instance_id
+          AND tl.fence_token=m.fencing_token AND tl.lease_expires_at IS NOT NULL
+          AND datetime(tl.lease_expires_at) > datetime(?) THEN 1 ELSE 0 END AS thread_lease_active,
+      tl.lease_expires_at AS thread_lease_expires_at
+      FROM missions m
+      LEFT JOIN mission_thread_leases tl ON tl.mission_id=m.id
+      WHERE m.id=? LIMIT 1`).get(at.toISOString(), at.toISOString(), missionId) as {
+        lease_active: number;
+        thread_lease_active: number | null;
+        thread_lease_expires_at: string | null;
+      } | null;
+    if (!row) throw new MissionRuntimeError("Mission not found", "not_found");
+    return {
+      leaseActive: row.lease_active === 1,
+      threadLeaseActive: row.thread_lease_active === null ? null : row.thread_lease_active === 1,
+      threadLeaseExpiresAt: row.thread_lease_expires_at,
+    };
+  }
   getMissionControl(missionId: string): MissionControlRecord | null {
     const row = this.database.sqlite.query("SELECT * FROM mission_controls WHERE mission_id=?").get(missionId) as any;
     return row ? controlFromRow(row) : null;

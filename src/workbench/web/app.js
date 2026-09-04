@@ -1,4 +1,5 @@
 import { pairToolMessages, toolView } from "./tool-view.js";
+import { missionSnapshotIsNewer } from "./mission-state.js";
 
 const csrf = document.querySelector('meta[name="workbench-csrf"]').content;
 const byId = (id) => document.getElementById(id);
@@ -134,10 +135,11 @@ function renderMission() {
   const panel = byId("mission-control");
   panel.classList.toggle("hidden", !mission);
   if (!mission) return;
-  const status = MISSION_LABELS[mission.status] || mission.status;
+  const stale = mission.activity === "STALE";
+  const status = stale ? "等待恢复" : MISSION_LABELS[mission.status] || mission.status;
   const badge = byId("mission-status");
   badge.textContent = mission.pauseRequested && mission.status !== "PAUSED" ? "暂停等待安全边界" : status;
-  badge.className = `mission-status ${mission.pauseRequested && mission.status !== "PAUSED" ? "pause-pending" : mission.status.toLowerCase()}`;
+  badge.className = `mission-status ${mission.pauseRequested && mission.status !== "PAUSED" ? "pause-pending" : stale ? "stale" : mission.status.toLowerCase()}`;
   byId("mission-action").textContent = mission.pauseRequested && mission.status !== "PAUSED"
     ? "暂停请求已提交，等待当前操作到达安全检查点"
     : mission.currentAction || status;
@@ -149,7 +151,7 @@ function renderMission() {
   byId("mission-progress").textContent = progressAgo(mission.lastSemanticProgressAt);
   byId("mission-recoveries").textContent = String(mission.recoveryCount);
   byId("mission-verifications").textContent = String(mission.verificationRound);
-  const pauseable = ["RUNNING", "RECOVERING", "VERIFYING", "REPAIRING"].includes(mission.status);
+  const pauseable = mission.activity === "ACTIVE" && ["RUNNING", "RECOVERING", "VERIFYING", "REPAIRING"].includes(mission.status);
   byId("pause-mission").classList.toggle("hidden", !pauseable);
   byId("pause-mission").disabled = Boolean(mission.pauseRequested);
   byId("pause-mission").textContent = mission.pauseRequested ? "正在暂停…" : "暂停任务";
@@ -166,8 +168,22 @@ function renderMission() {
   const timeline = byId("mission-timeline");
   timeline.textContent = (mission.timeline || []).map((item) => MISSION_LABELS[item.status] || item.status).join(" → ");
   const ids = mission.details || {};
+  const leaseLabel = ids.leaseActive ? "有效" : "无有效租约";
+  const operationLabel = ids.operationStatus
+    ? `${ids.operationTool || "工具"} · ${ids.operationStatus}${ids.operationTrusted ? " · 可信" : ""}` : "无";
+  byId("mission-evidence").innerHTML = [
+    ["Attempt", ids.attemptStatus || "无"],
+    ["租约", `${leaseLabel}${ids.threadLeaseActive === false ? " · Thread 租约失效" : ""}`],
+    ["Operation", operationLabel],
+    ["未决 / 当前 UNKNOWN", `${ids.unresolvedOperationCount || 0} / ${ids.currentUnknownOperationCount || 0}`],
+    ["Verifier", ids.verificationStatus ? `${ids.verificationStatus} · ${ids.verificationReasonCode || "已记录"}` : "尚无结果"],
+    ["Checkpoint", `${ids.checkpointSequence || 0}${ids.checkpointEvent ? ` · ${ids.checkpointEvent}` : ""}`],
+  ].map(([label, value]) => `<span>${label} <strong>${escapeHtml(value)}</strong></span>`).join("");
   byId("mission-identifiers").innerHTML = [
-    ["Mission", mission.missionId], ["Step", ids.stepId], ["Attempt", ids.attemptId], ["Thread", ids.threadId],
+    ["Mission", mission.missionId], ["Step", ids.stepId], ["Attempt", ids.attemptId], ["Turn", ids.turnId],
+    ["Thread", ids.threadId], ["Owner", ids.ownerInstanceId], ["Lease expires", ids.leaseExpiresAt],
+    ["Thread lease expires", ids.threadLeaseExpiresAt],
+    ["Operation", ids.operationId],
   ].filter(([, value]) => value).map(([label, value]) => `<div><dt>${label}</dt><dd>${escapeHtml(value)}</dd></div>`).join("");
 }
 
@@ -225,8 +241,9 @@ function renderConversationList() {
     button.append(title, meta);
     if (conversation.mission && !["IDLE"].includes(conversation.mission.status)) {
       const marker = document.createElement("span");
-      marker.className = `conversation-mission ${conversation.mission.status.toLowerCase()}`;
-      marker.textContent = MISSION_LABELS[conversation.mission.status] || conversation.mission.status;
+      const stale = conversation.mission.activity === "STALE";
+      marker.className = `conversation-mission ${stale ? "stale" : conversation.mission.status.toLowerCase()}`;
+      marker.textContent = stale ? "等待恢复" : MISSION_LABELS[conversation.mission.status] || conversation.mission.status;
       button.append(marker);
     }
     button.addEventListener("click", () => openConversation(conversation.id));
@@ -464,13 +481,16 @@ function hydrateAttachments(records, conversationId, preserveTransient = false) 
     !transient.some(existing => existing.id && existing.id === item.id))];
 }
 
-async function loadConversations(selectFirst = false) {
+async function loadConversations(selectFirst = false, preferredId = null) {
   const params = new URLSearchParams({ archived: String(state.archived) });
   if (state.query) params.set("q", state.query);
   const payload = await api(`/api/conversations?${params}`);
   state.conversations = payload.conversations;
   renderConversationList();
-  if (selectFirst && !state.current && state.conversations[0]) await openConversation(state.conversations[0].id);
+  if (selectFirst && !state.current && state.conversations[0]) {
+    const preferred = state.conversations.find(conversation => conversation.id === preferredId) || state.conversations[0];
+    await openConversation(preferred.id);
+  }
 }
 
 let maintenanceRefreshActive = false;
@@ -521,7 +541,9 @@ function openStream(id) {
   });
   stream.addEventListener("mission", (event) => {
     if (state.current?.id !== id) return;
-    state.mission = JSON.parse(event.data);
+    const mission = JSON.parse(event.data);
+    if (!missionSnapshotIsNewer(mission, state.mission)) return;
+    state.mission = mission;
     renderMission();
     void loadConversations();
   });
@@ -800,7 +822,7 @@ async function init() {
     byId("health-dot").className = `status-dot ${healthy ? "ok" : "error"}`;
     byId("health-label").textContent = healthy ? "工作台已就绪" : "AI 服务：CLI 不可用";
     byId("health-detail").textContent = `127.0.0.1:${state.bootstrap.port} · v${state.bootstrap.version}`;
-    await loadConversations(true);
+    await loadConversations(true, state.bootstrap.activeConversationId);
     renderCurrent();
   } catch (error) {
     byId("health-dot").className = "status-dot error";

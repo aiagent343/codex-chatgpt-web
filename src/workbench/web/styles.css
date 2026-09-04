@@ -246,6 +246,9 @@ button { color: inherit; }
 .acceptance-item.pass { color: #8fe0b9; }
 .acceptance-item.waiting_user { color: #ffd27c; }
 .mission-state-timeline { margin-top: 10px; color: var(--muted); font-size: 12px; }
+.mission-evidence { display: grid; grid-template-columns: repeat(auto-fit,minmax(180px,1fr)); gap: 5px 12px; margin-top: 9px; color: var(--muted); font-size: 11px; }
+.mission-evidence strong { color: var(--text); }
+.mission-status.stale,.conversation-mission.stale { background: #4b4650; color: #f0e7f4; }
 .mission-identifiers { display: grid; grid-template-columns: repeat(auto-fit,minmax(220px,1fr)); gap: 4px 12px; margin: 9px 0 0; font-size: 11px; }
 .mission-identifiers div { display: flex; gap: 6px; min-width: 0; }
 .mission-identifiers dt { color: var(--muted); }

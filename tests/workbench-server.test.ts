@@ -10,6 +10,7 @@ import { launchWorkbench, type WorkbenchServerHandle, type WorkbenchServerOption
 import { MissionRepository } from "../src/workbench/mission/repository";
 import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
 import type { CodexRunner } from "../src/workbench/types";
+import { missionSnapshotIsNewer } from "../src/workbench/web/mission-state.js";
 
 const handles: WorkbenchServerHandle[] = [];
 const paths: string[] = [];
@@ -130,11 +131,16 @@ describe("Workbench HTTP server", () => {
     expect(payload.models.find((model: { slug: string }) => model.slug === "chatgpt-web/gpt-5.5"))
       .toMatchObject({ backendModelId: "gpt-5.5", displayName: "ChatGPT Web — GPT-5.5", defaultEffort: "medium" });
     expect(payload.health.codexCliVersion).toBe("0.146.1");
+    expect(payload.activeMission).toBeNull();
     expect(JSON.stringify(payload)).not.toContain(cookie.split("=")[1]!);
     const toolView = await fetch(`${handle.url}/assets/tool-view.js`);
     expect(toolView.status).toBe(200);
     expect(toolView.headers.get("content-type")).toContain("text/javascript");
     expect(await toolView.text()).toContain("pairToolMessages");
+    const missionState = await fetch(`${handle.url}/assets/mission-state.js`);
+    expect(missionState.status).toBe(200);
+    expect(missionState.headers.get("content-type")).toContain("text/javascript");
+    expect(await missionState.text()).toContain("missionSnapshotIsNewer");
   });
 
   test("rejects unauthenticated, cross-origin, and missing-CSRF mutations", async () => {
@@ -585,5 +591,27 @@ describe("Workbench HTTP server", () => {
     expect(app).toContain('payload.accepted !== true || payload.missionId !== state.mission?.missionId');
     expect(app).toContain("暂停请求已提交，等待当前操作到达安全检查点");
     expect(app).toContain("暂停任务失败：");
+  });
+
+  test("Mission UI projects durable activity evidence and rejects duplicate or out-of-order SSE snapshots", () => {
+    const html = readFileSync(join(import.meta.dir, "..", "src", "workbench", "web", "index.html"), "utf8");
+    const app = readFileSync(join(import.meta.dir, "..", "src", "workbench", "web", "app.js"), "utf8");
+    expect(html).toContain('id="mission-evidence"');
+    expect(app).toContain('mission.activity === "STALE"');
+    expect(app).toContain('mission.activity === "ACTIVE"');
+    expect(app).toContain("ids.currentUnknownOperationCount");
+    expect(app).toContain("ids.verificationStatus");
+    expect(app).toContain('import { missionSnapshotIsNewer } from "./mission-state.js"');
+    expect(app).toContain("if (!missionSnapshotIsNewer(mission, state.mission)) return;");
+    expect(app).toContain("state.bootstrap.activeConversationId");
+    const current = { missionId: "mission", activity: "ACTIVE" as const, verificationRound: 1,
+      details: { checkpointSequence: 4, missionVersion: 3, attemptVersion: 2, operationVersion: 1 } };
+    expect(missionSnapshotIsNewer(structuredClone(current), current)).toBe(false);
+    expect(missionSnapshotIsNewer({ ...structuredClone(current),
+      details: { ...current.details, checkpointSequence: 3 } }, current)).toBe(false);
+    expect(missionSnapshotIsNewer({ ...structuredClone(current),
+      details: { ...current.details, checkpointSequence: 5 } }, current)).toBe(true);
+    expect(missionSnapshotIsNewer({ ...structuredClone(current), activity: "STALE" as const }, current)).toBe(true);
+    expect(missionSnapshotIsNewer(current, { ...structuredClone(current), activity: "STALE" as const })).toBe(false);
   });
 });

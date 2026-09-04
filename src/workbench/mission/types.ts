@@ -154,13 +154,33 @@ export interface MissionPublicState {
   waitingReason: string | null;
   failureReasonCode: string | null;
   failureSummary: string | null;
+  activity: "ACTIVE" | "STALE" | "STABLE";
   acceptance: MissionAcceptanceProgress;
   timeline: Array<{ status: MissionUiStatus; at: string; detail: string | null }>;
   details: {
     stepId: string | null;
     attemptId: string | null;
+    attemptStatus: MissionAttemptStatus | null;
+    turnId: string | null;
     threadId: string | null;
     ownerInstanceId: string | null;
+    leaseExpiresAt: string | null;
+    threadLeaseExpiresAt: string | null;
+    leaseActive: boolean;
+    threadLeaseActive: boolean | null;
+    checkpointSequence: number;
+    checkpointEvent: MissionCheckpointEvent | null;
+    operationId: string | null;
+    operationTool: string | null;
+    operationStatus: MissionOperationStatus | null;
+    operationTrusted: boolean;
+    unresolvedOperationCount: number;
+    currentUnknownOperationCount: number;
+    verificationStatus: string | null;
+    verificationReasonCode: string | null;
+    missionVersion: number;
+    attemptVersion: number;
+    operationVersion: number;
   };
 }
 

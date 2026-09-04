@@ -7,6 +7,7 @@ import type {
   MissionResumePhase,
   MissionUiStatus,
 } from "./types";
+import { missionOperationTrustedForVerification } from "./tool-evidence";
 
 function latest<T extends { createdAt?: string | null; lastProgressAt?: string | null }>(values: T[]): string | null {
   const timestamps = values.flatMap(value => [value.createdAt, value.lastProgressAt])
@@ -103,7 +104,8 @@ function eventStatus(value: unknown): MissionUiStatus | null {
   return null;
 }
 
-export function missionPublicState(repository: MissionRepository, mission: MissionRecord): MissionPublicState {
+export function missionPublicState(repository: MissionRepository, mission: MissionRecord,
+  at = new Date()): MissionPublicState {
   const control = repository.getMissionControl(mission.id);
   const steps = repository.listSteps(mission.id);
   const attempts = repository.listAttempts(mission.id);
@@ -113,8 +115,21 @@ export function missionPublicState(repository: MissionRepository, mission: Missi
   const currentAttempt = attempts.find(value => value.id === currentStep?.currentAttemptId) ?? attempts.at(-1) ?? null;
   const latestVerification = verification.at(-1);
   const latestRecovery = repository.listRecoveryEvents(mission.id).at(-1);
+  const operations = repository.listOperations(mission.id);
+  const currentOperations = currentAttempt ? operations.filter(value => value.attemptId === currentAttempt.id) : [];
+  const currentOperation = currentOperations.at(-1) ?? operations.at(-1) ?? null;
+  const currentUnresolvedOperation = [...currentOperations].reverse()
+    .find(value => ["PREPARED", "DISPATCHING", "DISPATCHED"].includes(value.status)) ?? null;
+  const latestCheckpoint = checkpoints.at(-1) ?? null;
+  const lease = repository.missionLeaseVisibility(mission.id, at);
   const status = missionUiStatus(repository, mission, control);
-  const semanticAt = lastSemanticProgress(repository, mission, attempts);
+  const semanticAt = [lastSemanticProgress(repository, mission, attempts), currentOperation?.updatedAt,
+    latestVerification?.checkedAt].filter((value): value is string => Boolean(value)).sort().at(-1)!;
+  const statusNeedsLiveEvidence = ["RUNNING", "RECOVERING", "VERIFYING", "REPAIRING"].includes(status);
+  const attemptActive = currentAttempt !== null && ["STARTED", "ACTIVE"].includes(currentAttempt.status);
+  const activity = statusNeedsLiveEvidence
+    ? lease.leaseActive && attemptActive && lease.threadLeaseActive !== false ? "ACTIVE" : "STALE"
+    : "STABLE";
   const timeline: MissionPublicState["timeline"] = [];
   for (const checkpoint of checkpoints) {
     const mapped = eventStatus(checkpoint.state);
@@ -135,7 +150,9 @@ export function missionPublicState(repository: MissionRepository, mission: Missi
     status,
     durableStatus: mission.status,
     stepStatus: currentStep?.status ?? null,
-    currentAction: currentAttempt?.component === "verify-gap-repair" ? "修复未完成的验收项"
+    currentAction: activity === "STALE" ? "等待从持久检查点恢复"
+      : currentUnresolvedOperation ? `正在执行 ${currentUnresolvedOperation.toolName}`
+      : currentAttempt?.component === "verify-gap-repair" ? "修复未完成的验收项"
       : currentAttempt?.component?.startsWith("mission-verifier") ? "核验任务完成情况"
       : currentAttempt?.component?.includes("recovery") ? "恢复任务执行"
       : currentStep?.title ?? mission.title,
@@ -152,13 +169,33 @@ export function missionPublicState(repository: MissionRepository, mission: Missi
     failureSummary: status === "FAILED" ? currentAttempt?.failureSummary
       ?? latestVerification?.gaps.map(value => value.reason ?? value.actual).filter(Boolean).join("；")
       ?? "任务未能完成。" : null,
+    activity,
     acceptance: acceptanceProgress(repository, mission),
     timeline: timeline.slice(-12),
     details: {
       stepId: currentStep?.id ?? null,
       attemptId: currentAttempt?.id ?? null,
+      attemptStatus: currentAttempt?.status ?? null,
+      turnId: currentAttempt?.codexTurnId ?? null,
       threadId: currentAttempt?.codexThreadId ?? null,
       ownerInstanceId: mission.ownerInstanceId,
+      leaseExpiresAt: mission.leaseExpiresAt,
+      threadLeaseExpiresAt: lease.threadLeaseExpiresAt,
+      leaseActive: lease.leaseActive,
+      threadLeaseActive: lease.threadLeaseActive,
+      checkpointSequence: mission.lastCheckpointSeq,
+      checkpointEvent: latestCheckpoint?.eventType ?? null,
+      operationId: currentOperation?.id ?? null,
+      operationTool: currentOperation?.toolName ?? null,
+      operationStatus: currentOperation?.status ?? null,
+      operationTrusted: currentOperation ? missionOperationTrustedForVerification(currentOperation) : false,
+      unresolvedOperationCount: operations.filter(value => ["PREPARED", "DISPATCHING", "DISPATCHED"].includes(value.status)).length,
+      currentUnknownOperationCount: currentOperations.filter(value => value.status === "UNKNOWN").length,
+      verificationStatus: latestVerification?.status ?? null,
+      verificationReasonCode: latestVerification?.reasonCode ?? null,
+      missionVersion: mission.version,
+      attemptVersion: currentAttempt?.version ?? 0,
+      operationVersion: currentOperation?.version ?? 0,
     },
   };
 }

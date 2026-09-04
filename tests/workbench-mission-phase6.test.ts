@@ -145,6 +145,58 @@ describe("Mission Runtime Phase 6 durable control and UI", () => {
     expect(after.acceptance).toEqual(before.acceptance);
   });
 
+  test("visible active work requires a current Attempt and SQLite-normalized live Mission/Thread leases", () => {
+    const item = fixture("show durable active work");
+    const missionId = item.context.mission.id;
+    const offsetLease = "2026-09-03T08:00:00-04:00";
+    item.database.sqlite.query("UPDATE missions SET lease_expires_at=? WHERE id=?").run(offsetLease, missionId);
+    item.database.sqlite.query("UPDATE mission_thread_leases SET lease_expires_at=? WHERE mission_id=?")
+      .run(offsetLease, missionId);
+
+    const live = missionPublicState(item.repository, item.repository.getMission(missionId)!,
+      new Date("2026-09-03T11:59:59Z"));
+    expect(live.activity).toBe("ACTIVE");
+    expect(live.details).toMatchObject({ leaseActive: true, threadLeaseActive: true, attemptStatus: "ACTIVE" });
+
+    const expired = missionPublicState(item.repository, item.repository.getMission(missionId)!,
+      new Date("2026-09-03T12:00:01Z"));
+    expect(expired).toMatchObject({ status: "RUNNING", activity: "STALE", currentAction: "等待从持久检查点恢复" });
+    expect(expired.details).toMatchObject({ leaseActive: false, threadLeaseActive: false });
+
+    item.database.sqlite.query("UPDATE mission_attempts SET status='INTERRUPTED' WHERE id=?").run(item.context.attempt.id);
+    const noAttempt = missionPublicState(item.repository, item.repository.getMission(missionId)!,
+      new Date("2026-09-03T11:59:59Z"));
+    expect(noAttempt.activity).toBe("STALE");
+  });
+
+  test("visible operation resolution is current-attempt scoped and preserves historical UNKNOWN evidence", () => {
+    const item = fixture("show operation resolution");
+    let historical = item.repository.prepareOperation({ missionId: item.context.mission.id,
+      stepId: item.context.step.id, attemptId: item.context.attempt.id, operationKey: "historical-unknown",
+      toolName: "external_tool", safetyClass: "NON_IDEMPOTENT_SIDE_EFFECT", operationInput: { action: "unknown" } },
+    item.context.mission.fencingToken);
+    historical = item.repository.transitionOperation(historical.id, "DISPATCHING", item.context.mission.fencingToken);
+    historical = item.repository.transitionOperation(historical.id, "UNKNOWN", item.context.mission.fencingToken);
+    item.repository.transitionAttempt(item.context.attempt.id, "FAILED_RECOVERABLE", item.context.mission.fencingToken);
+    const next = item.repository.createAttempt({ missionId: item.context.mission.id, stepId: item.context.step.id,
+      component: "codex-work-turn" }, item.context.mission.fencingToken);
+    item.repository.transitionAttempt(next.id, "STARTED", item.context.mission.fencingToken);
+    item.repository.transitionAttempt(next.id, "ACTIVE", item.context.mission.fencingToken);
+    let completed = item.repository.prepareOperation({ missionId: item.context.mission.id,
+      stepId: item.context.step.id, attemptId: next.id, operationKey: "current-completed", toolName: "apply_patch",
+      safetyClass: "VERIFIABLE_SIDE_EFFECT", operationInput: { patch: "one" } }, item.context.mission.fencingToken);
+    completed = item.repository.transitionOperation(completed.id, "DISPATCHING", item.context.mission.fencingToken);
+    completed = item.repository.transitionOperation(completed.id, "COMPLETED", item.context.mission.fencingToken,
+      { output: { ok: true } });
+
+    const visible = missionPublicState(item.repository, item.repository.getMission(item.context.mission.id)!);
+    expect(visible.details).toMatchObject({ attemptId: next.id, attemptStatus: "ACTIVE", operationId: completed.id,
+      operationTool: "apply_patch", operationStatus: "COMPLETED", operationTrusted: true,
+      unresolvedOperationCount: 0, currentUnknownOperationCount: 0 });
+    expect(item.repository.getOperation(historical.id)?.status).toBe("UNKNOWN");
+    expect(item.repository.getOperation(completed.id)?.status).toBe("COMPLETED");
+  });
+
   test("completed UI projects the latest durable verifier result instead of stale contract status", () => {
     const item = fixture("Return the verified answer");
     item.runtime.beginVerification(item.context.mission.id, "verified answer");
