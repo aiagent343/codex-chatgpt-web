@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { MaintenanceProgressTransitionError, WorkbenchDatabase } from "./database";
 import { importCodexHistory } from "./importer";
 import { ProcessCodexRunner } from "./codex-runner";
+import { ProcessAppServerCodexRunner } from "./app-server-execution";
 import { redactWorkbenchText, WorkbenchLogger } from "./logging";
 import { ConversationManager, WORKBENCH_LIMITS, WorkbenchError } from "./manager";
 import { isolatedCodexHome, WORKBENCH_HOST, WORKBENCH_PORT, workbenchDataDir } from "./paths";
@@ -21,7 +22,7 @@ import { CHATGPT_WEB_MODEL_ROUTES } from "../chatgpt-web-models";
 import { ArtifactService } from "./artifacts";
 import { MissionJournalFlusher } from "./mission/journal";
 import { MissionRecoveryCoordinator } from "./mission/recovery";
-import { createExecPrimaryRuntimePort } from "./runtime/codex-runtime-port";
+import { createAppServerPrimaryRuntimePort, createExecPrimaryRuntimePort } from "./runtime/codex-runtime-port";
 import { DurableWorkTurnCoordinator } from "./runtime/durable-work-turn";
 import { MissionRepository } from "./mission/repository";
 import { installPostToolRecoveryCoordinator, phase3RuntimeInstanceId, PostToolRecoveryCoordinator } from "./mission/post-tool-recovery";
@@ -32,6 +33,7 @@ import { AttachmentError, AttachmentService, MAX_ATTACHMENT_BYTES } from "./atta
 import {
   ApprovalLifecycleError,
   ApprovalLifecycleService,
+  AppServerApprovalBridge,
   type ApprovalResponseEnvelope,
 } from "./mission/approval";
 
@@ -281,8 +283,6 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
       folder: "Desktop", message: error instanceof Error ? error.message : String(error),
     });
   });
-  const execRunner = options.runner ?? new ProcessCodexRunner({ codexHome: options.codexHome ?? isolatedCodexHome() });
-  const runner = createExecPrimaryRuntimePort({ execRunner });
   const artifacts = options.artifactService ?? new ArtifactService(database, join(dataDir, "artifacts"));
   const attachments = options.attachmentService ?? new AttachmentService(database, join(dataDir, "attachments"));
   const missionRepository = new MissionRepository(database);
@@ -291,6 +291,22 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
     codexResumeAfterToolOutput: true,
   });
   installPostToolRecoveryCoordinator(postToolRecovery);
+  const appServerRunner = options.runner ? null : new ProcessAppServerCodexRunner({
+    codexHome: options.codexHome ?? isolatedCodexHome(),
+    repository: missionRepository,
+    postToolRecovery,
+  });
+  if (appServerRunner) {
+    appServerRunner.installApprovalBridge(new AppServerApprovalBridge(approvals, {
+      send: message => appServerRunner.sendApprovalResponse(message),
+    }, request => appServerRunner.resolveApprovalLineage(request)));
+  }
+  const execRunner = options.runner ?? null;
+  const runner = appServerRunner
+    ? createAppServerPrimaryRuntimePort(appServerRunner)
+    : createExecPrimaryRuntimePort({ execRunner: execRunner! });
+  const approvalResponseDispatcher = options.approvalResponseDispatcher
+    ?? (appServerRunner ? (message: ApprovalResponseEnvelope) => appServerRunner.sendApprovalResponse(message) : undefined);
   const missionJournal = new MissionJournalFlusher(database, join(dataDir, "mission-recovery.jsonl"));
   const missionRecoveryCoordinator = new MissionRecoveryCoordinator(missionRepository, missionJournal, {
     instanceId: phase3RuntimeInstanceId, leaseMs: postToolRecovery.leaseMs,
@@ -359,9 +375,10 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
   const approvalTimer = setInterval(() => {
     try {
       const expired = approvals.expireDue();
-      if (options.approvalResponseDispatcher) {
+      if (approvalResponseDispatcher) {
         for (const approval of expired) {
-          void Promise.resolve(options.approvalResponseDispatcher(
+          approvals.prepareResponseDelivery(approval.id, approval.conversationId);
+          void Promise.resolve(approvalResponseDispatcher(
             approvals.responseEnvelope(approval.id, approval.conversationId)))
             .then(() => approvals.markResponseSent(approval.id, approval.conversationId))
             .catch(error => {
@@ -390,8 +407,9 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
   let cliError: string | null = null;
   let actualPort = requestedPort;
 
-  if (execRunner instanceof ProcessCodexRunner) {
-    void execRunner.verifyVersion().catch(error => {
+  const versionedRunner = appServerRunner ?? (execRunner instanceof ProcessCodexRunner ? execRunner : null);
+  if (versionedRunner) {
+    void versionedRunner.verifyVersion().catch(error => {
       cliError = error instanceof Error ? error.message : String(error);
       logger.write("error", "codex.version_check_failed", { message: cliError });
     });
@@ -641,11 +659,12 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
             decision: body.decision as "accept" | "decline" | "cancel",
             expectedVersion: body.expectedVersion,
             reason: typeof body.reason === "string" ? body.reason : undefined });
-          if (!options.approvalResponseDispatcher) {
+          if (!approvalResponseDispatcher) {
             return json({ approval: decided, delivery: "PENDING", authoritative: false }, 202);
           }
           try {
-            await options.approvalResponseDispatcher(
+            approvals.prepareResponseDelivery(approvalDecisionIds.approvalId, approvalDecisionIds.conversationId);
+            await approvalResponseDispatcher(
               approvals.responseEnvelope(approvalDecisionIds.approvalId, approvalDecisionIds.conversationId));
             return json({ approval: approvals.markResponseSent(approvalDecisionIds.approvalId,
               approvalDecisionIds.conversationId), delivery: "SENT", authoritative: true });
@@ -785,6 +804,8 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
       messages: counts.messages,
       databasePath: createHash("sha256").update(databasePath).digest("hex").slice(0, 16),
       codexCliVersion: runner.cliVersion,
+      executionAuthority: runner.capabilities().executionAuthority,
+      appServerMode: runner.capabilities().appServerMode,
       ...recoveryHealth,
       activeRecoveries: missionRecoveryCoordinator.activeRecoveryCount(),
       ...approvals.health(),

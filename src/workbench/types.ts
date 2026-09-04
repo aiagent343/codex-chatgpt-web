@@ -198,6 +198,8 @@ export interface WorkbenchHealth {
   messages: number;
   databasePath: string;
   codexCliVersion: string | null;
+  executionAuthority: "exec_json" | "app_server";
+  appServerMode: "disabled" | "read_only_shadow" | "execution_authority";
   activeMissions: number;
   staleLeases: number;
   orphanAttempts: number;
@@ -210,6 +212,9 @@ export interface WorkbenchHealth {
 export interface CodexJsonEvent {
   type: string;
   thread_id?: string;
+  turn_id?: string;
+  /** Present only when the event came from the live App Server execution authority. */
+  transport?: "app_server";
   item?: {
     id?: string;
     type?: string;
@@ -245,6 +250,10 @@ export interface RunTurnOptions {
   artifactContractPrompt?: string;
   /** Per-run native Codex compaction threshold for bounded same-thread continuity turns. */
   modelAutoCompactTokenLimit?: number;
+  /** Durable lineage required by the App Server reverse-RPC approval bridge. */
+  missionId?: string;
+  stepId?: string;
+  attemptId?: string;
 }
 
 export interface CodexRunResult {

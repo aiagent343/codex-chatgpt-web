@@ -330,6 +330,53 @@ export class PostToolRecoveryCoordinator {
     if (mission) this.repository.bindAttemptRuntime(attemptId, mission.fencingToken, { codexThreadId: threadId });
   }
 
+  bindAppServerTurn(missionId: string, attemptId: string, threadId: string, turnId: string): void {
+    const mission = this.ensureLease(missionId);
+    if (mission) this.repository.bindAttemptRuntime(attemptId, mission.fencingToken, {
+      codexThreadId: threadId,
+      codexTurnId: turnId,
+    });
+  }
+
+  markAppServerExecution(missionId: string, attemptId: string, executionId: string): void {
+    const mission = this.ensureLease(missionId);
+    if (!mission) throw new MissionRuntimeError("Mission lease is unavailable for App Server execution", "mission_lease_inactive");
+    const attempt = this.repository.listAttempts(missionId).find(candidate => candidate.id === attemptId);
+    if (!attempt || attempt.missionId !== missionId || !["STARTED", "ACTIVE"].includes(attempt.status)) {
+      throw new MissionRuntimeError("App Server execution has no active durable attempt", "mission_attempt_inactive");
+    }
+    this.repository.bindAttemptRuntime(attemptId, mission.fencingToken, {
+      requestId: `${APP_SERVER_APPROVAL_ATTEMPT_REQUEST_PREFIX}${executionId}`,
+    });
+  }
+
+  bindAppServerToolItem(missionId: string, codexItemId: string, command?: string): MissionOperationRecord | null {
+    const mission = this.ensureLease(missionId);
+    if (!mission) return null;
+    const operations = this.repository.listOperations(missionId);
+    let operation = operations.find(candidate => {
+      const effect = candidate.expectedEffect;
+      return effect && typeof effect === "object" && !Array.isArray(effect)
+        && (effect as Record<string, unknown>).relayCallId === codexItemId;
+    }) ?? null;
+    if (!operation && command) operation = this.findCommandOperation(missionId, command, codexItemId);
+    if (!operation) {
+      const candidates = operations.filter(candidate => !isOperationTerminal(candidate.status)
+        && (candidate.toolName === "apply_patch" || candidate.toolName === "file_change"));
+      if (candidates.length === 1) operation = candidates[0]!;
+    }
+    if (!operation || isOperationTerminal(operation.status)) return operation;
+    operation = this.repository.bindOperationExecution(operation.id, mission.fencingToken, {
+      codexItemId,
+      ...(command ? { command } : {}),
+    });
+    if (operation.safetyClass === "READ_ONLY" && operation.status === "PREPARED") {
+      operation = this.repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
+      operation = this.repository.transitionOperation(operation.id, "DISPATCHED", mission.fencingToken);
+    }
+    return operation;
+  }
+
   markToolStarted(missionId: string, command: string, codexItemId?: string): MissionOperationRecord | null {
     const mission = this.ensureLease(missionId);
     if (!mission) return null;
@@ -364,6 +411,30 @@ export class PostToolRecoveryCoordinator {
     return this.repository.transitionOperation(operation.id, "COMPLETED", mission.fencingToken, {
       output, observedEffect: { ...previous, ...supplied, ...(codexItemId ? { codexItemId } : {}) },
     });
+  }
+
+  settleAppServerToolItem(missionId: string, codexItemId: string, status: string,
+    output: unknown, observedEffect?: unknown, command = ""): MissionOperationRecord | null {
+    const mission = this.ensureLease(missionId);
+    if (!mission) return null;
+    let operation = this.findCommandOperation(missionId, command, codexItemId);
+    if (!operation || isOperationTerminal(operation.status)) return operation;
+    if (status === "completed") {
+      return this.completeTool(missionId, command, output, observedEffect, codexItemId);
+    }
+    const previous = operation.observedEffect && typeof operation.observedEffect === "object"
+      && !Array.isArray(operation.observedEffect) ? operation.observedEffect as Record<string, unknown> : {};
+    const supplied = observedEffect && typeof observedEffect === "object" && !Array.isArray(observedEffect)
+      ? observedEffect as Record<string, unknown> : {};
+    const fields = { output, observedEffect: { ...previous, ...supplied, codexItemId, appServerStatus: status } };
+    if (operation.status === "PREPARED") {
+      return this.repository.transitionOperation(operation.id, "CANCELLED", mission.fencingToken, fields);
+    }
+    if (operation.status === "DISPATCHING" || operation.status === "DISPATCHED") {
+      return this.repository.transitionOperation(operation.id, status === "failed" ? "FAILED" : "UNKNOWN",
+        mission.fencingToken, fields);
+    }
+    return operation;
   }
 
   markActiveAttemptFailure(missionId: string, failureClass: import("./types").MissionFailureDomain,
@@ -972,6 +1043,10 @@ export class PostToolRecoveryCoordinator {
       throw new MissionRuntimeError("Mission is paused at the final tool dispatch gate", "mission_paused");
     }
     for (const operation of batch.operations) {
+      // The App Server owns the physical tool boundary for approval-enabled turns.
+      // Keep the durable operation PREPARED until the exact reverse-RPC request is
+      // bound and its response is sent on that same live session.
+      if (batch.context.attempt.requestId?.startsWith(APP_SERVER_APPROVAL_ATTEMPT_REQUEST_PREFIX)) continue;
       const current = this.repository.getOperation(operation.id);
       if (current?.status === "PREPARED") {
         this.repository.transitionOperation(operation.id, "DISPATCHING", batch.context.mission.fencingToken);
@@ -1288,3 +1363,4 @@ export function installPostToolRecoveryCoordinator(coordinator: PostToolRecovery
 export function postToolRecoveryCoordinator(): PostToolRecoveryCoordinator | undefined {
   return activeCoordinator;
 }
+export const APP_SERVER_APPROVAL_ATTEMPT_REQUEST_PREFIX = "app-server-approval:";

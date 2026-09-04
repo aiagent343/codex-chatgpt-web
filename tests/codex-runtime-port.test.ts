@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createExecPrimaryRuntimePort } from "../src/workbench/runtime/codex-runtime-port";
+import { createAppServerPrimaryRuntimePort, createExecPrimaryRuntimePort } from "../src/workbench/runtime/codex-runtime-port";
 import type { CodexJsonEvent, CodexRunner, RunTurnOptions } from "../src/workbench/types";
 
 const baseTurn: RunTurnOptions = {
@@ -11,6 +11,27 @@ const baseTurn: RunTurnOptions = {
 };
 
 describe("TP-04 thin CodexRuntimePort", () => {
+  test("exposes App Server as the single execution and resume authority", async () => {
+    const calls: RunTurnOptions[] = [];
+    const appServer: CodexRunner = {
+      cliVersion: "0.146.1",
+      async runTurn(options) {
+        calls.push({ ...options });
+        return { exitCode: 0, threadId: options.threadId ?? "app-server-thread", stderr: "", cancelled: false };
+      },
+    };
+    const port = createAppServerPrimaryRuntimePort(appServer);
+    expect(port.capabilities()).toEqual({
+      executionAuthority: "app_server",
+      primaryTransport: "app_server",
+      resumeTransport: "app_server",
+      appServerMode: "execution_authority",
+      allowsDualExecution: false,
+    });
+    await port.runTurn(baseTurn, () => {}, new AbortController().signal);
+    expect(calls).toEqual([baseTurn]);
+  });
+
   test("keeps exec JSON as the sole execution authority and preserves exec resume identity", async () => {
     const calls: RunTurnOptions[] = [];
     const primary: CodexRunner = {

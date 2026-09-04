@@ -1,0 +1,176 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { WorkbenchDatabase } from "../src/workbench/database";
+import { ProcessAppServerCodexRunner } from "../src/workbench/app-server-execution";
+import { ApprovalLifecycleService, AppServerApprovalBridge } from "../src/workbench/mission/approval";
+import { MissionRepository } from "../src/workbench/mission/repository";
+import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
+import type { CodexJsonEvent } from "../src/workbench/types";
+
+const roots: string[] = [];
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+
+const fakeAppServer = String.raw`
+if (Bun.argv.includes("--version")) {
+  console.log("codex-cli 0.146.1");
+  process.exit(0);
+}
+const reader = Bun.stdin.stream().getReader();
+const decoder = new TextDecoder();
+let buffered = "";
+const send = value => console.log(JSON.stringify(value));
+for (;;) {
+  const { done, value } = await reader.read();
+  if (done) break;
+  buffered += decoder.decode(value, { stream: true });
+  for (;;) {
+    const newline = buffered.indexOf("\n");
+    if (newline < 0) break;
+    const line = buffered.slice(0, newline).trim();
+    buffered = buffered.slice(newline + 1);
+    if (!line) continue;
+    const message = JSON.parse(line);
+    if (message.method === "initialize") {
+      send({ id: message.id, result: { userAgent: "codex_cli_rs/0.146.1" } });
+    } else if (message.method === "thread/start") {
+      send({ id: message.id, result: { thread: { id: "app-thread-1" } } });
+    } else if (message.method === "turn/start") {
+      send({ id: message.id, result: { turn: { id: "app-turn-1", status: "inProgress", items: [] } } });
+      send({ method: "turn/started", params: { threadId: "app-thread-1",
+        turn: { id: "app-turn-1", status: "inProgress", items: [] } } });
+      if (message.params.input?.[0]?.text?.includes("interrupt-now")) {
+        send({ method: "turn/completed", params: { threadId: "app-thread-1",
+          turn: { id: "app-turn-1", status: "interrupted", items: [], error: null } } });
+        continue;
+      }
+      send({ method: "item/started", params: { threadId: "app-thread-1", turnId: "app-turn-1",
+        item: { id: "command-item-1", type: "commandExecution", command: "Set-Content result.txt ok",
+          status: "inProgress", aggregatedOutput: "", exitCode: null } } });
+      send({ id: 71, method: "item/commandExecution/requestApproval", params: {
+        threadId: "app-thread-1", turnId: "app-turn-1", itemId: "command-item-1",
+        startedAtMs: Date.now(), command: "Set-Content result.txt ok", cwd: message.params.cwd,
+        reason: "Write the requested result",
+      } });
+    } else if (message.id === 71 && message.result?.decision === "accept") {
+      send({ method: "serverRequest/resolved", params: { requestId: 71, threadId: "app-thread-1" } });
+      send({ method: "item/completed", params: { threadId: "app-thread-1", turnId: "app-turn-1",
+        item: { id: "command-item-1", type: "commandExecution", command: "Set-Content result.txt ok",
+          status: "completed", aggregatedOutput: "written", exitCode: 0 } } });
+      send({ method: "item/completed", params: { threadId: "app-thread-1", turnId: "app-turn-1",
+        item: { id: "message-item-1", type: "agentMessage", text: "Done." } } });
+      send({ method: "turn/completed", params: { threadId: "app-thread-1",
+        turn: { id: "app-turn-1", status: "completed", items: [], error: null } } });
+    }
+  }
+}
+`;
+
+describe("production App Server execution authority", () => {
+  test("keeps one live session from reverse Approval request through tool completion", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-app-server-execution-")); roots.push(root);
+    const script = join(root, "fake-app-server.ts");
+    writeFileSync(script, fakeAppServer, "utf8");
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
+    const repository = new MissionRepository(database);
+    const postTool = new PostToolRecoveryCoordinator(repository,
+      { instanceId: "app-server-execution-test", leaseMs: 60_000, codexResumeAfterToolOutput: true });
+    const context = postTool.createTurnMission({ conversationId: conversation.id, title: "write once",
+      goal: "Use shell_command once to write result.txt", cwd: root });
+    const operation = repository.prepareOperation({ missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id, operationKey: "write-once", toolName: "shell_command",
+      safetyClass: "VERIFIABLE_SIDE_EFFECT",
+      operationInput: { command: "Set-Content result.txt ok", cwd: root } }, context.mission.fencingToken);
+    const approvals = new ApprovalLifecycleService(database, repository);
+    const runner = new ProcessAppServerCodexRunner({
+      executable: process.execPath,
+      executableArgsPrefix: [script],
+      expectedExecutableSha256: null,
+      codexHome: join(root, "codex-home"),
+      repository,
+      postToolRecovery: postTool,
+      receiveTimeoutMs: 2_000,
+    });
+    const bridge = new AppServerApprovalBridge(approvals,
+      { send: message => runner.sendApprovalResponse(message) },
+      request => runner.resolveApprovalLineage(request));
+    runner.installApprovalBridge(bridge);
+    const approvalDeliveries: Promise<unknown>[] = [];
+    const unsubscribe = approvals.subscribe(conversation.id, approval => {
+      if (approval.status !== "REQUESTED") return;
+      approvalDeliveries.push(Promise.resolve().then(async () => {
+        approvals.recordDecision({ approvalId: approval.id, conversationId: conversation.id,
+          decision: "accept", expectedVersion: approval.version });
+        await bridge.sendPending(approval.id, conversation.id);
+      }));
+    });
+    const events: CodexJsonEvent[] = [];
+    const result = await runner.runTurn({
+      conversationId: conversation.id,
+      prompt: "write once",
+      cwd: root,
+      model: "chatgpt-web/high",
+      effort: "high",
+      missionId: context.mission.id,
+      stepId: context.step.id,
+      attemptId: context.attempt.id,
+    }, async event => {
+      events.push(event);
+      if (event.type === "thread.started" && event.thread_id) {
+        postTool.bindThread(context.mission.id, context.attempt.id, event.thread_id);
+      } else if (event.type === "turn.started" && event.thread_id && event.turn_id) {
+        postTool.bindAppServerTurn(context.mission.id, context.attempt.id, event.thread_id, event.turn_id);
+      } else if (event.type === "item.started" && event.item?.type === "command_execution"
+        && event.item.id && event.item.command) {
+        postTool.bindAppServerToolItem(context.mission.id, event.item.id, event.item.command);
+      } else if (event.type === "item.completed" && event.item?.type === "command_execution"
+        && event.item.id && event.item.command) {
+        postTool.settleAppServerToolItem(context.mission.id, event.item.id, event.item.status ?? "unknown", {
+          output: event.item.aggregated_output ?? "", exitCode: event.item.exit_code ?? null,
+        }, undefined, event.item.command);
+      }
+    }, new AbortController().signal);
+    await Promise.all(approvalDeliveries);
+    unsubscribe();
+
+    expect(result).toMatchObject({ exitCode: 0, cancelled: false, threadId: "app-thread-1" });
+    expect(events.map(event => event.type)).toEqual([
+      "thread.started", "turn.started", "item.started", "item.completed", "item.completed", "turn.completed",
+    ]);
+    expect(repository.getOperation(operation.id)).toMatchObject({ status: "COMPLETED",
+      observedEffect: { codexItemId: "command-item-1" } });
+    expect(repository.listAttempts(context.mission.id)[0]?.requestId).toMatch(/^app-server-approval:/);
+    expect(approvals.listPublic(conversation.id)).toEqual([expect.objectContaining({
+      status: "RESOLVED", decision: "APPROVED", responseState: "SENT", operationId: operation.id,
+    })]);
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM approval_events").get()).toEqual({ count: 4 });
+    database.close();
+  });
+
+  test("fails closed when App Server reports a non-completed terminal turn", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-app-server-interrupted-")); roots.push(root);
+    const script = join(root, "fake-app-server.ts");
+    writeFileSync(script, fakeAppServer, "utf8");
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
+    const repository = new MissionRepository(database);
+    const postTool = new PostToolRecoveryCoordinator(repository,
+      { instanceId: "app-server-interrupted-test", leaseMs: 60_000, codexResumeAfterToolOutput: true });
+    const context = postTool.createTurnMission({ conversationId: conversation.id, title: "interrupted",
+      goal: "fail closed", cwd: root });
+    const approvals = new ApprovalLifecycleService(database, repository);
+    const runner = new ProcessAppServerCodexRunner({ executable: process.execPath, executableArgsPrefix: [script],
+      expectedExecutableSha256: null, codexHome: join(root, "codex-home"), repository,
+      postToolRecovery: postTool, receiveTimeoutMs: 2_000 });
+    runner.installApprovalBridge(new AppServerApprovalBridge(approvals,
+      { send: message => runner.sendApprovalResponse(message) }, request => runner.resolveApprovalLineage(request)));
+    const result = await runner.runTurn({ conversationId: conversation.id, prompt: "interrupt-now", cwd: root,
+      model: "chatgpt-web/high", effort: "high", missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id }, () => {}, new AbortController().signal);
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("did not complete safely (interrupted)");
+    database.close();
+  });
+});

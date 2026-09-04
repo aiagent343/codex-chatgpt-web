@@ -41,11 +41,55 @@ function fixture(options: { now?: Date; timeoutMs?: number; toolName?: string; o
   const commandRequest = { id: 41, method: "item/commandExecution/requestApproval" as const,
     params: { threadId, turnId, itemId, startedAtMs: current.getTime(), command: "Set-Content result.txt ok", cwd: root,
       reason: "Write the requested result" } };
-  return { root, databasePath, database, repository, context, operation, approvals, lineage, commandRequest,
+  return { root, databasePath, database, repository, postTool, context, operation, approvals, lineage, commandRequest,
     setNow(value: Date) { current = value; } };
 }
 
 describe("persistent App Server Approval lifecycle", () => {
+  test("crosses the App Server operation boundary exactly around one approved response", () => {
+    const approved = fixture();
+    approved.postTool.markAppServerExecution(approved.context.mission.id, approved.context.attempt.id, "execution-1");
+    const request = approved.approvals.observeServerRequest(approved.commandRequest, approved.lineage);
+    approved.approvals.recordDecision({ approvalId: request.id, conversationId: request.conversationId,
+      decision: "accept", expectedVersion: request.version });
+    approved.approvals.prepareResponseDelivery(request.id, request.conversationId);
+    expect(approved.repository.getOperation(approved.operation.id)?.status).toBe("DISPATCHING");
+    approved.approvals.markResponseSent(request.id, request.conversationId);
+    expect(approved.repository.getOperation(approved.operation.id)?.status).toBe("DISPATCHED");
+    approved.approvals.observeResolvedNotification({ requestId: approved.commandRequest.id,
+      threadId: approved.commandRequest.params.threadId });
+    expect(approved.approvals.listPublic(request.conversationId)[0]).toMatchObject({
+      status: "RESOLVED", responseState: "SENT",
+    });
+    approved.database.close();
+
+    const declined = fixture();
+    declined.postTool.markAppServerExecution(declined.context.mission.id, declined.context.attempt.id, "execution-2");
+    const declinedRequest = declined.approvals.observeServerRequest(declined.commandRequest, declined.lineage);
+    declined.approvals.recordDecision({ approvalId: declinedRequest.id, conversationId: declinedRequest.conversationId,
+      decision: "decline", expectedVersion: declinedRequest.version });
+    declined.approvals.prepareResponseDelivery(declinedRequest.id, declinedRequest.conversationId);
+    declined.approvals.markResponseSent(declinedRequest.id, declinedRequest.conversationId);
+    expect(declined.repository.getOperation(declined.operation.id)?.status).toBe("CANCELLED");
+    declined.database.close();
+  });
+
+  test("marks approved App Server wire ambiguity UNKNOWN without reopening the operation", async () => {
+    const value = fixture();
+    value.postTool.markAppServerExecution(value.context.mission.id, value.context.attempt.id, "execution-unknown");
+    const bridge = new AppServerApprovalBridge(value.approvals, {
+      send() { throw new Error("wire may have crossed the physical boundary"); },
+    }, () => value.lineage);
+    const request = bridge.observe(value.commandRequest)!;
+    value.approvals.recordDecision({ approvalId: request.id, conversationId: request.conversationId,
+      decision: "accept", expectedVersion: request.version });
+    await expect(bridge.sendPending(request.id, request.conversationId)).rejects.toThrow("delivery is unknown");
+    expect(value.approvals.listPublic(request.conversationId)[0]).toMatchObject({ responseState: "UNKNOWN" });
+    expect(value.repository.getOperation(value.operation.id)?.status).toBe("DISPATCHING");
+    expect(() => value.approvals.markResponseSent(request.id, request.conversationId)).toThrow("not pending");
+    value.database.close();
+  });
+
   test("persists exact command approval and gates physical operation dispatch until response delivery", () => {
     const value = fixture();
     const requested = value.approvals.observeServerRequest(value.commandRequest, value.lineage);
@@ -157,6 +201,34 @@ describe("persistent App Server Approval lifecycle", () => {
         grantRoot: join(escaped.root, "..", "escape") } }, escaped.lineage)).toThrow("escapes");
     value.database.close();
     escaped.database.close();
+  });
+
+  test("App Server file approval binds and completes the one prepared file operation", () => {
+    const value = fixture({ toolName: "apply_patch", operationInput: { input: "*** Begin Patch\n*** End Patch" } });
+    value.postTool.markAppServerExecution(value.context.mission.id, value.context.attempt.id, "execution-file");
+    value.postTool.bindAppServerToolItem(value.context.mission.id, value.commandRequest.params.itemId);
+    const fileRequest = { id: "file-request-app-server", method: "item/fileChange/requestApproval" as const,
+      params: { threadId: value.commandRequest.params.threadId, turnId: value.commandRequest.params.turnId,
+        itemId: value.commandRequest.params.itemId, startedAtMs: Date.now(), grantRoot: value.root,
+        reason: "Modify the requested isolated file" } };
+    const requested = value.approvals.observeServerRequest(fileRequest, value.lineage);
+    value.approvals.recordDecision({ approvalId: requested.id, conversationId: requested.conversationId,
+      decision: "accept", expectedVersion: requested.version });
+    value.approvals.prepareResponseDelivery(requested.id, requested.conversationId);
+    value.approvals.markResponseSent(requested.id, requested.conversationId);
+    value.approvals.observeResolvedNotification({ requestId: fileRequest.id,
+      threadId: fileRequest.params.threadId });
+    expect(value.repository.getOperation(value.operation.id)).toMatchObject({ status: "DISPATCHED",
+      observedEffect: { codexItemId: fileRequest.params.itemId } });
+    expect(value.postTool.settleAppServerToolItem(value.context.mission.id, fileRequest.params.itemId,
+      "completed", { status: "completed" }, { changedFiles: ["result.txt"] })).toMatchObject({
+      status: "COMPLETED",
+      observedEffect: { codexItemId: fileRequest.params.itemId, changedFiles: ["result.txt"] },
+    });
+    expect(value.approvals.listPublic(value.lineage.conversationId)).toEqual([expect.objectContaining({
+      kind: "FILE_CHANGE", status: "RESOLVED", responseState: "SENT",
+    })]);
+    value.database.close();
   });
 
   test("browser state accepts only strictly newer approval snapshots", () => {

@@ -244,11 +244,14 @@ export class ApprovalLifecycleService {
     const operationInput = operation.input && typeof operation.input === "object" && !Array.isArray(operation.input)
       ? operation.input as Record<string, unknown> : {};
     if (params.command !== undefined && params.command !== null
-      && operationInput.command !== params.command) {
+      && observed.codexExecutionCommand !== params.command
+      && (typeof operationInput.command !== "string" || operationInput.command !== params.command)
+      && (typeof operationInput.cmd !== "string" || operationInput.cmd !== params.command)) {
       throw new ApprovalLifecycleError("Approval command disagrees with the prepared operation", "approval_operation_mismatch");
     }
-    if (params.cwd !== undefined && params.cwd !== null && operationInput.cwd !== undefined
-      && pathKey(boundedString(operationInput.cwd, "operation cwd")) !== pathKey(boundedString(params.cwd, "cwd"))) {
+    const operationCwd = operationInput.cwd ?? operationInput.workdir;
+    if (params.cwd !== undefined && params.cwd !== null && operationCwd !== undefined
+      && pathKey(boundedString(operationCwd, "operation cwd")) !== pathKey(boundedString(params.cwd, "cwd"))) {
       throw new ApprovalLifecycleError("Approval cwd disagrees with the prepared operation", "approval_operation_mismatch");
     }
     if (params.cwd !== undefined && params.cwd !== null) {
@@ -417,9 +420,57 @@ export class ApprovalLifecycleService {
       result: { decision: responseDecision(row.decision) } };
   }
 
+  /** Cross the possible-side-effect boundary before writing an approved response. */
+  prepareResponseDelivery(approvalId: string, conversationId?: string): ApprovalPublicRecord {
+    const row = this.requireRow(approvalId, conversationId);
+    if (row.status !== "DECIDED" || row.response_state !== "PENDING") {
+      throw new ApprovalLifecycleError("Approval response is not pending delivery", "approval_response_not_pending");
+    }
+    const attempt = this.repository.listAttempts(row.mission_id).find(candidate => candidate.id === row.attempt_id);
+    const appServerExecution = attempt?.requestId?.startsWith("app-server-approval:") === true;
+    if (!appServerExecution || row.decision !== "APPROVED") return this.publicRecord(row);
+    const operation = this.repository.getOperation(row.operation_id);
+    const mission = this.repository.getMission(row.mission_id);
+    if (!operation || !mission || operation.missionId !== mission.id) {
+      throw new ApprovalLifecycleError("Approval operation lineage is unavailable", "approval_lineage_mismatch");
+    }
+    if (operation.status === "PREPARED") {
+      this.repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
+    } else if (operation.status !== "DISPATCHING") {
+      throw new ApprovalLifecycleError("Approval operation crossed an unexpected dispatch boundary",
+        "approval_operation_state_conflict");
+    }
+    return this.publicRecord(this.requireRow(row.id, conversationId));
+  }
+
   markResponseSent(approvalId: string, conversationId?: string): ApprovalPublicRecord {
     const timestamp = this.now();
-    let row!: ApprovalRow;
+    let row = this.requireRow(approvalId, conversationId);
+    if (row.response_state === "SENT") return this.publicRecord(row);
+    if (row.response_state !== "PENDING") {
+      throw new ApprovalLifecycleError("Approval response delivery is not pending", "approval_response_not_pending");
+    }
+    const attempt = this.repository.listAttempts(row.mission_id).find(candidate => candidate.id === row.attempt_id);
+    if (attempt?.requestId?.startsWith("app-server-approval:")) {
+      const operation = this.repository.getOperation(row.operation_id);
+      const mission = this.repository.getMission(row.mission_id);
+      if (!operation || !mission) {
+        throw new ApprovalLifecycleError("Approval operation lineage is unavailable", "approval_lineage_mismatch");
+      }
+      if (row.decision === "APPROVED") {
+        if (operation.status === "DISPATCHING") {
+          this.repository.transitionOperation(operation.id, "DISPATCHED", mission.fencingToken);
+        } else if (operation.status !== "DISPATCHED" && operation.status !== "COMPLETED") {
+          throw new ApprovalLifecycleError("Approved operation was not prepared before response delivery",
+            "approval_operation_state_conflict");
+        }
+      } else if (["DECLINED", "CANCELLED", "TIMED_OUT"].includes(row.decision)
+        && operation.status === "PREPARED") {
+        this.repository.transitionOperation(operation.id, "CANCELLED", mission.fencingToken, {
+          output: { approvalDecision: row.decision, executed: false },
+        });
+      }
+    }
     this.database.sqlite.transaction(() => {
       const current = this.requireRow(approvalId, conversationId);
       if (current.response_state === "SENT") { row = current; return; }
@@ -557,10 +608,11 @@ export class AppServerApprovalBridge {
   async sendPending(approvalId: string, conversationId?: string): Promise<ApprovalPublicRecord> {
     const envelope = this.approvals.responseEnvelope(approvalId, conversationId);
     try {
+      this.approvals.prepareResponseDelivery(approvalId, conversationId);
       await this.transport.send(envelope);
       return this.approvals.markResponseSent(approvalId, conversationId);
     } catch (error) {
-      this.approvals.markResponseUnknown(approvalId, conversationId);
+      try { this.approvals.markResponseUnknown(approvalId, conversationId); } catch {}
       throw new ApprovalLifecycleError(
         `Approval response delivery is unknown: ${redactWorkbenchText(error instanceof Error ? error.message : String(error))}`,
         "approval_delivery_unknown", 503);

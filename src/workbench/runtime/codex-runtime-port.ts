@@ -6,11 +6,30 @@ import type {
 } from "../types";
 
 export interface CodexRuntimeCapabilities {
-  executionAuthority: "exec_json";
-  primaryTransport: "exec_json";
-  resumeTransport: "exec_resume";
-  appServerMode: "disabled" | "read_only_shadow";
+  executionAuthority: "exec_json" | "app_server";
+  primaryTransport: "exec_json" | "app_server";
+  resumeTransport: "exec_resume" | "app_server";
+  appServerMode: "disabled" | "read_only_shadow" | "execution_authority";
   allowsDualExecution: false;
+}
+
+export function createAppServerPrimaryRuntimePort(appServerRunner: CodexRunner): CodexRuntimePort {
+  if (!appServerRunner || typeof appServerRunner.runTurn !== "function") {
+    throw new Error("CodexRuntimePort requires the App Server execution runner");
+  }
+  const capabilities = Object.freeze<CodexRuntimeCapabilities>({
+    executionAuthority: "app_server",
+    primaryTransport: "app_server",
+    resumeTransport: "app_server",
+    appServerMode: "execution_authority",
+    allowsDualExecution: false,
+  });
+  return Object.freeze({
+    get cliVersion(): string | null { return appServerRunner.cliVersion; },
+    capabilities: () => capabilities,
+    runTurn: (turn: RunTurnOptions, onEvent: (event: CodexJsonEvent) => void | Promise<void>, signal: AbortSignal) =>
+      appServerRunner.runTurn(turn, onEvent, signal),
+  });
 }
 
 export interface AppServerReadOnlyShadow {

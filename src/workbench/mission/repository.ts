@@ -772,13 +772,16 @@ export class MissionRepository {
     assertEnum(status, OPERATION_STATUSES, "operation status");
     const current = operationFromRow(this.database.sqlite.query("SELECT * FROM mission_operations WHERE id=?").get(id));
     assertTransition(current.status, status, OPERATION_TRANSITIONS, "operation");
-    const timestamp = now(); const outputText = json(fields.output);
+    const timestamp = now();
+    const outputText = fields.output === undefined ? json(current.output) : json(fields.output);
+    const observedEffectText = fields.observedEffect === undefined
+      ? json(current.observedEffect) : json(fields.observedEffect);
     const mutate = () => {
       if (status === "DISPATCHING") assertOperationApprovalReady(this.database, id);
       this.database.sqlite.query(`UPDATE mission_operations SET status=?, output_json=?, output_hash=?, observed_effect_json=?,
       dispatch_started_at=CASE WHEN ? IN ('DISPATCHING','DISPATCHED') THEN COALESCE(dispatch_started_at,?) ELSE dispatch_started_at END,
       completed_at=CASE WHEN ?='COMPLETED' THEN ? ELSE completed_at END, updated_at=?, version=version+1 WHERE id=?`)
-      .run(status, outputText, fields.output === undefined ? current.outputHash : sha256(outputText), json(fields.observedEffect),
+      .run(status, outputText, fields.output === undefined ? current.outputHash : sha256(outputText), observedEffectText,
         status, timestamp, status, timestamp, timestamp, id);
     };
     const event = status === "DISPATCHING" ? "MODEL_CONTINUATION"

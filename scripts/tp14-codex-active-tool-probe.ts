@@ -150,6 +150,7 @@ async function main(): Promise<void> {
       matchingTools: names,
       toolChoice: capturedBody?.tool_choice ?? null,
       ...(!summaryOnly ? {
+        shellCommandTool: tools.find(tool => tool.name === "shell_command") ?? null,
         stdoutTail: stdout.slice(-500),
         stderrTail: stderr.slice(-500),
       } : {}),

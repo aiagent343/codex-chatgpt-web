@@ -1080,6 +1080,13 @@ export class ConversationManager {
           ? { modelAutoCompactTokenLimit: this.autonomousMode
             ?.checkpointAutoCompactTokenLimit(this.active.missionId) }
           : {}),
+        ...(this.active?.runId === runId && this.active.missionId && this.active.attemptId
+          ? {
+            missionId: this.active.missionId,
+            attemptId: this.active.attemptId,
+            stepId: this.missionRecovery?.repository.getMission(this.active.missionId)?.currentStepId ?? undefined,
+          }
+          : {}),
       }, async event => {
         if (durableWorkTurn) this.durableWorkTurns?.observe(durableWorkTurn, event);
         if (event.type === "thread.started" && typeof event.thread_id === "string") {
@@ -1102,14 +1109,25 @@ export class ConversationManager {
           });
           return;
         }
+        if (event.type === "turn.started" && event.transport === "app_server"
+          && typeof event.thread_id === "string" && typeof event.turn_id === "string"
+          && this.active?.runId === runId && this.active.missionId && this.active.attemptId) {
+          this.missionRecovery?.bindAppServerTurn(this.active.missionId, this.active.attemptId,
+            event.thread_id, event.turn_id);
+        }
         if ((event.type === "item.started" || event.type === "item.completed")
           && event.item?.type === "command_execution") {
           const rawItemId = typeof event.item.id === "string" ? event.item.id : randomUUID();
           const itemId = `${runId}:${rawItemId}`;
+          const durableItemId = event.transport === "app_server" ? rawItemId : itemId;
           const command = typeof event.item.command === "string" ? event.item.command : "[command unavailable]";
           if (event.type === "item.started") {
             if (this.active?.runId === runId && this.active.missionId) {
-              this.missionRecovery?.markToolStarted(this.active.missionId, command, itemId);
+              if (event.transport === "app_server") {
+                this.missionRecovery?.bindAppServerToolItem(this.active.missionId, rawItemId, command);
+              } else {
+                this.missionRecovery?.markToolStarted(this.active.missionId, command, itemId);
+              }
             }
             const call = this.database.startToolCall({
               conversationId: conversation.id,
@@ -1122,11 +1140,17 @@ export class ConversationManager {
           } else {
             const rawOutput = typeof event.item.aggregated_output === "string" ? event.item.aggregated_output : "";
             if (this.active?.runId === runId && this.active.missionId) {
-              const completedOperation = this.missionRecovery?.completeTool(this.active.missionId, command, {
+              const toolStatus = typeof event.item.status === "string" ? event.item.status : "completed";
+              const toolOutput = {
                 output: rawOutput,
-                status: typeof event.item.status === "string" ? event.item.status : "completed",
+                status: toolStatus,
                 exitCode: typeof event.item.exit_code === "number" ? event.item.exit_code : null,
-              }, undefined, itemId);
+              };
+              const completedOperation = event.transport === "app_server"
+                ? this.missionRecovery?.settleAppServerToolItem(this.active.missionId, durableItemId,
+                  toolStatus, toolOutput, undefined, command)
+                : this.missionRecovery?.completeTool(this.active.missionId, command, toolOutput,
+                  undefined, durableItemId);
               if (completedOperation) {
                 this.missionRecoveryController?.recordToolResult(this.active.missionId, completedOperation);
               }
@@ -1163,6 +1187,52 @@ export class ConversationManager {
             });
             const messages = this.database.listMessages(conversation.id);
             const toolOutput = [...messages].reverse().find(message => message.eventType === "TOOL_OUTPUT" && message.itemId === itemId);
+            if (toolOutput) this.publish(toolOutput);
+          }
+          return;
+        }
+        if ((event.type === "item.started" || event.type === "item.completed")
+          && event.transport === "app_server" && event.item?.type === "file_change"
+          && this.active?.runId === runId && this.active.missionId && typeof event.item.id === "string") {
+          const rawItemId = event.item.id;
+          const itemId = `${runId}:${rawItemId}`;
+          const description = "Apply the requested file change";
+          const output = JSON.stringify({
+            status: typeof event.item.status === "string" ? event.item.status : "unknown",
+            changes: event.item.changes ?? [],
+          });
+          if (event.type === "item.started") {
+            this.missionRecovery?.bindAppServerToolItem(this.active.missionId, rawItemId);
+            const call = this.database.startToolCall({
+              conversationId: conversation.id,
+              codexItemId: itemId,
+              name: "apply_patch",
+              command: description,
+            });
+            const message = this.database.getMessage(call.messageId);
+            if (message) this.publish(message);
+          } else {
+            const fileStatus = typeof event.item.status === "string" ? event.item.status : "completed";
+            const completedOperation = this.missionRecovery?.settleAppServerToolItem(this.active.missionId,
+              rawItemId, fileStatus, {
+              status: fileStatus,
+              changes: event.item.changes ?? [],
+            }, { changes: event.item.changes ?? [] });
+            if (completedOperation) {
+              this.missionRecoveryController?.recordToolResult(this.active.missionId, completedOperation);
+            }
+            this.pauseAtSafeBoundary(this.active.missionId, conversation.id, runId);
+            this.database.completeToolCall({
+              conversationId: conversation.id,
+              codexItemId: itemId,
+              name: "apply_patch",
+              command: description,
+              output: redactWorkbenchText(boundedContent(output), MAX_EVENT_CONTENT_CHARS),
+              status: typeof event.item.status === "string" ? event.item.status : "completed",
+              exitCode: event.item.status === "failed" ? 1 : 0,
+            });
+            const toolOutput = [...this.database.listMessages(conversation.id)].reverse()
+              .find(message => message.eventType === "TOOL_OUTPUT" && message.itemId === itemId);
             if (toolOutput) this.publish(toolOutput);
           }
           return;
