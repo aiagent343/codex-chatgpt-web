@@ -186,6 +186,24 @@ interface NativeModelCatalogCache {
 }
 
 const MODEL_CATALOG_SOURCE_HEADER = "x-codex-model-catalog-source";
+const MODEL_CATALOG_FAILURE_ORIGIN_HEADER = "x-codex-model-catalog-failure-origin";
+
+type ModelCatalogFailureOrigin =
+  | "upstream-response"
+  | "upstream-transport"
+  | "upstream-invalid-response"
+  | "last-known-good-invalid";
+
+function modelCatalogFailureResponse(response: Response, origin: ModelCatalogFailureOrigin): Response {
+  const headers = new Headers(response.headers);
+  headers.delete("content-length");
+  headers.set(MODEL_CATALOG_FAILURE_ORIGIN_HEADER, origin);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
 
 function augmentedModelCatalogResponse(
   nativeCatalog: Record<string, unknown>,
@@ -225,21 +243,27 @@ export async function modelsRequest(
       try {
         return augmentedModelCatalogResponse(cache.nativeCatalog, config, contextOverride, "last-known-good");
       } catch (cacheError) {
-        return formatErrorResponse(
+        return modelCatalogFailureResponse(formatErrorResponse(
           502,
           "invalid_response_error",
           cacheError instanceof Error ? cacheError.message : String(cacheError),
-        );
+        ), "last-known-good-invalid");
       }
     }
-    return formatErrorResponse(502, "upstream_error", error instanceof Error ? error.message : String(error));
+    return modelCatalogFailureResponse(
+      formatErrorResponse(502, "upstream_error", error instanceof Error ? error.message : String(error)),
+      "upstream-transport",
+    );
   }
   if (!upstream.ok) {
     if (upstream.status >= 500 && cache?.nativeCatalog) {
       try {
         return augmentedModelCatalogResponse(cache.nativeCatalog, config, contextOverride, "last-known-good");
       } catch (error) {
-        return formatErrorResponse(502, "invalid_response_error", error instanceof Error ? error.message : String(error));
+        return modelCatalogFailureResponse(
+          formatErrorResponse(502, "invalid_response_error", error instanceof Error ? error.message : String(error)),
+          "last-known-good-invalid",
+        );
       }
     }
     if (upstream.status >= 400 && upstream.status < 500 && cache) {
@@ -248,7 +272,7 @@ export async function modelsRequest(
       // definitive native-account rejection.
       delete cache.nativeCatalog;
     }
-    return upstream;
+    return modelCatalogFailureResponse(upstream, "upstream-response");
   }
   let nativeCatalog: Record<string, unknown>;
   try {
@@ -261,7 +285,10 @@ export async function modelsRequest(
     if (cache) cache.nativeCatalog = structuredClone(nativeCatalog);
     return response;
   } catch (error) {
-    return formatErrorResponse(502, "invalid_response_error", error instanceof Error ? error.message : String(error));
+    return modelCatalogFailureResponse(
+      formatErrorResponse(502, "invalid_response_error", error instanceof Error ? error.message : String(error)),
+      "upstream-invalid-response",
+    );
   }
 }
 

@@ -222,6 +222,8 @@ const SAFE_MODEL_CATALOG_ERROR_CODES = new Set([
 
 function safeModelCatalogWarmupError(error, phase) {
   const details = error?.details;
+  const failureOrigin = ["upstream-response", "upstream-transport", "upstream-invalid-response", "last-known-good-invalid"]
+    .includes(details?.failureOrigin) ? details.failureOrigin : null;
   return Object.freeze({
     name: error?.name === "ModelCatalogWarmupError" ? "ModelCatalogWarmupError" : "Error",
     code: SAFE_MODEL_CATALOG_ERROR_CODES.has(error?.code) ? error.code : "model_catalog_adapter_error",
@@ -241,6 +243,7 @@ function safeModelCatalogWarmupError(error, phase) {
     catalogReady: typeof details?.catalogReady === "boolean" ? details.catalogReady : null,
     readyServicePid: Number.isInteger(details?.readyServicePid) ? details.readyServicePid : null,
     readyServiceUptime: Number.isFinite(details?.readyServiceUptime) ? details.readyServiceUptime : null,
+    failureOrigin,
   });
 }
 
@@ -269,6 +272,8 @@ function safeStoredModelCatalogWarmupDetails(value) {
       catalogReady: typeof adapter?.catalogReady === "boolean" ? adapter.catalogReady : null,
       readyServicePid: Number.isInteger(adapter?.readyServicePid) ? adapter.readyServicePid : null,
       readyServiceUptime: Number.isFinite(adapter?.readyServiceUptime) ? adapter.readyServiceUptime : null,
+      failureOrigin: ["upstream-response", "upstream-transport", "upstream-invalid-response", "last-known-good-invalid"]
+        .includes(adapter?.failureOrigin) ? adapter.failureOrigin : null,
     }),
   });
 }

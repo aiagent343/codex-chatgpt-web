@@ -3,6 +3,7 @@ const test = require("node:test");
 
 const {
   HEALTH_ENDPOINT,
+  MODEL_CATALOG_FAILURE_ORIGIN_HEADER,
   MODEL_ENDPOINT,
   ModelCatalogWarmupError,
   REQUIRED_STABLE_READY_SAMPLES,
@@ -11,9 +12,10 @@ const {
 
 const SECRET = "Bearer codex-secret-never-record";
 
-function response(status, body = null) {
+function response(status, body = null, headers = {}) {
   return {
     status,
+    headers: new Headers(headers),
     json: async () => body,
   };
 }
@@ -102,6 +104,34 @@ for (const status of [401, 403, 503]) {
     assert.equal(calls, 3);
   });
 }
+
+test("model catalog warm-up preserves a bounded server failure origin without response content", async () => {
+  await assert.rejects(warmLocalModelCatalog({
+    authorization: SECRET,
+    fetchImpl: async url => url.endsWith(MODEL_ENDPOINT)
+      ? response(502, { secret: SECRET }, { [MODEL_CATALOG_FAILURE_ORIGIN_HEADER]: "upstream-transport" })
+      : response(200, readyHealth()),
+  }), error => {
+    assert.equal(error.code, "model_catalog_http_failed");
+    assert.equal(error.details.failureOrigin, "upstream-transport");
+    assert.equal(JSON.stringify(error).includes("codex-secret"), false);
+    return true;
+  });
+});
+
+test("model catalog warm-up rejects unrecognized failure-origin metadata", async () => {
+  await assert.rejects(warmLocalModelCatalog({
+    authorization: SECRET,
+    fetchImpl: async url => url.endsWith(MODEL_ENDPOINT)
+      ? response(502, null, { [MODEL_CATALOG_FAILURE_ORIGIN_HEADER]: SECRET })
+      : response(200, readyHealth()),
+  }), error => {
+    assert.equal(error.code, "model_catalog_http_failed");
+    assert.equal(error.details.failureOrigin, null);
+    assert.equal(JSON.stringify(error).includes("codex-secret"), false);
+    return true;
+  });
+});
 
 test("model catalog warm-up fails closed when health remains catalog false", async () => {
   let calls = 0;

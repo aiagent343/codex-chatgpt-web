@@ -1,6 +1,13 @@
 const DEFAULT_BASE_URL = "http://127.0.0.1:17841";
 const MODEL_ENDPOINT = "/v1/models?client_version=0.146.1";
 const HEALTH_ENDPOINT = "/healthz";
+const MODEL_CATALOG_FAILURE_ORIGIN_HEADER = "x-codex-model-catalog-failure-origin";
+const MODEL_CATALOG_FAILURE_ORIGINS = new Set([
+  "upstream-response",
+  "upstream-transport",
+  "upstream-invalid-response",
+  "last-known-good-invalid",
+]);
 const DEFAULT_READINESS_POLL_INTERVAL_MS = 100;
 const REQUIRED_STABLE_READY_SAMPLES = 2;
 
@@ -75,6 +82,7 @@ async function warmLocalModelCatalog({
   let stableReadySamples = 0;
   let readyServicePid = null;
   let readyServiceUptime = null;
+  let failureOrigin = null;
   const diagnosticDetails = (phase = transportPhase, extra = {}) => ({
     phase,
     httpStatus: modelStatus,
@@ -85,6 +93,7 @@ async function warmLocalModelCatalog({
     lastServiceUptime,
     stableReadySamples,
     requiredStableReadySamples: REQUIRED_STABLE_READY_SAMPLES,
+    failureOrigin,
     ...extra,
   });
   const waitForNextReadinessPoll = async () => await new Promise((resolve, reject) => {
@@ -172,6 +181,8 @@ async function warmLocalModelCatalog({
     });
     modelStatus = Number.isInteger(models?.status) ? models.status : null;
     if (modelStatus !== 200) {
+      const reportedOrigin = models?.headers?.get?.(MODEL_CATALOG_FAILURE_ORIGIN_HEADER) ?? null;
+      failureOrigin = MODEL_CATALOG_FAILURE_ORIGINS.has(reportedOrigin) ? reportedOrigin : null;
       fail("model_catalog_http_failed", "Local model catalog warm-up returned a non-200 status", {
         ...diagnosticDetails("model-request"),
       });
@@ -248,6 +259,7 @@ module.exports = {
   DEFAULT_READINESS_POLL_INTERVAL_MS,
   DEFAULT_BASE_URL,
   HEALTH_ENDPOINT,
+  MODEL_CATALOG_FAILURE_ORIGIN_HEADER,
   MODEL_ENDPOINT,
   REQUIRED_STABLE_READY_SAMPLES,
   ModelCatalogWarmupError,

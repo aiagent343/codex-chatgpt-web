@@ -523,9 +523,11 @@ test("catalog admission and cache fail closed before a valid tool-capable catalo
       headers: { authorization: "Bearer valid" },
     })).status).toBe(200);
     upstreamState = "rejected";
-    expect((await fetch(`${endpoint}/v1/models?client_version=0.146.1`, {
+    const rejected = await fetch(`${endpoint}/v1/models?client_version=0.146.1`, {
       headers: { authorization: "Bearer expired" },
-    })).status).toBe(401);
+    });
+    expect(rejected.status).toBe(401);
+    expect(rejected.headers.get("x-codex-model-catalog-failure-origin")).toBe("upstream-response");
     expect(await modelCatalogTurnAdmission({ host: "127.0.0.1", port: server.port! })).toMatchObject({
       ready: false,
       code: "codex_model_catalog_not_ready",
@@ -538,13 +540,42 @@ test("catalog admission and cache fail closed before a valid tool-capable catalo
       last_model_catalog_http_status: 401,
     });
     upstreamState = "unavailable";
-    expect((await fetch(`${endpoint}/v1/models?client_version=0.146.1`, {
+    const unavailable = await fetch(`${endpoint}/v1/models?client_version=0.146.1`, {
       headers: { authorization: "Bearer expired" },
-    })).status).toBe(503);
+    });
+    expect(unavailable.status).toBe(503);
+    expect(unavailable.headers.get("x-codex-model-catalog-failure-origin")).toBe("upstream-response");
     expect(await modelCatalogTurnAdmission({ host: "127.0.0.1", port: server.port! })).toMatchObject({
       ready: false,
       code: "codex_model_catalog_not_ready",
     });
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("model catalog failures expose only a bounded local origin classification", async () => {
+  const config = { ...defaultConfig("browser-only"), port: 0 };
+  let failure: "transport" | "invalid" = "transport";
+  const server = startServer(config, {
+    fetchUpstream: async () => {
+      if (failure === "transport") throw new TypeError("private transport detail");
+      return new Response("not-json", { status: 200, headers: { "content-type": "application/json" } });
+    },
+  });
+  const endpoint = `http://127.0.0.1:${server.port}`;
+  const request = () => fetch(`${endpoint}/v1/models?client_version=0.146.1`, {
+    headers: { authorization: "Bearer test-codex-session" },
+  });
+  try {
+    const transport = await request();
+    expect(transport.status).toBe(502);
+    expect(transport.headers.get("x-codex-model-catalog-failure-origin")).toBe("upstream-transport");
+
+    failure = "invalid";
+    const invalid = await request();
+    expect(invalid.status).toBe(502);
+    expect(invalid.headers.get("x-codex-model-catalog-failure-origin")).toBe("upstream-invalid-response");
   } finally {
     await server.stop(true);
   }

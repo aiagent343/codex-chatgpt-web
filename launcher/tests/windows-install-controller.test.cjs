@@ -523,6 +523,7 @@ test("model catalog diagnostic sanitizer preserves bounded fields and drops mess
     requiredStableReadySamples: 2,
     readyServicePid: 4242,
     readyServiceUptime: 12,
+    failureOrigin: "upstream-transport",
     authorization: secret,
     unknownSecretField: secret,
   };
@@ -544,6 +545,7 @@ test("model catalog diagnostic sanitizer preserves bounded fields and drops mess
     catalogReady: null,
     readyServicePid: 4242,
     readyServiceUptime: 12,
+    failureOrigin: "upstream-transport",
   });
   assert.equal(JSON.stringify(safe).includes(secret), false);
 });
@@ -552,13 +554,15 @@ test("model catalog diagnostic sanitizer collapses unknown codes and invalid fie
   const safe = safeModelCatalogWarmupError({
     name: "UnexpectedError",
     code: "unknown-secret-code",
-    details: { phase: "other", httpStatus: "200", readinessPolls: -1, token: "secret" },
+    details: { phase: "other", httpStatus: "200", readinessPolls: -1,
+      failureOrigin: "Bearer secret", token: "secret" },
   }, "rollback");
   assert.equal(safe.name, "Error");
   assert.equal(safe.code, "model_catalog_adapter_error");
   assert.equal(safe.phase, "rollback");
   assert.equal(safe.adapterPhase, null);
   assert.equal(safe.httpStatus, null);
+  assert.equal(safe.failureOrigin, null);
   assert.equal(JSON.stringify(safe).includes("secret"), false);
 });
 
@@ -569,11 +573,12 @@ test("controller settlement sanitizer exposes only already-sanitized model warm-
       phase: "rollback",
       adapterThrew: true,
       adapterError: { name: "ModelCatalogWarmupError", code: "model_catalog_http_failed", httpStatus: 503,
-        adapterPhase: "model-request", unknownSecret: secret },
+        adapterPhase: "model-request", failureOrigin: "upstream-response", unknownSecret: secret },
     });
   const safe = safeControllerErrorEvidence(error);
   assert.equal(safe.code, "model_catalog_warmup_failed");
   assert.equal(safe.details.adapterError.httpStatus, 503);
+  assert.equal(safe.details.adapterError.failureOrigin, "upstream-response");
   assert.equal(JSON.stringify(safe).includes(secret), false);
   const unknown = safeControllerErrorEvidence(new Error(`secret ${secret}`));
   assert.deepEqual(unknown, { name: "Error", code: "adapter_error", details: null });
