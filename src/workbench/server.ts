@@ -29,6 +29,11 @@ import { existingAbsoluteDirectory, resolveNewConversationCwd } from "./cwd";
 import { resolveWindowsKnownFolderAsync } from "./known-folders";
 import { AutonomousModeController, autonomousEngineerModeEnabled } from "./autonomous/controller";
 import { AttachmentError, AttachmentService, MAX_ATTACHMENT_BYTES } from "./attachments";
+import {
+  ApprovalLifecycleError,
+  ApprovalLifecycleService,
+  type ApprovalResponseEnvelope,
+} from "./mission/approval";
 
 const MAX_JSON_BODY_BYTES = 128 * 1024;
 const SESSION_COOKIE = "cww_session";
@@ -71,6 +76,7 @@ export interface WorkbenchServerOptions {
     code?: string;
     message?: string;
   }>;
+  approvalResponseDispatcher?: (message: ApprovalResponseEnvelope) => void | Promise<void>;
 }
 
 export interface WorkbenchServerHandle {
@@ -81,6 +87,7 @@ export interface WorkbenchServerHandle {
   readonly manager: ConversationManager;
   readonly artifacts: ArtifactService;
   readonly attachments: AttachmentService;
+  readonly approvals: ApprovalLifecycleService;
   health(): WorkbenchHealth;
   stop(): Promise<void>;
 }
@@ -181,6 +188,17 @@ function requestAttachmentIds(pathname: string): { conversationId: string; attac
   return { conversationId: match[1]!, attachmentId: match[2]! };
 }
 
+function requestApprovalConversationId(pathname: string): string | null {
+  const match = /^\/api\/conversations\/([^/]+)\/approvals$/.exec(pathname);
+  return match && UUID_PATTERN.test(match[1]!) ? match[1]! : null;
+}
+
+function requestApprovalDecisionIds(pathname: string): { conversationId: string; approvalId: string } | null {
+  const match = /^\/api\/conversations\/([^/]+)\/approvals\/([^/]+)\/decisions$/.exec(pathname);
+  if (!match || !UUID_PATTERN.test(match[1]!) || !/^approval-[0-9a-f]{32}$/.test(match[2]!)) return null;
+  return { conversationId: match[1]!, approvalId: match[2]! };
+}
+
 function maintenanceProgressInput(body: Record<string, unknown>): MaintenanceProgressInput {
   const requiredString = (key: string, maximum: number): string => {
     const value = body[key];
@@ -268,6 +286,7 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
   const artifacts = options.artifactService ?? new ArtifactService(database, join(dataDir, "artifacts"));
   const attachments = options.attachmentService ?? new AttachmentService(database, join(dataDir, "attachments"));
   const missionRepository = new MissionRepository(database);
+  const approvals = new ApprovalLifecycleService(database, missionRepository);
   const postToolRecovery = new PostToolRecoveryCoordinator(missionRepository, {
     codexResumeAfterToolOutput: true,
   });
@@ -337,6 +356,33 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
     }
   }, 20_000);
   missionLeaseTimer.unref?.();
+  const approvalTimer = setInterval(() => {
+    try {
+      const expired = approvals.expireDue();
+      if (options.approvalResponseDispatcher) {
+        for (const approval of expired) {
+          void Promise.resolve(options.approvalResponseDispatcher(
+            approvals.responseEnvelope(approval.id, approval.conversationId)))
+            .then(() => approvals.markResponseSent(approval.id, approval.conversationId))
+            .catch(error => {
+              approvals.markResponseUnknown(approval.id, approval.conversationId);
+              logger.write("error", "approval.timeout_response_delivery_unknown", {
+                approvalId: approval.id,
+                conversationId: approval.conversationId,
+                message: error instanceof Error ? error.message : String(error),
+                blindReplayAllowed: false,
+              });
+            });
+        }
+      }
+    }
+    catch (error) {
+      logger.write("error", "approval.expiration_failed", {
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }, 1_000);
+  approvalTimer.unref?.();
   const assets = assetDirectory(options.assetDir);
   const startedAt = Date.now();
   const csrfSecret = randomBytes(32).toString("base64url");
@@ -394,6 +440,9 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
         if (req.method === "GET" && url.pathname === "/assets/mission-state.js") {
           return new Response(readFileSync(join(assets, "mission-state.js")), { headers: securityHeaders("text/javascript; charset=utf-8") });
         }
+        if (req.method === "GET" && url.pathname === "/assets/approval-state.js") {
+          return new Response(readFileSync(join(assets, "approval-state.js")), { headers: securityHeaders("text/javascript; charset=utf-8") });
+        }
         if (req.method === "GET" && url.pathname === "/assets/styles.css") {
           return new Response(readFileSync(join(assets, "styles.css")), { headers: securityHeaders("text/css; charset=utf-8") });
         }
@@ -415,6 +464,7 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
             limits: WORKBENCH_LIMITS,
             activeConversationId,
             activeMission: activeConversationId ? manager.missionState(activeConversationId) : null,
+            activeApprovals: activeConversationId ? approvals.listPublic(activeConversationId) : [],
             autonomousEngineerMode: manager.autonomousEngineerModeEnabled(),
             maintenance: database.latestMaintenanceProgress(),
             health: health(),
@@ -478,7 +528,7 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
           return json({ conversation, mission: manager.missionState(conversationId),
             cwdExists: existingAbsoluteDirectory(conversation.cwd) !== null,
             messages: database.listMessages(conversationId), artifacts: artifacts.listPublic(conversationId),
-            attachments: attachments.listPublic(conversationId) });
+            attachments: attachments.listPublic(conversationId), approvals: approvals.listPublic(conversationId) });
         }
         if (conversationId && req.method === "PATCH") {
           const body = await readJsonBody(req);
@@ -571,12 +621,51 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
         if (resumeConversationId && req.method === "POST") {
           return json({ mission: manager.resumePausedMissionForConversation(resumeConversationId) }, 202);
         }
+        const approvalConversationId = requestApprovalConversationId(url.pathname);
+        if (approvalConversationId && req.method === "GET") {
+          if (!database.getConversation(approvalConversationId)) {
+            throw new WorkbenchError("Conversation not found", 404, "not_found");
+          }
+          return json({ approvals: approvals.listPublic(approvalConversationId) });
+        }
+        const approvalDecisionIds = requestApprovalDecisionIds(url.pathname);
+        if (approvalDecisionIds && req.method === "POST") {
+          const body = await readJsonBody(req);
+          if (typeof body.decision !== "string" || typeof body.expectedVersion !== "number"
+            || !Number.isSafeInteger(body.expectedVersion)) {
+            throw new WorkbenchError("Approval decision and expectedVersion are required", 400,
+              "invalid_approval_decision");
+          }
+          const decided = approvals.recordDecision({ approvalId: approvalDecisionIds.approvalId,
+            conversationId: approvalDecisionIds.conversationId,
+            decision: body.decision as "accept" | "decline" | "cancel",
+            expectedVersion: body.expectedVersion,
+            reason: typeof body.reason === "string" ? body.reason : undefined });
+          if (!options.approvalResponseDispatcher) {
+            return json({ approval: decided, delivery: "PENDING", authoritative: false }, 202);
+          }
+          try {
+            await options.approvalResponseDispatcher(
+              approvals.responseEnvelope(approvalDecisionIds.approvalId, approvalDecisionIds.conversationId));
+            return json({ approval: approvals.markResponseSent(approvalDecisionIds.approvalId,
+              approvalDecisionIds.conversationId), delivery: "SENT", authoritative: true });
+          } catch (error) {
+            const approval = approvals.markResponseUnknown(approvalDecisionIds.approvalId,
+              approvalDecisionIds.conversationId);
+            logger.write("error", "approval.response_delivery_unknown", { approvalId: approval.id,
+              conversationId: approval.conversationId,
+              message: error instanceof Error ? error.message : String(error), blindReplayAllowed: false });
+            throw new WorkbenchError("Approval response delivery is unknown; it will not be replayed automatically",
+              503, "approval_delivery_unknown");
+          }
+        }
         const eventsConversationId = requestConversationId(url.pathname, "events");
         if (eventsConversationId && req.method === "GET") {
           const after = Math.max(0, Number(url.searchParams.get("after") ?? "0") || 0);
           const encoder = new TextEncoder();
           let unsubscribeMessages = () => {};
           let unsubscribeArtifacts = () => {};
+          let unsubscribeApprovals = () => {};
           let heartbeat: ReturnType<typeof setInterval> | undefined;
           const stream = new ReadableStream<Uint8Array>({
             start(controller) {
@@ -594,7 +683,11 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
               unsubscribeArtifacts = artifacts.subscribe(eventsConversationId, artifact => {
                 send("artifact", artifact);
               });
+              unsubscribeApprovals = approvals.subscribe(eventsConversationId, approval => {
+                send("approval", approval);
+              });
               for (const artifact of artifacts.listPublic(eventsConversationId)) send("artifact", artifact);
+              for (const approval of approvals.listPublic(eventsConversationId)) send("approval", approval);
               heartbeat = setInterval(() => {
                 send("heartbeat", { at: new Date().toISOString() });
                 send("mission", manager.missionState(eventsConversationId));
@@ -605,6 +698,7 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
             cancel() {
               unsubscribeMessages();
               unsubscribeArtifacts();
+              unsubscribeApprovals();
               if (heartbeat) clearInterval(heartbeat);
             },
           });
@@ -644,8 +738,10 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
         }
         return new Response("Not found", { status: 404, headers: securityHeaders("text/plain; charset=utf-8") });
       } catch (error) {
-        const status = error instanceof WorkbenchError || error instanceof AttachmentError ? error.status : 500;
-        const code = error instanceof WorkbenchError || error instanceof AttachmentError ? error.code : "internal_error";
+        const status = error instanceof WorkbenchError || error instanceof AttachmentError
+          || error instanceof ApprovalLifecycleError ? error.status : 500;
+        const code = error instanceof WorkbenchError || error instanceof AttachmentError
+          || error instanceof ApprovalLifecycleError ? error.code : "internal_error";
         const message = error instanceof Error ? error.message : String(error);
         logger.write(status >= 500 ? "error" : "warn", "http.request_failed", {
           method: req.method,
@@ -655,7 +751,8 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
           message,
         });
         return json({ error: { code, message: error instanceof WorkbenchError
-          || error instanceof AttachmentError ? message : status >= 500 ? "Workbench encountered an internal error." : message,
+          || error instanceof AttachmentError || error instanceof ApprovalLifecycleError
+          ? message : status >= 500 ? "Workbench encountered an internal error." : message,
           ...(error instanceof WorkbenchError && error.details ? { details: error.details } : {}) } }, status);
       }
     },
@@ -690,6 +787,7 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
       codexCliVersion: runner.cliVersion,
       ...recoveryHealth,
       activeRecoveries: missionRecoveryCoordinator.activeRecoveryCount(),
+      ...approvals.health(),
     };
   }
 
@@ -702,6 +800,7 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
     manager,
     artifacts,
     attachments,
+    approvals,
     health,
     async stop() {
       if (stopped) return;
@@ -709,6 +808,7 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
       installPostToolRecoveryCoordinator(undefined);
       clearInterval(missionJournalTimer);
       clearInterval(missionLeaseTimer);
+      clearInterval(approvalTimer);
       const active = manager.activeConversationId();
       if (active) manager.stopTurn(active);
       await server.stop(true);

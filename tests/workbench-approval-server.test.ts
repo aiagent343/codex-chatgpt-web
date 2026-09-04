@@ -1,0 +1,134 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { WorkbenchDatabase } from "../src/workbench/database";
+import { MissionRepository } from "../src/workbench/mission/repository";
+import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
+import { launchWorkbench, type WorkbenchServerHandle } from "../src/workbench/server";
+import type { ApprovalResponseEnvelope } from "../src/workbench/mission/approval";
+import type { CodexRunner } from "../src/workbench/types";
+
+const handles: WorkbenchServerHandle[] = [];
+const roots: string[] = [];
+afterEach(async () => {
+  for (const handle of handles.splice(0)) await handle.stop();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+describe("Workbench Approval HTTP and durable UI projection", () => {
+  test("renders, streams, decides, and delivers one exact App Server Approval", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-approval-http-")); roots.push(root);
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const delivered: ApprovalResponseEnvelope[] = [];
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn() {
+      return { exitCode: 0, threadId: null, stderr: "", cancelled: false };
+    } };
+    const handle = launchWorkbench({ port: 0, dataDir: root, database, runner,
+      assetDir: join(import.meta.dir, "..", "src", "workbench", "web"),
+      approvalResponseDispatcher: async envelope => { delivered.push(envelope); } });
+    handles.push(handle);
+
+    const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
+    const repository = new MissionRepository(database);
+    const postTool = new PostToolRecoveryCoordinator(repository, { instanceId: "approval-http", leaseMs: 60_000 });
+    const threadId = "019ff000-0000-7000-8000-000000000501";
+    const turnId = "019ff000-0000-7000-8000-000000000502";
+    const context = postTool.createTurnMission({ conversationId: conversation.id, title: "approve", goal: "write", threadId });
+    repository.bindAttemptRuntime(context.attempt.id, context.mission.fencingToken, { codexThreadId: threadId, codexTurnId: turnId });
+    const operation = repository.prepareOperation({ missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id, operationKey: "write", toolName: "apply_patch",
+      safetyClass: "VERIFIABLE_SIDE_EFFECT", operationInput: { patch: "*** Begin Patch" } }, context.mission.fencingToken);
+    repository.bindOperationExecution(operation.id, context.mission.fencingToken, { codexItemId: "file-item" });
+    const approval = handle.approvals.observeServerRequest({ id: "server-request-501",
+      method: "item/fileChange/requestApproval", params: { itemId: "file-item", threadId, turnId,
+        startedAtMs: Date.now(), grantRoot: root, reason: "Apply one requested patch" } }, {
+      conversationId: conversation.id, missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id, operationId: operation.id,
+    });
+
+    const rootResponse = await fetch(handle.url);
+    const html = await rootResponse.text();
+    expect(html).toContain("授权请求");
+    expect(html).toContain("approval-panel");
+    const cookie = rootResponse.headers.get("set-cookie")!.split(";", 1)[0]!;
+    const csrf = /name="workbench-csrf" content="([^"]+)"/.exec(html)![1]!;
+    const headers = new Headers({ cookie, origin: handle.url, "x-workbench-csrf": csrf,
+      "content-type": "application/json" });
+    const read = await (await fetch(`${handle.url}/api/conversations/${conversation.id}`, { headers: new Headers({ cookie }) })).json();
+    expect(read.approvals).toEqual([expect.objectContaining({ id: approval.id, status: "REQUESTED",
+      grantRoot: root, scope: "EXACT_REQUEST" })]);
+    expect(handle.health()).toMatchObject({ pendingApprovals: 1, unresolvedApprovals: 1,
+      unknownApprovalResponses: 0 });
+    const streamResponse = await fetch(`${handle.url}/api/conversations/${conversation.id}/events`, {
+      headers: new Headers({ cookie }),
+    });
+    const streamReader = streamResponse.body!.getReader();
+    const streamChunk = await streamReader.read();
+    const streamText = new TextDecoder().decode(streamChunk.value);
+    expect(streamText).toContain("event: approval");
+    expect(streamText).toContain(approval.id);
+    await streamReader.cancel();
+
+    const response = await fetch(`${handle.url}/api/conversations/${conversation.id}/approvals/${approval.id}/decisions`, {
+      method: "POST", headers, body: JSON.stringify({ decision: "accept", expectedVersion: approval.version }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ authoritative: true, delivery: "SENT",
+      approval: { id: approval.id, decision: "APPROVED", responseState: "SENT" } });
+    expect(delivered).toEqual([{ id: "server-request-501", result: { decision: "accept" } }]);
+    handle.approvals.observeResolvedNotification({ requestId: "server-request-501", threadId });
+    expect(handle.approvals.listPublic(conversation.id)).toEqual([expect.objectContaining({ status: "RESOLVED" })]);
+    expect(handle.health()).toMatchObject({ pendingApprovals: 0, unresolvedApprovals: 0,
+      unknownApprovalResponses: 0 });
+    expect(await (await fetch(`${handle.url}/assets/approval-state.js`, { headers: new Headers({ cookie }) })).text())
+      .toContain("approvalSnapshotIsNewer");
+  });
+
+  test("unknown response delivery is persisted and never presented as success", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-approval-http-fail-")); roots.push(root);
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn() {
+      return { exitCode: 0, threadId: null, stderr: "", cancelled: false };
+    } };
+    const handle = launchWorkbench({ port: 0, dataDir: root, database, runner,
+      assetDir: join(import.meta.dir, "..", "src", "workbench", "web"),
+      approvalResponseDispatcher: () => { throw new Error("transport lost after write boundary"); } });
+    handles.push(handle);
+    const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
+    const repository = new MissionRepository(database);
+    const postTool = new PostToolRecoveryCoordinator(repository, { instanceId: "approval-http-fail", leaseMs: 60_000 });
+    const threadId = "019ff000-0000-7000-8000-000000000511";
+    const turnId = "019ff000-0000-7000-8000-000000000512";
+    const context = postTool.createTurnMission({ conversationId: conversation.id, title: "approve", goal: "command", threadId });
+    repository.bindAttemptRuntime(context.attempt.id, context.mission.fencingToken, { codexThreadId: threadId, codexTurnId: turnId });
+    const operation = repository.prepareOperation({ missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id, operationKey: "command", toolName: "shell_command",
+      safetyClass: "VERIFIABLE_SIDE_EFFECT", operationInput: { command: "Set-Content safe.txt ok", cwd: root } }, context.mission.fencingToken);
+    repository.bindOperationExecution(operation.id, context.mission.fencingToken, { codexItemId: "command-item" });
+    const approval = handle.approvals.observeServerRequest({ id: 511,
+      method: "item/commandExecution/requestApproval", params: { itemId: "command-item", threadId, turnId,
+        startedAtMs: Date.now(), command: "Set-Content safe.txt ok", cwd: root } }, {
+      conversationId: conversation.id, missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id, operationId: operation.id,
+    });
+    const rootResponse = await fetch(handle.url);
+    const html = await rootResponse.text();
+    const sessionCookie = rootResponse.headers.get("set-cookie")!.split(";", 1)[0]!;
+    const sessionCsrf = /name="workbench-csrf" content="([^"]+)"/.exec(html)![1]!;
+    const response = await fetch(`${handle.url}/api/conversations/${conversation.id}/approvals/${approval.id}/decisions`, {
+      method: "POST", headers: new Headers({ cookie: sessionCookie, origin: handle.url,
+        "x-workbench-csrf": sessionCsrf, "content-type": "application/json" }),
+      body: JSON.stringify({ decision: "accept", expectedVersion: approval.version }),
+    });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ error: { code: "approval_delivery_unknown" } });
+    expect(handle.approvals.listPublic(conversation.id)).toEqual([expect.objectContaining({
+      decision: "APPROVED", responseState: "UNKNOWN",
+    })]);
+    expect(handle.health()).toMatchObject({ pendingApprovals: 0, unresolvedApprovals: 1,
+      unknownApprovalResponses: 1 });
+    expect(() => repository.transitionOperation(operation.id, "DISPATCHING", context.mission.fencingToken))
+      .toThrow("not authoritatively settled");
+  });
+});

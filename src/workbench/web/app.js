@@ -1,5 +1,6 @@
 import { pairToolMessages, toolView } from "./tool-view.js";
 import { missionSnapshotIsNewer } from "./mission-state.js";
+import { approvalSnapshotIsNewer } from "./approval-state.js";
 
 const csrf = document.querySelector('meta[name="workbench-csrf"]').content;
 const byId = (id) => document.getElementById(id);
@@ -13,6 +14,7 @@ const state = {
   attachments: [],
   pendingAttachments: [],
   mission: null,
+  approvals: [],
   maintenance: null,
   archived: false,
   query: "",
@@ -185,6 +187,55 @@ function renderMission() {
     ["Thread lease expires", ids.threadLeaseExpiresAt],
     ["Operation", ids.operationId],
   ].filter(([, value]) => value).map(([label, value]) => `<div><dt>${label}</dt><dd>${escapeHtml(value)}</dd></div>`).join("");
+  renderApprovals();
+}
+
+function renderApprovals() {
+  const panel = byId("approval-panel");
+  const pending = state.approvals.filter((approval) => approval.status === "REQUESTED");
+  panel.classList.toggle("hidden", state.approvals.length === 0);
+  const list = byId("approval-list");
+  list.replaceChildren(...state.approvals.map((approval) => {
+    const item = document.createElement("article");
+    item.className = `approval-card ${approval.status.toLowerCase()}`;
+    const title = document.createElement("strong");
+    title.textContent = approval.kind === "COMMAND" ? "命令执行授权" : "文件修改授权";
+    const detail = document.createElement("div");
+    detail.className = "approval-detail";
+    detail.textContent = approval.command || approval.grantRoot || approval.cwd || "仅限当前请求";
+    const meta = document.createElement("small");
+    meta.textContent = approval.status === "REQUESTED" ? `等待你的决定 · ${approval.risk} · 仅批准本次请求`
+      : `${approval.decision} · ${approval.responseState}`;
+    item.append(title, detail, meta);
+    if (approval.status === "REQUESTED") {
+      const actions = document.createElement("div");
+      actions.className = "approval-actions";
+      for (const [label, decision, primary] of [["批准一次", "accept", true], ["拒绝", "decline", false]]) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = label;
+        button.className = primary ? "primary-button" : "secondary-button";
+        button.addEventListener("click", async () => {
+          button.disabled = true;
+          try {
+            const payload = await api(`/api/conversations/${approval.conversationId}/approvals/${approval.id}/decisions`, {
+              method: "POST", body: JSON.stringify({ decision, expectedVersion: approval.version }),
+            });
+            const index = state.approvals.findIndex((value) => value.id === approval.id);
+            if (index >= 0 && approvalSnapshotIsNewer(payload.approval, state.approvals[index])) {
+              state.approvals[index] = payload.approval;
+            }
+            renderApprovals();
+            showToast(payload.authoritative ? "授权决定已送达" : "授权决定已保存，等待安全送达");
+          } catch (error) { showToast(error.message, true); renderApprovals(); }
+        });
+        actions.append(button);
+      }
+      item.append(actions);
+    }
+    return item;
+  }));
+  byId("approval-summary").textContent = pending.length ? `${pending.length} 项等待确认` : "没有待确认请求";
 }
 
 function conversationTitle(title) {
@@ -516,6 +567,7 @@ async function openConversation(id) {
   state.artifacts = payload.artifacts || [];
   hydrateAttachments(payload.attachments, id, !switching);
   state.mission = payload.mission || null;
+  state.approvals = payload.approvals || [];
   state.cwdExplicitlyEdited = false;
   renderCurrent();
   if (payload.cwdExists === false) showToast("原工作目录已不存在；新建对话时将自动选择有效目录。", false);
@@ -555,6 +607,16 @@ function openStream(id) {
     else state.artifacts.push(artifact);
     renderTimeline();
   });
+  stream.addEventListener("approval", (event) => {
+    if (state.current?.id !== id) return;
+    const approval = JSON.parse(event.data);
+    const index = state.approvals.findIndex((item) => item.id === approval.id);
+    if (index >= 0) {
+      if (!approvalSnapshotIsNewer(approval, state.approvals[index])) return;
+      state.approvals[index] = approval;
+    } else state.approvals.push(approval);
+    renderApprovals();
+  });
   stream.addEventListener("error", () => {
     if (state.current?.id === id) byId("health-label").textContent = "正在重新连接";
   });
@@ -568,6 +630,7 @@ async function refreshCurrent(id) {
   state.artifacts = payload.artifacts || [];
   hydrateAttachments(payload.attachments, id, true);
   state.mission = payload.mission || null;
+  state.approvals = payload.approvals || [];
   renderCurrent();
   await loadConversations();
 }
@@ -913,7 +976,7 @@ byId("archive-conversation").addEventListener("click", async () => {
   try {
     await api(`/api/conversations/${state.current.id}`, { method: "PATCH", body: JSON.stringify({ archived: !state.current.archived }) });
     abortPendingUploads(); closeStream(); state.current = null; state.messages = []; state.artifacts = [];
-    state.attachments = []; state.pendingAttachments = []; state.mission = null; renderCurrent(); await loadConversations(true);
+    state.attachments = []; state.pendingAttachments = []; state.mission = null; state.approvals = []; renderCurrent(); await loadConversations(true);
   } catch (error) { showToast(error.message, true); }
 });
 byId("delete-conversation").addEventListener("click", async () => {
@@ -921,7 +984,7 @@ byId("delete-conversation").addEventListener("click", async () => {
   try {
     await api(`/api/conversations/${state.current.id}`, { method: "DELETE", body: "{}" });
     abortPendingUploads(); closeStream(); state.current = null; state.messages = []; state.artifacts = [];
-    state.attachments = []; state.pendingAttachments = []; state.mission = null; renderCurrent(); await loadConversations(true);
+    state.attachments = []; state.pendingAttachments = []; state.mission = null; state.approvals = []; renderCurrent(); await loadConversations(true);
   } catch (error) { showToast(error.message, true); }
 });
 let searchTimer;
@@ -933,7 +996,7 @@ byId("search").addEventListener("input", (event) => {
 byId("archive-toggle").addEventListener("click", async () => {
   state.archived = !state.archived;
   abortPendingUploads(); state.current = null; state.messages = []; state.artifacts = [];
-  state.attachments = []; state.pendingAttachments = []; state.mission = null; closeStream();
+  state.attachments = []; state.pendingAttachments = []; state.mission = null; state.approvals = []; closeStream();
   byId("list-label").textContent = state.archived ? "已归档" : "最近";
   byId("archive-toggle").textContent = state.archived ? "最近" : "已归档";
   renderCurrent(); await loadConversations(true);

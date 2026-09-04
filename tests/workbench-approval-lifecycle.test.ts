@@ -1,0 +1,189 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { WorkbenchDatabase } from "../src/workbench/database";
+import { MissionRepository } from "../src/workbench/mission/repository";
+import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
+import {
+  ApprovalLifecycleError,
+  ApprovalLifecycleService,
+  AppServerApprovalBridge,
+  type ApprovalLineage,
+} from "../src/workbench/mission/approval";
+import { approvalSnapshotIsNewer } from "../src/workbench/web/approval-state.js";
+
+const roots: string[] = [];
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+
+function fixture(options: { now?: Date; timeoutMs?: number; toolName?: string; operationInput?: unknown } = {}) {
+  const root = mkdtempSync(join(tmpdir(), "cww-approval-")); roots.push(root);
+  const databasePath = join(root, "workbench.sqlite");
+  const database = new WorkbenchDatabase(databasePath);
+  const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
+  const repository = new MissionRepository(database);
+  const postTool = new PostToolRecoveryCoordinator(repository, { instanceId: "approval-owner", leaseMs: 60_000 });
+  const threadId = "019ff000-0000-7000-8000-000000000401";
+  const turnId = "019ff000-0000-7000-8000-000000000402";
+  const itemId = "approval-item-1";
+  const context = postTool.createTurnMission({ conversationId: conversation.id, title: "approval", goal: "approve once", threadId });
+  repository.bindAttemptRuntime(context.attempt.id, context.mission.fencingToken, { codexThreadId: threadId, codexTurnId: turnId });
+  const operation = repository.prepareOperation({ missionId: context.mission.id, stepId: context.step.id,
+    attemptId: context.attempt.id, operationKey: "approval-op", toolName: options.toolName ?? "shell_command",
+    safetyClass: "VERIFIABLE_SIDE_EFFECT", operationInput: options.operationInput ?? { command: "Set-Content result.txt ok", cwd: root } },
+  context.mission.fencingToken);
+  repository.bindOperationExecution(operation.id, context.mission.fencingToken, { codexItemId: itemId });
+  let current = options.now ?? new Date();
+  const approvals = new ApprovalLifecycleService(database, repository,
+    { clock: () => current, timeoutMs: options.timeoutMs ?? 30_000 });
+  const lineage: ApprovalLineage = { conversationId: conversation.id, missionId: context.mission.id,
+    stepId: context.step.id, attemptId: context.attempt.id, operationId: operation.id };
+  const commandRequest = { id: 41, method: "item/commandExecution/requestApproval" as const,
+    params: { threadId, turnId, itemId, startedAtMs: current.getTime(), command: "Set-Content result.txt ok", cwd: root,
+      reason: "Write the requested result" } };
+  return { root, databasePath, database, repository, context, operation, approvals, lineage, commandRequest,
+    setNow(value: Date) { current = value; } };
+}
+
+describe("persistent App Server Approval lifecycle", () => {
+  test("persists exact command approval and gates physical operation dispatch until response delivery", () => {
+    const value = fixture();
+    const requested = value.approvals.observeServerRequest(value.commandRequest, value.lineage);
+    expect(requested).toMatchObject({ kind: "COMMAND", status: "REQUESTED", decision: "PENDING",
+      responseState: "NONE", command: "Set-Content result.txt ok", scope: "EXACT_REQUEST",
+      sessionCaching: false, sandboxExpansion: false, version: 1 });
+    expect(() => value.repository.transitionOperation(value.operation.id, "DISPATCHING",
+      value.context.mission.fencingToken)).toThrow("requires an exact Approval");
+
+    const decided = value.approvals.recordDecision({ approvalId: requested.id,
+      conversationId: value.lineage.conversationId, decision: "accept", expectedVersion: requested.version });
+    expect(decided).toMatchObject({ decision: "APPROVED", responseState: "PENDING", version: 2 });
+    expect(value.approvals.responseEnvelope(requested.id)).toEqual({ id: 41, result: { decision: "accept" } });
+    expect(() => value.repository.transitionOperation(value.operation.id, "DISPATCHING",
+      value.context.mission.fencingToken)).toThrow("not authoritatively settled");
+
+    const sent = value.approvals.markResponseSent(requested.id);
+    expect(sent).toMatchObject({ responseState: "SENT", version: 3 });
+    const dispatching = value.repository.transitionOperation(value.operation.id, "DISPATCHING",
+      value.context.mission.fencingToken);
+    expect(dispatching.status).toBe("DISPATCHING");
+    const resolved = value.approvals.observeResolvedNotification({ requestId: 41,
+      threadId: value.commandRequest.params.threadId });
+    expect(resolved).toMatchObject({ status: "RESOLVED", decision: "APPROVED", responseState: "SENT", version: 4 });
+    expect(value.database.sqlite.query("SELECT COUNT(*) AS count FROM approval_events WHERE approval_id=?")
+      .get(requested.id)).toEqual({ count: 4 });
+    expect(() => value.database.sqlite.query("UPDATE approval_events SET event_type='TIMED_OUT' WHERE approval_id=?")
+      .run(requested.id)).toThrow("immutable");
+    expect(value.approvals.observeServerRequest(value.commandRequest, value.lineage)).toMatchObject({
+      id: requested.id, status: "RESOLVED", version: 4,
+    });
+    expect(value.database.sqlite.query("SELECT COUNT(*) AS count FROM approval_events WHERE approval_id=?")
+      .get(requested.id)).toEqual({ count: 4 });
+    value.database.close();
+  });
+
+  test("deduplicates the same request identity and rejects semantic, stale, and session-scope replay", () => {
+    const value = fixture();
+    const first = value.approvals.observeServerRequest(value.commandRequest, value.lineage);
+    expect(value.approvals.observeServerRequest(value.commandRequest, value.lineage)).toEqual(first);
+    expect(value.database.sqlite.query("SELECT COUNT(*) AS count FROM approval_events").get()).toEqual({ count: 1 });
+    expect(() => value.approvals.observeServerRequest({ ...value.commandRequest,
+      params: { ...value.commandRequest.params, reason: "changed" } }, value.lineage))
+      .toThrow("reused with different semantics");
+    expect(() => value.approvals.recordDecision({ approvalId: first.id, conversationId: first.conversationId,
+      decision: "accept", expectedVersion: 0 })).toThrow("stale");
+    expect(() => value.approvals.recordDecision({ approvalId: first.id, conversationId: first.conversationId,
+      decision: "acceptForSession" as "accept", expectedVersion: 1 })).toThrow(ApprovalLifecycleError);
+    value.database.close();
+  });
+
+  test("decline and timeout never authorize an operation", () => {
+    const declined = fixture();
+    const request = declined.approvals.observeServerRequest(declined.commandRequest, declined.lineage);
+    declined.approvals.recordDecision({ approvalId: request.id, conversationId: request.conversationId,
+      decision: "decline", expectedVersion: request.version });
+    declined.approvals.markResponseSent(request.id);
+    expect(() => declined.repository.transitionOperation(declined.operation.id, "DISPATCHING",
+      declined.context.mission.fencingToken)).toThrow("requires an exact Approval");
+    declined.database.close();
+
+    const start = new Date();
+    const timed = fixture({ now: start, timeoutMs: 1_000 });
+    const expiring = timed.approvals.observeServerRequest(timed.commandRequest, timed.lineage);
+    timed.setNow(new Date(start.getTime() + 1_001));
+    expect(() => timed.approvals.recordDecision({ approvalId: expiring.id,
+      conversationId: expiring.conversationId, decision: "accept", expectedVersion: expiring.version }))
+      .toThrow("expired");
+    expect(timed.approvals.expireDue()).toEqual([expect.objectContaining({ id: expiring.id, decision: "TIMED_OUT",
+      responseState: "PENDING" })]);
+    expect(timed.approvals.responseEnvelope(expiring.id)).toEqual({ id: 41, result: { decision: "cancel" } });
+    expect(() => timed.repository.transitionOperation(timed.operation.id, "DISPATCHING",
+      timed.context.mission.fencingToken)).toThrow("requires an exact Approval");
+    timed.database.close();
+  });
+
+  test("restart preserves pending requests and fail-closes ambiguous decided response delivery", () => {
+    const value = fixture();
+    const request = value.approvals.observeServerRequest(value.commandRequest, value.lineage);
+    value.approvals.recordDecision({ approvalId: request.id, conversationId: request.conversationId,
+      decision: "accept", expectedVersion: request.version });
+    value.database.close();
+
+    const database = new WorkbenchDatabase(value.databasePath);
+    const repository = new MissionRepository(database);
+    const approvals = new ApprovalLifecycleService(database, repository);
+    expect(approvals.listPublic(request.conversationId)).toEqual([expect.objectContaining({
+      id: request.id, decision: "APPROVED", responseState: "UNKNOWN", version: 3,
+    })]);
+    expect(() => repository.transitionOperation(value.operation.id, "DISPATCHING",
+      value.context.mission.fencingToken)).toThrow("not authoritatively settled");
+    expect(() => approvals.markResponseSent(request.id)).toThrow("not pending");
+    database.close();
+  });
+
+  test("file approval is exact, workspace-bounded, and cannot expand a session sandbox", () => {
+    const value = fixture({ toolName: "apply_patch", operationInput: { patch: "*** Begin Patch" } });
+    const fileRequest = { id: "file-request-1", method: "item/fileChange/requestApproval" as const,
+      params: { threadId: value.commandRequest.params.threadId, turnId: value.commandRequest.params.turnId,
+        itemId: value.commandRequest.params.itemId, startedAtMs: Date.now(), grantRoot: value.root,
+        reason: "Modify one requested file" } };
+    const request = value.approvals.observeServerRequest(fileRequest, value.lineage);
+    expect(request).toMatchObject({ kind: "FILE_CHANGE", grantRoot: value.root,
+      scope: "EXACT_REQUEST", sandboxExpansion: false, sessionCaching: false });
+    const escaped = fixture({ toolName: "apply_patch", operationInput: { patch: "*** Begin Patch" } });
+    expect(() => escaped.approvals.observeServerRequest({ ...fileRequest, id: "file-request-2",
+      params: { ...fileRequest.params, threadId: escaped.commandRequest.params.threadId,
+        turnId: escaped.commandRequest.params.turnId, itemId: escaped.commandRequest.params.itemId,
+        grantRoot: join(escaped.root, "..", "escape") } }, escaped.lineage)).toThrow("escapes");
+    value.database.close();
+    escaped.database.close();
+  });
+
+  test("browser state accepts only strictly newer approval snapshots", () => {
+    const current = { id: "approval-a", version: 4 };
+    expect(approvalSnapshotIsNewer({ id: "approval-a", version: 5 }, current)).toBe(true);
+    expect(approvalSnapshotIsNewer({ id: "approval-a", version: 4 }, current)).toBe(false);
+    expect(approvalSnapshotIsNewer({ id: "approval-a", version: 3 }, current)).toBe(false);
+    expect(approvalSnapshotIsNewer({ id: "approval-b", version: 1 }, current)).toBe(true);
+    expect(approvalSnapshotIsNewer({ id: "approval-a", version: 1.5 }, current)).toBe(false);
+  });
+
+  test("reverse-RPC bridge consumes the pinned request shape and emits one exact response", async () => {
+    const value = fixture();
+    const sent: unknown[] = [];
+    const bridge = new AppServerApprovalBridge(value.approvals, { send(message) { sent.push(message); } },
+      () => value.lineage);
+    const requested = bridge.observe(value.commandRequest)!;
+    value.approvals.recordDecision({ approvalId: requested.id, conversationId: requested.conversationId,
+      decision: "accept", expectedVersion: requested.version });
+    expect(await bridge.sendPending(requested.id, requested.conversationId)).toMatchObject({ responseState: "SENT" });
+    expect(sent).toEqual([{ id: 41, result: { decision: "accept" } }]);
+    expect(() => value.approvals.responseEnvelope(requested.id)).toThrow("not pending");
+    expect(bridge.observe({ method: "serverRequest/resolved", params: {
+      requestId: 41, threadId: value.commandRequest.params.threadId,
+    } })).toMatchObject({ status: "RESOLVED" });
+    expect(() => bridge.observe({ id: 42, method: "item/permissions/requestApproval", params: {} }))
+      .toThrow("outside the implemented Approval slice");
+    value.database.close();
+  });
+});

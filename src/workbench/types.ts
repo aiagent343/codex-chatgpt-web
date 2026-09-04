@@ -202,6 +202,9 @@ export interface WorkbenchHealth {
   staleLeases: number;
   orphanAttempts: number;
   activeRecoveries: number;
+  pendingApprovals: number;
+  unresolvedApprovals: number;
+  unknownApprovalResponses: number;
 }
 
 export interface CodexJsonEvent {

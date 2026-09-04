@@ -253,6 +253,15 @@ button { color: inherit; }
 .mission-identifiers div { display: flex; gap: 6px; min-width: 0; }
 .mission-identifiers dt { color: var(--muted); }
 .mission-identifiers dd { margin: 0; overflow: hidden; text-overflow: ellipsis; }
+.approval-panel { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; }
+.approval-heading { display: flex; justify-content: space-between; gap: 12px; color: var(--muted); font-size: 12px; }
+.approval-heading strong { color: var(--text); }
+.approval-list { display: grid; gap: 8px; margin-top: 8px; }
+.approval-card { border: 1px solid var(--line-strong); border-radius: 9px; padding: 10px; background: #202730; display: grid; gap: 5px; }
+.approval-card.requested { border-color: #9a6d1a; }
+.approval-detail { overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; }
+.approval-card small { color: var(--muted); }
+.approval-actions { display: flex; gap: 8px; margin-top: 4px; }
 .conversation-mission { justify-self: start; margin-top: 4px; padding: 2px 6px; border-radius: 999px; background: #343b45; color: var(--muted); font-size: 10px; }
 .conversation-mission.running,.conversation-mission.repairing { color: #9fcbff; }
 .conversation-mission.recovering,.conversation-mission.waiting_user { color: #ffd27c; }

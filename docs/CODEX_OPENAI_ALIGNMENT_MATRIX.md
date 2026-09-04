@@ -48,9 +48,9 @@
 | 生成 PPTX | 生成并下载演示文稿 | 正式 Artifact Service 已生成 PPTX | PARTIAL | 通用 lineage、预览和意图选择不完整 | P1 | 显式格式唯一选择、下载哈希一致 |
 | 生成 DOCX/PDF/XLSX/ZIP | 可创建、预览、下载和继续修改 | 无正式能力 | GAP | 生成器、解析/渲染 verifier、安全门缺失 | P2 | 各格式独立解析/渲染与安全 fixture |
 | Artifact Ledger | 受管存储、哈希、MIME、lineage、下载 | TP-13 正式证明 managed storage id、generator/parser version、source attachment ids、verification status、download disposition、lineage、两次下载重校验及刷新/SSE 重建一致 | STRONG_PARTIAL | 多格式并发覆盖、保留/移除策略和长期孤儿扫描仍需扩大 fixture | P0 | 多格式 registry/字节/哈希/关联逐项一致 |
-| 持久化重建 | history、状态和事件在重连后可恢复 | SQLite WAL、bootstrap、SSE、stale reconciliation；TP-11 durable sequence 可重读，TP-13 artifact 在刷新和 SSE close/reopen 后按 registry 精确重建 | PARTIAL | App Server 历史、所有 Item/Approval 事件未全覆盖 | P1 | Runtime 重启和 SSE 重连后状态等价 |
+| 持久化重建 | history、状态和事件在重连后可恢复 | SQLite WAL、bootstrap、SSE、stale reconciliation；TP-11 durable sequence 可重读，TP-13 artifact 在刷新和 SSE close/reopen 后按 registry 精确重建；施工候选已加入 command/file Approval request/decision/resolved 事件重建 | PARTIAL | App Server 历史、所有 Item 及 permissions/MCP/user-input Approval 尚未全覆盖，候选仍待正式安装验收 | P1 | Runtime 重启和 SSE 重连后状态等价 |
 | Compaction | 长上下文压缩保持 thread 连续 | 依赖 Codex CLI 内部上下文 | GAP | compaction 事件、checkpoint 和 verifier 证据不足 | P2 | L5 长上下文/断线/compaction fixture |
-| 审批 | command/file/permissions/MCP/user input 请求可见可决策 | Mission 有人工门概念 | GAP | 未覆盖 App Server server-request 生命周期 | P1 | 请求/决定/resolved 全链持久化 |
+| 审批 | command/file/permissions/MCP/user input 请求可见可决策 | 施工候选已实现 command/file App Server request → SQLite 审批/事件 → 一次性批准或拒绝 → 精确 response → resolved 的持久纵向链路；Operation 在批准响应权威送达前不可执行 | PARTIAL | permissions Approval、MCP elicitation、user input 仍分别为明确 GAP；command/file 候选尚待 fresh gate、正式安装与独立 R0C 验收 | P1 | request/decision/resolved 重启恢复、过期、重复和错 lineage 全部 fail closed |
 | 沙箱与权限 | OS sandbox + approval policy；审批不扩大边界 | Codex 启动参数与本地边界存在 | PARTIAL | UI/策略映射、权限差异和审计不足 | P1 | 无审批越界；附件提示注入不改变授权 |
 | Oracle/Verifier | Evals、确定性事实和独立判定 | TP-11 exact oracle、TP-12 结构/字节 oracle 与 TP-13 通用 lineage/download oracle 均 PASS；TP-13 独立 high r7 verification `7e74bee9-0ed0-4084-a863-4b33fdf9c001` PASS | PARTIAL | Office/PDF 与复杂恢复 oracle 仍需扩展 | P0 | 错误成功=0，证据缺口必失败 |
 | Verifier repair | 失败证据应触发新策略并复用有效结果 | e966988 正式字节已包含 PowerShell ErrorRecord 不可信证据与 no-progress 修复；candidate gates、package/smoke/install 均通过 | PARTIAL | 尚缺一个全新安装版 ErrorRecord/no-progress 缺陷回归 | P0 | 安全失败后用不同只读策略补证，旧 Operation 不重派 |
@@ -59,6 +59,16 @@
 | 维护状态 | 长任务和维护进展可观察 | maintenance API、run/event 去重、bootstrap 与 TP-11/TP-12 in-app DOM 中央卡一致 | PARTIAL | 左侧系统施工可见性与更多阶段证据待完善 | P2 | 刷新后中央卡与左侧活动状态一致 |
 
 ## 3. 公开协议覆盖清单
+
+### Approval GAP 清单
+
+- `commandExecution/requestApproval`：施工候选已闭合持久请求、精确一次性决定、响应送达状态、`serverRequest/resolved`、SSE/刷新重建与 Operation 执行门；保持 `PARTIAL`，待正式安装和真实 R0C 验收后计入正式证据。
+- `fileChange/requestApproval`：施工候选已闭合同一生命周期，并禁止 session 缓存、sandbox 扩权和路径逃逸；保持 `PARTIAL`，待正式安装和真实 R0C 验收。
+- `permissions/requestApproval`：`GAP`，本切片未实现。
+- `mcpServer/elicitation/request`：`GAP`，本切片未实现。
+- `item/tool/requestUserInput`：`GAP`，本切片未实现。
+
+以上状态不写作 `COMPLETE`；后续类型必须各自经过独立 schema、持久化、UI、恢复和安全边界验收，不得由 command/file 结果推断。
 
 ### 已纳入目标契约
 

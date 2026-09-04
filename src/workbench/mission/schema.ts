@@ -1,4 +1,4 @@
-export const MISSION_SCHEMA_VERSION = 9;
+export const MISSION_SCHEMA_VERSION = 10;
 
 export const MISSION_SCHEMA = `
 CREATE TABLE IF NOT EXISTS missions (
@@ -95,6 +95,68 @@ CREATE TABLE IF NOT EXISTS mission_operations (
   version INTEGER NOT NULL DEFAULT 1,
   UNIQUE(mission_id, operation_key)
 );
+CREATE TABLE IF NOT EXISTS approval_requests (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+  step_id TEXT NOT NULL REFERENCES mission_steps(id) ON DELETE CASCADE,
+  attempt_id TEXT NOT NULL REFERENCES mission_attempts(id) ON DELETE CASCADE,
+  operation_id TEXT NOT NULL UNIQUE REFERENCES mission_operations(id) ON DELETE CASCADE,
+  request_identity_key TEXT NOT NULL UNIQUE,
+  server_request_id_json TEXT NOT NULL,
+  method TEXT NOT NULL CHECK (method IN ('item/commandExecution/requestApproval','item/fileChange/requestApproval')),
+  kind TEXT NOT NULL CHECK (kind IN ('COMMAND','FILE_CHANGE')),
+  status TEXT NOT NULL CHECK (status IN ('REQUESTED','DECIDED','RESOLVED')),
+  decision TEXT NOT NULL CHECK (decision IN ('PENDING','APPROVED','DECLINED','CANCELLED','TIMED_OUT')),
+  response_state TEXT NOT NULL CHECK (response_state IN ('NONE','PENDING','SENT','UNKNOWN')),
+  app_server_thread_id TEXT NOT NULL,
+  app_server_turn_id TEXT NOT NULL,
+  app_server_item_id TEXT NOT NULL,
+  request_json TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  operation_input_hash TEXT NOT NULL,
+  scope_json TEXT NOT NULL,
+  policy_json TEXT NOT NULL,
+  response_json TEXT,
+  response_hash TEXT,
+  decision_reason TEXT,
+  requested_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  decided_at TEXT,
+  response_sent_at TEXT,
+  resolved_at TEXT,
+  updated_at TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  CHECK (
+    (decision = 'PENDING' AND decided_at IS NULL AND response_json IS NULL AND response_hash IS NULL
+      AND response_state = 'NONE')
+    OR (decision <> 'PENDING' AND decided_at IS NOT NULL AND response_json IS NOT NULL
+      AND response_hash IS NOT NULL AND response_state <> 'NONE')
+  ),
+  CHECK ((status = 'REQUESTED' AND decision = 'PENDING') OR status IN ('DECIDED','RESOLVED')),
+  CHECK ((response_state = 'SENT' AND response_sent_at IS NOT NULL)
+    OR (response_state <> 'SENT' AND response_sent_at IS NULL)),
+  CHECK ((status = 'RESOLVED' AND resolved_at IS NOT NULL)
+    OR (status <> 'RESOLVED' AND resolved_at IS NULL))
+);
+CREATE TABLE IF NOT EXISTS approval_events (
+  id TEXT PRIMARY KEY,
+  approval_id TEXT NOT NULL REFERENCES approval_requests(id) ON DELETE CASCADE,
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  sequence INTEGER NOT NULL CHECK (sequence > 0),
+  event_type TEXT NOT NULL CHECK (event_type IN (
+    'REQUESTED','DECISION_RECORDED','RESPONSE_SENT','RESPONSE_UNKNOWN','RESOLVED','TIMED_OUT'
+  )),
+  snapshot_json TEXT NOT NULL,
+  snapshot_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(approval_id, sequence)
+);
+CREATE TRIGGER IF NOT EXISTS trg_approval_events_immutable_update
+BEFORE UPDATE ON approval_events
+BEGIN
+  SELECT RAISE(ABORT, 'approval event is immutable');
+END;
 CREATE TABLE IF NOT EXISTS dispatch_attempts (
   id TEXT PRIMARY KEY,
   thread_id TEXT NOT NULL,
@@ -309,6 +371,12 @@ CREATE INDEX IF NOT EXISTS idx_mission_thread_leases_owner ON mission_thread_lea
 CREATE INDEX IF NOT EXISTS idx_mission_steps_status ON mission_steps(mission_id, status, ordinal);
 CREATE INDEX IF NOT EXISTS idx_mission_attempts_status ON mission_attempts(mission_id, status);
 CREATE INDEX IF NOT EXISTS idx_mission_operations_status ON mission_operations(mission_id, status);
+CREATE INDEX IF NOT EXISTS idx_approval_requests_conversation
+  ON approval_requests(conversation_id, requested_at);
+CREATE INDEX IF NOT EXISTS idx_approval_requests_mission_status
+  ON approval_requests(mission_id, status, requested_at);
+CREATE INDEX IF NOT EXISTS idx_approval_events_conversation
+  ON approval_events(conversation_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_dispatch_attempts_thread ON dispatch_attempts(thread_id, work_turn_ordinal, created_at);
 CREATE INDEX IF NOT EXISTS idx_dispatch_attempts_state ON dispatch_attempts(state, updated_at);
 CREATE INDEX IF NOT EXISTS idx_dispatch_delivery_observations_attempt

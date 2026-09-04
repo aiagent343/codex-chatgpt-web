@@ -28,6 +28,7 @@ import {
 import { recoveryLadderStep } from "./phase4-recovery";
 import { acceptanceTargetIdentitySnapshot, type MissionAcceptanceContract, type VerificationResult } from "./acceptance";
 import type { AdaptiveModelRoutingDecision, AdaptiveRoutingHistory, AdaptiveTaskClass } from "../model-router";
+import { assertOperationApprovalReady } from "./approval-gate";
 
 const ACTIVE_MISSION_STATUSES = ["RUNNING", "RECOVERING", "VERIFYING"] as const;
 const NON_TERMINAL_ATTEMPTS = ["CREATED", "STARTED", "ACTIVE"] as const;
@@ -772,11 +773,14 @@ export class MissionRepository {
     const current = operationFromRow(this.database.sqlite.query("SELECT * FROM mission_operations WHERE id=?").get(id));
     assertTransition(current.status, status, OPERATION_TRANSITIONS, "operation");
     const timestamp = now(); const outputText = json(fields.output);
-    const mutate = () => this.database.sqlite.query(`UPDATE mission_operations SET status=?, output_json=?, output_hash=?, observed_effect_json=?,
+    const mutate = () => {
+      if (status === "DISPATCHING") assertOperationApprovalReady(this.database, id);
+      this.database.sqlite.query(`UPDATE mission_operations SET status=?, output_json=?, output_hash=?, observed_effect_json=?,
       dispatch_started_at=CASE WHEN ? IN ('DISPATCHING','DISPATCHED') THEN COALESCE(dispatch_started_at,?) ELSE dispatch_started_at END,
       completed_at=CASE WHEN ?='COMPLETED' THEN ? ELSE completed_at END, updated_at=?, version=version+1 WHERE id=?`)
       .run(status, outputText, fields.output === undefined ? current.outputHash : sha256(outputText), json(fields.observedEffect),
         status, timestamp, status, timestamp, timestamp, id);
+    };
     const event = status === "DISPATCHING" ? "MODEL_CONTINUATION"
       : status === "DISPATCHED" ? "TOOL_DISPATCHED"
       : status === "COMPLETED" ? "TOOL_COMPLETED" : undefined;
