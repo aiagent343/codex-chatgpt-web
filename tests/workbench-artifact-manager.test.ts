@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -109,7 +110,7 @@ Codex Harness 是唯一语义 Agent；Browser ChatGPT 仅作为模型 Provider�
     database.close();
   });
 
-  test("exact R9 post-tool final continuation reuses one ready Artifact identity", async () => {
+  test("exact R12 post-tool final projects authoritative source bytes and keeps one ready Artifact", async () => {
     const root = mkdtempSync(join(tmpdir(), "cww-manager-r9-artifact-idempotency-"));
     roots.push(root);
     const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
@@ -163,7 +164,13 @@ Codex Harness 是唯一语义 Agent；Browser ChatGPT 仅作为模型 Provider�
               missionId: mission.id, operationIds: [operation.id], traceId: "r9-idempotency-trace" }) } });
         } else if (prompts.length === 2) {
           expect(options.threadId).toBe(threadId);
-          await emit({ type: "item.completed", item: { id: "r9-final", type: "agent_message", text: markdown } });
+          // Reproduce R12's Browser DOM projection: an extra blank line follows every H2 and the
+          // trailing newline is lost. The Harness must publish and verify the authoritative source
+          // bytes instead of this reserialized Browser representation.
+          const browserProjected = markdown.replace(/^(## .+)$/gm, "$1\n").replace(/\n$/, "");
+          expect(Buffer.byteLength(browserProjected)).toBe(459);
+          await emit({ type: "item.completed", item: { id: "r9-final", type: "agent_message",
+            text: browserProjected } });
         } else if (prompts.length === 3) {
           const nonce = /<ZLP_VERIFY nonce="([a-f0-9]{32})">/.exec(options.prompt)?.[1];
           if (!nonce) throw new Error("R9 verifier nonce missing");
@@ -190,9 +197,14 @@ Codex Harness 是唯一语义 Agent；Browser ChatGPT 仅作为模型 Provider�
     expect(ready[0]).toMatchObject({ filename, sizeBytes: 456,
       sha256: "db58e5611646c773e1c83bc1b1a3c7370d20cdbb240e4610b73fbe4750dc9f68",
       generator: "exact-source-copy", verificationStatus: "passed" });
-    expect(records.filter(value => value.status === "failed")).toHaveLength(1);
+    expect(records.filter(value => value.status === "failed")).toHaveLength(0);
     expect(readFileSync(ready[0]!.absolutePath, "utf8")).toBe(markdown);
-    expect(database.listMessages(owner.id).filter(value => value.eventType === "ASSISTANT")).toHaveLength(1);
+    const finals = database.listMessages(owner.id).filter(value => value.eventType === "ASSISTANT");
+    expect(finals).toHaveLength(1);
+    expect(finals[0]!.content).toBe(markdown);
+    expect(Buffer.byteLength(finals[0]!.content)).toBe(456);
+    expect(createHash("sha256").update(finals[0]!.content).digest("hex"))
+      .toBe("db58e5611646c773e1c83bc1b1a3c7370d20cdbb240e4610b73fbe4750dc9f68");
     database.close();
   });
 

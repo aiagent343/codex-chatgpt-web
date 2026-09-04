@@ -1198,10 +1198,25 @@ export class ConversationManager {
               }
             }
             const completion = await this.artifacts.finishFromAssistant(artifact, assistantText, exactSourceBinding);
-            // A Markdown artifact is also the requested final output contract. Keep its original
-            // semantic bytes for Mission verification and publication; the short display marker is
-            // only appropriate for binary artifacts such as PPTX.
-            if (artifact.type !== "markdown") {
+            // An exact-source Markdown contract is already bound to one trusted file Operation and
+            // a byte-verified managed Artifact. Browser-rendered Markdown is not byte-authoritative:
+            // DOM extraction may add blank lines or drop a trailing newline. Project the final from
+            // the revalidated authoritative bytes so verification, publication, and download all
+            // observe the same payload. Ordinary Markdown keeps the Browser semantic output.
+            if (artifact.type === "markdown" && completion.record.generator === "exact-source-copy") {
+              const proposedSha256 = createHash("sha256").update(assistantText).digest("hex");
+              const authoritativeBytes = Buffer.from(this.artifacts.fileBytes(completion.record));
+              assistantText = authoritativeBytes.toString("utf8");
+              this.logger.write("info", "artifact.exact_source_final_projected", {
+                conversationId: conversation.id,
+                runId,
+                artifactId: completion.record.id,
+                operationId: completion.record.lineage.operationId ?? null,
+                proposedSha256,
+                authoritativeSha256: createHash("sha256").update(authoritativeBytes).digest("hex"),
+                authoritativeBytes: authoritativeBytes.byteLength,
+              });
+            } else if (artifact.type !== "markdown") {
               assistantText = completion.displayText || `产物已生成：${completion.record.filename}`;
             }
             this.logger.write("info", "artifact.completed", {
