@@ -449,6 +449,7 @@ export class WorkbenchDatabase {
     this.upgradeExactSourceArtifactIdempotency();
     this.sqlite.transaction(() => {
       this.sqlite.exec(MISSION_SCHEMA);
+      this.upgradeApprovalPersistence();
       this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('schema_version', ?)")
         .run(String(MISSION_SCHEMA_VERSION));
     })();
@@ -542,6 +543,84 @@ export class WorkbenchDatabase {
         WHERE exact_source_key IS NOT NULL AND status IN ('verifying','ready')`);
       this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('artifact_idempotency_schema_version', '1')").run();
     })();
+  }
+
+  private upgradeApprovalPersistence(): void {
+    const row = this.sqlite.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='approval_requests'")
+      .get() as { sql: string } | null;
+    if (!row) return;
+    if (row.sql.includes("item/permissions/requestApproval")) {
+      this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('approval_schema_version', '2')").run();
+      return;
+    }
+    this.sqlite.exec(`
+      DROP TRIGGER IF EXISTS trg_approval_events_immutable_update;
+      ALTER TABLE approval_events RENAME TO approval_events_permissions_upgrade;
+      ALTER TABLE approval_requests RENAME TO approval_requests_permissions_upgrade;
+      CREATE TABLE approval_requests (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+        step_id TEXT NOT NULL REFERENCES mission_steps(id) ON DELETE CASCADE,
+        attempt_id TEXT NOT NULL REFERENCES mission_attempts(id) ON DELETE CASCADE,
+        operation_id TEXT NOT NULL UNIQUE REFERENCES mission_operations(id) ON DELETE CASCADE,
+        request_identity_key TEXT NOT NULL UNIQUE,
+        server_request_id_json TEXT NOT NULL,
+        method TEXT NOT NULL CHECK (method IN ('item/commandExecution/requestApproval','item/fileChange/requestApproval','item/permissions/requestApproval')),
+        kind TEXT NOT NULL CHECK (kind IN ('COMMAND','FILE_CHANGE','PERMISSIONS')),
+        status TEXT NOT NULL CHECK (status IN ('REQUESTED','DECIDED','RESOLVED')),
+        decision TEXT NOT NULL CHECK (decision IN ('PENDING','APPROVED','DECLINED','CANCELLED','TIMED_OUT')),
+        response_state TEXT NOT NULL CHECK (response_state IN ('NONE','PENDING','SENT','UNKNOWN')),
+        app_server_thread_id TEXT NOT NULL,
+        app_server_turn_id TEXT NOT NULL,
+        app_server_item_id TEXT NOT NULL,
+        request_json TEXT NOT NULL,
+        request_hash TEXT NOT NULL,
+        operation_input_hash TEXT NOT NULL,
+        scope_json TEXT NOT NULL,
+        policy_json TEXT NOT NULL,
+        response_json TEXT,
+        response_hash TEXT,
+        decision_reason TEXT,
+        requested_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        decided_at TEXT,
+        response_sent_at TEXT,
+        resolved_at TEXT,
+        updated_at TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        CHECK ((decision = 'PENDING' AND decided_at IS NULL AND response_json IS NULL AND response_hash IS NULL
+          AND response_state = 'NONE') OR (decision <> 'PENDING' AND decided_at IS NOT NULL
+          AND response_json IS NOT NULL AND response_hash IS NOT NULL AND response_state <> 'NONE')),
+        CHECK ((status = 'REQUESTED' AND decision = 'PENDING') OR status IN ('DECIDED','RESOLVED')),
+        CHECK ((response_state = 'SENT' AND response_sent_at IS NOT NULL)
+          OR (response_state <> 'SENT' AND response_sent_at IS NULL)),
+        CHECK ((status = 'RESOLVED' AND resolved_at IS NOT NULL)
+          OR (status <> 'RESOLVED' AND resolved_at IS NULL))
+      );
+      INSERT INTO approval_requests SELECT * FROM approval_requests_permissions_upgrade;
+      CREATE TABLE approval_events (
+        id TEXT PRIMARY KEY,
+        approval_id TEXT NOT NULL REFERENCES approval_requests(id) ON DELETE CASCADE,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        sequence INTEGER NOT NULL CHECK (sequence > 0),
+        event_type TEXT NOT NULL CHECK (event_type IN (
+          'REQUESTED','DECISION_RECORDED','RESPONSE_SENT','RESPONSE_UNKNOWN','RESOLVED','TIMED_OUT')),
+        snapshot_json TEXT NOT NULL,
+        snapshot_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE(approval_id, sequence)
+      );
+      INSERT INTO approval_events SELECT * FROM approval_events_permissions_upgrade;
+      DROP TABLE approval_events_permissions_upgrade;
+      DROP TABLE approval_requests_permissions_upgrade;
+      CREATE TRIGGER trg_approval_events_immutable_update BEFORE UPDATE ON approval_events
+      BEGIN SELECT RAISE(ABORT, 'approval event is immutable'); END;
+      CREATE INDEX idx_approval_requests_conversation ON approval_requests(conversation_id, requested_at);
+      CREATE INDEX idx_approval_requests_mission_status ON approval_requests(mission_id, status, requested_at);
+      CREATE INDEX idx_approval_events_conversation ON approval_events(conversation_id, created_at);
+    `);
+    this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('approval_schema_version', '2')").run();
   }
 
   getMeta(key: string): string | null {

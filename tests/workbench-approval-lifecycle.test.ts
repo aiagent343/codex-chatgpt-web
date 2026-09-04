@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { WorkbenchDatabase } from "../src/workbench/database";
+import { Database as SqliteDatabase } from "bun:sqlite";
 import { MissionRepository } from "../src/workbench/mission/repository";
 import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
 import {
@@ -231,6 +232,156 @@ describe("persistent App Server Approval lifecycle", () => {
     value.database.close();
   });
 
+  test("permissions approval grants only the exact requested workspace subset for the current turn", () => {
+    const value = fixture({ toolName: "request_permissions", operationInput: {
+      permissions: { fileSystem: { write: ["result.txt"] } },
+    } });
+    expect(value.database.getMeta("approval_schema_version")).toBe("2");
+    value.postTool.markAppServerExecution(value.context.mission.id, value.context.attempt.id,
+      "execution-permissions-approved");
+    const requestedPath = join(value.root, "requested-output");
+    const permissionsRequest = { id: "permissions-request-1",
+      method: "item/permissions/requestApproval" as const,
+      params: { threadId: value.commandRequest.params.threadId, turnId: value.commandRequest.params.turnId,
+        itemId: value.commandRequest.params.itemId, startedAtMs: Date.now(), cwd: value.root,
+        environmentId: "local", reason: "Write only the isolated requested output",
+        permissions: { network: null, fileSystem: { read: null, write: [requestedPath] } } } };
+    const requested = value.approvals.observeServerRequest(permissionsRequest, value.lineage);
+    expect(requested).toMatchObject({ kind: "PERMISSIONS", risk: "PERMISSION_GRANT",
+      scope: "EXACT_REQUEST", sessionCaching: false, sandboxExpansion: false,
+      permissionSummary: "network:unchanged; read:0; write:1; entries:0; scope:turn",
+      requestedPermissions: { network: null, fileSystem: { read: null, write: [requestedPath] } } });
+    const decided = value.approvals.recordDecision({ approvalId: requested.id,
+      conversationId: requested.conversationId, decision: "accept", expectedVersion: requested.version });
+    expect(value.approvals.responseEnvelope(decided.id)).toEqual({ id: permissionsRequest.id, result: {
+      permissions: { network: null, fileSystem: { read: null, write: [requestedPath] } }, scope: "turn",
+    } });
+    value.approvals.prepareResponseDelivery(decided.id);
+    value.approvals.markResponseSent(decided.id);
+    value.approvals.observeResolvedNotification({ requestId: permissionsRequest.id,
+      threadId: permissionsRequest.params.threadId });
+    expect(value.repository.getOperation(value.operation.id)).toMatchObject({ status: "COMPLETED",
+      observedEffect: { permissionsGrantedForTurn: true, permissionScope: "turn" } });
+    value.database.close();
+  });
+
+  test("permissions decline, cancel, and timeout return an empty turn grant and never authorize execution", () => {
+    for (const decision of ["decline", "cancel"] as const) {
+      const value = fixture({ toolName: "request_permissions", operationInput: { permission: decision } });
+      value.postTool.markAppServerExecution(value.context.mission.id, value.context.attempt.id,
+        `execution-permissions-${decision}`);
+      const request = value.approvals.observeServerRequest({ id: `permissions-${decision}`,
+        method: "item/permissions/requestApproval", params: {
+          threadId: value.commandRequest.params.threadId, turnId: value.commandRequest.params.turnId,
+          itemId: value.commandRequest.params.itemId, startedAtMs: Date.now(), cwd: value.root,
+          permissions: { network: { enabled: true }, fileSystem: null },
+        } }, value.lineage);
+      const decided = value.approvals.recordDecision({ approvalId: request.id, conversationId: request.conversationId,
+        decision, expectedVersion: request.version });
+      expect(value.approvals.responseEnvelope(decided.id)).toEqual({ id: `permissions-${decision}`,
+        result: { permissions: {}, scope: "turn" } });
+      value.approvals.markResponseSent(decided.id);
+      expect(value.repository.getOperation(value.operation.id)?.status).toBe("CANCELLED");
+      value.database.close();
+    }
+
+    const start = new Date();
+    const timed = fixture({ now: start, timeoutMs: 1_000, toolName: "request_permissions",
+      operationInput: { permission: "timeout" } });
+    const expiring = timed.approvals.observeServerRequest({ id: "permissions-timeout",
+      method: "item/permissions/requestApproval", params: {
+        threadId: timed.commandRequest.params.threadId, turnId: timed.commandRequest.params.turnId,
+        itemId: timed.commandRequest.params.itemId, startedAtMs: start.getTime(), cwd: timed.root,
+        permissions: { network: null, fileSystem: { write: [timed.root] } },
+      } }, timed.lineage);
+    timed.setNow(new Date(start.getTime() + 1_001));
+    expect(timed.approvals.expireDue()).toEqual([expect.objectContaining({ id: expiring.id,
+      kind: "PERMISSIONS", decision: "TIMED_OUT", responseState: "PENDING" })]);
+    expect(timed.approvals.responseEnvelope(expiring.id)).toEqual({ id: "permissions-timeout",
+      result: { permissions: {}, scope: "turn" } });
+    expect(timed.repository.getOperation(timed.operation.id)?.status).toBe("PREPARED");
+    timed.database.close();
+  });
+
+  test("permissions approval rejects workspace escape, schema widening, and unsupported path forms", () => {
+    const value = fixture({ toolName: "request_permissions", operationInput: { permission: "bounded" } });
+    const base = { id: "permissions-invalid", method: "item/permissions/requestApproval" as const,
+      params: { threadId: value.commandRequest.params.threadId, turnId: value.commandRequest.params.turnId,
+        itemId: value.commandRequest.params.itemId, startedAtMs: Date.now(), cwd: value.root } };
+    expect(() => value.approvals.observeServerRequest({ ...base, params: { ...base.params,
+      permissions: { fileSystem: { write: [join(value.root, "..", "escape")] } } } }, value.lineage))
+      .toThrow("escapes");
+    expect(() => value.approvals.observeServerRequest({ ...base, id: "permissions-extra", params: { ...base.params,
+      permissions: { network: { enabled: true, unrestricted: true } } } }, value.lineage))
+      .toThrow("unsupported fields");
+    expect(() => value.approvals.observeServerRequest({ ...base, id: "permissions-special", params: { ...base.params,
+      permissions: { fileSystem: { entries: [{ access: "write", path: {
+        type: "special", value: { kind: "root" },
+      } }] } } } }, value.lineage)).toThrow("Only exact workspace paths");
+    expect(value.database.sqlite.query("SELECT COUNT(*) AS count FROM approval_requests").get()).toEqual({ count: 0 });
+    value.database.close();
+  });
+
+  test("upgrades the command/file Approval schema without changing existing rows or immutable events", () => {
+    const value = fixture();
+    value.postTool.markAppServerExecution(value.context.mission.id, value.context.attempt.id,
+      "execution-approval-schema-upgrade");
+    const requested = value.approvals.observeServerRequest(value.commandRequest, value.lineage);
+    expect(requested.kind).toBe("COMMAND");
+    value.database.close();
+
+    const legacy = new SqliteDatabase(value.databasePath, { strict: true });
+    const table = legacy.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='approval_requests'")
+      .get() as { sql: string };
+    const eventTable = legacy.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='approval_events'")
+      .get() as { sql: string };
+    const legacySql = table.sql
+      .replace(",'item/permissions/requestApproval'", "")
+      .replace(",'PERMISSIONS'", "");
+    expect(legacySql).not.toContain("item/permissions/requestApproval");
+    legacy.exec("PRAGMA foreign_keys=OFF");
+    legacy.transaction(() => {
+      legacy.exec(`
+        DROP TRIGGER IF EXISTS trg_approval_events_immutable_update;
+        DROP INDEX IF EXISTS idx_approval_requests_conversation;
+        DROP INDEX IF EXISTS idx_approval_requests_mission_status;
+        DROP INDEX IF EXISTS idx_approval_events_conversation;
+        ALTER TABLE approval_events RENAME TO approval_events_current_source;
+        ALTER TABLE approval_requests RENAME TO approval_requests_current_source;
+      `);
+      legacy.exec(legacySql);
+      legacy.exec("INSERT INTO approval_requests SELECT * FROM approval_requests_current_source");
+      legacy.exec(eventTable.sql);
+      legacy.exec("INSERT INTO approval_events SELECT * FROM approval_events_current_source");
+      legacy.exec(`
+        DROP TABLE approval_events_current_source;
+        DROP TABLE approval_requests_current_source;
+        CREATE TRIGGER trg_approval_events_immutable_update BEFORE UPDATE ON approval_events
+        BEGIN SELECT RAISE(ABORT, 'approval event is immutable'); END;
+        CREATE INDEX idx_approval_requests_conversation ON approval_requests(conversation_id, requested_at);
+        CREATE INDEX idx_approval_requests_mission_status ON approval_requests(mission_id, status, requested_at);
+        CREATE INDEX idx_approval_events_conversation ON approval_events(conversation_id, created_at);
+      `);
+    })();
+    legacy.exec("PRAGMA foreign_keys=ON");
+    legacy.close();
+
+    const upgraded = new WorkbenchDatabase(value.databasePath);
+    expect(upgraded.getMeta("approval_schema_version")).toBe("2");
+    expect((upgraded.sqlite.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='approval_requests'")
+      .get() as { sql: string }).sql).toContain("item/permissions/requestApproval");
+    expect(upgraded.sqlite.query("SELECT id,kind,status FROM approval_requests").all()).toEqual([{
+      id: requested.id, kind: "COMMAND", status: "REQUESTED",
+    }]);
+    expect(upgraded.sqlite.query("SELECT approval_id,event_type,sequence FROM approval_events").all()).toEqual([{
+      approval_id: requested.id, event_type: "REQUESTED", sequence: 1,
+    }]);
+    expect(() => upgraded.sqlite.query("UPDATE approval_events SET event_type='RESOLVED' WHERE approval_id=?")
+      .run(requested.id)).toThrow("approval event is immutable");
+    expect(upgraded.sqlite.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+    upgraded.close();
+  });
+
   test("browser state accepts only strictly newer approval snapshots", () => {
     const current = { id: "approval-a", version: 4 };
     expect(approvalSnapshotIsNewer({ id: "approval-a", version: 5 }, current)).toBe(true);
@@ -254,7 +405,7 @@ describe("persistent App Server Approval lifecycle", () => {
     expect(bridge.observe({ method: "serverRequest/resolved", params: {
       requestId: 41, threadId: value.commandRequest.params.threadId,
     } })).toMatchObject({ status: "RESOLVED" });
-    expect(() => bridge.observe({ id: 42, method: "item/permissions/requestApproval", params: {} }))
+    expect(() => bridge.observe({ id: 42, method: "mcpServer/elicitation/request", params: {} }))
       .toThrow("outside the implemented Approval slice");
     value.database.close();
   });

@@ -131,4 +131,73 @@ describe("Workbench Approval HTTP and durable UI projection", () => {
     expect(() => repository.transitionOperation(operation.id, "DISPATCHING", context.mission.fencingToken))
       .toThrow("not authoritatively settled");
   });
+
+  test("projects one exact turn-only permissions request through bootstrap, SSE, and HTTP decision", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-permissions-http-")); roots.push(root);
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const delivered: ApprovalResponseEnvelope[] = [];
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn() {
+      return { exitCode: 0, threadId: null, stderr: "", cancelled: false };
+    } };
+    const handle = launchWorkbench({ port: 0, dataDir: root, database, runner,
+      assetDir: join(import.meta.dir, "..", "src", "workbench", "web"),
+      approvalResponseDispatcher: async envelope => { delivered.push(envelope); } });
+    handles.push(handle);
+    const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
+    const repository = new MissionRepository(database);
+    const postTool = new PostToolRecoveryCoordinator(repository,
+      { instanceId: "permissions-http", leaseMs: 60_000 });
+    const threadId = "019ff000-0000-7000-8000-000000000521";
+    const turnId = "019ff000-0000-7000-8000-000000000522";
+    const itemId = "permissions-item-http";
+    const context = postTool.createTurnMission({ conversationId: conversation.id,
+      title: "permissions", goal: "grant current turn only", threadId });
+    repository.bindAttemptRuntime(context.attempt.id, context.mission.fencingToken,
+      { codexThreadId: threadId, codexTurnId: turnId,
+        requestId: "app-server-approval:permissions-http" });
+    const operation = repository.prepareOperation({ missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id, operationKey: "permissions", toolName: "request_permissions",
+      safetyClass: "VERIFIABLE_SIDE_EFFECT", operationInput: { permissions: { fileSystem: { write: [root] } } },
+      expectedEffect: { relayCallId: itemId } }, context.mission.fencingToken);
+    repository.bindOperationExecution(operation.id, context.mission.fencingToken, { codexItemId: itemId });
+    const approval = handle.approvals.observeServerRequest({ id: "server-request-521",
+      method: "item/permissions/requestApproval", params: { itemId, threadId, turnId,
+        startedAtMs: Date.now(), cwd: root, reason: "Allow the exact workspace for this turn?",
+        permissions: { network: null, fileSystem: { read: null, write: [root] } } } }, {
+      conversationId: conversation.id, missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id, operationId: operation.id,
+    });
+    const rootResponse = await fetch(handle.url);
+    const html = await rootResponse.text();
+    const cookie = rootResponse.headers.get("set-cookie")!.split(";", 1)[0]!;
+    const csrf = /name="workbench-csrf" content="([^"]+)"/.exec(html)![1]!;
+    const read = await (await fetch(`${handle.url}/api/conversations/${conversation.id}`,
+      { headers: new Headers({ cookie }) })).json();
+    expect(read.approvals).toEqual([expect.objectContaining({ id: approval.id, kind: "PERMISSIONS",
+      permissionSummary: "network:unchanged; read:0; write:1; entries:0; scope:turn",
+      requestedPermissions: { network: null, fileSystem: { read: null, write: [root] } },
+      sessionCaching: false })]);
+    const streamResponse = await fetch(`${handle.url}/api/conversations/${conversation.id}/events`,
+      { headers: new Headers({ cookie }) });
+    const streamReader = streamResponse.body!.getReader();
+    const streamText = new TextDecoder().decode((await streamReader.read()).value);
+    expect(streamText).toContain("PERMISSIONS");
+    expect(streamText).toContain("scope:turn");
+    await streamReader.cancel();
+    const response = await fetch(
+      `${handle.url}/api/conversations/${conversation.id}/approvals/${approval.id}/decisions`, {
+        method: "POST", headers: new Headers({ cookie, origin: handle.url, "x-workbench-csrf": csrf,
+          "content-type": "application/json" }),
+        body: JSON.stringify({ decision: "accept", expectedVersion: approval.version }),
+      });
+    expect(response.status).toBe(200);
+    expect(delivered).toEqual([{ id: "server-request-521", result: {
+      permissions: { network: null, fileSystem: { read: null, write: [root] } }, scope: "turn",
+    } }]);
+    handle.approvals.observeResolvedNotification({ requestId: "server-request-521", threadId });
+    expect(repository.getOperation(operation.id)).toMatchObject({ status: "COMPLETED",
+      observedEffect: { permissionsGrantedForTurn: true, permissionScope: "turn" } });
+    expect(handle.health()).toMatchObject({ pendingApprovals: 0, unresolvedApprovals: 0,
+      unknownApprovalResponses: 0 });
+  });
 });

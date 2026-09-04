@@ -40,6 +40,25 @@ for (;;) {
       send({ id: message.id, result: { turn: { id: "app-turn-1", status: "inProgress", items: [] } } });
       send({ method: "turn/started", params: { threadId: "app-thread-1",
         turn: { id: "app-turn-1", status: "inProgress", items: [] } } });
+      if (message.params.input?.[0]?.text?.includes("permissions-only")) {
+        if (message.params.approvalPolicy?.granular?.request_permissions !== true
+          || message.params.approvalPolicy?.granular?.mcp_elicitations !== false) {
+          send({ method: "turn/completed", params: { threadId: "app-thread-1",
+            turn: { id: "app-turn-1", status: "failed", items: [], error: "granular policy missing" } } });
+          continue;
+        }
+        send({ method: "item/started", params: { threadId: "app-thread-1", turnId: "app-turn-1",
+          item: { id: "permissions-item-1", type: "dynamicToolCall", tool: "request_permissions",
+            arguments: { permissions: { file_system: { write: [message.params.cwd] } } },
+            status: "inProgress", success: null, contentItems: [] } } });
+        send({ id: 72, method: "item/permissions/requestApproval", params: {
+          threadId: "app-thread-1", turnId: "app-turn-1", itemId: "permissions-item-1",
+          environmentId: "local", startedAtMs: Date.now(), cwd: message.params.cwd,
+          reason: "Grant one exact isolated workspace path",
+          permissions: { network: null, fileSystem: { read: null, write: [message.params.cwd] } },
+        } });
+        continue;
+      }
       if (message.params.input?.[0]?.text?.includes("interrupt-now")) {
         send({ method: "turn/completed", params: { threadId: "app-thread-1",
           turn: { id: "app-turn-1", status: "interrupted", items: [], error: null } } });
@@ -60,6 +79,16 @@ for (;;) {
           status: "completed", aggregatedOutput: "written", exitCode: 0 } } });
       send({ method: "item/completed", params: { threadId: "app-thread-1", turnId: "app-turn-1",
         item: { id: "message-item-1", type: "agentMessage", text: "Done." } } });
+      send({ method: "turn/completed", params: { threadId: "app-thread-1",
+        turn: { id: "app-turn-1", status: "completed", items: [], error: null } } });
+    } else if (message.id === 72 && message.result?.scope === "turn"
+      && message.result?.permissions?.fileSystem?.write?.length === 1
+      && message.result?.permissions?.network === null) {
+      send({ method: "serverRequest/resolved", params: { requestId: 72, threadId: "app-thread-1" } });
+      send({ method: "item/completed", params: { threadId: "app-thread-1", turnId: "app-turn-1",
+        item: { id: "permissions-item-1", type: "dynamicToolCall", tool: "request_permissions",
+          arguments: { permissions: { file_system: { write: ["fixture"] } } },
+          status: "completed", success: true, contentItems: [] } } });
       send({ method: "turn/completed", params: { threadId: "app-thread-1",
         turn: { id: "app-turn-1", status: "completed", items: [], error: null } } });
     }
@@ -171,6 +200,67 @@ describe("production App Server execution authority", () => {
       attemptId: context.attempt.id }, () => {}, new AbortController().signal);
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain("did not complete safely (interrupted)");
+    database.close();
+  });
+
+  test("keeps permissions approval in the same live App Server session with an exact turn grant", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-app-server-permissions-")); roots.push(root);
+    const script = join(root, "fake-app-server.ts");
+    writeFileSync(script, fakeAppServer, "utf8");
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
+    const repository = new MissionRepository(database);
+    const postTool = new PostToolRecoveryCoordinator(repository,
+      { instanceId: "app-server-permissions-test", leaseMs: 60_000, codexResumeAfterToolOutput: true });
+    const context = postTool.createTurnMission({ conversationId: conversation.id, title: "permission once",
+      goal: "Grant one exact workspace permission", cwd: root });
+    const operation = repository.prepareOperation({ missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id, operationKey: "permission-once", toolName: "request_permissions",
+      safetyClass: "VERIFIABLE_SIDE_EFFECT", operationInput: { cwd: root },
+      expectedEffect: { relayCallId: "permissions-item-1" } }, context.mission.fencingToken);
+    const approvals = new ApprovalLifecycleService(database, repository);
+    const runner = new ProcessAppServerCodexRunner({ executable: process.execPath, executableArgsPrefix: [script],
+      expectedExecutableSha256: null, codexHome: join(root, "codex-home"), repository,
+      postToolRecovery: postTool, receiveTimeoutMs: 2_000,
+      env: { ...process.env, CODEX_WEB_GPT_WORKBENCH_APPROVAL_POLICY: "granular-permissions" } });
+    const bridge = new AppServerApprovalBridge(approvals,
+      { send: message => runner.sendApprovalResponse(message) }, request => runner.resolveApprovalLineage(request));
+    runner.installApprovalBridge(bridge);
+    const deliveries: Promise<unknown>[] = [];
+    const unsubscribe = approvals.subscribe(conversation.id, approval => {
+      if (approval.status !== "REQUESTED") return;
+      deliveries.push(Promise.resolve().then(async () => {
+        approvals.recordDecision({ approvalId: approval.id, conversationId: conversation.id,
+          decision: "accept", expectedVersion: approval.version });
+        await bridge.sendPending(approval.id, conversation.id);
+      }));
+    });
+    const result = await runner.runTurn({ conversationId: conversation.id, prompt: "permissions-only", cwd: root,
+      model: "chatgpt-web/high", effort: "high", missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id }, async event => {
+      if (event.type === "thread.started" && event.thread_id) {
+        postTool.bindThread(context.mission.id, context.attempt.id, event.thread_id);
+      } else if (event.type === "turn.started" && event.thread_id && event.turn_id) {
+        postTool.bindAppServerTurn(context.mission.id, context.attempt.id, event.thread_id, event.turn_id);
+      } else if (event.type === "item.started" && event.item?.type === "dynamic_tool_call"
+        && event.item.name === "request_permissions" && event.item.id) {
+        postTool.bindAppServerToolItem(context.mission.id, event.item.id);
+      } else if (event.type === "item.completed" && event.item?.type === "dynamic_tool_call"
+        && event.item.name === "request_permissions" && event.item.id) {
+        postTool.settleAppServerToolItem(context.mission.id, event.item.id,
+          event.item.success === true ? "completed" : "failed", {
+            status: event.item.status, success: event.item.success,
+          }, { permissionsGrantedForTurn: event.item.success === true });
+      }
+    }, new AbortController().signal);
+    await Promise.all(deliveries);
+    unsubscribe();
+    expect(result).toMatchObject({ exitCode: 0, cancelled: false, threadId: "app-thread-1" });
+    expect(approvals.listPublic(conversation.id)).toEqual([expect.objectContaining({ kind: "PERMISSIONS",
+      decision: "APPROVED", responseState: "SENT", status: "RESOLVED", sessionCaching: false })]);
+    expect(repository.getOperation(operation.id)).toMatchObject({ status: "COMPLETED",
+      observedEffect: { codexItemId: "permissions-item-1", permissionsGrantedForTurn: true } });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM approval_events").get()).toEqual({ count: 4 });
     database.close();
   });
 });

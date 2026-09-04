@@ -7,6 +7,7 @@ import { redactWorkbenchText } from "../logging";
 export const APPROVAL_REQUEST_METHODS = [
   "item/commandExecution/requestApproval",
   "item/fileChange/requestApproval",
+  "item/permissions/requestApproval",
 ] as const;
 export type ApprovalRequestMethod = typeof APPROVAL_REQUEST_METHODS[number];
 export type ApprovalDecision = "APPROVED" | "DECLINED" | "CANCELLED" | "TIMED_OUT";
@@ -28,9 +29,24 @@ export interface ApprovalLineage {
   operationId: string;
 }
 
+export interface ApprovalPermissionProfile {
+  network?: { enabled?: boolean | null } | null;
+  fileSystem?: {
+    read?: string[] | null;
+    write?: string[] | null;
+    globScanMaxDepth?: number | null;
+    entries?: Array<{ access: "read" | "write" | "deny"; path: { type: "path"; path: string } }> | null;
+  } | null;
+}
+
+export type ApprovalResponseResult = { decision: ApprovalWireDecision } | {
+  permissions: ApprovalPermissionProfile;
+  scope: "turn";
+};
+
 export interface ApprovalResponseEnvelope {
   id: string | number;
-  result: { decision: ApprovalWireDecision };
+  result: ApprovalResponseResult;
 }
 
 export interface ApprovalResponseTransport {
@@ -44,7 +60,7 @@ export interface ApprovalPublicRecord {
   stepId: string;
   attemptId: string;
   operationId: string;
-  kind: "COMMAND" | "FILE_CHANGE";
+  kind: "COMMAND" | "FILE_CHANGE" | "PERMISSIONS";
   method: ApprovalRequestMethod;
   status: ApprovalStatus;
   decision: "PENDING" | ApprovalDecision;
@@ -53,8 +69,10 @@ export interface ApprovalPublicRecord {
   cwd: string | null;
   reason: string | null;
   grantRoot: string | null;
+  requestedPermissions: ApprovalPermissionProfile | null;
+  permissionSummary: string | null;
   scope: "EXACT_REQUEST";
-  risk: "COMMAND_SIDE_EFFECT" | "FILE_CHANGE";
+  risk: "COMMAND_SIDE_EFFECT" | "FILE_CHANGE" | "PERMISSION_GRANT";
   sessionCaching: false;
   sandboxExpansion: false;
   requestedAt: string;
@@ -75,7 +93,7 @@ interface ApprovalRow {
   request_identity_key: string;
   server_request_id_json: string;
   method: ApprovalRequestMethod;
-  kind: "COMMAND" | "FILE_CHANGE";
+  kind: "COMMAND" | "FILE_CHANGE" | "PERMISSIONS";
   status: ApprovalStatus;
   decision: "PENDING" | ApprovalDecision;
   response_state: ApprovalResponseState;
@@ -145,6 +163,114 @@ function responseDecision(decision: ApprovalDecision): ApprovalWireDecision {
   return "cancel";
 }
 
+function record(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function rejectUnknownKeys(value: Record<string, unknown>, allowed: readonly string[], label: string): void {
+  if (Object.keys(value).some(key => !allowed.includes(key))) {
+    throw new ApprovalLifecycleError(`${label} contains unsupported fields`, "approval_request_invalid", 400);
+  }
+}
+
+function permissionPath(value: unknown, conversationRoot: string, label: string): string {
+  const path = boundedString(value, label, 32_768);
+  if (!isAbsolute(path) || !pathIsWithin(conversationRoot, path)) {
+    throw new ApprovalLifecycleError(`${label} escapes the conversation workspace`, "approval_scope_escape");
+  }
+  return path;
+}
+
+/** Validate the pinned 0.146.1 RequestPermissionProfile without widening it. */
+function requestedPermissionProfile(value: unknown, conversationRoot: string): ApprovalPermissionProfile {
+  const profile = record(value);
+  if (!profile) throw new ApprovalLifecycleError("Permission profile is invalid", "approval_request_invalid", 400);
+  rejectUnknownKeys(profile, ["network", "fileSystem"], "Permission profile");
+  const normalized: ApprovalPermissionProfile = {};
+  let requested = false;
+  if (Object.prototype.hasOwnProperty.call(profile, "network")) {
+    if (profile.network === null) normalized.network = null;
+    else {
+      const network = record(profile.network);
+      if (!network) throw new ApprovalLifecycleError("Network permission is invalid", "approval_request_invalid", 400);
+      rejectUnknownKeys(network, ["enabled"], "Network permission");
+      if (network.enabled !== undefined && network.enabled !== null && typeof network.enabled !== "boolean") {
+        throw new ApprovalLifecycleError("Network permission enabled is invalid", "approval_request_invalid", 400);
+      }
+      normalized.network = { ...(Object.prototype.hasOwnProperty.call(network, "enabled")
+        ? { enabled: network.enabled as boolean | null } : {}) };
+      requested ||= network.enabled === true;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(profile, "fileSystem")) {
+    if (profile.fileSystem === null) normalized.fileSystem = null;
+    else {
+      const fileSystem = record(profile.fileSystem);
+      if (!fileSystem) throw new ApprovalLifecycleError("File-system permission is invalid", "approval_request_invalid", 400);
+      rejectUnknownKeys(fileSystem, ["read", "write", "globScanMaxDepth", "entries"], "File-system permission");
+      const normalizedFileSystem: NonNullable<ApprovalPermissionProfile["fileSystem"]> = {};
+      for (const key of ["read", "write"] as const) {
+        const paths = fileSystem[key];
+        if (paths === undefined) continue;
+        if (paths === null) { normalizedFileSystem[key] = null; continue; }
+        if (!Array.isArray(paths) || paths.length > 128) {
+          throw new ApprovalLifecycleError(`File-system ${key} permission is invalid`, "approval_request_invalid", 400);
+        }
+        normalizedFileSystem[key] = paths.map((path, index) =>
+          permissionPath(path, conversationRoot, `File-system ${key}[${index}]`));
+        requested ||= paths.length > 0;
+      }
+      if (fileSystem.globScanMaxDepth !== undefined && fileSystem.globScanMaxDepth !== null) {
+        if (!Number.isSafeInteger(fileSystem.globScanMaxDepth) || Number(fileSystem.globScanMaxDepth) < 1) {
+          throw new ApprovalLifecycleError("globScanMaxDepth is invalid", "approval_request_invalid", 400);
+        }
+        normalizedFileSystem.globScanMaxDepth = Number(fileSystem.globScanMaxDepth);
+      } else if (fileSystem.globScanMaxDepth === null) normalizedFileSystem.globScanMaxDepth = null;
+      if (fileSystem.entries !== undefined) {
+        if (fileSystem.entries === null) normalizedFileSystem.entries = null;
+        else {
+          if (!Array.isArray(fileSystem.entries) || fileSystem.entries.length > 128) {
+            throw new ApprovalLifecycleError("File-system entries permission is invalid", "approval_request_invalid", 400);
+          }
+          normalizedFileSystem.entries = fileSystem.entries.map((entry, index) => {
+            const entryRecord = record(entry);
+            if (!entryRecord) throw new ApprovalLifecycleError("File-system entry is invalid", "approval_request_invalid", 400);
+            rejectUnknownKeys(entryRecord, ["access", "path"], "File-system entry");
+            if (!(["read", "write", "deny"] as const).includes(entryRecord.access as "read" | "write" | "deny")) {
+              throw new ApprovalLifecycleError("File-system entry access is invalid", "approval_request_invalid", 400);
+            }
+            const pathRecord = record(entryRecord.path);
+            if (!pathRecord || pathRecord.type !== "path") {
+              throw new ApprovalLifecycleError("Only exact workspace paths are supported in this permission slice",
+                "approval_scope_unsupported");
+            }
+            rejectUnknownKeys(pathRecord, ["type", "path"], "File-system entry path");
+            requested ||= entryRecord.access !== "deny";
+            return { access: entryRecord.access as "read" | "write" | "deny",
+              path: { type: "path" as const,
+                path: permissionPath(pathRecord.path, conversationRoot, `File-system entry[${index}]`) } };
+          });
+        }
+      }
+      normalized.fileSystem = normalizedFileSystem;
+    }
+  }
+  if (!requested) {
+    throw new ApprovalLifecycleError("Permission request does not contain a grantable permission",
+      "approval_request_invalid", 400);
+  }
+  return sortJson(normalized) as ApprovalPermissionProfile;
+}
+
+function permissionSummary(profile: ApprovalPermissionProfile): string {
+  const fileSystem = profile.fileSystem;
+  const read = fileSystem && Array.isArray(fileSystem.read) ? fileSystem.read.length : 0;
+  const write = fileSystem && Array.isArray(fileSystem.write) ? fileSystem.write.length : 0;
+  const entries = fileSystem && Array.isArray(fileSystem.entries) ? fileSystem.entries.length : 0;
+  const network = profile.network?.enabled === true ? "network:on" : "network:unchanged";
+  return `${network}; read:${read}; write:${write}; entries:${entries}; scope:turn`;
+}
+
 export class ApprovalLifecycleService {
   private readonly listeners = new Map<string, Set<(record: ApprovalPublicRecord) => void>>();
   private readonly clock: () => Date;
@@ -175,6 +301,8 @@ export class ApprovalLifecycleService {
     const request = parseJson<AppServerApprovalRequest>(row.request_json);
     const params = request.params;
     const command = typeof params.command === "string" ? params.command : null;
+    const permissions = row.kind === "PERMISSIONS"
+      ? sortJson(params.permissions) as ApprovalPermissionProfile : null;
     return {
       id: row.id, conversationId: row.conversation_id, missionId: row.mission_id,
       stepId: row.step_id, attemptId: row.attempt_id, operationId: row.operation_id,
@@ -184,7 +312,10 @@ export class ApprovalLifecycleService {
       reason: typeof params.reason === "string" ? redactWorkbenchText(params.reason, 2_000)
         : row.decision_reason ? redactWorkbenchText(row.decision_reason, 2_000) : null,
       grantRoot: typeof params.grantRoot === "string" ? params.grantRoot : null,
-      scope: "EXACT_REQUEST", risk: row.kind === "COMMAND" ? "COMMAND_SIDE_EFFECT" : "FILE_CHANGE",
+      requestedPermissions: permissions,
+      permissionSummary: permissions ? permissionSummary(permissions) : null,
+      scope: "EXACT_REQUEST", risk: row.kind === "COMMAND" ? "COMMAND_SIDE_EFFECT"
+        : row.kind === "FILE_CHANGE" ? "FILE_CHANGE" : "PERMISSION_GRANT",
       sessionCaching: false, sandboxExpansion: false,
       requestedAt: row.requested_at, expiresAt: row.expires_at, decidedAt: row.decided_at,
       responseSentAt: row.response_sent_at, resolvedAt: row.resolved_at, version: row.version,
@@ -285,6 +416,9 @@ export class ApprovalLifecycleService {
         throw new ApprovalLifecycleError("Approval command is invalid", "approval_request_invalid", 400);
       }
     }
+    const permissionProfile = request.method === "item/permissions/requestApproval"
+      ? requestedPermissionProfile(params.permissions, this.database.getConversation(lineage.conversationId)?.cwd ?? "")
+      : null;
     const idJson = requestIdJson(request.id);
     const requestJson = canonicalJson({ id: request.id, method: request.method, params });
     const requestHash = sha256(requestJson);
@@ -329,9 +463,10 @@ export class ApprovalLifecycleService {
         throw new ApprovalLifecycleError("Operation is already bound to another Approval request",
           "approval_operation_conflict");
       }
-      const kind = request.method === "item/commandExecution/requestApproval" ? "COMMAND" : "FILE_CHANGE";
+      const kind = request.method === "item/commandExecution/requestApproval" ? "COMMAND"
+        : request.method === "item/fileChange/requestApproval" ? "FILE_CHANGE" : "PERMISSIONS";
       const scope = canonicalJson({ type: "EXACT_REQUEST", command: params.command ?? null,
-        cwd: params.cwd ?? null, grantRoot: params.grantRoot ?? null });
+        cwd: params.cwd ?? null, grantRoot: params.grantRoot ?? null, permissions: permissionProfile });
       const policy = canonicalJson({ sessionCaching: false, sandboxExpansion: false, amendmentsApplied: false });
       this.database.sqlite.query(`INSERT INTO approval_requests(
         id,conversation_id,mission_id,step_id,attempt_id,operation_id,request_identity_key,server_request_id_json,
@@ -399,7 +534,13 @@ export class ApprovalLifecycleService {
       }
       const decision: ApprovalDecision = input.decision === "accept" ? "APPROVED"
         : input.decision === "decline" ? "DECLINED" : "CANCELLED";
-      const responseJson = canonicalJson({ decision: input.decision });
+      const response = current.kind === "PERMISSIONS"
+        ? { permissions: input.decision === "accept"
+          ? requestedPermissionProfile(request.params.permissions,
+            this.database.getConversation(current.conversation_id)?.cwd ?? "")
+          : {}, scope: "turn" as const }
+        : { decision: input.decision };
+      const responseJson = canonicalJson(response);
       this.database.sqlite.query(`UPDATE approval_requests SET status='DECIDED',decision=?,response_state='PENDING',
         response_json=?,response_hash=?,decision_reason=?,decided_at=?,updated_at=?,version=version+1 WHERE id=?`)
         .run(decision, responseJson, sha256(responseJson), input.reason?.slice(0, 2_000) ?? null,
@@ -416,8 +557,10 @@ export class ApprovalLifecycleService {
     if (row.status !== "DECIDED" || row.decision === "PENDING" || row.response_state !== "PENDING") {
       throw new ApprovalLifecycleError("Approval response is not pending delivery", "approval_response_not_pending");
     }
-    return { id: parseJson<string | number>(row.server_request_id_json),
-      result: { decision: responseDecision(row.decision) } };
+    const result = row.kind === "PERMISSIONS"
+      ? parseJson<Extract<ApprovalResponseResult, { permissions: ApprovalPermissionProfile }>>(row.response_json!)
+      : { decision: responseDecision(row.decision) };
+    return { id: parseJson<string | number>(row.server_request_id_json), result };
   }
 
   /** Cross the possible-side-effect boundary before writing an approved response. */
@@ -517,6 +660,25 @@ export class ApprovalLifecycleService {
     const timestamp = this.now();
     let updated!: ApprovalRow;
     this.database.sqlite.transaction(() => {
+      if (row.kind === "PERMISSIONS" && row.decision === "APPROVED") {
+        const mission = this.repository.getMission(row.mission_id);
+        const operation = this.repository.getOperation(row.operation_id);
+        if (!mission || !operation || operation.missionId !== mission.id) {
+          throw new ApprovalLifecycleError("Resolved permissions Approval lost its operation lineage",
+            "approval_lineage_mismatch");
+        }
+        if (operation.status === "DISPATCHED") {
+          const previous = operation.observedEffect && typeof operation.observedEffect === "object"
+            && !Array.isArray(operation.observedEffect) ? operation.observedEffect as Record<string, unknown> : {};
+          this.repository.transitionOperation(operation.id, "COMPLETED", mission.fencingToken, {
+            output: { approvalDecision: "APPROVED", scope: "turn", executed: true },
+            observedEffect: { ...previous, permissionsGrantedForTurn: true, permissionScope: "turn" },
+          });
+        } else if (operation.status !== "COMPLETED") {
+          throw new ApprovalLifecycleError("Resolved permissions Approval crossed an invalid operation state",
+            "approval_operation_state_conflict");
+        }
+      }
       this.database.sqlite.query(`UPDATE approval_requests SET status='RESOLVED',resolved_at=?,updated_at=?,
         version=version+1 WHERE id=?`).run(timestamp, timestamp, row.id);
       updated = this.requireRow(row.id);
@@ -536,7 +698,9 @@ export class ApprovalLifecycleService {
       this.database.sqlite.transaction(() => {
         const latest = this.requireRow(current.id);
         if (latest.status !== "REQUESTED") { row = latest; return; }
-        const responseJson = canonicalJson({ decision: "cancel" });
+        const responseJson = current.kind === "PERMISSIONS"
+          ? canonicalJson({ permissions: {}, scope: "turn" })
+          : canonicalJson({ decision: "cancel" });
         this.database.sqlite.query(`UPDATE approval_requests SET status='DECIDED',decision='TIMED_OUT',
           response_state='PENDING',response_json=?,response_hash=?,decided_at=?,updated_at=?,version=version+1
           WHERE id=?`).run(responseJson, sha256(responseJson), timestamp, timestamp, latest.id);

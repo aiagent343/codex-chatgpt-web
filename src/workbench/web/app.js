@@ -199,10 +199,12 @@ function renderApprovals() {
     const item = document.createElement("article");
     item.className = `approval-card ${approval.status.toLowerCase()}`;
     const title = document.createElement("strong");
-    title.textContent = approval.kind === "COMMAND" ? "命令执行授权" : "文件修改授权";
+    title.textContent = approval.kind === "COMMAND" ? "命令执行授权"
+      : approval.kind === "FILE_CHANGE" ? "文件修改授权" : "附加权限授权";
     const detail = document.createElement("div");
     detail.className = "approval-detail";
-    detail.textContent = approval.command || approval.grantRoot || approval.cwd || "仅限当前请求";
+    detail.textContent = approval.command || approval.grantRoot || approval.permissionSummary
+      || approval.cwd || "仅限当前请求";
     const meta = document.createElement("small");
     meta.textContent = approval.status === "REQUESTED" ? `等待你的决定 · ${approval.risk} · 仅批准本次请求`
       : `${approval.decision} · ${approval.responseState}`;

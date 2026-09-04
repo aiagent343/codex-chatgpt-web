@@ -1237,6 +1237,51 @@ export class ConversationManager {
           }
           return;
         }
+        if ((event.type === "item.started" || event.type === "item.completed")
+          && event.transport === "app_server" && event.item?.type === "dynamic_tool_call"
+          && event.item.name === "request_permissions"
+          && this.active?.runId === runId && this.active.missionId && typeof event.item.id === "string") {
+          const rawItemId = event.item.id;
+          const itemId = `${runId}:${rawItemId}`;
+          const description = "Request bounded permissions for the current turn";
+          if (event.type === "item.started") {
+            this.missionRecovery?.bindAppServerToolItem(this.active.missionId, rawItemId);
+            const call = this.database.startToolCall({
+              conversationId: conversation.id,
+              codexItemId: itemId,
+              name: "request_permissions",
+              command: description,
+            });
+            const message = this.database.getMessage(call.messageId);
+            if (message) this.publish(message);
+          } else {
+            const toolStatus = typeof event.item.status === "string" ? event.item.status : "completed";
+            const succeeded = event.item.success === true && toolStatus === "completed";
+            const completedOperation = this.missionRecovery?.settleAppServerToolItem(this.active.missionId,
+              rawItemId, succeeded ? "completed" : "failed", {
+                status: toolStatus,
+                success: event.item.success,
+                contentItems: event.item.content_items ?? [],
+              }, { permissionsGrantedForTurn: succeeded });
+            if (completedOperation) {
+              this.missionRecoveryController?.recordToolResult(this.active.missionId, completedOperation);
+            }
+            this.pauseAtSafeBoundary(this.active.missionId, conversation.id, runId);
+            this.database.completeToolCall({
+              conversationId: conversation.id,
+              codexItemId: itemId,
+              name: "request_permissions",
+              command: description,
+              output: succeeded ? "Turn-scoped permission request approved." : "Permission request was not approved.",
+              status: succeeded ? "completed" : "failed",
+              exitCode: succeeded ? 0 : 1,
+            });
+            const toolOutput = [...this.database.listMessages(conversation.id)].reverse()
+              .find(message => message.eventType === "TOOL_OUTPUT" && message.itemId === itemId);
+            if (toolOutput) this.publish(toolOutput);
+          }
+          return;
+        }
         if (event.type === "item.completed" && event.item?.type === "agent_message"
           && typeof event.item.text === "string") {
           let assistantText = event.item.text;

@@ -184,10 +184,11 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
     else signal.addEventListener("abort", abort, { once: true });
 
     try {
+      const policy = approvalPolicy(this.env);
       const initializeId = nextId++;
       await transport.send({ id: initializeId, method: "initialize", params: {
         clientInfo: { name: "zhiluopan-workbench", title: "智罗盘AI", version: "2.0.3" },
-        capabilities: null,
+        capabilities: typeof policy === "object" ? { experimentalApi: true } : null,
       } });
       const initialized = await this.receiveResponse(active, initializeId, onEvent);
       const userAgent = asRecord(initialized.result)?.userAgent;
@@ -198,7 +199,6 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
 
       const model = isChatGptWebModelSlug(options.model) && !isChatGptWebCodexModelAlias(options.model)
         ? codexModelIdForChatGptWebRoute(options.model) : options.model;
-      const policy = approvalPolicy(this.env);
       const sandbox = sandboxMode(this.env);
       const threadRequestId = nextId++;
       if (options.threadId) {
@@ -297,10 +297,19 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
     if (typeof record.method !== "string") return { turnCompleted: false, error: null };
     if (Object.prototype.hasOwnProperty.call(record, "id")) {
       if (record.method !== "item/commandExecution/requestApproval"
-        && record.method !== "item/fileChange/requestApproval") {
+        && record.method !== "item/fileChange/requestApproval"
+        && record.method !== "item/permissions/requestApproval") {
         throw new Error(`Unsupported App Server reverse request: ${record.method}`);
       }
       const request = record as unknown as AppServerApprovalRequest;
+      if (record.method === "item/permissions/requestApproval"
+        && active.options.missionId && typeof request.params.itemId === "string") {
+        // Unlike commandExecution/fileChange, fixed Codex 0.146.1 sends the
+        // permissions reverse request before publishing a dynamicToolCall
+        // item/started notification. Bind the already-prepared relay call here
+        // so the Approval transaction sees the same exact item identity.
+        this.postToolRecovery.bindAppServerToolItem(active.options.missionId, request.params.itemId);
+      }
       const approval = this.approvalBridge!.observe(request);
       if (!approval) throw new Error("App Server Approval request was not durably observed");
       const key = rpcIdKey(request.id);
@@ -380,14 +389,36 @@ function appServerItemEvent(method: "item/started" | "item/completed", item: Jso
     return { type: eventType, transport: "app_server", item: { id, type: "file_change",
       status: typeof item.status === "string" ? item.status : "unknown", changes: item.changes } };
   }
+  if (type === "dynamicToolCall" && item.tool === "request_permissions") {
+    return { type: eventType, transport: "app_server", item: { id, type: "dynamic_tool_call",
+      name: "request_permissions", arguments: item.arguments,
+      status: typeof item.status === "string" ? item.status : "unknown",
+      success: typeof item.success === "boolean" ? item.success : null,
+      content_items: item.contentItems ?? [] } };
+  }
   return null;
 }
 
-function approvalPolicy(env: NodeJS.ProcessEnv): "untrusted" | "on-request" {
+type AppServerApprovalPolicy = "untrusted" | "on-request" | { granular: {
+  sandbox_approval: boolean;
+  rules: boolean;
+  skill_approval: boolean;
+  request_permissions: boolean;
+  mcp_elicitations: boolean;
+} };
+
+function approvalPolicy(env: NodeJS.ProcessEnv): AppServerApprovalPolicy {
   const value = env.CODEX_WEB_GPT_WORKBENCH_APPROVAL_POLICY?.trim();
   if (!value || value === "on-request") return "on-request";
   if (value === "untrusted") return "untrusted";
-  throw new Error("Workbench App Server Approval policy must be on-request or untrusted");
+  if (value === "granular-permissions") return { granular: {
+    sandbox_approval: true,
+    rules: true,
+    skill_approval: false,
+    request_permissions: true,
+    mcp_elicitations: false,
+  } };
+  throw new Error("Workbench App Server Approval policy must be on-request, untrusted, or granular-permissions");
 }
 
 function sandboxMode(env: NodeJS.ProcessEnv): "read-only" | "workspace-write" {
