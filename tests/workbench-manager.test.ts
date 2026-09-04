@@ -165,6 +165,48 @@ describe("ConversationManager", () => {
     database.close();
   });
 
+  test("binds and settles one App Server MCP tool item through the durable Operation ledger", async () => {
+    const path = mkdtempSync(join(tmpdir(), "cww-manager-mcp-elicitation-"));
+    temporaryDirectories.push(path);
+    const database = new WorkbenchDatabase(join(path, "workbench.sqlite"));
+    const repository = new MissionRepository(database);
+    const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "manager-mcp-elicitation" });
+    const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b0908cc";
+    const runner = new ScriptedRunner([async (_options, emit) => {
+      await emit({ type: "thread.started", thread_id: threadId });
+      await emit({ type: "turn.started", thread_id: threadId, turn_id: "mcp-turn-1" });
+      const mission = repository.latestMissionForConversation(_options.conversationId)!;
+      const attempt = repository.listAttempts(mission.id).at(-1)!;
+      repository.prepareOperation({ missionId: mission.id, stepId: mission.currentStepId!, attemptId: attempt.id,
+        operationKey: "manager-mcp-once", toolName: "mcp__fixture_server__collect",
+        safetyClass: "VERIFIABLE_SIDE_EFFECT", operationInput: { server: "fixture_server", tool: "collect" } },
+      mission.fencingToken);
+      await emit({ type: "item.started", transport: "app_server", item: { id: "mcp-item-manager",
+        type: "mcp_tool_call", server: "fixture_server", name: "collect", arguments: {}, status: "inProgress" } });
+      await emit({ type: "item.completed", transport: "app_server", item: { id: "mcp-item-manager",
+        type: "mcp_tool_call", server: "fixture_server", name: "collect", arguments: {}, status: "completed",
+        result: { content: [{ type: "text", text: "accepted" }] }, error: null } });
+      await emit({ type: "item.completed", item: { id: "mcp-final", type: "agent_message", text: "MCP complete." } });
+      await emit({ type: "turn.completed", thread_id: threadId, turn_id: "mcp-turn-1" });
+      return { exitCode: 0, threadId, stderr: "", cancelled: false };
+    }]);
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(path, "workbench.log")),
+      undefined, recovery);
+    const conversation = manager.createConversation({ cwd: path, model: "chatgpt-web/high", effort: "high" });
+    await manager.submitTurn(conversation.id, "Complete one bounded MCP elicitation.");
+    await waitFor(() => manager.activeTurnCount() === 0);
+    const mission = repository.latestMissionForConversation(conversation.id)!;
+    expect(repository.listOperations(mission.id)).toEqual([expect.objectContaining({ status: "COMPLETED",
+      toolName: "mcp__fixture_server__collect", observedEffect: expect.objectContaining({
+        codexItemId: "mcp-item-manager", mcpServerName: "fixture_server", mcpToolName: "collect",
+      }) })]);
+    expect(database.listMessages(conversation.id).filter(message => message.eventType === "TOOL_CALL"))
+      .toEqual([expect.objectContaining({ content: "MCP fixture_server/collect" })]);
+    expect(database.listMessages(conversation.id).filter(message => message.eventType === "TOOL_OUTPUT"))
+      .toEqual([expect.objectContaining({ metadata: expect.objectContaining({ exitCode: 0 }) })]);
+    database.close();
+  });
+
   test("one Mission automatically continues a failed Tool Item in a new Turn on the same Codex thread", async () => {
     const path = mkdtempSync(join(tmpdir(), "cww-manager-agent-loop-"));
     temporaryDirectories.push(path);

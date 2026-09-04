@@ -1,4 +1,4 @@
-export const MISSION_SCHEMA_VERSION = 11;
+export const MISSION_SCHEMA_VERSION = 12;
 
 export const MISSION_SCHEMA = `
 CREATE TABLE IF NOT EXISTS missions (
@@ -104,8 +104,8 @@ CREATE TABLE IF NOT EXISTS approval_requests (
   operation_id TEXT NOT NULL UNIQUE REFERENCES mission_operations(id) ON DELETE CASCADE,
   request_identity_key TEXT NOT NULL UNIQUE,
   server_request_id_json TEXT NOT NULL,
-  method TEXT NOT NULL CHECK (method IN ('item/commandExecution/requestApproval','item/fileChange/requestApproval','item/permissions/requestApproval')),
-  kind TEXT NOT NULL CHECK (kind IN ('COMMAND','FILE_CHANGE','PERMISSIONS')),
+  method TEXT NOT NULL CHECK (method IN ('item/commandExecution/requestApproval','item/fileChange/requestApproval','item/permissions/requestApproval','mcpServer/elicitation/request')),
+  kind TEXT NOT NULL CHECK (kind IN ('COMMAND','FILE_CHANGE','PERMISSIONS','MCP_ELICITATION')),
   status TEXT NOT NULL CHECK (status IN ('REQUESTED','DECIDED','RESOLVED')),
   decision TEXT NOT NULL CHECK (decision IN ('PENDING','APPROVED','DECLINED','CANCELLED','TIMED_OUT')),
   response_state TEXT NOT NULL CHECK (response_state IN ('NONE','PENDING','SENT','UNKNOWN')),

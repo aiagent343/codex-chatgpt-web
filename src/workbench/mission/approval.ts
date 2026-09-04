@@ -8,6 +8,7 @@ export const APPROVAL_REQUEST_METHODS = [
   "item/commandExecution/requestApproval",
   "item/fileChange/requestApproval",
   "item/permissions/requestApproval",
+  "mcpServer/elicitation/request",
 ] as const;
 export type ApprovalRequestMethod = typeof APPROVAL_REQUEST_METHODS[number];
 export type ApprovalDecision = "APPROVED" | "DECLINED" | "CANCELLED" | "TIMED_OUT";
@@ -42,7 +43,7 @@ export interface ApprovalPermissionProfile {
 export type ApprovalResponseResult = { decision: ApprovalWireDecision } | {
   permissions: ApprovalPermissionProfile;
   scope: "turn";
-};
+} | { action: ApprovalWireDecision; content?: Record<string, unknown> };
 
 export interface ApprovalResponseEnvelope {
   id: string | number;
@@ -60,7 +61,7 @@ export interface ApprovalPublicRecord {
   stepId: string;
   attemptId: string;
   operationId: string;
-  kind: "COMMAND" | "FILE_CHANGE" | "PERMISSIONS";
+  kind: "COMMAND" | "FILE_CHANGE" | "PERMISSIONS" | "MCP_ELICITATION";
   method: ApprovalRequestMethod;
   status: ApprovalStatus;
   decision: "PENDING" | ApprovalDecision;
@@ -71,8 +72,13 @@ export interface ApprovalPublicRecord {
   grantRoot: string | null;
   requestedPermissions: ApprovalPermissionProfile | null;
   permissionSummary: string | null;
+  serverName: string | null;
+  elicitationMode: "form" | "openai/form" | "url" | null;
+  elicitationMessage: string | null;
+  requestedSchema: Record<string, unknown> | null;
+  elicitationUrl: string | null;
   scope: "EXACT_REQUEST";
-  risk: "COMMAND_SIDE_EFFECT" | "FILE_CHANGE" | "PERMISSION_GRANT";
+  risk: "COMMAND_SIDE_EFFECT" | "FILE_CHANGE" | "PERMISSION_GRANT" | "MCP_ELICITATION";
   sessionCaching: false;
   sandboxExpansion: false;
   requestedAt: string;
@@ -93,7 +99,7 @@ interface ApprovalRow {
   request_identity_key: string;
   server_request_id_json: string;
   method: ApprovalRequestMethod;
-  kind: "COMMAND" | "FILE_CHANGE" | "PERMISSIONS";
+  kind: "COMMAND" | "FILE_CHANGE" | "PERMISSIONS" | "MCP_ELICITATION";
   status: ApprovalStatus;
   decision: "PENDING" | ApprovalDecision;
   response_state: ApprovalResponseState;
@@ -271,6 +277,150 @@ function permissionSummary(profile: ApprovalPermissionProfile): string {
   return `${network}; read:${read}; write:${write}; entries:${entries}; scope:turn`;
 }
 
+type McpElicitationMode = "form" | "openai/form" | "url";
+interface McpElicitationDetails {
+  serverName: string;
+  threadId: string;
+  turnId: string | null;
+  mode: McpElicitationMode;
+  message: string;
+  requestedSchema: Record<string, unknown> | null;
+  url: string | null;
+  elicitationId: string | null;
+}
+
+function boundedCanonicalJson(value: unknown, label: string, maximum = 65_536): string {
+  let encoded: string;
+  try { encoded = canonicalJson(value); }
+  catch { throw new ApprovalLifecycleError(`${label} is not serializable`, "approval_request_invalid", 400); }
+  if (encoded.length > maximum) {
+    throw new ApprovalLifecycleError(`${label} is too large`, "approval_request_invalid", 400);
+  }
+  return encoded;
+}
+
+function mcpElicitationDetails(params: Record<string, unknown>): McpElicitationDetails {
+  const serverName = boundedString(params.serverName, "MCP serverName", 256);
+  const threadId = boundedString(params.threadId, "threadId", 256);
+  const turnId = params.turnId === null || params.turnId === undefined
+    ? null : boundedString(params.turnId, "turnId", 256);
+  const message = boundedString(params.message, "MCP elicitation message", 8_192);
+  if (!(["form", "openai/form", "url"] as const).includes(params.mode as McpElicitationMode)) {
+    throw new ApprovalLifecycleError("MCP elicitation mode is invalid", "approval_request_invalid", 400);
+  }
+  const mode = params.mode as McpElicitationMode;
+  if (mode === "url") {
+    boundedString(params.url, "MCP elicitation URL", 8_192);
+    boundedString(params.elicitationId, "MCP elicitationId", 256);
+    throw new ApprovalLifecycleError("MCP URL elicitation is outside the implemented form slice",
+      "approval_scope_unsupported");
+  }
+  const requestedSchema = record(params.requestedSchema);
+  if (!requestedSchema) {
+    throw new ApprovalLifecycleError("MCP elicitation requestedSchema is invalid", "approval_request_invalid", 400);
+  }
+  boundedCanonicalJson(requestedSchema, "MCP elicitation requestedSchema");
+  if (requestedSchema.type !== "object" || !record(requestedSchema.properties)) {
+    throw new ApprovalLifecycleError("MCP elicitation schema must describe one object form",
+      "approval_scope_unsupported");
+  }
+  return { serverName, threadId, turnId, mode, message,
+    requestedSchema: sortJson(requestedSchema) as Record<string, unknown>, url: null, elicitationId: null };
+}
+
+function enumValues(schema: Record<string, unknown>): string[] | null {
+  if (Array.isArray(schema.enum) && schema.enum.every(value => typeof value === "string")) return schema.enum;
+  if (Array.isArray(schema.oneOf) && schema.oneOf.every(value => record(value)
+    && typeof record(value)!.const === "string")) {
+    return schema.oneOf.map(value => String(record(value)!.const));
+  }
+  return null;
+}
+
+function validateMcpPrimitive(schema: Record<string, unknown>, value: unknown, label: string): unknown {
+  const allowed = enumValues(schema);
+  if (allowed) {
+    if (typeof value !== "string" || !allowed.includes(value)) {
+      throw new ApprovalLifecycleError(`${label} is not an allowed choice`, "approval_decision_invalid", 400);
+    }
+    return value;
+  }
+  if (schema.type === "string") {
+    if (typeof value !== "string") throw new ApprovalLifecycleError(`${label} must be a string`, "approval_decision_invalid", 400);
+    const minimum = typeof schema.minLength === "number" ? schema.minLength : 0;
+    const maximum = typeof schema.maxLength === "number" ? schema.maxLength : 8_192;
+    if (value.length < minimum || value.length > Math.min(maximum, 8_192) || value.includes("\0")) {
+      throw new ApprovalLifecycleError(`${label} length is invalid`, "approval_decision_invalid", 400);
+    }
+    if (schema.format === "email" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) {
+      throw new ApprovalLifecycleError(`${label} is not a valid email`, "approval_decision_invalid", 400);
+    }
+    if (schema.format === "uri") { try { new URL(value); } catch {
+      throw new ApprovalLifecycleError(`${label} is not a valid URI`, "approval_decision_invalid", 400);
+    } }
+    if (schema.format === "date" && !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+      throw new ApprovalLifecycleError(`${label} is not a valid date`, "approval_decision_invalid", 400);
+    }
+    if (schema.format === "date-time" && Number.isNaN(Date.parse(value))) {
+      throw new ApprovalLifecycleError(`${label} is not a valid date-time`, "approval_decision_invalid", 400);
+    }
+    return value;
+  }
+  if (schema.type === "number" || schema.type === "integer") {
+    if (typeof value !== "number" || !Number.isFinite(value)
+      || (schema.type === "integer" && !Number.isSafeInteger(value))) {
+      throw new ApprovalLifecycleError(`${label} must be a finite ${schema.type}`, "approval_decision_invalid", 400);
+    }
+    if (typeof schema.minimum === "number" && value < schema.minimum
+      || typeof schema.maximum === "number" && value > schema.maximum) {
+      throw new ApprovalLifecycleError(`${label} is outside the requested range`, "approval_decision_invalid", 400);
+    }
+    return value;
+  }
+  if (schema.type === "boolean") {
+    if (typeof value !== "boolean") throw new ApprovalLifecycleError(`${label} must be boolean`, "approval_decision_invalid", 400);
+    return value;
+  }
+  if (schema.type === "array") {
+    if (!Array.isArray(value) || !value.every(item => typeof item === "string")) {
+      throw new ApprovalLifecycleError(`${label} must be a string array`, "approval_decision_invalid", 400);
+    }
+    const itemSchema = record(schema.items);
+    const choices = itemSchema ? enumValues(itemSchema) : null;
+    if (!choices || value.some(item => !choices.includes(item as string))
+      || typeof schema.minItems === "number" && value.length < schema.minItems
+      || typeof schema.maxItems === "number" && value.length > schema.maxItems) {
+      throw new ApprovalLifecycleError(`${label} choices are invalid`, "approval_decision_invalid", 400);
+    }
+    return [...value];
+  }
+  throw new ApprovalLifecycleError(`${label} uses an unsupported schema`, "approval_scope_unsupported");
+}
+
+function validateMcpElicitationContent(schema: Record<string, unknown>, value: unknown): Record<string, unknown> {
+  const input = record(value);
+  const properties = record(schema.properties);
+  if (!input || !properties) {
+    throw new ApprovalLifecycleError("Accepted MCP elicitation content must be an object", "approval_decision_invalid", 400);
+  }
+  if (Object.keys(input).some(key => !Object.prototype.hasOwnProperty.call(properties, key))) {
+    throw new ApprovalLifecycleError("MCP elicitation content contains an unrequested field", "approval_decision_invalid", 400);
+  }
+  const required = Array.isArray(schema.required) && schema.required.every(key => typeof key === "string")
+    ? schema.required as string[] : [];
+  if (required.some(key => !Object.prototype.hasOwnProperty.call(input, key))) {
+    throw new ApprovalLifecycleError("MCP elicitation content omits a required field", "approval_decision_invalid", 400);
+  }
+  const normalized: Record<string, unknown> = {};
+  for (const key of Object.keys(input).sort()) {
+    const property = record(properties[key]);
+    if (!property) throw new ApprovalLifecycleError("MCP elicitation property schema is invalid", "approval_scope_unsupported");
+    normalized[key] = validateMcpPrimitive(property, input[key], `MCP elicitation field ${key}`);
+  }
+  boundedCanonicalJson(normalized, "MCP elicitation content", 65_536);
+  return normalized;
+}
+
 export class ApprovalLifecycleService {
   private readonly listeners = new Map<string, Set<(record: ApprovalPublicRecord) => void>>();
   private readonly clock: () => Date;
@@ -303,6 +453,7 @@ export class ApprovalLifecycleService {
     const command = typeof params.command === "string" ? params.command : null;
     const permissions = row.kind === "PERMISSIONS"
       ? sortJson(params.permissions) as ApprovalPermissionProfile : null;
+    const elicitation = row.kind === "MCP_ELICITATION" ? mcpElicitationDetails(params) : null;
     return {
       id: row.id, conversationId: row.conversation_id, missionId: row.mission_id,
       stepId: row.step_id, attemptId: row.attempt_id, operationId: row.operation_id,
@@ -314,8 +465,14 @@ export class ApprovalLifecycleService {
       grantRoot: typeof params.grantRoot === "string" ? params.grantRoot : null,
       requestedPermissions: permissions,
       permissionSummary: permissions ? permissionSummary(permissions) : null,
+      serverName: elicitation?.serverName ?? null,
+      elicitationMode: elicitation?.mode ?? null,
+      elicitationMessage: elicitation ? redactWorkbenchText(elicitation.message, 8_192) : null,
+      requestedSchema: elicitation?.requestedSchema ?? null,
+      elicitationUrl: null,
       scope: "EXACT_REQUEST", risk: row.kind === "COMMAND" ? "COMMAND_SIDE_EFFECT"
-        : row.kind === "FILE_CHANGE" ? "FILE_CHANGE" : "PERMISSION_GRANT",
+        : row.kind === "FILE_CHANGE" ? "FILE_CHANGE"
+          : row.kind === "PERMISSIONS" ? "PERMISSION_GRANT" : "MCP_ELICITATION",
       sessionCaching: false, sandboxExpansion: false,
       requestedAt: row.requested_at, expiresAt: row.expires_at, decidedAt: row.decided_at,
       responseSentAt: row.response_sent_at, resolvedAt: row.resolved_at, version: row.version,
@@ -338,7 +495,7 @@ export class ApprovalLifecycleService {
     ) VALUES(?,?,?,?,?,?,?,?)`).run(`${row.id}:${sequence}`, row.id, row.conversation_id, sequence,
       eventType, snapshot, sha256(snapshot), timestamp);
   }
-  private assertLiveLineage(lineage: ApprovalLineage, params: Record<string, unknown>): {
+  private assertLiveLineage(lineage: ApprovalLineage, params: Record<string, unknown>, method?: ApprovalRequestMethod): {
     threadId: string; turnId: string; itemId: string; operationInputHash: string;
   } {
     const conversation = this.database.getConversation(lineage.conversationId);
@@ -361,19 +518,29 @@ export class ApprovalLifecycleService {
     if (!lease.leaseActive || lease.threadLeaseActive !== true) {
       throw new ApprovalLifecycleError("Approval Mission lease is not active", "approval_lease_inactive");
     }
-    const threadId = boundedString(params.threadId, "threadId", 256);
-    const turnId = boundedString(params.turnId, "turnId", 256);
-    const itemId = boundedString(params.itemId, "itemId", 256);
-    if (attempt.codexThreadId !== threadId || attempt.codexTurnId !== turnId) {
+    const isMcpElicitation = method === "mcpServer/elicitation/request";
+    const details = isMcpElicitation ? mcpElicitationDetails(params) : null;
+    const threadId = details?.threadId ?? boundedString(params.threadId, "threadId", 256);
+    const requestedTurnId = details?.turnId ?? (isMcpElicitation ? null : boundedString(params.turnId, "turnId", 256));
+    const turnId = attempt.codexTurnId;
+    if (!turnId || attempt.codexThreadId !== threadId || requestedTurnId !== null && requestedTurnId !== turnId) {
       throw new ApprovalLifecycleError("Approval request disagrees with the durable App Server turn", "approval_turn_mismatch");
     }
     const observed = operation.observedEffect && typeof operation.observedEffect === "object"
       && !Array.isArray(operation.observedEffect) ? operation.observedEffect as Record<string, unknown> : {};
-    if (observed.codexItemId !== itemId) {
+    const itemId = isMcpElicitation
+      ? typeof observed.codexItemId === "string" ? observed.codexItemId : null
+      : boundedString(params.itemId, "itemId", 256);
+    if (!itemId || observed.codexItemId !== itemId) {
       throw new ApprovalLifecycleError("Approval request is not bound to the prepared operation item", "approval_item_mismatch");
     }
     const operationInput = operation.input && typeof operation.input === "object" && !Array.isArray(operation.input)
       ? operation.input as Record<string, unknown> : {};
+    if (details && observed.mcpServerName !== details.serverName
+      && operationInput.server !== details.serverName && operationInput.serverName !== details.serverName) {
+      throw new ApprovalLifecycleError("MCP elicitation server disagrees with the prepared operation",
+        "approval_operation_mismatch");
+    }
     if (params.command !== undefined && params.command !== null
       && observed.codexExecutionCommand !== params.command
       && (typeof operationInput.command !== "string" || operationInput.command !== params.command)
@@ -408,7 +575,8 @@ export class ApprovalLifecycleService {
       throw new ApprovalLifecycleError("Approval request params are invalid", "approval_request_invalid", 400);
     }
     const params = request.params;
-    if (!Number.isSafeInteger(params.startedAtMs) || Number(params.startedAtMs) < 0) {
+    const isMcpElicitation = request.method === "mcpServer/elicitation/request";
+    if (!isMcpElicitation && (!Number.isSafeInteger(params.startedAtMs) || Number(params.startedAtMs) < 0)) {
       throw new ApprovalLifecycleError("Approval request startedAtMs is invalid", "approval_request_invalid", 400);
     }
     if (request.method === "item/commandExecution/requestApproval") {
@@ -419,11 +587,13 @@ export class ApprovalLifecycleService {
     const permissionProfile = request.method === "item/permissions/requestApproval"
       ? requestedPermissionProfile(params.permissions, this.database.getConversation(lineage.conversationId)?.cwd ?? "")
       : null;
+    const elicitation = isMcpElicitation ? mcpElicitationDetails(params) : null;
     const idJson = requestIdJson(request.id);
     const requestJson = canonicalJson({ id: request.id, method: request.method, params });
     const requestHash = sha256(requestJson);
     const requestThreadId = boundedString(params.threadId, "threadId", 256);
-    const identity = sha256(canonicalJson({ id: parseJson(idJson), method: request.method, threadId: requestThreadId }));
+    const identity = sha256(canonicalJson({ id: parseJson(idJson), method: request.method, threadId: requestThreadId,
+      serverName: elicitation?.serverName ?? null }));
     const id = `approval-${identity.slice(0, 32)}`;
     const prior = this.database.sqlite.query("SELECT * FROM approval_requests WHERE request_identity_key=?")
       .get(identity) as ApprovalRow | null;
@@ -436,13 +606,13 @@ export class ApprovalLifecycleService {
       }
       return this.publicRecord(prior);
     }
-    const binding = this.assertLiveLineage(lineage, params);
+    const binding = this.assertLiveLineage(lineage, params, request.method);
     const timestamp = this.now();
     const expiresAt = new Date(this.clock().getTime() + this.timeoutMs).toISOString();
     let row!: ApprovalRow;
     let created = false;
     this.database.sqlite.transaction(() => {
-      const live = this.assertLiveLineage(lineage, params);
+      const live = this.assertLiveLineage(lineage, params, request.method);
       if (live.threadId !== binding.threadId || live.turnId !== binding.turnId
         || live.itemId !== binding.itemId || live.operationInputHash !== binding.operationInputHash) {
         throw new ApprovalLifecycleError("Approval lineage changed while the request was recorded", "approval_lineage_changed");
@@ -464,9 +634,13 @@ export class ApprovalLifecycleService {
           "approval_operation_conflict");
       }
       const kind = request.method === "item/commandExecution/requestApproval" ? "COMMAND"
-        : request.method === "item/fileChange/requestApproval" ? "FILE_CHANGE" : "PERMISSIONS";
+        : request.method === "item/fileChange/requestApproval" ? "FILE_CHANGE"
+          : request.method === "item/permissions/requestApproval" ? "PERMISSIONS" : "MCP_ELICITATION";
       const scope = canonicalJson({ type: "EXACT_REQUEST", command: params.command ?? null,
-        cwd: params.cwd ?? null, grantRoot: params.grantRoot ?? null, permissions: permissionProfile });
+        cwd: params.cwd ?? null, grantRoot: params.grantRoot ?? null, permissions: permissionProfile,
+        mcpServerName: elicitation?.serverName ?? null, elicitationMode: elicitation?.mode ?? null,
+        elicitationId: elicitation?.elicitationId ?? null,
+        requestedSchemaHash: elicitation?.requestedSchema ? sha256(canonicalJson(elicitation.requestedSchema)) : null });
       const policy = canonicalJson({ sessionCaching: false, sandboxExpansion: false, amendmentsApplied: false });
       this.database.sqlite.query(`INSERT INTO approval_requests(
         id,conversation_id,mission_id,step_id,attempt_id,operation_id,request_identity_key,server_request_id_json,
@@ -509,7 +683,7 @@ export class ApprovalLifecycleService {
   }
 
   recordDecision(input: { approvalId: string; conversationId: string; decision: ApprovalWireDecision;
-    expectedVersion: number; reason?: string }): ApprovalPublicRecord {
+    expectedVersion: number; reason?: string; content?: unknown }): ApprovalPublicRecord {
     if (!["accept", "decline", "cancel"].includes(input.decision)) {
       throw new ApprovalLifecycleError("Approval decision must apply to this request only", "approval_decision_invalid", 400);
     }
@@ -528,7 +702,8 @@ export class ApprovalLifecycleService {
       }
       const request = parseJson<AppServerApprovalRequest>(current.request_json);
       const live = this.assertLiveLineage({ conversationId: current.conversation_id, missionId: current.mission_id,
-        stepId: current.step_id, attemptId: current.attempt_id, operationId: current.operation_id }, request.params);
+        stepId: current.step_id, attemptId: current.attempt_id, operationId: current.operation_id }, request.params,
+      request.method);
       if (live.operationInputHash !== current.operation_input_hash || sha256(current.request_json) !== current.request_hash) {
         throw new ApprovalLifecycleError("Approval request binding changed before decision", "approval_binding_changed");
       }
@@ -539,7 +714,16 @@ export class ApprovalLifecycleService {
           ? requestedPermissionProfile(request.params.permissions,
             this.database.getConversation(current.conversation_id)?.cwd ?? "")
           : {}, scope: "turn" as const }
-        : { decision: input.decision };
+        : current.kind === "MCP_ELICITATION"
+          ? input.decision === "accept"
+            ? (() => {
+              const details = mcpElicitationDetails(request.params);
+              return details.mode === "url" ? { action: "accept" as const }
+                : { action: "accept" as const,
+                  content: validateMcpElicitationContent(details.requestedSchema!, input.content) };
+            })()
+            : { action: input.decision }
+          : { decision: input.decision };
       const responseJson = canonicalJson(response);
       this.database.sqlite.query(`UPDATE approval_requests SET status='DECIDED',decision=?,response_state='PENDING',
         response_json=?,response_hash=?,decision_reason=?,decided_at=?,updated_at=?,version=version+1 WHERE id=?`)
@@ -559,7 +743,9 @@ export class ApprovalLifecycleService {
     }
     const result = row.kind === "PERMISSIONS"
       ? parseJson<Extract<ApprovalResponseResult, { permissions: ApprovalPermissionProfile }>>(row.response_json!)
-      : { decision: responseDecision(row.decision) };
+      : row.kind === "MCP_ELICITATION"
+        ? parseJson<Extract<ApprovalResponseResult, { action: ApprovalWireDecision }>>(row.response_json!)
+        : { decision: responseDecision(row.decision) };
     return { id: parseJson<string | number>(row.server_request_id_json), result };
   }
 
@@ -700,7 +886,8 @@ export class ApprovalLifecycleService {
         if (latest.status !== "REQUESTED") { row = latest; return; }
         const responseJson = current.kind === "PERMISSIONS"
           ? canonicalJson({ permissions: {}, scope: "turn" })
-          : canonicalJson({ decision: "cancel" });
+          : current.kind === "MCP_ELICITATION"
+            ? canonicalJson({ action: "cancel" }) : canonicalJson({ decision: "cancel" });
         this.database.sqlite.query(`UPDATE approval_requests SET status='DECIDED',decision='TIMED_OUT',
           response_state='PENDING',response_json=?,response_hash=?,decided_at=?,updated_at=?,version=version+1
           WHERE id=?`).run(responseJson, sha256(responseJson), timestamp, timestamp, latest.id);

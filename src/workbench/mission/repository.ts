@@ -798,20 +798,43 @@ export class MissionRepository {
   }
 
   bindOperationExecution(id: string, expectedFencingToken: number, fields: {
-    codexItemId: string; command?: string;
+    codexItemId: string; command?: string; mcpServerName?: string; mcpToolName?: string;
   }): MissionOperationRecord {
     const current = this.getOperation(id);
     if (!current) throw new MissionRuntimeError("Mission operation not found", "not_found");
     if (isOperationTerminal(current.status)) return current;
     const previous = current.observedEffect && typeof current.observedEffect === "object"
       && !Array.isArray(current.observedEffect) ? current.observedEffect as Record<string, unknown> : {};
+    const operationInput = current.input && typeof current.input === "object" && !Array.isArray(current.input)
+      ? current.input as Record<string, unknown> : {};
     if (typeof previous.codexItemId === "string" && previous.codexItemId !== fields.codexItemId) {
       throw new MissionRuntimeError("Operation is already bound to another Codex execution item", "operation_identity_conflict");
     }
+    if (fields.mcpServerName !== undefined && previous.mcpServerName !== undefined
+      && previous.mcpServerName !== fields.mcpServerName) {
+      throw new MissionRuntimeError("Operation is already bound to another MCP server", "operation_identity_conflict");
+    }
+    if (fields.mcpToolName !== undefined && previous.mcpToolName !== undefined
+      && previous.mcpToolName !== fields.mcpToolName) {
+      throw new MissionRuntimeError("Operation is already bound to another MCP tool", "operation_identity_conflict");
+    }
+    if (fields.mcpServerName !== undefined
+      && (typeof operationInput.server === "string" || typeof operationInput.serverName === "string")
+      && operationInput.server !== fields.mcpServerName && operationInput.serverName !== fields.mcpServerName) {
+      throw new MissionRuntimeError("MCP server disagrees with the prepared Operation", "operation_identity_conflict");
+    }
+    if (fields.mcpToolName !== undefined && typeof operationInput.tool === "string"
+      && operationInput.tool !== fields.mcpToolName && operationInput.name !== fields.mcpToolName) {
+      throw new MissionRuntimeError("MCP tool disagrees with the prepared Operation", "operation_identity_conflict");
+    }
     const observedEffect = { ...previous, codexItemId: fields.codexItemId,
-      ...(fields.command ? { codexExecutionCommand: fields.command } : {}) };
+      ...(fields.command ? { codexExecutionCommand: fields.command } : {}),
+      ...(fields.mcpServerName ? { mcpServerName: fields.mcpServerName } : {}),
+      ...(fields.mcpToolName ? { mcpToolName: fields.mcpToolName } : {}) };
     if (previous.codexItemId === fields.codexItemId
-      && (fields.command === undefined || previous.codexExecutionCommand === fields.command)) return current;
+      && (fields.command === undefined || previous.codexExecutionCommand === fields.command)
+      && (fields.mcpServerName === undefined || previous.mcpServerName === fields.mcpServerName)
+      && (fields.mcpToolName === undefined || previous.mcpToolName === fields.mcpToolName)) return current;
     const timestamp = now();
     this.database.sqlite.transaction(() => {
       this.assertFence(current.missionId, expectedFencingToken);

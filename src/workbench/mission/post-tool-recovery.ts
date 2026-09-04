@@ -350,7 +350,8 @@ export class PostToolRecoveryCoordinator {
     });
   }
 
-  bindAppServerToolItem(missionId: string, codexItemId: string, command?: string): MissionOperationRecord | null {
+  bindAppServerToolItem(missionId: string, codexItemId: string, command?: string,
+    metadata: { mcpServerName?: string; mcpToolName?: string } = {}): MissionOperationRecord | null {
     const mission = this.ensureLease(missionId);
     if (!mission) return null;
     const operations = this.repository.listOperations(missionId);
@@ -360,6 +361,18 @@ export class PostToolRecoveryCoordinator {
         && (effect as Record<string, unknown>).relayCallId === codexItemId;
     }) ?? null;
     if (!operation && command) operation = this.findCommandOperation(missionId, command, codexItemId);
+    if (!operation && metadata.mcpServerName) {
+      const candidates = operations.filter(candidate => {
+        if (isOperationTerminal(candidate.status)) return false;
+        const input = candidate.input && typeof candidate.input === "object" && !Array.isArray(candidate.input)
+          ? candidate.input as Record<string, unknown> : {};
+        const serverMatches = input.server === metadata.mcpServerName || input.serverName === metadata.mcpServerName;
+        const toolMatches = metadata.mcpToolName === undefined || input.tool === undefined
+          || input.tool === metadata.mcpToolName || input.name === metadata.mcpToolName;
+        return serverMatches && toolMatches;
+      });
+      if (candidates.length === 1) operation = candidates[0]!;
+    }
     if (!operation) {
       const candidates = operations.filter(candidate => !isOperationTerminal(candidate.status)
         && (candidate.toolName === "apply_patch" || candidate.toolName === "file_change"));
@@ -369,6 +382,7 @@ export class PostToolRecoveryCoordinator {
     operation = this.repository.bindOperationExecution(operation.id, mission.fencingToken, {
       codexItemId,
       ...(command ? { command } : {}),
+      ...metadata,
     });
     if (operation.safetyClass === "READ_ONLY" && operation.status === "PREPARED") {
       operation = this.repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);

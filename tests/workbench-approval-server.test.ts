@@ -200,4 +200,83 @@ describe("Workbench Approval HTTP and durable UI projection", () => {
     expect(handle.health()).toMatchObject({ pendingApprovals: 0, unresolvedApprovals: 0,
       unknownApprovalResponses: 0 });
   });
+
+  test("projects and validates one MCP elicitation through bootstrap, SSE, UI, and HTTP", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-mcp-elicitation-http-")); roots.push(root);
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const delivered: ApprovalResponseEnvelope[] = [];
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn() {
+      return { exitCode: 0, threadId: null, stderr: "", cancelled: false };
+    } };
+    const handle = launchWorkbench({ port: 0, dataDir: root, database, runner,
+      assetDir: join(import.meta.dir, "..", "src", "workbench", "web"),
+      approvalResponseDispatcher: async envelope => { delivered.push(envelope); } });
+    handles.push(handle);
+    const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
+    const repository = new MissionRepository(database);
+    const postTool = new PostToolRecoveryCoordinator(repository, { instanceId: "mcp-http", leaseMs: 60_000 });
+    const threadId = "019ff000-0000-7000-8000-000000000531";
+    const turnId = "019ff000-0000-7000-8000-000000000532";
+    const itemId = "mcp-item-http";
+    const context = postTool.createTurnMission({ conversationId: conversation.id,
+      title: "MCP form", goal: "collect one exact value", threadId });
+    repository.bindAttemptRuntime(context.attempt.id, context.mission.fencingToken,
+      { codexThreadId: threadId, codexTurnId: turnId, requestId: "app-server-approval:mcp-http" });
+    const operation = repository.prepareOperation({ missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id, operationKey: "mcp", toolName: "mcp__fixture_server__collect",
+      safetyClass: "VERIFIABLE_SIDE_EFFECT", operationInput: { server: "fixture_server", tool: "collect" } },
+    context.mission.fencingToken);
+    repository.bindOperationExecution(operation.id, context.mission.fencingToken, { codexItemId: itemId,
+      mcpServerName: "fixture_server", mcpToolName: "collect" });
+    const approval = handle.approvals.observeServerRequest({ id: 0,
+      method: "mcpServer/elicitation/request", params: { threadId, turnId: null, serverName: "fixture_server",
+        mode: "form", message: "Provide the release note.", requestedSchema: { type: "object",
+          properties: { note: { type: "string", minLength: 1, maxLength: 30 } }, required: ["note"] } } }, {
+      conversationId: conversation.id, missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id, operationId: operation.id,
+    });
+    const rootResponse = await fetch(handle.url);
+    const html = await rootResponse.text();
+    const cookie = rootResponse.headers.get("set-cookie")!.split(";", 1)[0]!;
+    const csrf = /name="workbench-csrf" content="([^"]+)"/.exec(html)![1]!;
+    const read = await (await fetch(`${handle.url}/api/conversations/${conversation.id}`,
+      { headers: new Headers({ cookie }) })).json();
+    expect(read.approvals).toEqual([expect.objectContaining({ id: approval.id, kind: "MCP_ELICITATION",
+      serverName: "fixture_server", elicitationMode: "form", elicitationMessage: "Provide the release note.",
+      requestedSchema: { type: "object", properties: { note: { type: "string", minLength: 1, maxLength: 30 } },
+        required: ["note"] }, sessionCaching: false, sandboxExpansion: false })]);
+    const streamResponse = await fetch(`${handle.url}/api/conversations/${conversation.id}/events`,
+      { headers: new Headers({ cookie }) });
+    const streamReader = streamResponse.body!.getReader();
+    const streamText = new TextDecoder().decode((await streamReader.read()).value);
+    expect(streamText).toContain("MCP_ELICITATION");
+    expect(streamText).toContain("fixture_server");
+    await streamReader.cancel();
+    const appAsset = await (await fetch(`${handle.url}/assets/app.js`,
+      { headers: new Headers({ cookie }) })).text();
+    expect(appAsset).toContain("MCP 信息请求");
+    expect(appAsset).toContain("approval-elicitation-input");
+    const invalid = await fetch(
+      `${handle.url}/api/conversations/${conversation.id}/approvals/${approval.id}/decisions`, {
+        method: "POST", headers: new Headers({ cookie, origin: handle.url, "x-workbench-csrf": csrf,
+          "content-type": "application/json" }),
+        body: JSON.stringify({ decision: "accept", expectedVersion: approval.version, content: { note: "" } }),
+      });
+    expect(invalid.status).toBe(400);
+    expect(delivered).toEqual([]);
+    const response = await fetch(
+      `${handle.url}/api/conversations/${conversation.id}/approvals/${approval.id}/decisions`, {
+        method: "POST", headers: new Headers({ cookie, origin: handle.url, "x-workbench-csrf": csrf,
+          "content-type": "application/json" }),
+        body: JSON.stringify({ decision: "accept", expectedVersion: approval.version,
+          content: { note: "release-ready" } }),
+      });
+    expect(response.status).toBe(200);
+    expect(delivered).toEqual([{ id: 0, result: { action: "accept", content: { note: "release-ready" } } }]);
+    handle.approvals.observeResolvedNotification({ requestId: 0, threadId });
+    expect(handle.approvals.listPublic(conversation.id)).toEqual([expect.objectContaining({ status: "RESOLVED" })]);
+    expect(repository.getOperation(operation.id)?.status).toBe("DISPATCHED");
+    expect(handle.health()).toMatchObject({ pendingApprovals: 0, unresolvedApprovals: 0,
+      unknownApprovalResponses: 0 });
+  });
 });

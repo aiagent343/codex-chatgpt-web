@@ -1238,6 +1238,41 @@ export class ConversationManager {
           return;
         }
         if ((event.type === "item.started" || event.type === "item.completed")
+          && event.transport === "app_server" && event.item?.type === "mcp_tool_call"
+          && this.active?.runId === runId && this.active.missionId && typeof event.item.id === "string") {
+          const rawItemId = event.item.id;
+          const itemId = `${runId}:${rawItemId}`;
+          const serverName = typeof event.item.server === "string" ? event.item.server : "";
+          const toolName = typeof event.item.name === "string" ? event.item.name : "";
+          const description = `MCP ${serverName}/${toolName}`;
+          if (event.type === "item.started") {
+            this.missionRecovery?.bindAppServerToolItem(this.active.missionId, rawItemId, undefined,
+              { mcpServerName: serverName, mcpToolName: toolName });
+            const call = this.database.startToolCall({ conversationId: conversation.id, codexItemId: itemId,
+              name: "mcp_tool_call", command: description });
+            const message = this.database.getMessage(call.messageId);
+            if (message) this.publish(message);
+          } else {
+            const toolStatus = typeof event.item.status === "string" ? event.item.status : "completed";
+            const completed = toolStatus === "completed";
+            const output = { status: toolStatus, result: event.item.result ?? null, error: event.item.error ?? null };
+            const completedOperation = this.missionRecovery?.settleAppServerToolItem(this.active.missionId,
+              rawItemId, completed ? "completed" : "failed", output,
+              { mcpServerName: serverName, mcpToolName: toolName });
+            if (completedOperation) this.missionRecoveryController?.recordToolResult(this.active.missionId,
+              completedOperation);
+            this.pauseAtSafeBoundary(this.active.missionId, conversation.id, runId);
+            this.database.completeToolCall({ conversationId: conversation.id, codexItemId: itemId,
+              name: "mcp_tool_call", command: description,
+              output: redactWorkbenchText(boundedContent(JSON.stringify(output)), MAX_EVENT_CONTENT_CHARS),
+              status: completed ? "completed" : "failed", exitCode: completed ? 0 : 1 });
+            const toolOutput = [...this.database.listMessages(conversation.id)].reverse()
+              .find(message => message.eventType === "TOOL_OUTPUT" && message.itemId === itemId);
+            if (toolOutput) this.publish(toolOutput);
+          }
+          return;
+        }
+        if ((event.type === "item.started" || event.type === "item.completed")
           && event.transport === "app_server" && event.item?.type === "dynamic_tool_call"
           && event.item.name === "request_permissions"
           && this.active?.runId === runId && this.active.missionId && typeof event.item.id === "string") {

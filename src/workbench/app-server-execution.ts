@@ -256,16 +256,23 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
   resolveApprovalLineage(request: AppServerApprovalRequest): ApprovalLineage | null {
     const active = this.active;
     if (!active || !active.options.missionId || !active.options.attemptId || !active.options.stepId) return null;
+    const isMcpElicitation = request.method === "mcpServer/elicitation/request";
     const itemId = typeof request.params.itemId === "string" ? request.params.itemId : null;
-    if (!itemId) return null;
+    const serverName = typeof request.params.serverName === "string" ? request.params.serverName : null;
+    if ((!isMcpElicitation && !itemId) || (isMcpElicitation && !serverName)) return null;
     const operations = this.repository.listOperations(active.options.missionId);
     const candidates = operations.filter(operation => {
       if (operation.attemptId !== active.options.attemptId || operation.stepId !== active.options.stepId) return false;
       const observed = asRecord(operation.observedEffect);
       const expected = asRecord(operation.expectedEffect);
+      const input = asRecord(operation.input);
+      if (isMcpElicitation) {
+        return (observed?.mcpServerName === serverName && typeof observed.codexItemId === "string")
+          || input?.server === serverName || input?.serverName === serverName;
+      }
       if (observed?.codexItemId === itemId || expected?.relayCallId === itemId) return true;
       return typeof request.params.command === "string"
-        && asRecord(operation.input)?.command === request.params.command;
+        && input?.command === request.params.command;
     });
     if (candidates.length !== 1) return null;
     return {
@@ -298,7 +305,8 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
     if (Object.prototype.hasOwnProperty.call(record, "id")) {
       if (record.method !== "item/commandExecution/requestApproval"
         && record.method !== "item/fileChange/requestApproval"
-        && record.method !== "item/permissions/requestApproval") {
+        && record.method !== "item/permissions/requestApproval"
+        && record.method !== "mcpServer/elicitation/request") {
         throw new Error(`Unsupported App Server reverse request: ${record.method}`);
       }
       const request = record as unknown as AppServerApprovalRequest;
@@ -389,6 +397,15 @@ function appServerItemEvent(method: "item/started" | "item/completed", item: Jso
     return { type: eventType, transport: "app_server", item: { id, type: "file_change",
       status: typeof item.status === "string" ? item.status : "unknown", changes: item.changes } };
   }
+  if (type === "mcpToolCall") {
+    return { type: eventType, transport: "app_server", item: { id, type: "mcp_tool_call",
+      server: typeof item.server === "string" ? item.server : "",
+      name: typeof item.tool === "string" ? item.tool : "",
+      arguments: item.arguments,
+      result: item.result ?? null,
+      error: item.error ?? null,
+      status: typeof item.status === "string" ? item.status : "unknown" } };
+  }
   if (type === "dynamicToolCall" && item.tool === "request_permissions") {
     return { type: eventType, transport: "app_server", item: { id, type: "dynamic_tool_call",
       name: "request_permissions", arguments: item.arguments,
@@ -416,7 +433,7 @@ function approvalPolicy(env: NodeJS.ProcessEnv): AppServerApprovalPolicy {
     rules: true,
     skill_approval: false,
     request_permissions: true,
-    mcp_elicitations: false,
+    mcp_elicitations: true,
   } };
   throw new Error("Workbench App Server Approval policy must be on-request, untrusted, or granular-permissions");
 }

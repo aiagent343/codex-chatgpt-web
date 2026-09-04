@@ -40,9 +40,25 @@ for (;;) {
       send({ id: message.id, result: { turn: { id: "app-turn-1", status: "inProgress", items: [] } } });
       send({ method: "turn/started", params: { threadId: "app-thread-1",
         turn: { id: "app-turn-1", status: "inProgress", items: [] } } });
+      if (message.params.input?.[0]?.text?.includes("mcp-elicitation")) {
+        if (message.params.approvalPolicy?.granular?.mcp_elicitations !== true) {
+          send({ method: "turn/completed", params: { threadId: "app-thread-1",
+            turn: { id: "app-turn-1", status: "failed", items: [], error: "mcp elicitation policy missing" } } });
+          continue;
+        }
+        send({ method: "item/started", params: { threadId: "app-thread-1", turnId: "app-turn-1",
+          item: { id: "mcp-item-1", type: "mcpToolCall", server: "fixture_server", tool: "collect",
+            arguments: {}, status: "inProgress", result: null, error: null } } });
+        send({ id: 73, method: "mcpServer/elicitation/request", params: {
+          threadId: "app-thread-1", turnId: null, serverName: "fixture_server", mode: "form",
+          message: "Provide one note.", requestedSchema: { type: "object",
+            properties: { note: { type: "string", minLength: 1, maxLength: 30 } }, required: ["note"] },
+        } });
+        continue;
+      }
       if (message.params.input?.[0]?.text?.includes("permissions-only")) {
         if (message.params.approvalPolicy?.granular?.request_permissions !== true
-          || message.params.approvalPolicy?.granular?.mcp_elicitations !== false) {
+          || message.params.approvalPolicy?.granular?.mcp_elicitations !== true) {
           send({ method: "turn/completed", params: { threadId: "app-thread-1",
             turn: { id: "app-turn-1", status: "failed", items: [], error: "granular policy missing" } } });
           continue;
@@ -89,6 +105,17 @@ for (;;) {
         item: { id: "permissions-item-1", type: "dynamicToolCall", tool: "request_permissions",
           arguments: { permissions: { file_system: { write: ["fixture"] } } },
           status: "completed", success: true, contentItems: [] } } });
+      send({ method: "turn/completed", params: { threadId: "app-thread-1",
+        turn: { id: "app-turn-1", status: "completed", items: [], error: null } } });
+    } else if (message.id === 73 && message.result?.action === "accept"
+      && message.result?.content?.note === "accepted-note") {
+      send({ method: "serverRequest/resolved", params: { requestId: 73, threadId: "app-thread-1" } });
+      send({ method: "item/completed", params: { threadId: "app-thread-1", turnId: "app-turn-1",
+        item: { id: "mcp-item-1", type: "mcpToolCall", server: "fixture_server", tool: "collect",
+          arguments: {}, status: "completed", result: { content: [{ type: "text", text: "accepted" }] },
+          error: null } } });
+      send({ method: "item/completed", params: { threadId: "app-thread-1", turnId: "app-turn-1",
+        item: { id: "message-item-mcp", type: "agentMessage", text: "MCP completed." } } });
       send({ method: "turn/completed", params: { threadId: "app-thread-1",
         turn: { id: "app-turn-1", status: "completed", items: [], error: null } } });
     }
@@ -260,6 +287,71 @@ describe("production App Server execution authority", () => {
       decision: "APPROVED", responseState: "SENT", status: "RESOLVED", sessionCaching: false })]);
     expect(repository.getOperation(operation.id)).toMatchObject({ status: "COMPLETED",
       observedEffect: { codexItemId: "permissions-item-1", permissionsGrantedForTurn: true } });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM approval_events").get()).toEqual({ count: 4 });
+    database.close();
+  });
+
+  test("bridges one MCP elicitation through the live App Server request and tool item", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-app-server-mcp-elicitation-")); roots.push(root);
+    const script = join(root, "fake-app-server.ts");
+    writeFileSync(script, fakeAppServer, "utf8");
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
+    const repository = new MissionRepository(database);
+    const postTool = new PostToolRecoveryCoordinator(repository,
+      { instanceId: "app-server-mcp-test", leaseMs: 60_000, codexResumeAfterToolOutput: true });
+    const context = postTool.createTurnMission({ conversationId: conversation.id, title: "MCP elicitation once",
+      goal: "Collect one bounded note from one MCP request", cwd: root });
+    const operation = repository.prepareOperation({ missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id, operationKey: "mcp-once", toolName: "mcp__fixture_server__collect",
+      safetyClass: "VERIFIABLE_SIDE_EFFECT", operationInput: { server: "fixture_server", tool: "collect" } },
+    context.mission.fencingToken);
+    const approvals = new ApprovalLifecycleService(database, repository);
+    const runner = new ProcessAppServerCodexRunner({ executable: process.execPath, executableArgsPrefix: [script],
+      expectedExecutableSha256: null, codexHome: join(root, "codex-home"), repository,
+      postToolRecovery: postTool, receiveTimeoutMs: 2_000,
+      env: { ...process.env, CODEX_WEB_GPT_WORKBENCH_APPROVAL_POLICY: "granular-permissions" } });
+    const bridge = new AppServerApprovalBridge(approvals,
+      { send: message => runner.sendApprovalResponse(message) }, request => runner.resolveApprovalLineage(request));
+    runner.installApprovalBridge(bridge);
+    const deliveries: Promise<unknown>[] = [];
+    const unsubscribe = approvals.subscribe(conversation.id, approval => {
+      if (approval.status !== "REQUESTED") return;
+      deliveries.push(Promise.resolve().then(async () => {
+        approvals.recordDecision({ approvalId: approval.id, conversationId: conversation.id,
+          decision: "accept", expectedVersion: approval.version, content: { note: "accepted-note" } });
+        await bridge.sendPending(approval.id, conversation.id);
+      }));
+    });
+    const events: CodexJsonEvent[] = [];
+    const result = await runner.runTurn({ conversationId: conversation.id, prompt: "mcp-elicitation", cwd: root,
+      model: "chatgpt-web/high", effort: "high", missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id }, async event => {
+      events.push(event);
+      if (event.type === "thread.started" && event.thread_id) {
+        postTool.bindThread(context.mission.id, context.attempt.id, event.thread_id);
+      } else if (event.type === "turn.started" && event.thread_id && event.turn_id) {
+        postTool.bindAppServerTurn(context.mission.id, context.attempt.id, event.thread_id, event.turn_id);
+      } else if (event.type === "item.started" && event.item?.type === "mcp_tool_call" && event.item.id) {
+        postTool.bindAppServerToolItem(context.mission.id, event.item.id, undefined, {
+          mcpServerName: String(event.item.server), mcpToolName: String(event.item.name),
+        });
+      } else if (event.type === "item.completed" && event.item?.type === "mcp_tool_call" && event.item.id) {
+        postTool.settleAppServerToolItem(context.mission.id, event.item.id,
+          event.item.status === "completed" ? "completed" : "failed", {
+            status: event.item.status, result: event.item.result,
+          }, { mcpServerName: String(event.item.server), mcpToolName: String(event.item.name) });
+      }
+    }, new AbortController().signal);
+    await Promise.all(deliveries);
+    unsubscribe();
+    expect(result).toMatchObject({ exitCode: 0, cancelled: false, threadId: "app-thread-1" });
+    expect(events.some(event => event.item?.type === "mcp_tool_call")).toBe(true);
+    expect(approvals.listPublic(conversation.id)).toEqual([expect.objectContaining({ kind: "MCP_ELICITATION",
+      decision: "APPROVED", responseState: "SENT", status: "RESOLVED", serverName: "fixture_server",
+      elicitationMode: "form", sessionCaching: false, sandboxExpansion: false })]);
+    expect(repository.getOperation(operation.id)).toMatchObject({ status: "COMPLETED",
+      observedEffect: { codexItemId: "mcp-item-1", mcpServerName: "fixture_server", mcpToolName: "collect" } });
     expect(database.sqlite.query("SELECT COUNT(*) AS count FROM approval_events").get()).toEqual({ count: 4 });
     database.close();
   });

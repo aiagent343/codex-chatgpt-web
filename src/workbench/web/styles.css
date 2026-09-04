@@ -260,6 +260,7 @@ button { color: inherit; }
 .approval-card { border: 1px solid var(--line-strong); border-radius: 9px; padding: 10px; background: #202730; display: grid; gap: 5px; }
 .approval-card.requested { border-color: #9a6d1a; }
 .approval-detail { overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; }
+.approval-elicitation-input { width: 100%; resize: vertical; border: 1px solid var(--line-strong); border-radius: 7px; padding: 8px; background: #171c22; color: var(--text); font-family: var(--mono); font-size: 12px; }
 .approval-card small { color: var(--muted); }
 .approval-actions { display: flex; gap: 8px; margin-top: 4px; }
 .conversation-mission { justify-self: start; margin-top: 4px; padding: 2px 6px; border-radius: 999px; background: #343b45; color: var(--muted); font-size: 10px; }

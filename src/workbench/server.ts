@@ -658,7 +658,8 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
             conversationId: approvalDecisionIds.conversationId,
             decision: body.decision as "accept" | "decline" | "cancel",
             expectedVersion: body.expectedVersion,
-            reason: typeof body.reason === "string" ? body.reason : undefined });
+            reason: typeof body.reason === "string" ? body.reason : undefined,
+            ...(Object.prototype.hasOwnProperty.call(body, "content") ? { content: body.content } : {}) });
           if (!approvalResponseDispatcher) {
             return json({ approval: decided, delivery: "PENDING", authoritative: false }, 202);
           }

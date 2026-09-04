@@ -34,7 +34,7 @@ describe("Mission Runtime Phase 1", () => {
     database.sqlite.query("UPDATE workbench_meta SET value='2' WHERE key='schema_version'").run();
     database.close();
     database = new WorkbenchDatabase(path);
-    expect(database.sqlite.query("SELECT value FROM workbench_meta WHERE key='schema_version'").get()).toEqual({ value: "11" });
+    expect(database.sqlite.query("SELECT value FROM workbench_meta WHERE key='schema_version'").get()).toEqual({ value: "12" });
     expect(database.getConversation(conversation.id)?.id).toBe(conversation.id);
     expect(database.listMessages(conversation.id)[0]?.content).toBe("legacy");
     expect(database.getArtifact(artifactId)?.filename).toBe("legacy.pptx");

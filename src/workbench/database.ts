@@ -549,8 +549,8 @@ export class WorkbenchDatabase {
     const row = this.sqlite.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='approval_requests'")
       .get() as { sql: string } | null;
     if (!row) return;
-    if (row.sql.includes("item/permissions/requestApproval")) {
-      this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('approval_schema_version', '2')").run();
+    if (row.sql.includes("mcpServer/elicitation/request")) {
+      this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('approval_schema_version', '3')").run();
       return;
     }
     this.sqlite.exec(`
@@ -566,8 +566,8 @@ export class WorkbenchDatabase {
         operation_id TEXT NOT NULL UNIQUE REFERENCES mission_operations(id) ON DELETE CASCADE,
         request_identity_key TEXT NOT NULL UNIQUE,
         server_request_id_json TEXT NOT NULL,
-        method TEXT NOT NULL CHECK (method IN ('item/commandExecution/requestApproval','item/fileChange/requestApproval','item/permissions/requestApproval')),
-        kind TEXT NOT NULL CHECK (kind IN ('COMMAND','FILE_CHANGE','PERMISSIONS')),
+        method TEXT NOT NULL CHECK (method IN ('item/commandExecution/requestApproval','item/fileChange/requestApproval','item/permissions/requestApproval','mcpServer/elicitation/request')),
+        kind TEXT NOT NULL CHECK (kind IN ('COMMAND','FILE_CHANGE','PERMISSIONS','MCP_ELICITATION')),
         status TEXT NOT NULL CHECK (status IN ('REQUESTED','DECIDED','RESOLVED')),
         decision TEXT NOT NULL CHECK (decision IN ('PENDING','APPROVED','DECLINED','CANCELLED','TIMED_OUT')),
         response_state TEXT NOT NULL CHECK (response_state IN ('NONE','PENDING','SENT','UNKNOWN')),
@@ -620,7 +620,7 @@ export class WorkbenchDatabase {
       CREATE INDEX idx_approval_requests_mission_status ON approval_requests(mission_id, status, requested_at);
       CREATE INDEX idx_approval_events_conversation ON approval_events(conversation_id, created_at);
     `);
-    this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('approval_schema_version', '2')").run();
+    this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('approval_schema_version', '3')").run();
   }
 
   getMeta(key: string): string | null {
