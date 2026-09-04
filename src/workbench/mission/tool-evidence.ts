@@ -1,4 +1,8 @@
 import type { MissionOperationRecord } from "./types";
+import {
+  windowsNativeBaselineKindForOperation,
+  windowsNativeBaselineOutputTrusted,
+} from "../../adapters/chatgpt-web/windows-native-baseline";
 
 export function operationExitCode(output: unknown): number | null {
   if (typeof output === "string") {
@@ -40,7 +44,10 @@ export function operationReportsFailure(output: unknown): boolean {
 export function missionOperationTrustedForVerification(operation: MissionOperationRecord): boolean {
   if (operation.status !== "COMPLETED" || operationReportsFailure(operation.output)) return false;
   if (operation.toolName === "shell_command" || operation.toolName === "exec_command") {
-    return operationExitCode(operation.output) === 0;
+    if (operationExitCode(operation.output) !== 0) return false;
+    const nativeBaselineKind = windowsNativeBaselineKindForOperation(operation.toolName, operation.input);
+    return nativeBaselineKind === null
+      || windowsNativeBaselineOutputTrusted(nativeBaselineKind, operationOutputText(operation.output));
   }
   return true;
 }

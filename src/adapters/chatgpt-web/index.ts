@@ -48,6 +48,7 @@ import {
   PowerShellSyntaxValidatorUnavailableError,
   validatePowerShellToolSyntax,
 } from "./powershell-syntax";
+import { adaptWindowsNativeBaselineQueries } from "./windows-native-baseline";
 
 function brokerSocketPath(provider: CodexProviderConfig): string {
   const configured = provider.chatgptWeb?.brokerSocketPath?.trim();
@@ -739,6 +740,18 @@ export function createChatGptWebAdapter(
                   },
                 );
                 if (decision.type === "tool_calls") {
+                  const nativeBaseline = adaptWindowsNativeBaselineQueries(parsed, decision.requests);
+                  if (nativeBaseline.adaptations.length > 0) {
+                    decision = { type: "tool_calls", requests: nativeBaseline.requests };
+                    for (const adaptation of nativeBaseline.adaptations) {
+                      logNativeResponsesDiagnostic("windows_native_baseline_adaptation", {
+                        traceId, browserTurnId, attempt, retryAttempt, ...adaptation, toolDispatched: false,
+                      });
+                      console.info(`[chatgpt-web] Windows native baseline query adapted ${JSON.stringify({
+                        traceId, browserTurnId, attempt, retryAttempt, ...adaptation, toolDispatched: false,
+                      })}`);
+                    }
+                  }
                   validateBatchTools(parsed, decision.requests);
                   await (options.validatePowerShellSyntax ?? validatePowerShellToolSyntax)(parsed, decision.requests);
                   const patchFailureCallIds = nativePatchFormatFailureCallIds(parsed._rawBody, identity.turnId);

@@ -105,7 +105,9 @@ function operationInput(request: BrokerToolRequest): Record<string, unknown> {
 
 function commandText(request: BrokerToolRequest): string {
   const input = operationInput(request);
-  return typeof input.command === "string" ? input.command : typeof input.input === "string" ? input.input : "";
+  return typeof input.command === "string" ? input.command
+    : typeof input.cmd === "string" ? input.cmd
+      : typeof input.input === "string" ? input.input : "";
 }
 
 function powerShellLexicalCode(value: string, unwrapOuterCommandQuote = false): string {

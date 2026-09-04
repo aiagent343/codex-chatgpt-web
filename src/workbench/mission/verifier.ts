@@ -17,6 +17,11 @@ import {
   operationOutputText,
   operationReportsFailure,
 } from "./tool-evidence";
+import {
+  windowsNativeBaselineIntentFromText,
+  windowsNativeBaselineKindForOperation,
+  type WindowsNativeBaselineQueryKind,
+} from "../../adapters/chatgpt-web/windows-native-baseline";
 
 export const PHASE5_VERIFICATION_REPAIR_BUDGET = 3;
 export const MISSION_VERIFIER_CLOSURE_TYPES = new Set([
@@ -241,6 +246,7 @@ interface RequiredToolEvidence {
   readBasename: string | null;
   requiresNonEmptyOutput: boolean;
   requiresExactlyOne: boolean;
+  windowsNativeKind?: WindowsNativeBaselineQueryKind;
 }
 
 const REQUIRED_TOOL_ALIASES: Readonly<Record<string, readonly string[]>> = {
@@ -307,6 +313,16 @@ function stripEmbeddedRequiredToolDocument(goal: string): string {
  */
 function requiredSuccessfulToolEvidence(goal: string): RequiredToolEvidence | null {
   if (missionExpectsVerificationFailure(goal)) return null;
+  const windowsNativeKind = process.platform === "win32" ? windowsNativeBaselineIntentFromText(goal) : null;
+  if (windowsNativeKind) {
+    return {
+      toolNames: new Set(["shell_command", "exec_command"]),
+      readBasename: null,
+      requiresNonEmptyOutput: true,
+      requiresExactlyOne: true,
+      windowsNativeKind,
+    };
+  }
   const contractGoal = stripNegatedRequiredToolPhrases(stripHistoricalRequiredToolReports(
     stripEmbeddedRequiredToolDocument(goal))
     .replace(/\b(?:for\s+example|e\.g\.|historical\s+example|example)\b[^.\r\n]{0,120}/gi, " ")
@@ -918,6 +934,10 @@ export class MissionVerifier {
     const requiredTool = candidateFinal ? requiredSuccessfulToolEvidence(mission.goal) : null;
     const matchingRequiredToolOperations = requiredTool ? operations.filter(operation => {
       if (!requiredTool.toolNames.has(operation.toolName)) return false;
+      if (requiredTool.windowsNativeKind
+        && windowsNativeBaselineKindForOperation(operation.toolName, operation.input) !== requiredTool.windowsNativeKind) {
+        return false;
+      }
       if (!requiredTool.readBasename) return true;
       return commandReadBasename(operationCommand(operation.input))?.toLowerCase()
         === requiredTool.readBasename.toLowerCase();

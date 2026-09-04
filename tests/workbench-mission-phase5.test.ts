@@ -20,6 +20,7 @@ import { DETERMINISTIC_REQUIREMENT_TYPES } from "../src/workbench/mission/accept
 import { formatVerificationGap } from "../src/workbench/manager";
 import type { CodexJsonEvent, CodexRunner, RunTurnOptions } from "../src/workbench/types";
 import type { CodexParsedRequest } from "../src/types";
+import { windowsNativeBaselineCommand } from "../src/adapters/chatgpt-web/windows-native-baseline";
 
 const roots: string[] = [];
 const databases: WorkbenchDatabase[] = [];
@@ -276,6 +277,29 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     expect(corrected.requirements.some(value => value.type === "REQUIRED_TOOL_OPERATION_SUCCESS")).toBe(false);
     expect(corrected.status).toBe("FAIL_RECOVERABLE");
     expect(corrected.reasonCode).toBe("model_assisted_pending");
+  });
+
+  test("a live Windows memory query requires the canonical native adapter operation and trusted JSON", () => {
+    if (process.platform !== "win32") return;
+    const item = fixture("你帮我查一下现在的内存使用情况。");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const withoutTool = item.verifier.verifyDeterministic(mission.id, item.root, "当前内存使用率是 50%。");
+    expect(withoutTool.requirements).toContainEqual(expect.objectContaining({
+      type: "REQUIRED_TOOL_OPERATION_SUCCESS", status: "FAIL",
+    }));
+
+    completedOperation(item, "free -h", 0, "pretend memory output");
+    const wrongPlatform = item.verifier.verifyDeterministic(mission.id, item.root, "当前内存使用率是 50%。");
+    expect(wrongPlatform.requirements).toContainEqual(expect.objectContaining({
+      type: "REQUIRED_TOOL_OPERATION_SUCCESS", status: "FAIL",
+    }));
+
+    const command = windowsNativeBaselineCommand("memory");
+    completedOperation(item, command, 0, JSON.stringify({
+      kind: "memory", totalBytes: 1000, usedBytes: 600, availableBytes: 400, usagePercent: 60,
+    }));
+    const native = item.verifier.verifyDeterministic(mission.id, item.root, "当前内存使用率是 60%。");
+    expect(native.requirements.some(value => value.type === "REQUIRED_TOOL_OPERATION_SUCCESS")).toBe(false);
   });
 
   test("a negated shell tool mention does not invent a required-tool success gate", () => {
