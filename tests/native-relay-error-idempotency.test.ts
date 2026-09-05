@@ -62,6 +62,40 @@ function nativeRelayRequest(): CodexParsedRequest {
   };
 }
 
+function nativeMcpDiscoveryRequest(
+  prompt: string,
+  source = "zlp_r3",
+  toolChoice: "auto" | "none" = "auto",
+): CodexParsedRequest {
+  const unique = `${process.pid}_${Date.now()}_${Math.random().toString(16).slice(2)}`;
+  const threadId = `thread_mcp_discovery_${unique}`;
+  const turnId = `turn_mcp_discovery_${unique}`;
+  return {
+    modelId: CHATGPT_WEB_MODEL_ID,
+    stream: true,
+    context: {
+      tools: [{
+        name: "tool_search",
+        description: `# Tool discovery\n\nYou have access to tools from the following sources:\n- ${source}\n`,
+        parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
+        toolSearch: true,
+      }],
+      messages: [{ role: "user", content: prompt, timestamp: 1 }],
+    },
+    options: { reasoning: "high", toolChoice },
+    _rawBody: {
+      prompt_cache_key: threadId,
+      client_metadata: {
+        "x-codex-turn-metadata": JSON.stringify({ thread_id: threadId, turn_id: turnId }),
+      },
+      input: [{
+        type: "message", role: "user", content: [{ type: "input_text", text: prompt }],
+        internal_chat_message_metadata_passthrough: { turn_id: turnId },
+      }],
+    },
+  };
+}
+
 function nativeApplyPatchRequest(): CodexParsedRequest {
   const unique = `${process.pid}_${Date.now()}`;
   const threadId = `thread_r4_strict_apply_patch_${unique}`;
@@ -170,6 +204,113 @@ test("pre-tool Something went wrong opens one fresh BrowserTurn and then reaches
     expect(browserStarts).toBe(2);
     expect(prompts[1]).toBe(prompts[0]);
   } finally {
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+test("required MCP discovery preflight rejects an unavailable source before Browser dispatch", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://mcp-preflight-reject-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let browserStarts = 0;
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async () => {
+    browserStarts += 1;
+    throw new Error("Browser must not start");
+  };
+  try {
+    const request = nativeMcpDiscoveryRequest(
+      "Invoke mcp__zlp_r3__request_release_note exactly once.",
+      "different_server",
+    );
+    await expect(createChatGptWebAdapter(provider).runTurn!(
+      request, { headers: new Headers() }, () => {},
+    )).rejects.toMatchObject({ code: "required_mcp_tool_source_unavailable", retryable: false });
+    expect(browserStarts).toBe(0);
+  } finally {
+    chatGptNativeRelayRuns.clear();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+test("R2-style exact MCP request uses strict tool_search and emits the normalized leaf query", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://mcp-search-normalize-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let browserStarts = 0;
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    browserStarts += 1;
+    const prepared = await turn.prepare();
+    try {
+      return frameForPrompt(prepared.text, {
+        decision: "tool_call",
+        calls: [{ name: "tool_search", arguments: {
+          query: "mcp__zlp_r3__request_release_note", limit: 8,
+        } }],
+      });
+    } finally {
+      prepared.release();
+    }
+  };
+  const events: AdapterEvent[] = [];
+  try {
+    const request = nativeMcpDiscoveryRequest(
+      "Invoke mcp__zlp_r3__request_release_note exactly once.",
+    );
+    await createChatGptWebAdapter(provider).runTurn!(
+      request, { headers: new Headers() }, event => events.push(event),
+    );
+    expect(browserStarts).toBe(1);
+    expect(events.filter(event => event.type === "tool_call_start")).toHaveLength(1);
+    expect(events.find(event => event.type === "tool_call_start")).toMatchObject({ name: "tool_search" });
+    expect(events.find(event => event.type === "tool_call_delta")).toMatchObject({
+      arguments: JSON.stringify({ query: "request_release_note", limit: 8 }),
+    });
+  } finally {
+    chatGptNativeRelayRuns.clear();
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+  }
+});
+
+test("R2 malformed tool_search is regenerated and never emitted as an executable tool call", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://mcp-search-strict-frame-${process.pid}-${Date.now()}`,
+    chatgptWeb: { localToolsEnabled: false, proAvailable: true },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  let browserStarts = 0;
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    browserStarts += 1;
+    const prepared = await turn.prepare();
+    try {
+      return frameForPrompt(prepared.text, {
+        decision: "tool_call",
+        calls: [{ name: "tool_search", arguments: { query: "mcp__zlp_r3__request_release_note" } }],
+      }).replace("[[[ARGUMENTS_END]]]", "[[[ARGUMENTS_BEGIN]]]");
+    } finally {
+      prepared.release();
+    }
+  };
+  const events: AdapterEvent[] = [];
+  try {
+    await createChatGptWebAdapter(provider).runTurn!(
+      nativeMcpDiscoveryRequest("Invoke mcp__zlp_r3__request_release_note exactly once."),
+      { headers: new Headers() }, event => events.push(event),
+    );
+    expect(browserStarts).toBe(3);
+    expect(events.some(event => event.type === "tool_call_start")).toBe(false);
+    expect(events.at(-1)).toMatchObject({ type: "error", code: "native_tool_relay_unsafe_to_execute" });
+  } finally {
+    chatGptNativeRelayRuns.clear();
     (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
   }
 });

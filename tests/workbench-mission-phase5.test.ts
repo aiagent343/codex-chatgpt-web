@@ -597,6 +597,37 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     }));
   });
 
+  test("an exact required MCP tool contract cannot be satisfied by prose or the wrong tool", () => {
+    const toolName = "mcp__zlp_r3__request_release_note";
+    const missing = fixture(`Invoke ${toolName} exactly once and return its non-empty result.`);
+    expect(missing.verifier.verifyDeterministic(missing.context.mission.id, missing.root, "completed").requirements)
+      .toContainEqual(expect.objectContaining({ type: "REQUIRED_TOOL_OPERATION_SUCCESS", status: "FAIL" }));
+
+    const wrong = fixture(`必须恰好一次调用 ${toolName} 并返回非空结果。`);
+    completedNamedOperation(wrong, "mcp__other__request_release_note", {}, { result: "wrong" });
+    expect(wrong.verifier.verifyDeterministic(wrong.context.mission.id, wrong.root, "完成").gaps)
+      .toContainEqual(expect.objectContaining({ requirementType: "REQUIRED_TOOL_OPERATION_SUCCESS",
+        actual: "no matching durable tool operation" }));
+
+    const empty = fixture(`Call ${toolName} exactly once and return its output.`);
+    completedNamedOperation(empty, toolName, {}, { result: "" });
+    expect(empty.verifier.verifyDeterministic(empty.context.mission.id, empty.root, "completed").requirements)
+      .toContainEqual(expect.objectContaining({ type: "REQUIRED_TOOL_OPERATION_SUCCESS", status: "FAIL" }));
+
+    const successful = fixture(`Call ${toolName} exactly once and return its output.`);
+    completedNamedOperation(successful, toolName, {}, { output: "release-note-r3" });
+    expect(successful.verifier.verifyDeterministic(successful.context.mission.id, successful.root, "completed")
+      .requirements.some(value => value.type === "REQUIRED_TOOL_OPERATION_SUCCESS")).toBe(false);
+
+    const duplicate = fixture(`Call ${toolName} exactly once and return its output.`);
+    completedNamedOperation(duplicate, toolName, {}, { output: "release-note-r3" });
+    completedNamedOperation(duplicate, toolName, {}, { output: "duplicate-release-note-r3" });
+    expect(duplicate.verifier.verifyDeterministic(duplicate.context.mission.id, duplicate.root, "completed").gaps)
+      .toContainEqual(expect.objectContaining({ requirementType: "REQUIRED_TOOL_OPERATION_SUCCESS",
+        actual: `${toolName}:COMPLETED:exitCode=unknown:failure=false:outputBytes=15, `
+          + `${toolName}:COMPLETED:exitCode=unknown:failure=false:outputBytes=25` }));
+  });
+
   test.each([
     "Do not use apply_patch; answer from the supplied context only.",
     "禁止 shell，也不要使用 file_change，只回答已有信息。",
@@ -608,6 +639,9 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
     "The prior file_change failed. Without calling any tool, report the historical result only.",
     "候选 final 声称 apply_patch 已成功；当前只审核该说明，不调用工具。",
     "文档正文写着 apply_patch 已完成；当前只返回所给正文。",
+    "Do not invoke mcp__zlp_r3__request_release_note; explain its schema only.",
+    "The previous turn invoked mcp__zlp_r3__request_release_note. Explain the historical result.",
+    "上一回合已调用 mcp__zlp_r3__request_release_note；当前不要调用任何工具。",
   ])("negated or historical tool text does not invent a required-tool gate: %s", goal => {
     const item = fixture(goal);
     const result = item.verifier.verifyDeterministic(item.context.mission.id, item.root, "context answer");

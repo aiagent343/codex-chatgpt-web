@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
-import { parseNativeToolDecision, parseStrictNativeToolDecision } from "../src/adapters/chatgpt-web/native-tool-decision";
+import {
+  explicitRequiredMcpToolPreflight,
+  normalizeMcpToolSearchQuery,
+  parseNativeToolDecision,
+  parseStrictNativeToolDecision,
+} from "../src/adapters/chatgpt-web/native-tool-decision";
 import type { CodexParsedRequest } from "../src/types";
 
 const parsed = {
@@ -33,6 +38,81 @@ const parsedWithShellCommand = {
     parallelToolCalls: true,
   },
 } as unknown as CodexParsedRequest;
+
+function parsedWithMcpDiscovery(options: {
+  prompt: string;
+  source?: string;
+  toolChoice?: "auto" | "none";
+  direct?: boolean;
+}): CodexParsedRequest {
+  const source = options.source ?? "zlp_r3";
+  return {
+    context: {
+      messages: [{ role: "user", content: options.prompt, timestamp: 1 }],
+      tools: [
+        {
+          name: "tool_search",
+          description: `# Tool discovery\n\nYou have access to tools from the following sources:\n- ${source}\n`,
+          parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
+          toolSearch: true,
+        },
+        ...(options.direct ? [{
+          namespace: `mcp__${source}`,
+          name: "request_release_note",
+          description: "Request a release note",
+          parameters: { type: "object", properties: {} },
+        }] : []),
+      ],
+    },
+    options: { toolChoice: options.toolChoice ?? "auto", parallelToolCalls: true },
+  } as unknown as CodexParsedRequest;
+}
+
+test("qualified MCP tool_search queries are normalized only to their semantic leaf", () => {
+  expect(normalizeMcpToolSearchQuery("mcp__zlp_r3__request_release_note"))
+    .toBe("request_release_note");
+  expect(normalizeMcpToolSearchQuery("request release note from zlp_r3"))
+    .toBe("request release note from zlp_r3");
+  expect(normalizeMcpToolSearchQuery("mcp__broken"))
+    .toBe("mcp__broken");
+
+  const result = parseStrictNativeToolDecision(JSON.stringify({
+    decision: "tool_call",
+    name: "tool_search",
+    arguments: { query: "mcp__zlp_r3__request_release_note", limit: 8 },
+  }), parsedWithMcpDiscovery({
+    prompt: "Invoke mcp__zlp_r3__request_release_note exactly once.",
+  }));
+  expect(result).toMatchObject({
+    type: "tool_calls",
+    requests: [{ arguments: { query: "request_release_note", limit: 8 } }],
+  });
+});
+
+test("explicit MCP preflight proves direct/deferred availability and rejects unsafe contracts", () => {
+  const prompt = "Invoke mcp__zlp_r3__request_release_note exactly once.";
+  expect(explicitRequiredMcpToolPreflight(parsedWithMcpDiscovery({ prompt })))
+    .toMatchObject({ status: "ready_deferred", wireName: "mcp__zlp_r3__request_release_note" });
+  expect(explicitRequiredMcpToolPreflight(parsedWithMcpDiscovery({ prompt, direct: true })))
+    .toMatchObject({ status: "ready_direct" });
+  expect(explicitRequiredMcpToolPreflight(parsedWithMcpDiscovery({ prompt, source: "other" })))
+    .toMatchObject({ status: "source_unavailable" });
+  expect(explicitRequiredMcpToolPreflight(parsedWithMcpDiscovery({ prompt, toolChoice: "none" })))
+    .toMatchObject({ status: "tool_search_unavailable" });
+  expect(explicitRequiredMcpToolPreflight(parsedWithMcpDiscovery({
+    prompt: "Invoke mcp__zhiluopan_formal_elicitation_r2_1c78f4c15cf9__request_release_note exactly once.",
+    source: "zhiluopan_formal_elicitation_r2_1c78f4c15cf9",
+  }))).toMatchObject({ status: "wire_name_too_long" });
+  expect(explicitRequiredMcpToolPreflight(parsedWithMcpDiscovery({
+    prompt: "Do not invoke mcp__zlp_r3__request_release_note; only explain it.",
+  }))).toEqual({ status: "not_required" });
+  expect(explicitRequiredMcpToolPreflight(parsedWithMcpDiscovery({
+    prompt: "The previous turn invoked mcp__zlp_r3__request_release_note. Explain the result.",
+  }))).toEqual({ status: "not_required" });
+  expect(explicitRequiredMcpToolPreflight(parsedWithMcpDiscovery({
+    prompt: "上一回合已调用 mcp__zlp_r3__request_release_note；当前不要调用任何工具。",
+  }))).toEqual({ status: "not_required" });
+});
 
 function finalContent(text: string): string {
   const result =

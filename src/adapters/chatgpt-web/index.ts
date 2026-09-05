@@ -24,6 +24,7 @@ import {
 import { countNativeToolOutputs, nativePatchFormatFailureCallIds, NativeRelayStateMachine,
   type NativeRelayStateEvent } from "./native-relay-state";
 import {
+  explicitRequiredMcpToolPreflight,
   nativeRelayFinalDeniesActiveToolCapability,
   NativeToolRelayDecisionError,
   type NativeToolDecision,
@@ -372,6 +373,45 @@ export function createChatGptWebAdapter(
 
         const traceId =
           `nr-${executionDigest}`;
+
+        const requiredMcpPreflight = explicitRequiredMcpToolPreflight(parsed);
+        if (requiredMcpPreflight.status !== "not_required"
+          && requiredMcpPreflight.status !== "ready_direct"
+          && requiredMcpPreflight.status !== "ready_deferred") {
+          const code = requiredMcpPreflight.status === "wire_name_too_long"
+            ? "required_mcp_tool_name_unsupported"
+            : "required_mcp_tool_source_unavailable";
+          const diagnostic = {
+            traceId,
+            code,
+            status: requiredMcpPreflight.status,
+            toolName: requiredMcpPreflight.wireName,
+            namespace: requiredMcpPreflight.namespace,
+            toolDispatched: false,
+          };
+          logNativeResponsesDiagnostic("required_mcp_tool_preflight_rejection", diagnostic);
+          throw new ChatGptWebAdapterError(
+            `[${code}] The explicitly required MCP tool is not safely discoverable in this Codex turn; no Browser request was sent`,
+            {
+              status: 409,
+              errorType: "invalid_request_error",
+              code,
+              retryable: false,
+              metadata: diagnostic,
+            },
+          );
+        }
+
+        if (requiredMcpPreflight.status === "ready_direct"
+          || requiredMcpPreflight.status === "ready_deferred") {
+          logNativeResponsesDiagnostic("required_mcp_tool_preflight_pass", {
+            traceId,
+            status: requiredMcpPreflight.status,
+            toolName: requiredMcpPreflight.wireName,
+            namespace: requiredMcpPreflight.namespace,
+            toolDispatched: false,
+          });
+        }
 
         logNativeResponsesDiagnostic(
           "request",

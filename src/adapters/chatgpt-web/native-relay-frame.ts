@@ -511,14 +511,17 @@ function generateRepairCandidates(source: string, error: NativeToolRelayFrameErr
   }).slice(0, MAX_TOLERANT_CANDIDATES_PER_LEVEL);
 }
 
-function decisionUsesGrammarBackedFreeformTool(
+function decisionUsesStrictOnlyTool(
   decision: NativeToolDecision,
   parsed: CodexParsedRequest,
 ): boolean {
   if (decision.type !== "tool_calls") return false;
   const strictWireNames = new Set(
     (parsed.context.tools ?? [])
-      .filter(tool => tool.freeform && tool.name === "apply_patch")
+      .filter(tool => tool.freeform
+        || tool.toolSearch
+        || tool.namespace?.startsWith("mcp__")
+        || tool.name === "request_permissions")
       .map(tool => namespacedToolName(tool.namespace, tool.name)),
   );
   return decision.requests.some(request => strictWireNames.has(request.wireName));
@@ -569,10 +572,10 @@ export function parseNativeToolRelayFrameTolerant(
         }
         if (semantics.size === 1) {
           const recovered = semantics.values().next().value as typeof successes[number];
-          if (decisionUsesGrammarBackedFreeformTool(recovered.decision, parsed)) {
+          if (decisionUsesStrictOnlyTool(recovered.decision, parsed)) {
             throw new NativeToolRelayFrameError(
-              "grammar-backed freeform tool input cannot be recovered by editing transport framing",
-              "freeform_recovery_forbidden",
+              "privileged, discovery, MCP, and freeform tool calls cannot be recovered by editing transport framing",
+              "strict_tool_recovery_forbidden",
               strictError.parsePosition,
               strictError.expected,
               strictError.actual,

@@ -42,6 +42,19 @@ function parsedWithApplyPatch(): CodexParsedRequest {
   } as unknown as CodexParsedRequest;
 }
 
+function parsedWithStrictTool(tool: "tool_search" | "mcp" | "request_permissions"): CodexParsedRequest {
+  const value = tool === "tool_search"
+    ? { name: "tool_search", description: "Search deferred tools", parameters: { type: "object" }, toolSearch: true }
+    : tool === "mcp"
+      ? { namespace: "mcp__zlp_r3", name: "request_release_note", description: "Request note",
+        parameters: { type: "object" } }
+      : { name: "request_permissions", description: "Request permission", parameters: { type: "object" } };
+  return {
+    context: { tools: [value], messages: [] },
+    options: { toolChoice: "auto", parallelToolCalls: true },
+  } as unknown as CodexParsedRequest;
+}
+
 function commandFromFrame(frame: string): string {
   const decision = parseNativeToolRelayFrame(frame, nonce, parsedWithTools("shell_command"));
   expect(decision.type).toBe("tool_calls");
@@ -442,6 +455,39 @@ test("tolerant parser recovers an unambiguous ARGUMENTS end marker typo", () => 
     decision: { type: "tool_calls", requests: [{ arguments: { command: "Get-Date" } }] },
     repairs: [{ kind: "REPLACE_OPEN_WITH_END", expected: "[[[ARGUMENTS_END]]]", actual: "[[[ARGUMENTS_BEGIN]]]" }],
   });
+});
+
+test("R2 malformed tool_search framing is never executable through tolerant recovery", () => {
+  const valid = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name: "tool_search", arguments: { query: "mcp__zlp_r3__request_release_note", limit: 8 } }],
+  }, nonce);
+  const strict = parseNativeToolRelayFrame(valid, nonce, parsedWithStrictTool("tool_search"));
+  expect(strict).toMatchObject({
+    type: "tool_calls",
+    requests: [{ arguments: { query: "request_release_note", limit: 8 } }],
+  });
+  const malformed = valid.replace("[[[ARGUMENTS_END]]]", "[[[ARGUMENTS_BEGIN]]]");
+  expect(() => parseNativeToolRelayFrameTolerant(
+    malformed, nonce, parsedWithStrictTool("tool_search"),
+  )).toThrow("cannot be recovered by editing transport framing");
+});
+
+test.each([
+  ["mcp" as const, "mcp__zlp_r3__request_release_note"],
+  ["request_permissions" as const, "request_permissions"],
+])("%s calls require strict native framing", (kind, name) => {
+  const valid = encodeNativeToolRelayFrame({
+    decision: "tool_call",
+    calls: [{ name, arguments: {} }],
+  }, nonce);
+  expect(parseNativeToolRelayFrame(valid, nonce, parsedWithStrictTool(kind))).toMatchObject({
+    type: "tool_calls", requests: [{ wireName: name }],
+  });
+  const malformed = valid.replace("[[[ARGUMENTS_END]]]", "[[[ARGUMENTS_BEGIN]]]");
+  expect(() => parseNativeToolRelayFrameTolerant(
+    malformed, nonce, parsedWithStrictTool(kind),
+  )).toThrow("cannot be recovered by editing transport framing");
 });
 
 test("tolerant parser accepts a paired internal nonce without weakening the outer turn nonce", () => {

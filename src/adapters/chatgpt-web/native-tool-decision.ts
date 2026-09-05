@@ -39,6 +39,108 @@ export function activeNativeRelayToolWireNames(parsed: CodexParsedRequest): stri
   return tools.map(tool => namespacedToolName(tool.namespace, tool.name));
 }
 
+const MCP_TOOL_WIRE_NAME_MAX_CHARS = 64;
+const MCP_QUALIFIED_TOOL_CANDIDATE = /mcp__[A-Za-z0-9][A-Za-z0-9_-]*__[A-Za-z0-9][A-Za-z0-9_-]*/g;
+
+export interface ExplicitRequiredMcpTool {
+  wireName: string;
+  namespace: string;
+  serverName: string;
+  leafName: string;
+}
+
+export type ExplicitRequiredMcpToolPreflight =
+  | { status: "not_required" }
+  | ({ status: "ready_direct" | "ready_deferred" } & ExplicitRequiredMcpTool)
+  | ({ status: "wire_name_too_long" | "tool_search_unavailable" | "source_unavailable" } & ExplicitRequiredMcpTool);
+
+function parseQualifiedMcpToolWireName(value: string): ExplicitRequiredMcpTool | null {
+  if (!value.startsWith("mcp__")) return null;
+  const separator = value.lastIndexOf("__");
+  if (separator <= "mcp__".length || separator >= value.length - 2) return null;
+  const namespace = value.slice(0, separator);
+  const serverName = namespace.slice("mcp__".length);
+  const leafName = value.slice(separator + 2);
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(serverName)
+    || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(leafName)) return null;
+  return { wireName: value, namespace, serverName, leafName };
+}
+
+function messageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.map(part => isObject(part) && part.type === "text" && typeof part.text === "string"
+    ? part.text : "").join("\n");
+}
+
+function currentExplicitRequiredMcpTool(parsed: CodexParsedRequest): ExplicitRequiredMcpTool | null {
+  const currentUser = [...parsed.context.messages].reverse().find(message => message.role === "user");
+  if (!currentUser) return null;
+  const text = messageText(currentUser.content);
+  for (const match of text.matchAll(MCP_QUALIFIED_TOOL_CANDIDATE)) {
+    const candidate = parseQualifiedMcpToolWireName(match[0]);
+    if (!candidate || match.index === undefined) continue;
+    const clauseStart = Math.max(
+      text.lastIndexOf("\n", match.index),
+      text.lastIndexOf("。", match.index),
+      text.lastIndexOf("；", match.index),
+      text.lastIndexOf(".", match.index),
+    ) + 1;
+    const nextBoundaries = ["\n", "。", "；", "."]
+      .map(delimiter => text.indexOf(delimiter, match.index + match[0].length))
+      .filter(position => position >= 0);
+    const clauseEnd = nextBoundaries.length ? Math.min(...nextBoundaries) : text.length;
+    const clause = text.slice(clauseStart, clauseEnd);
+    const before = text.slice(Math.max(clauseStart, match.index - 100), match.index);
+    const explicit = /(?:\b(?:use|call|invoke|run|execute)\b|使用|调用|运行|执行)/i.test(clause);
+    const negated = /(?:\b(?:do\s+not|don't|must\s+not|should\s+not|never|without)\b|禁止|不得|不要|不能|不允许)[^.。；\r\n]{0,100}$/i
+      .test(before);
+    const historical = /(?:上一回合|前一回合|上一轮|前一轮|上一次|此前|历史|过去|\bprevious\b|\bprior\b|\bearlier\b|\blast\s+(?:turn|round|attempt)\b|\bhistorical\b)/i.test(clause)
+      && /(?:已|已经|曾|完成|成功|失败|使用过|调用过|执行过|\bwas\b|\bwere\b|\bused\b|\bcalled\b|\binvoked\b|\bexecuted\b)/i.test(clause);
+    const currentProspective = /(?:本回合|当前回合|本轮|现在|接下来|\bthis\s+(?:turn|round)\b|\bnow\b|\bnext\b)[^.。；\r\n]{0,100}(?:\b(?:use|call|invoke|run|execute)\b|使用|调用|运行|执行)/i
+      .test(clause);
+    if (explicit && !negated && (!historical || currentProspective)) return candidate;
+  }
+  return null;
+}
+
+function toolSearchAdvertisesServer(tool: CodexTool, serverName: string): boolean {
+  return tool.description.split(/\r?\n/).some(line => line.trim() === `- ${serverName}`);
+}
+
+/**
+ * Fail-closed admission for an exact current MCP tool contract. Codex owns the deferred registry;
+ * this gate proves either that the exact tool is active already or that the active tool_search
+ * advertises the configured MCP source before a Browser turn can be physically sent. Names that
+ * exceed the native function-name limit are rejected instead of pretending Codex's hashed alias is
+ * the exact tool requested by the user.
+ */
+export function explicitRequiredMcpToolPreflight(
+  parsed: CodexParsedRequest,
+): ExplicitRequiredMcpToolPreflight {
+  const required = currentExplicitRequiredMcpTool(parsed);
+  if (!required) return { status: "not_required" };
+  if (required.wireName.length > MCP_TOOL_WIRE_NAME_MAX_CHARS) {
+    return { status: "wire_name_too_long", ...required };
+  }
+  const activeNames = new Set(activeNativeRelayToolWireNames(parsed));
+  if (activeNames.has(required.wireName)) return { status: "ready_direct", ...required };
+  const activeToolSearch = (parsed.context.tools ?? []).find(tool => tool.toolSearch
+    && activeNames.has(namespacedToolName(tool.namespace, tool.name)));
+  if (!activeToolSearch) return { status: "tool_search_unavailable", ...required };
+  if (!toolSearchAdvertisesServer(activeToolSearch, required.serverName)) {
+    return { status: "source_unavailable", ...required };
+  }
+  return { status: "ready_deferred", ...required };
+}
+
+/** Codex's deferred-tool BM25 matches semantic leaf names, not underscore-heavy wire identities. */
+export function normalizeMcpToolSearchQuery(value: string): string {
+  const trimmed = value.trim();
+  const exact = parseQualifiedMcpToolWireName(trimmed);
+  return exact ? exact.leafName : value;
+}
+
 /**
  * A native-relay FINAL cannot truthfully claim that the current response has no local tools: the
  * branch is entered only when Codex supplied a non-empty tool schema and the outer harness is
@@ -825,6 +927,12 @@ function normalizeCall(
     );
   }
 
+  const normalizedArguments = tool.toolSearch && typeof rawArguments.query === "string"
+    ? Object.assign(Object.create(null) as Record<string, unknown>, rawArguments, {
+      query: normalizeMcpToolSearchQuery(rawArguments.query),
+    })
+    : rawArguments;
+
   const callId =
     `call_web_${randomUUID().replaceAll("-", "")}`;
 
@@ -858,7 +966,7 @@ function normalizeCall(
     callId,
     wireName,
     freeform: false,
-    arguments: rawArguments,
+    arguments: normalizedArguments,
   };
 }
 

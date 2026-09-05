@@ -260,12 +260,13 @@ function addRequiredToolAliases(names: Set<string>, name: keyof typeof REQUIRED_
   for (const alias of REQUIRED_TOOL_ALIASES[name]) names.add(alias);
 }
 
-const REQUIRED_NAMED_TOOL_PATTERN = "(?:shell_command|exec_command|apply_patch|file_change)";
+const MCP_NAMED_TOOL_PATTERN = "mcp__[A-Za-z0-9][A-Za-z0-9_-]*__[A-Za-z0-9][A-Za-z0-9_-]*";
+const REQUIRED_NAMED_TOOL_PATTERN = `(?:shell_command|exec_command|apply_patch|file_change|${MCP_NAMED_TOOL_PATTERN})`;
 
 function stripNegatedRequiredToolPhrases(value: string): string {
   return value
-    .replace(/\b(?:do\s+not|don't|must\s+not|should\s+not|never|without)\b[^.\r\n]{0,80}\b(?:shell_command|exec_command|apply_patch|file_change|shell|command|tool(?:\s+call)?)\b/gi, " ")
-    .replace(/(?:禁止|不得|不要|不能|不允许|无需|无须|绝对禁止)[^。；\r\n]{0,40}(?:shell_command|exec_command|apply_patch|file_change|shell|任何工具|工具|命令)/gi, " ");
+    .replace(new RegExp(`\\b(?:do\\s+not|don't|must\\s+not|should\\s+not|never|without)\\b[^.\\r\\n]{0,80}\\b(?:${REQUIRED_NAMED_TOOL_PATTERN}|shell|command|tool(?:\\s+call)?)\\b`, "gi"), " ")
+    .replace(new RegExp(`(?:禁止|不得|不要|不能|不允许|无需|无须|绝对禁止)[^。；\\r\\n]{0,80}(?:${REQUIRED_NAMED_TOOL_PATTERN}|shell|任何工具|工具|命令)`, "gi"), " ");
 }
 
 function hasCurrentProspectiveRequiredToolDirective(clause: string): boolean {
@@ -331,6 +332,9 @@ function requiredSuccessfulToolEvidence(goal: string): RequiredToolEvidence | nu
   for (const name of Object.keys(REQUIRED_TOOL_ALIASES) as Array<keyof typeof REQUIRED_TOOL_ALIASES>) {
     if (new RegExp(`\\b${name}\\b`, "i").test(contractGoal)) addRequiredToolAliases(names, name);
   }
+  const exactMcpTools = [...contractGoal.matchAll(new RegExp(`\\b${MCP_NAMED_TOOL_PATTERN}\\b`, "gi"))]
+    .map(match => match[0]);
+  for (const name of exactMcpTools) names.add(name);
   const explicitNamedTool = new RegExp(`\\b(?:use|call|invoke|run|execute)\\b[^.\\r\\n]{0,80}\\b${REQUIRED_NAMED_TOOL_PATTERN}\\b`, "i").test(contractGoal)
     || new RegExp(`\\b${REQUIRED_NAMED_TOOL_PATTERN}\\b[^.\\r\\n]{0,80}\\b(?:must|required|succeed|successfully|run|execute|call)\\b`, "i").test(contractGoal)
     || new RegExp(`(?:使用|调用|运行|执行)[^。；\\r\\n]{0,40}${REQUIRED_NAMED_TOOL_PATTERN}`, "i").test(contractGoal)
@@ -347,7 +351,7 @@ function requiredSuccessfulToolEvidence(goal: string): RequiredToolEvidence | nu
   }
   const readBasename = commandReadBasename(contractGoal);
   return { toolNames: names, readBasename,
-    requiresNonEmptyOutput: Boolean(readBasename)
+    requiresNonEmptyOutput: exactMcpTools.length > 0 || Boolean(readBasename)
       || /\b(?:read|readback|output)\b|读取|读回|输出/i.test(contractGoal),
     requiresExactlyOne: /\b(?:exactly\s+one|only\s+one|once)\b|恰好一次|仅一次|只允许一(?:个|次)/i.test(contractGoal) };
 }
