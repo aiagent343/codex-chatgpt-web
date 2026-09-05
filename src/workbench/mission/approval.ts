@@ -14,7 +14,7 @@ export type ApprovalRequestMethod = typeof APPROVAL_REQUEST_METHODS[number];
 export type ApprovalDecision = "APPROVED" | "DECLINED" | "CANCELLED" | "TIMED_OUT";
 export type ApprovalWireDecision = "accept" | "decline" | "cancel";
 export type ApprovalStatus = "REQUESTED" | "DECIDED" | "RESOLVED";
-export type ApprovalResponseState = "NONE" | "PENDING" | "SENT" | "UNKNOWN";
+export type ApprovalResponseState = "NONE" | "PENDING" | "SENT" | "UNKNOWN" | "ABANDONED";
 export type ApprovalKind = "COMMAND" | "FILE_CHANGE" | "PERMISSIONS" | "MCP_TOOL_CALL" | "MCP_ELICITATION";
 export type ApprovalPhase = "TOOL_EXECUTION" | "MCP_TOOL_PERMISSION" | "MCP_SERVER_FORM";
 
@@ -927,6 +927,7 @@ export class ApprovalLifecycleService {
     this.database.sqlite.transaction(() => {
       const current = this.requireRow(approvalId, conversationId);
       if (current.response_state === "UNKNOWN") { row = current; return; }
+      if (current.status === "RESOLVED" && current.response_state === "ABANDONED") { row = current; return; }
       if (current.response_state !== "PENDING") {
         throw new ApprovalLifecycleError("Approval response cannot become unknown", "approval_response_not_pending");
       }
@@ -934,6 +935,103 @@ export class ApprovalLifecycleService {
         WHERE id=?`).run(timestamp, current.id);
       row = this.requireRow(current.id);
       this.insertEvent(row, "RESPONSE_UNKNOWN", timestamp);
+    })();
+    this.notify(row);
+    return this.publicRecord(row);
+  }
+
+  /** Prepare one automatic cancel while the exact reverse-RPC session is still writable. */
+  prepareSessionTerminationCancellation(input: { requestId: string | number; threadId: string;
+    conversationId: string; attemptId: string; reason: string }): ApprovalPublicRecord {
+    const idJson = requestIdJson(input.requestId);
+    const existing = this.database.sqlite.query(`SELECT * FROM approval_requests
+      WHERE server_request_id_json=? AND app_server_thread_id=? AND conversation_id=? AND attempt_id=?
+      ORDER BY operation_sequence DESC,requested_at DESC LIMIT 1`).get(
+      idJson, input.threadId, input.conversationId, input.attemptId) as ApprovalRow | null;
+    if (!existing) {
+      throw new ApprovalLifecycleError("Terminating App Server request has no exact durable Approval",
+        "approval_termination_mismatch");
+    }
+    if (existing.status !== "REQUESTED") return this.publicRecord(existing);
+    const timestamp = this.now();
+    let row!: ApprovalRow;
+    this.database.sqlite.transaction(() => {
+      const current = this.requireRow(existing.id, input.conversationId);
+      if (current.attempt_id !== input.attemptId || current.app_server_thread_id !== input.threadId
+        || current.server_request_id_json !== idJson) {
+        throw new ApprovalLifecycleError("Approval termination lineage changed", "approval_termination_mismatch");
+      }
+      if (current.status !== "REQUESTED") { row = current; return; }
+      const responseJson = current.kind === "PERMISSIONS" ? canonicalJson({ permissions: {}, scope: "turn" })
+        : current.kind === "MCP_ELICITATION" || current.kind === "MCP_TOOL_CALL"
+          ? canonicalJson({ action: "cancel" }) : canonicalJson({ decision: "cancel" });
+      this.database.sqlite.query(`UPDATE approval_requests SET status='DECIDED',decision='CANCELLED',
+        response_state='PENDING',response_json=?,response_hash=?,decision_reason=?,decided_at=?,updated_at=?,
+        version=version+1 WHERE id=?`).run(responseJson, sha256(responseJson),
+        `app_server_session_terminating:${redactWorkbenchText(input.reason, 512)}`,
+        timestamp, timestamp, current.id);
+      row = this.requireRow(current.id, input.conversationId);
+      this.insertEvent(row, "DECISION_RECORDED", timestamp);
+    })();
+    this.notify(row);
+    return this.publicRecord(row);
+  }
+
+  /**
+   * Close one reverse request when its exact App Server turn/session has ended.
+   * ABANDONED is deliberately not SENT: it records that the response channel is
+   * terminal and must never be replayed without claiming delivery occurred.
+   */
+  settleSessionTerminated(input: { requestId: string | number; threadId: string; conversationId: string;
+    attemptId: string; deliveryStarted: boolean; reason: string }): ApprovalPublicRecord {
+    const idJson = requestIdJson(input.requestId);
+    const existing = this.database.sqlite.query(`SELECT * FROM approval_requests
+      WHERE server_request_id_json=? AND app_server_thread_id=? AND conversation_id=? AND attempt_id=?
+      ORDER BY operation_sequence DESC,requested_at DESC LIMIT 1`).get(
+      idJson, input.threadId, input.conversationId, input.attemptId) as ApprovalRow | null;
+    if (!existing) {
+      throw new ApprovalLifecycleError("Terminated App Server request has no exact durable Approval",
+        "approval_termination_mismatch");
+    }
+    if (existing.status === "RESOLVED") return this.publicRecord(existing);
+    const timestamp = this.now();
+    let row!: ApprovalRow;
+    this.database.sqlite.transaction(() => {
+      const current = this.requireRow(existing.id, input.conversationId);
+      if (current.attempt_id !== input.attemptId || current.app_server_thread_id !== input.threadId
+        || current.server_request_id_json !== idJson) {
+        throw new ApprovalLifecycleError("Approval termination lineage changed", "approval_termination_mismatch");
+      }
+      if (current.status === "RESOLVED") { row = current; return; }
+      const wasUndecided = current.status === "REQUESTED" && current.decision === "PENDING"
+        && current.response_state === "NONE";
+      if (current.response_state === "SENT") {
+        this.database.sqlite.query(`UPDATE approval_requests SET status='RESOLVED',resolved_at=?,updated_at=?,
+          version=version+1 WHERE id=?`).run(timestamp, timestamp, current.id);
+      } else {
+        const responseJson = wasUndecided
+          ? current.kind === "PERMISSIONS" ? canonicalJson({ permissions: {}, scope: "turn" })
+            : current.kind === "MCP_ELICITATION" || current.kind === "MCP_TOOL_CALL"
+              ? canonicalJson({ action: "cancel" }) : canonicalJson({ decision: "cancel" })
+          : current.response_json;
+        if (!responseJson) {
+          throw new ApprovalLifecycleError("Approval termination lost its response intent",
+            "approval_persistence_corrupt", 500);
+        }
+        const terminalReason = redactWorkbenchText(input.reason, 512);
+        this.database.sqlite.query(`UPDATE approval_requests SET status='RESOLVED',
+          decision=CASE WHEN decision='PENDING' THEN 'CANCELLED' ELSE decision END,
+          response_state='ABANDONED',response_json=?,response_hash=?,
+          decision_reason=COALESCE(decision_reason,?),decided_at=COALESCE(decided_at,?),
+          response_sent_at=NULL,resolved_at=?,updated_at=?,version=version+1 WHERE id=?`).run(
+          responseJson, sha256(responseJson),
+          `app_server_session_terminated:${terminalReason}:delivery_started=${input.deliveryStarted}`,
+          timestamp, timestamp, timestamp, current.id);
+      }
+      row = this.requireRow(current.id, input.conversationId);
+      if (wasUndecided) this.insertEvent(row, "DECISION_RECORDED", timestamp);
+      if (row.response_state === "ABANDONED") this.insertEvent(row, "RESPONSE_ABANDONED", timestamp);
+      this.insertEvent(row, "RESOLVED", timestamp);
     })();
     this.notify(row);
     return this.publicRecord(row);
@@ -1075,5 +1173,15 @@ export class AppServerApprovalBridge {
         `Approval response delivery is unknown: ${redactWorkbenchText(error instanceof Error ? error.message : String(error))}`,
         "approval_delivery_unknown", 503);
     }
+  }
+
+  settleSessionTerminated(input: { requestId: string | number; threadId: string; conversationId: string;
+    attemptId: string; deliveryStarted: boolean; reason: string }): ApprovalPublicRecord {
+    return this.approvals.settleSessionTerminated(input);
+  }
+
+  prepareSessionTerminationCancellation(input: { requestId: string | number; threadId: string;
+    conversationId: string; attemptId: string; reason: string }): ApprovalPublicRecord {
+    return this.approvals.prepareSessionTerminationCancellation(input);
   }
 }

@@ -171,6 +171,7 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
     let cancelled = false;
     let failed: Error | null = null;
     let completed = false;
+    let turnTerminalObserved = false;
     let nextId = 1;
     const abort = () => {
       cancelled = true;
@@ -233,6 +234,7 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
         const message = await transport.receive(this.receiveTimeoutMs);
         const outcome = await this.processMessage(active, message, onEvent);
         if (outcome.turnCompleted) {
+          turnTerminalObserved = true;
           completed = true;
           failed = outcome.error;
         }
@@ -241,6 +243,46 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
       if (!cancelled) failed = error instanceof Error ? error : new Error(String(error));
     } finally {
       signal.removeEventListener("abort", abort);
+      if (active.approvalRequests.size > 0) {
+        const settlementFailures: string[] = [];
+        const reason = cancelled ? "TURN_INTERRUPTED" : failed ? "TURN_FAILED"
+          : completed ? "TURN_COMPLETED_WITH_PENDING_REVERSE_REQUEST" : "APP_SERVER_SESSION_ENDED";
+        for (const [key, pending] of [...active.approvalRequests.entries()]) {
+          try {
+            if (!active.threadId) throw new Error("App Server Approval session ended without thread identity");
+            if (!turnTerminalObserved && active.transport.running && !pending.written) {
+              const cancellation = this.approvalBridge!.prepareSessionTerminationCancellation({
+                requestId: pending.id,
+                threadId: active.threadId,
+                conversationId: active.options.conversationId,
+                attemptId: active.options.attemptId!,
+                reason,
+              });
+              if (cancellation.responseState === "PENDING") {
+                try { await this.approvalBridge!.sendPending(cancellation.id, cancellation.conversationId); }
+                catch { /* sendPending durably records UNKNOWN; terminal settlement below closes it without replay */ }
+              }
+            }
+            this.approvalBridge!.settleSessionTerminated({
+              requestId: pending.id,
+              threadId: active.threadId,
+              conversationId: active.options.conversationId,
+              attemptId: active.options.attemptId!,
+              deliveryStarted: pending.written,
+              reason,
+            });
+            active.approvalRequests.delete(key);
+          } catch (error) {
+            settlementFailures.push(error instanceof Error ? error.message : String(error));
+          }
+        }
+        if (settlementFailures.length > 0) {
+          const settlementError = new Error(`App Server Approval termination settlement failed: ${settlementFailures.join("; ")}`);
+          failed = failed ? new Error(`${failed.message}; ${settlementError.message}`) : settlementError;
+        } else if (!cancelled && !failed) {
+          failed = new Error("App Server turn ended with an unresolved reverse request; it was abandoned without replay");
+        }
+      }
       await transport.stop().catch(() => {});
       if (this.active === active) this.active = null;
     }

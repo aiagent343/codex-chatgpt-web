@@ -111,7 +111,7 @@ CREATE TABLE IF NOT EXISTS approval_requests (
   phase TEXT NOT NULL CHECK (phase IN ('TOOL_EXECUTION','MCP_TOOL_PERMISSION','MCP_SERVER_FORM')),
   status TEXT NOT NULL CHECK (status IN ('REQUESTED','DECIDED','RESOLVED')),
   decision TEXT NOT NULL CHECK (decision IN ('PENDING','APPROVED','DECLINED','CANCELLED','TIMED_OUT')),
-  response_state TEXT NOT NULL CHECK (response_state IN ('NONE','PENDING','SENT','UNKNOWN')),
+  response_state TEXT NOT NULL CHECK (response_state IN ('NONE','PENDING','SENT','UNKNOWN','ABANDONED')),
   app_server_thread_id TEXT NOT NULL,
   app_server_turn_id TEXT NOT NULL,
   app_server_item_id TEXT NOT NULL,
@@ -156,7 +156,7 @@ CREATE TABLE IF NOT EXISTS approval_events (
   conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
   sequence INTEGER NOT NULL CHECK (sequence > 0),
   event_type TEXT NOT NULL CHECK (event_type IN (
-    'REQUESTED','DECISION_RECORDED','RESPONSE_SENT','RESPONSE_UNKNOWN','RESOLVED','TIMED_OUT'
+    'REQUESTED','DECISION_RECORDED','RESPONSE_SENT','RESPONSE_UNKNOWN','RESPONSE_ABANDONED','RESOLVED','TIMED_OUT'
   )),
   snapshot_json TEXT NOT NULL,
   snapshot_hash TEXT NOT NULL,

@@ -450,6 +450,7 @@ export class WorkbenchDatabase {
     this.sqlite.transaction(() => {
       this.sqlite.exec(MISSION_SCHEMA);
       this.upgradeApprovalPersistence();
+      this.upgradeApprovalTerminalSettlement();
       this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('schema_version', ?)")
         .run(String(MISSION_SCHEMA_VERSION));
     })();
@@ -581,7 +582,7 @@ export class WorkbenchDatabase {
         phase TEXT NOT NULL CHECK (phase IN ('TOOL_EXECUTION','MCP_TOOL_PERMISSION','MCP_SERVER_FORM')),
         status TEXT NOT NULL CHECK (status IN ('REQUESTED','DECIDED','RESOLVED')),
         decision TEXT NOT NULL CHECK (decision IN ('PENDING','APPROVED','DECLINED','CANCELLED','TIMED_OUT')),
-        response_state TEXT NOT NULL CHECK (response_state IN ('NONE','PENDING','SENT','UNKNOWN')),
+        response_state TEXT NOT NULL CHECK (response_state IN ('NONE','PENDING','SENT','UNKNOWN','ABANDONED')),
         app_server_thread_id TEXT NOT NULL,
         app_server_turn_id TEXT NOT NULL,
         app_server_item_id TEXT NOT NULL,
@@ -635,7 +636,7 @@ export class WorkbenchDatabase {
         conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
         sequence INTEGER NOT NULL CHECK (sequence > 0),
         event_type TEXT NOT NULL CHECK (event_type IN (
-          'REQUESTED','DECISION_RECORDED','RESPONSE_SENT','RESPONSE_UNKNOWN','RESOLVED','TIMED_OUT')),
+          'REQUESTED','DECISION_RECORDED','RESPONSE_SENT','RESPONSE_UNKNOWN','RESPONSE_ABANDONED','RESOLVED','TIMED_OUT')),
         snapshot_json TEXT NOT NULL,
         snapshot_hash TEXT NOT NULL,
         created_at TEXT NOT NULL,
@@ -652,6 +653,102 @@ export class WorkbenchDatabase {
       CREATE INDEX idx_approval_events_conversation ON approval_events(conversation_id, created_at);
     `);
     this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('approval_schema_version', '4')").run();
+  }
+
+  private upgradeApprovalTerminalSettlement(): void {
+    const requestTable = this.sqlite.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='approval_requests'")
+      .get() as { sql: string } | null;
+    const eventTable = this.sqlite.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='approval_events'")
+      .get() as { sql: string } | null;
+    if (!requestTable || !eventTable) return;
+    if (requestTable.sql.includes("'ABANDONED'") && eventTable.sql.includes("'RESPONSE_ABANDONED'")) {
+      this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('approval_schema_version', '5')").run();
+      return;
+    }
+    this.sqlite.exec(`
+      DROP TRIGGER IF EXISTS trg_approval_events_immutable_update;
+      DROP INDEX IF EXISTS idx_approval_requests_conversation;
+      DROP INDEX IF EXISTS idx_approval_requests_mission_status;
+      DROP INDEX IF EXISTS idx_approval_requests_operation_sequence;
+      DROP INDEX IF EXISTS idx_approval_events_conversation;
+      ALTER TABLE approval_events RENAME TO approval_events_terminal_upgrade;
+      ALTER TABLE approval_requests RENAME TO approval_requests_terminal_upgrade;
+      CREATE TABLE approval_requests (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+        step_id TEXT NOT NULL REFERENCES mission_steps(id) ON DELETE CASCADE,
+        attempt_id TEXT NOT NULL REFERENCES mission_attempts(id) ON DELETE CASCADE,
+        operation_id TEXT NOT NULL REFERENCES mission_operations(id) ON DELETE CASCADE,
+        operation_sequence INTEGER NOT NULL CHECK (operation_sequence > 0),
+        predecessor_approval_id TEXT REFERENCES approval_requests(id) ON DELETE CASCADE,
+        request_identity_key TEXT NOT NULL UNIQUE,
+        server_request_id_json TEXT NOT NULL,
+        method TEXT NOT NULL CHECK (method IN ('item/commandExecution/requestApproval','item/fileChange/requestApproval','item/permissions/requestApproval','mcpServer/elicitation/request')),
+        kind TEXT NOT NULL CHECK (kind IN ('COMMAND','FILE_CHANGE','PERMISSIONS','MCP_TOOL_CALL','MCP_ELICITATION')),
+        phase TEXT NOT NULL CHECK (phase IN ('TOOL_EXECUTION','MCP_TOOL_PERMISSION','MCP_SERVER_FORM')),
+        status TEXT NOT NULL CHECK (status IN ('REQUESTED','DECIDED','RESOLVED')),
+        decision TEXT NOT NULL CHECK (decision IN ('PENDING','APPROVED','DECLINED','CANCELLED','TIMED_OUT')),
+        response_state TEXT NOT NULL CHECK (response_state IN ('NONE','PENDING','SENT','UNKNOWN','ABANDONED')),
+        app_server_thread_id TEXT NOT NULL,
+        app_server_turn_id TEXT NOT NULL,
+        app_server_item_id TEXT NOT NULL,
+        request_json TEXT NOT NULL,
+        request_hash TEXT NOT NULL,
+        operation_input_hash TEXT NOT NULL,
+        scope_json TEXT NOT NULL,
+        policy_json TEXT NOT NULL,
+        response_json TEXT,
+        response_hash TEXT,
+        decision_reason TEXT,
+        requested_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        decided_at TEXT,
+        response_sent_at TEXT,
+        resolved_at TEXT,
+        updated_at TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        CHECK ((decision = 'PENDING' AND decided_at IS NULL AND response_json IS NULL AND response_hash IS NULL
+          AND response_state = 'NONE') OR (decision <> 'PENDING' AND decided_at IS NOT NULL
+          AND response_json IS NOT NULL AND response_hash IS NOT NULL AND response_state <> 'NONE')),
+        CHECK ((status = 'REQUESTED' AND decision = 'PENDING') OR status IN ('DECIDED','RESOLVED')),
+        CHECK ((response_state = 'SENT' AND response_sent_at IS NOT NULL)
+          OR (response_state <> 'SENT' AND response_sent_at IS NULL)),
+        CHECK ((status = 'RESOLVED' AND resolved_at IS NOT NULL)
+          OR (status <> 'RESOLVED' AND resolved_at IS NULL)),
+        CHECK ((operation_sequence = 1 AND predecessor_approval_id IS NULL
+            AND phase IN ('TOOL_EXECUTION','MCP_TOOL_PERMISSION'))
+          OR (operation_sequence = 2 AND predecessor_approval_id IS NOT NULL AND phase = 'MCP_SERVER_FORM')),
+        CHECK ((kind IN ('COMMAND','FILE_CHANGE','PERMISSIONS') AND phase = 'TOOL_EXECUTION')
+          OR (kind = 'MCP_TOOL_CALL' AND phase = 'MCP_TOOL_PERMISSION')
+          OR (kind = 'MCP_ELICITATION' AND phase IN ('TOOL_EXECUTION','MCP_SERVER_FORM'))),
+        UNIQUE(operation_id, operation_sequence),
+        UNIQUE(operation_id, phase)
+      );
+      INSERT INTO approval_requests SELECT * FROM approval_requests_terminal_upgrade;
+      CREATE TABLE approval_events (
+        id TEXT PRIMARY KEY,
+        approval_id TEXT NOT NULL REFERENCES approval_requests(id) ON DELETE CASCADE,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        sequence INTEGER NOT NULL CHECK (sequence > 0),
+        event_type TEXT NOT NULL CHECK (event_type IN (
+          'REQUESTED','DECISION_RECORDED','RESPONSE_SENT','RESPONSE_UNKNOWN','RESPONSE_ABANDONED','RESOLVED','TIMED_OUT')),
+        snapshot_json TEXT NOT NULL,
+        snapshot_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE(approval_id, sequence)
+      );
+      INSERT INTO approval_events SELECT * FROM approval_events_terminal_upgrade;
+      DROP TABLE approval_events_terminal_upgrade;
+      DROP TABLE approval_requests_terminal_upgrade;
+      CREATE TRIGGER trg_approval_events_immutable_update BEFORE UPDATE ON approval_events
+      BEGIN SELECT RAISE(ABORT, 'approval event is immutable'); END;
+      CREATE INDEX idx_approval_requests_conversation ON approval_requests(conversation_id, requested_at);
+      CREATE INDEX idx_approval_requests_mission_status ON approval_requests(mission_id, status, requested_at);
+      CREATE INDEX idx_approval_requests_operation_sequence ON approval_requests(operation_id, operation_sequence);
+      CREATE INDEX idx_approval_events_conversation ON approval_events(conversation_id, created_at);
+    `);
+    this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('approval_schema_version', '5')").run();
   }
 
   getMeta(key: string): string | null {

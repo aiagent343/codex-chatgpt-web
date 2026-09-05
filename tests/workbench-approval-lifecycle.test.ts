@@ -260,7 +260,7 @@ describe("persistent App Server Approval lifecycle", () => {
     const value = fixture({ toolName: "request_permissions", operationInput: {
       permissions: { fileSystem: { write: ["result.txt"] } },
     } });
-    expect(value.database.getMeta("approval_schema_version")).toBe("4");
+    expect(value.database.getMeta("approval_schema_version")).toBe("5");
     value.postTool.markAppServerExecution(value.context.mission.id, value.context.attempt.id,
       "execution-permissions-approved");
     const requestedPath = join(value.root, "requested-output");
@@ -490,6 +490,134 @@ describe("persistent App Server Approval lifecycle", () => {
     timed.database.close();
   });
 
+  test("abandons a reverse request exactly once when its App Server session terminates", () => {
+    const value = fixture({ toolName: "mcp__fixture_server__collect",
+      operationInput: { server: "fixture_server", tool: "collect" } });
+    value.postTool.markAppServerExecution(value.context.mission.id, value.context.attempt.id,
+      "execution-mcp-session-terminal");
+    value.postTool.bindAppServerToolItem(value.context.mission.id, value.commandRequest.params.itemId, undefined,
+      { mcpServerName: "fixture_server", mcpToolName: "collect" });
+    approveNativeMcpPermission(value, { id: "mcp-native-session-terminal" });
+    const form = value.approvals.observeServerRequest({ id: "mcp-form-session-terminal",
+      method: "mcpServer/elicitation/request", params: {
+        threadId: value.commandRequest.params.threadId, turnId: null, serverName: "fixture_server",
+        mode: "form", message: "Provide one bounded note.", requestedSchema: { type: "object",
+          properties: { note: { type: "string", minLength: 1, maxLength: 30 } }, required: ["note"] },
+        _meta: null,
+      } }, value.lineage);
+    const terminal = value.approvals.settleSessionTerminated({ requestId: "mcp-form-session-terminal",
+      threadId: value.commandRequest.params.threadId, conversationId: value.lineage.conversationId,
+      attemptId: value.context.attempt.id, deliveryStarted: false, reason: "TURN_FAILED" });
+    expect(terminal).toMatchObject({ id: form.id, status: "RESOLVED", decision: "CANCELLED",
+      responseState: "ABANDONED", responseSentAt: null });
+    expect(value.approvals.settleSessionTerminated({ requestId: "mcp-form-session-terminal",
+      threadId: value.commandRequest.params.threadId, conversationId: value.lineage.conversationId,
+      attemptId: value.context.attempt.id, deliveryStarted: false, reason: "TURN_FAILED" })).toEqual(terminal);
+    expect(value.database.sqlite.query(`SELECT event_type FROM approval_events WHERE approval_id=? ORDER BY sequence`)
+      .all(form.id)).toEqual([
+        { event_type: "REQUESTED" }, { event_type: "DECISION_RECORDED" },
+        { event_type: "RESPONSE_ABANDONED" }, { event_type: "RESOLVED" },
+      ]);
+    expect(value.approvals.expireDue()).toEqual([]);
+    expect(() => value.approvals.recordDecision({ approvalId: form.id, conversationId: form.conversationId,
+      decision: "accept", expectedVersion: terminal.version })).toThrow("already decided");
+    expect(value.approvals.health()).toEqual({ pendingApprovals: 0, unresolvedApprovals: 0,
+      unknownApprovalResponses: 0 });
+    value.database.close();
+
+    const reopened = new WorkbenchDatabase(value.databasePath);
+    const recovered = new ApprovalLifecycleService(reopened, new MissionRepository(reopened));
+    expect(recovered.listPublic(form.conversationId)[1]).toMatchObject({ status: "RESOLVED",
+      decision: "CANCELLED", responseState: "ABANDONED" });
+    expect(recovered.health()).toEqual({ pendingApprovals: 0, unresolvedApprovals: 0,
+      unknownApprovalResponses: 0 });
+    reopened.close();
+  });
+
+  test("terminal settlement preserves a recorded decision without claiming delivery", () => {
+    const value = fixture();
+    value.postTool.markAppServerExecution(value.context.mission.id, value.context.attempt.id,
+      "execution-command-session-terminal");
+    const requested = value.approvals.observeServerRequest(value.commandRequest, value.lineage);
+    value.approvals.recordDecision({ approvalId: requested.id, conversationId: requested.conversationId,
+      decision: "accept", expectedVersion: requested.version });
+    value.approvals.prepareResponseDelivery(requested.id, requested.conversationId);
+    expect(value.approvals.markResponseUnknown(requested.id)).toMatchObject({ responseState: "UNKNOWN" });
+    const terminal = value.approvals.settleSessionTerminated({ requestId: value.commandRequest.id,
+      threadId: value.commandRequest.params.threadId, conversationId: value.lineage.conversationId,
+      attemptId: value.context.attempt.id, deliveryStarted: true, reason: "APP_SERVER_SESSION_ENDED" });
+    expect(terminal).toMatchObject({ status: "RESOLVED", decision: "APPROVED",
+      responseState: "ABANDONED", responseSentAt: null });
+    expect(value.repository.getOperation(value.operation.id)?.status).toBe("DISPATCHING");
+    expect(() => value.repository.transitionOperation(value.operation.id, "DISPATCHING",
+      value.context.mission.fencingToken)).toThrow("not authoritatively settled");
+    expect(value.approvals.markResponseUnknown(requested.id)).toEqual(terminal);
+    value.database.close();
+  });
+
+  test("upgrades the v4 terminal-settlement schema without rewriting UNKNOWN evidence", () => {
+    const value = fixture();
+    value.postTool.markAppServerExecution(value.context.mission.id, value.context.attempt.id,
+      "execution-terminal-schema-upgrade");
+    const requested = value.approvals.observeServerRequest(value.commandRequest, value.lineage);
+    const decided = value.approvals.recordDecision({ approvalId: requested.id,
+      conversationId: requested.conversationId, decision: "accept", expectedVersion: requested.version });
+    value.approvals.prepareResponseDelivery(decided.id, decided.conversationId);
+    value.approvals.markResponseUnknown(decided.id, decided.conversationId);
+    const beforeRequest = value.database.sqlite.query("SELECT * FROM approval_requests WHERE id=?")
+      .get(decided.id) as Record<string, unknown>;
+    const beforeEvents = value.database.sqlite.query("SELECT * FROM approval_events WHERE approval_id=? ORDER BY sequence")
+      .all(decided.id) as Array<Record<string, unknown>>;
+    value.database.close();
+
+    const legacy = new SqliteDatabase(value.databasePath, { strict: true });
+    const requestSql = (legacy.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='approval_requests'")
+      .get() as { sql: string }).sql.replace(",'ABANDONED'", "");
+    const eventSql = (legacy.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='approval_events'")
+      .get() as { sql: string }).sql.replace(",'RESPONSE_ABANDONED'", "");
+    legacy.exec("PRAGMA foreign_keys=OFF");
+    legacy.transaction(() => {
+      legacy.exec(`
+        DROP TRIGGER IF EXISTS trg_approval_events_immutable_update;
+        DROP INDEX IF EXISTS idx_approval_requests_conversation;
+        DROP INDEX IF EXISTS idx_approval_requests_mission_status;
+        DROP INDEX IF EXISTS idx_approval_requests_operation_sequence;
+        DROP INDEX IF EXISTS idx_approval_events_conversation;
+        ALTER TABLE approval_events RENAME TO approval_events_v5_source;
+        ALTER TABLE approval_requests RENAME TO approval_requests_v5_source;
+      `);
+      legacy.exec(requestSql);
+      legacy.exec("INSERT INTO approval_requests SELECT * FROM approval_requests_v5_source");
+      legacy.exec(eventSql);
+      legacy.exec("INSERT INTO approval_events SELECT * FROM approval_events_v5_source");
+      legacy.exec(`
+        DROP TABLE approval_events_v5_source;
+        DROP TABLE approval_requests_v5_source;
+        CREATE TRIGGER trg_approval_events_immutable_update BEFORE UPDATE ON approval_events
+        BEGIN SELECT RAISE(ABORT, 'approval event is immutable'); END;
+        CREATE INDEX idx_approval_requests_conversation ON approval_requests(conversation_id, requested_at);
+        CREATE INDEX idx_approval_requests_mission_status ON approval_requests(mission_id, status, requested_at);
+        CREATE INDEX idx_approval_requests_operation_sequence ON approval_requests(operation_id, operation_sequence);
+        CREATE INDEX idx_approval_events_conversation ON approval_events(conversation_id, created_at);
+      `);
+    })();
+    legacy.exec("PRAGMA foreign_keys=ON");
+    legacy.close();
+
+    const upgraded = new WorkbenchDatabase(value.databasePath);
+    expect(upgraded.getMeta("approval_schema_version")).toBe("5");
+    expect(upgraded.sqlite.query("SELECT * FROM approval_requests WHERE id=?").get(decided.id)).toEqual(beforeRequest);
+    expect(upgraded.sqlite.query("SELECT * FROM approval_events WHERE approval_id=? ORDER BY sequence")
+      .all(decided.id)).toEqual(beforeEvents);
+    expect((upgraded.sqlite.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='approval_requests'")
+      .get() as { sql: string }).sql).toContain("'ABANDONED'");
+    expect((upgraded.sqlite.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='approval_events'")
+      .get() as { sql: string }).sql).toContain("'RESPONSE_ABANDONED'");
+    expect(upgraded.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(upgraded.sqlite.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+    upgraded.close();
+  });
+
   test("native MCP permission decline is final and cannot open a server form", () => {
     const value = fixture({ toolName: "mcp__fixture_server__collect",
       operationInput: { server: "fixture_server", tool: "collect" } });
@@ -609,9 +737,9 @@ describe("persistent App Server Approval lifecycle", () => {
     legacy.close();
 
     const upgraded = new WorkbenchDatabase(value.databasePath);
-    expect(upgraded.getMeta("approval_schema_version")).toBe("4");
+    expect(upgraded.getMeta("approval_schema_version")).toBe("5");
     expect((upgraded.sqlite.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='approval_requests'")
-      .get() as { sql: string }).sql).toContain("mcpServer/elicitation/request");
+      .get() as { sql: string }).sql).toContain("'ABANDONED'");
     expect(upgraded.sqlite.query(`SELECT id,kind,phase,operation_sequence,predecessor_approval_id,status
       FROM approval_requests`).all()).toEqual([{
       id: requested.id, kind: "COMMAND", phase: "TOOL_EXECUTION", operation_sequence: 1,
