@@ -365,6 +365,7 @@ describe("persistent App Server Approval lifecycle", () => {
           confirmed: { type: "boolean", default: false },
         }, required: ["note", "confirmed"],
       },
+      _meta: null,
     } };
     const requested = value.approvals.observeServerRequest(mcpRequest, value.lineage);
     expect(requested.id).not.toBe(native.id);
@@ -448,6 +449,8 @@ describe("persistent App Server Approval lifecycle", () => {
     expect(() => declined.approvals.observeServerRequest(request, declined.lineage))
       .toThrow("requires one exact preceding native tool permission");
     approveNativeMcpPermission(declined, { id: "mcp-native-decline" });
+    expect(() => declined.approvals.observeServerRequest({ ...request, id: "mcp-request-bad-meta",
+      params: { ...request.params, _meta: [] } }, declined.lineage)).toThrow("metadata is invalid");
     expect(() => declined.approvals.observeServerRequest({ ...request, id: "mcp-request-2",
       params: { ...request.params, serverName: "other_server" } }, declined.lineage)).toThrow("server disagrees");
     expect(() => declined.approvals.observeServerRequest({ ...request, id: "mcp-request-3",

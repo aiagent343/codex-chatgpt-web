@@ -335,8 +335,12 @@ function mcpElicitationDetails(params: Record<string, unknown>): McpElicitationD
     throw new ApprovalLifecycleError("MCP elicitation schema must describe one object form",
       "approval_scope_unsupported");
   }
-  const meta = params._meta === undefined ? null : record(params._meta);
-  if (params._meta !== undefined && !meta) {
+  // Fixed Codex 0.146.1 emits `_meta: null` for a protocol-native MCP
+  // server form, while its preceding tool-permission request uses an object
+  // carrying `codex_approval_kind=mcp_tool_call`. Treat only absent/null as
+  // the server-form shape; every other non-object value remains invalid.
+  const meta = params._meta === undefined || params._meta === null ? null : record(params._meta);
+  if (params._meta !== undefined && params._meta !== null && !meta) {
     throw new ApprovalLifecycleError("MCP elicitation metadata is invalid", "approval_request_invalid", 400);
   }
   boundedCanonicalJson(meta, "MCP elicitation metadata", 32_768);

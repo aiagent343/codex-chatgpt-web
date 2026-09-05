@@ -20,6 +20,7 @@ if (Bun.argv.includes("--version")) {
 const reader = Bun.stdin.stream().getReader();
 const decoder = new TextDecoder();
 let buffered = "";
+let malformedMcpForm = false;
 const send = value => console.log(JSON.stringify(value));
 for (;;) {
   const { done, value } = await reader.read();
@@ -40,7 +41,9 @@ for (;;) {
       send({ id: message.id, result: { turn: { id: "app-turn-1", status: "inProgress", items: [] } } });
       send({ method: "turn/started", params: { threadId: "app-thread-1",
         turn: { id: "app-turn-1", status: "inProgress", items: [] } } });
-      if (message.params.input?.[0]?.text?.includes("mcp-elicitation")) {
+      if (message.params.input?.[0]?.text?.includes("mcp-elicitation")
+        || message.params.input?.[0]?.text?.includes("mcp-malformed-elicitation")) {
+        malformedMcpForm = message.params.input?.[0]?.text?.includes("mcp-malformed-elicitation") === true;
         if (message.params.approvalPolicy?.granular?.mcp_elicitations !== true) {
           send({ method: "turn/completed", params: { threadId: "app-thread-1",
             turn: { id: "app-turn-1", status: "failed", items: [], error: "mcp elicitation policy missing" } } });
@@ -116,6 +119,7 @@ for (;;) {
         threadId: "app-thread-1", turnId: null, serverName: "fixture_server", mode: "form",
         message: "Provide one note.", requestedSchema: { type: "object",
           properties: { note: { type: "string", minLength: 1, maxLength: 30 } }, required: ["note"] },
+        _meta: malformedMcpForm ? [] : null,
       } });
     } else if (message.id === 74 && message.result?.action === "accept"
       && message.result?.content?.note === "accepted-note") {
@@ -371,6 +375,71 @@ describe("production App Server execution authority", () => {
     expect(repository.getOperation(operation.id)).toMatchObject({ status: "COMPLETED",
       observedEffect: { codexItemId: "mcp-item-1", mcpServerName: "fixture_server", mcpToolName: "collect" } });
     expect(database.sqlite.query("SELECT COUNT(*) AS count FROM approval_events").get()).toEqual({ count: 8 });
+    database.close();
+  });
+
+  test("settles the exact MCP operation when a malformed server form terminates the App Server turn", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-app-server-mcp-malformed-")); roots.push(root);
+    const script = join(root, "fake-app-server.ts");
+    writeFileSync(script, fakeAppServer, "utf8");
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
+    const repository = new MissionRepository(database);
+    const postTool = new PostToolRecoveryCoordinator(repository,
+      { instanceId: "app-server-mcp-malformed", leaseMs: 60_000, codexResumeAfterToolOutput: true });
+    const context = postTool.createTurnMission({ conversationId: conversation.id, title: "MCP malformed form",
+      goal: "Reject one malformed MCP server form", cwd: root });
+    const operation = repository.prepareOperation({ missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id, operationKey: "mcp-malformed-once", toolName: "mcp__fixture_server__collect",
+      safetyClass: "VERIFIABLE_SIDE_EFFECT", operationInput: { server: "fixture_server", tool: "collect" } },
+    context.mission.fencingToken);
+    const approvals = new ApprovalLifecycleService(database, repository);
+    const runner = new ProcessAppServerCodexRunner({ executable: process.execPath, executableArgsPrefix: [script],
+      expectedExecutableSha256: null, codexHome: join(root, "codex-home"), repository,
+      postToolRecovery: postTool, receiveTimeoutMs: 2_000,
+      env: { ...process.env, CODEX_WEB_GPT_WORKBENCH_APPROVAL_POLICY: "granular-permissions" } });
+    const bridge = new AppServerApprovalBridge(approvals,
+      { send: message => runner.sendApprovalResponse(message) }, request => runner.resolveApprovalLineage(request));
+    runner.installApprovalBridge(bridge);
+    const deliveries: Promise<unknown>[] = [];
+    const unsubscribe = approvals.subscribe(conversation.id, approval => {
+      if (approval.status !== "REQUESTED" || approval.phase !== "MCP_TOOL_PERMISSION") return;
+      deliveries.push(Promise.resolve().then(async () => {
+        approvals.recordDecision({ approvalId: approval.id, conversationId: conversation.id,
+          decision: "accept", expectedVersion: approval.version });
+        await bridge.sendPending(approval.id, conversation.id);
+      }));
+    });
+    const result = await runner.runTurn({ conversationId: conversation.id, prompt: "mcp-malformed-elicitation",
+      cwd: root, model: "chatgpt-web/high", effort: "high", missionId: context.mission.id,
+      stepId: context.step.id, attemptId: context.attempt.id }, async event => {
+      if (event.type === "thread.started" && event.thread_id) {
+        postTool.bindThread(context.mission.id, context.attempt.id, event.thread_id);
+      } else if (event.type === "turn.started" && event.thread_id && event.turn_id) {
+        postTool.bindAppServerTurn(context.mission.id, context.attempt.id, event.thread_id, event.turn_id);
+      } else if (event.type === "item.started" && event.item?.type === "mcp_tool_call" && event.item.id) {
+        postTool.bindAppServerToolItem(context.mission.id, event.item.id, undefined, {
+          mcpServerName: String(event.item.server), mcpToolName: String(event.item.name),
+        });
+      }
+    }, new AbortController().signal);
+    await Promise.all(deliveries);
+    unsubscribe();
+    expect(result).toMatchObject({ exitCode: 1, cancelled: false });
+    expect(result.stderr).toContain("MCP elicitation metadata is invalid");
+    expect(approvals.listPublic(conversation.id)).toEqual([
+      expect.objectContaining({ phase: "MCP_TOOL_PERMISSION", status: "RESOLVED",
+        decision: "APPROVED", responseState: "SENT" }),
+    ]);
+    expect(repository.getOperation(operation.id)).toMatchObject({
+      status: "FAILED",
+      output: { status: "failed", failure: "MCP_APPROVAL_REQUEST_REJECTED", authoritativeToolResult: false },
+      observedEffect: { codexItemId: "mcp-item-1", mcpServerName: "fixture_server",
+        mcpToolName: "collect", approvalRequestRejected: true },
+    });
+    expect(postTool.settleAppServerToolItem(context.mission.id, "mcp-item-1", "failed", { duplicate: true }))
+      .toMatchObject({ id: operation.id, status: "FAILED" });
+    expect(repository.listOperations(context.mission.id)).toHaveLength(1);
     database.close();
   });
 });

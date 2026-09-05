@@ -318,7 +318,34 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
         // so the Approval transaction sees the same exact item identity.
         this.postToolRecovery.bindAppServerToolItem(active.options.missionId, request.params.itemId);
       }
-      const approval = this.approvalBridge!.observe(request);
+      const failureLineage = record.method === "mcpServer/elicitation/request"
+        ? this.resolveApprovalLineage(request) : null;
+      let approval: ReturnType<AppServerApprovalBridge["observe"]>;
+      try {
+        approval = this.approvalBridge!.observe(request);
+      } catch (error) {
+        // A rejected MCP reverse request terminates the live App Server turn.
+        // If its exact durable operation is already bound, settle that
+        // operation before propagating the protocol error so it cannot remain
+        // indefinitely PREPARED/DISPATCHED without an authoritative tool completion.
+        if (failureLineage) {
+          const operation = this.repository.getOperation(failureLineage.operationId);
+          const observed = asRecord(operation?.observedEffect);
+          const codexItemId = typeof observed?.codexItemId === "string" ? observed.codexItemId : null;
+          if (codexItemId) {
+            this.postToolRecovery.settleAppServerToolItem(failureLineage.missionId, codexItemId, "failed", {
+              status: "failed",
+              failure: "MCP_APPROVAL_REQUEST_REJECTED",
+              authoritativeToolResult: false,
+            }, {
+              ...(typeof observed?.mcpServerName === "string" ? { mcpServerName: observed.mcpServerName } : {}),
+              ...(typeof observed?.mcpToolName === "string" ? { mcpToolName: observed.mcpToolName } : {}),
+              approvalRequestRejected: true,
+            });
+          }
+        }
+        throw error;
+      }
       if (!approval) throw new Error("App Server Approval request was not durably observed");
       const key = rpcIdKey(request.id);
       const prior = active.approvalRequests.get(key);
