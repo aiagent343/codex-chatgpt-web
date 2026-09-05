@@ -978,8 +978,8 @@ export class MissionVerifier {
         requirementId: synthetic.requirementId, requirementType: synthetic.type,
         reason: "Explicitly required tool evidence failed closed",
         expected: `${requiredTool.requiresExactlyOne ? "exactly one " : ""}${requiredTool.requiresNonEmptyOutput
-          ? "matching tool operation COMPLETED with exitCode=0, no failure status, and non-empty output"
-          : "matching tool operation COMPLETED with exitCode=0 and no failure status"}`,
+          ? "matching tool operation COMPLETED with trusted tool-specific success semantics, no failure status, and non-empty output"
+          : "matching tool operation COMPLETED with trusted tool-specific success semantics and no failure status"}`,
         actual,
         repairInstruction: "Do not claim completion from prose. Obtain successful durable evidence for the explicitly required tool call; do not replay an unsafe or non-idempotent operation without a safe recovery decision." });
       const alreadyRecorded = this.repository.listCheckpoints(missionId).some(checkpoint => {

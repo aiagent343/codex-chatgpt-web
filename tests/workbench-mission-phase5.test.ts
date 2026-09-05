@@ -610,22 +610,52 @@ describe("Mission Runtime Phase 5 evidence completion gate", () => {
         actual: "no matching durable tool operation" }));
 
     const empty = fixture(`Call ${toolName} exactly once and return its output.`);
-    completedNamedOperation(empty, toolName, {}, { result: "" });
+    completedNamedOperation(empty, toolName, {}, { status: "completed", result: { content: [] }, error: null });
     expect(empty.verifier.verifyDeterministic(empty.context.mission.id, empty.root, "completed").requirements)
       .toContainEqual(expect.objectContaining({ type: "REQUIRED_TOOL_OPERATION_SUCCESS", status: "FAIL" }));
 
     const successful = fixture(`Call ${toolName} exactly once and return its output.`);
-    completedNamedOperation(successful, toolName, {}, { output: "release-note-r3" });
+    completedNamedOperation(successful, toolName, {}, {
+      status: "completed", result: { content: [{ type: "text", text: "release-note-r3" }] }, error: null,
+    });
     expect(successful.verifier.verifyDeterministic(successful.context.mission.id, successful.root, "completed")
       .requirements.some(value => value.type === "REQUIRED_TOOL_OPERATION_SUCCESS")).toBe(false);
 
     const duplicate = fixture(`Call ${toolName} exactly once and return its output.`);
-    completedNamedOperation(duplicate, toolName, {}, { output: "release-note-r3" });
-    completedNamedOperation(duplicate, toolName, {}, { output: "duplicate-release-note-r3" });
+    completedNamedOperation(duplicate, toolName, {}, {
+      status: "completed", result: { content: [{ type: "text", text: "release-note-r3" }] }, error: null,
+    });
+    completedNamedOperation(duplicate, toolName, {}, {
+      status: "completed", result: { content: [{ type: "text", text: "duplicate-release-note-r3" }] }, error: null,
+    });
     expect(duplicate.verifier.verifyDeterministic(duplicate.context.mission.id, duplicate.root, "completed").gaps)
       .toContainEqual(expect.objectContaining({ requirementType: "REQUIRED_TOOL_OPERATION_SUCCESS",
         actual: `${toolName}:COMPLETED:exitCode=unknown:failure=false:outputBytes=15, `
           + `${toolName}:COMPLETED:exitCode=unknown:failure=false:outputBytes=25` }));
+  });
+
+  test("the frozen R6 MCP envelope passes required-tool evidence without a second Operation or dispatch", () => {
+    const toolName = "mcp__zlp_r6_a3942a88__request_release_note";
+    const item = fixture(`Call ${toolName} exactly once and return its non-empty result.`);
+    completedNamedOperation(item, toolName, {}, {
+      status: "completed",
+      result: {
+        content: [{ type: "text", text: '{"action":"accept","content":{"confirmed":true,"releaseNote":"formal-isolated-accepted-r6-a3942a88"}}' }],
+        structuredContent: { action: "accept", content: {
+          confirmed: true, releaseNote: "formal-isolated-accepted-r6-a3942a88",
+        } },
+        _meta: null,
+      },
+      error: null,
+    });
+
+    const result = item.verifier.verifyDeterministic(item.context.mission.id, item.root, "completed");
+
+    expect(result.requirements.some(value => value.type === "REQUIRED_TOOL_OPERATION_SUCCESS"
+      && value.status === "FAIL")).toBe(false);
+    expect(result.gaps.some(value => value.requirementType === "REQUIRED_TOOL_OPERATION_SUCCESS")).toBe(false);
+    expect(item.repository.listOperations(item.context.mission.id)).toHaveLength(1);
+    expect(item.database.sqlite.query("SELECT COUNT(*) AS count FROM dispatch_attempts").get()).toEqual({ count: 0 });
   });
 
   test.each([

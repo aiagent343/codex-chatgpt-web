@@ -15,11 +15,59 @@ export function operationExitCode(output: unknown): number | null {
   return operationExitCode((output as Record<string, unknown>).output);
 }
 
+const MCP_WRAPPER_ONLY_KEYS = new Set([
+  "_meta", "error", "exitCode", "isError", "ok", "status", "success",
+]);
+
+function canonicalSemanticValue(value: unknown): unknown | undefined {
+  if (value === null || value === undefined) return undefined;
+  if (typeof value === "string") return value.trim().length ? value : undefined;
+  if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+  if (typeof value === "boolean") return value;
+  if (Array.isArray(value)) {
+    const items = value.map(canonicalSemanticValue).filter(item => item !== undefined);
+    return items.length ? items : undefined;
+  }
+  if (typeof value !== "object") return undefined;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([key]) => !MCP_WRAPPER_ONLY_KEYS.has(key))
+    .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+    .map(([key, item]) => [key, canonicalSemanticValue(item)] as const)
+    .filter(([, item]) => item !== undefined);
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
+
+function canonicalSemanticJson(value: unknown): string {
+  const semantic = canonicalSemanticValue(value);
+  return semantic === undefined ? "" : JSON.stringify(semantic);
+}
+
+function mcpContentText(content: unknown): string {
+  const items = Array.isArray(content) ? content : [content];
+  return items.flatMap(item => {
+    if (typeof item === "string") return item.trim().length ? [item] : [];
+    if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+    const record = item as Record<string, unknown>;
+    if (typeof record.text === "string" && record.text.trim().length) return [record.text];
+    return [];
+  }).join("\n");
+}
+
+function mcpSemanticOutputText(output: Record<string, unknown>): string {
+  const result = output.result && typeof output.result === "object" && !Array.isArray(output.result)
+    ? output.result as Record<string, unknown>
+    : output;
+  const content = mcpContentText(result.content);
+  const structured = canonicalSemanticJson(result.structuredContent);
+  return [content, structured].filter(value => value.length > 0).join("\n");
+}
+
 export function operationOutputText(output: unknown): string {
   if (typeof output === "string") return output;
   if (!output || typeof output !== "object" || Array.isArray(output)) return "";
-  const value = (output as Record<string, unknown>).output;
-  return typeof value === "string" ? value : operationOutputText(value);
+  const record = output as Record<string, unknown>;
+  const nested = operationOutputText(record.output);
+  return nested.length ? nested : mcpSemanticOutputText(record);
 }
 
 /** Strong shell/tool failure markers that a nominal transport completion cannot override. */
@@ -36,9 +84,25 @@ export function operationReportsFailure(output: unknown): boolean {
   if (typeof record.exitCode === "number" && record.exitCode !== 0) return true;
   if (typeof record.success === "boolean" && !record.success) return true;
   if (typeof record.ok === "boolean" && !record.ok) return true;
+  if (record.isError === true || record.failed === true || record.cancelled === true || record.timedOut === true) return true;
+  if (record.error !== null && record.error !== undefined
+    && (typeof record.error !== "string" || record.error.trim().length > 0)) return true;
   if (typeof record.status === "string"
     && /^(?:fail(?:ed|ure)?|error|cancel(?:led|ed)?|timed[_ -]?out|timeout)$/i.test(record.status.trim())) return true;
-  return operationReportsFailure(record.output);
+  if (operationReportsFailure(record.output)) return true;
+  if (record.result && typeof record.result === "object" && !Array.isArray(record.result)) {
+    const result = record.result as Record<string, unknown>;
+    if (result.isError === true || result.failed === true) return true;
+    if (result.error !== null && result.error !== undefined
+      && (typeof result.error !== "string" || result.error.trim().length > 0)) return true;
+    if (typeof result.status === "string"
+      && /^(?:fail(?:ed|ure)?|error|cancel(?:led|ed)?|timed[_ -]?out|timeout)$/i.test(result.status.trim())) return true;
+  }
+  return false;
+}
+
+function isMcpToolOperation(operation: MissionOperationRecord): boolean {
+  return operation.toolName === "mcp_tool_call" || operation.toolName.startsWith("mcp__");
 }
 
 export function missionOperationTrustedForVerification(operation: MissionOperationRecord): boolean {
@@ -48,6 +112,14 @@ export function missionOperationTrustedForVerification(operation: MissionOperati
     const nativeBaselineKind = windowsNativeBaselineKindForOperation(operation.toolName, operation.input);
     return nativeBaselineKind === null
       || windowsNativeBaselineOutputTrusted(nativeBaselineKind, operationOutputText(operation.output));
+  }
+  if (isMcpToolOperation(operation)) {
+    if (!operation.output || typeof operation.output !== "object" || Array.isArray(operation.output)) return false;
+    const record = operation.output as Record<string, unknown>;
+    if (record.status !== "completed" || record.error !== null) return false;
+    if (!record.result || typeof record.result !== "object" || Array.isArray(record.result)) return false;
+    const outputText = operationOutputText(operation.output);
+    return outputText.trim().length > 0 && durableToolFailureSignal(outputText) === null;
   }
   return true;
 }
