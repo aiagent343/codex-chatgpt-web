@@ -50,9 +50,11 @@ for (;;) {
           item: { id: "mcp-item-1", type: "mcpToolCall", server: "fixture_server", tool: "collect",
             arguments: {}, status: "inProgress", result: null, error: null } } });
         send({ id: 73, method: "mcpServer/elicitation/request", params: {
-          threadId: "app-thread-1", turnId: null, serverName: "fixture_server", mode: "form",
-          message: "Provide one note.", requestedSchema: { type: "object",
-            properties: { note: { type: "string", minLength: 1, maxLength: 30 } }, required: ["note"] },
+          threadId: "app-thread-1", turnId: "app-turn-1", serverName: "fixture_server", mode: "form",
+          message: "Allow the fixture_server MCP server to run tool \"collect\"?",
+          requestedSchema: { type: "object", properties: {} },
+          _meta: { codex_approval_kind: "mcp_tool_call", persist: ["session", "always"],
+            tool_description: "Collect one exact bounded note.", tool_params: {}, tool_params_display: [] },
         } });
         continue;
       }
@@ -108,8 +110,16 @@ for (;;) {
       send({ method: "turn/completed", params: { threadId: "app-thread-1",
         turn: { id: "app-turn-1", status: "completed", items: [], error: null } } });
     } else if (message.id === 73 && message.result?.action === "accept"
-      && message.result?.content?.note === "accepted-note") {
+      && Object.keys(message.result?.content ?? {}).length === 0) {
       send({ method: "serverRequest/resolved", params: { requestId: 73, threadId: "app-thread-1" } });
+      send({ id: 74, method: "mcpServer/elicitation/request", params: {
+        threadId: "app-thread-1", turnId: null, serverName: "fixture_server", mode: "form",
+        message: "Provide one note.", requestedSchema: { type: "object",
+          properties: { note: { type: "string", minLength: 1, maxLength: 30 } }, required: ["note"] },
+      } });
+    } else if (message.id === 74 && message.result?.action === "accept"
+      && message.result?.content?.note === "accepted-note") {
+      send({ method: "serverRequest/resolved", params: { requestId: 74, threadId: "app-thread-1" } });
       send({ method: "item/completed", params: { threadId: "app-thread-1", turnId: "app-turn-1",
         item: { id: "mcp-item-1", type: "mcpToolCall", server: "fixture_server", tool: "collect",
           arguments: {}, status: "completed", result: { content: [{ type: "text", text: "accepted" }] },
@@ -319,7 +329,8 @@ describe("production App Server execution authority", () => {
       if (approval.status !== "REQUESTED") return;
       deliveries.push(Promise.resolve().then(async () => {
         approvals.recordDecision({ approvalId: approval.id, conversationId: conversation.id,
-          decision: "accept", expectedVersion: approval.version, content: { note: "accepted-note" } });
+          decision: "accept", expectedVersion: approval.version,
+          content: approval.phase === "MCP_SERVER_FORM" ? { note: "accepted-note" } : undefined });
         await bridge.sendPending(approval.id, conversation.id);
       }));
     });
@@ -347,12 +358,19 @@ describe("production App Server execution authority", () => {
     unsubscribe();
     expect(result).toMatchObject({ exitCode: 0, cancelled: false, threadId: "app-thread-1" });
     expect(events.some(event => event.item?.type === "mcp_tool_call")).toBe(true);
-    expect(approvals.listPublic(conversation.id)).toEqual([expect.objectContaining({ kind: "MCP_ELICITATION",
-      decision: "APPROVED", responseState: "SENT", status: "RESOLVED", serverName: "fixture_server",
-      elicitationMode: "form", sessionCaching: false, sandboxExpansion: false })]);
+    const persisted = approvals.listPublic(conversation.id);
+    expect(persisted).toEqual([
+      expect.objectContaining({ kind: "MCP_TOOL_CALL", phase: "MCP_TOOL_PERMISSION", operationSequence: 1,
+        predecessorApprovalId: null, decision: "APPROVED", responseState: "SENT", status: "RESOLVED",
+        serverName: "fixture_server", sessionCaching: false, sandboxExpansion: false }),
+      expect.objectContaining({ kind: "MCP_ELICITATION", phase: "MCP_SERVER_FORM", operationSequence: 2,
+        predecessorApprovalId: persisted[0]!.id, decision: "APPROVED", responseState: "SENT",
+        status: "RESOLVED", serverName: "fixture_server", elicitationMode: "form",
+        sessionCaching: false, sandboxExpansion: false }),
+    ]);
     expect(repository.getOperation(operation.id)).toMatchObject({ status: "COMPLETED",
       observedEffect: { codexItemId: "mcp-item-1", mcpServerName: "fixture_server", mcpToolName: "collect" } });
-    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM approval_events").get()).toEqual({ count: 4 });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM approval_events").get()).toEqual({ count: 8 });
     database.close();
   });
 });

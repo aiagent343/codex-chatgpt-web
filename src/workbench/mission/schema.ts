@@ -1,4 +1,4 @@
-export const MISSION_SCHEMA_VERSION = 12;
+export const MISSION_SCHEMA_VERSION = 13;
 
 export const MISSION_SCHEMA = `
 CREATE TABLE IF NOT EXISTS missions (
@@ -101,11 +101,14 @@ CREATE TABLE IF NOT EXISTS approval_requests (
   mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
   step_id TEXT NOT NULL REFERENCES mission_steps(id) ON DELETE CASCADE,
   attempt_id TEXT NOT NULL REFERENCES mission_attempts(id) ON DELETE CASCADE,
-  operation_id TEXT NOT NULL UNIQUE REFERENCES mission_operations(id) ON DELETE CASCADE,
+  operation_id TEXT NOT NULL REFERENCES mission_operations(id) ON DELETE CASCADE,
+  operation_sequence INTEGER NOT NULL CHECK (operation_sequence > 0),
+  predecessor_approval_id TEXT REFERENCES approval_requests(id) ON DELETE CASCADE,
   request_identity_key TEXT NOT NULL UNIQUE,
   server_request_id_json TEXT NOT NULL,
   method TEXT NOT NULL CHECK (method IN ('item/commandExecution/requestApproval','item/fileChange/requestApproval','item/permissions/requestApproval','mcpServer/elicitation/request')),
-  kind TEXT NOT NULL CHECK (kind IN ('COMMAND','FILE_CHANGE','PERMISSIONS','MCP_ELICITATION')),
+  kind TEXT NOT NULL CHECK (kind IN ('COMMAND','FILE_CHANGE','PERMISSIONS','MCP_TOOL_CALL','MCP_ELICITATION')),
+  phase TEXT NOT NULL CHECK (phase IN ('TOOL_EXECUTION','MCP_TOOL_PERMISSION','MCP_SERVER_FORM')),
   status TEXT NOT NULL CHECK (status IN ('REQUESTED','DECIDED','RESOLVED')),
   decision TEXT NOT NULL CHECK (decision IN ('PENDING','APPROVED','DECLINED','CANCELLED','TIMED_OUT')),
   response_state TEXT NOT NULL CHECK (response_state IN ('NONE','PENDING','SENT','UNKNOWN')),
@@ -137,7 +140,15 @@ CREATE TABLE IF NOT EXISTS approval_requests (
   CHECK ((response_state = 'SENT' AND response_sent_at IS NOT NULL)
     OR (response_state <> 'SENT' AND response_sent_at IS NULL)),
   CHECK ((status = 'RESOLVED' AND resolved_at IS NOT NULL)
-    OR (status <> 'RESOLVED' AND resolved_at IS NULL))
+    OR (status <> 'RESOLVED' AND resolved_at IS NULL)),
+  CHECK ((operation_sequence = 1 AND predecessor_approval_id IS NULL
+      AND phase IN ('TOOL_EXECUTION','MCP_TOOL_PERMISSION'))
+    OR (operation_sequence = 2 AND predecessor_approval_id IS NOT NULL AND phase = 'MCP_SERVER_FORM')),
+  CHECK ((kind IN ('COMMAND','FILE_CHANGE','PERMISSIONS') AND phase = 'TOOL_EXECUTION')
+    OR (kind = 'MCP_TOOL_CALL' AND phase = 'MCP_TOOL_PERMISSION')
+    OR (kind = 'MCP_ELICITATION' AND phase IN ('TOOL_EXECUTION','MCP_SERVER_FORM'))),
+  UNIQUE(operation_id, operation_sequence),
+  UNIQUE(operation_id, phase)
 );
 CREATE TABLE IF NOT EXISTS approval_events (
   id TEXT PRIMARY KEY,

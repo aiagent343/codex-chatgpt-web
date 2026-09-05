@@ -46,6 +46,30 @@ function fixture(options: { now?: Date; timeoutMs?: number; toolName?: string; o
     setNow(value: Date) { current = value; } };
 }
 
+function approveNativeMcpPermission(value: ReturnType<typeof fixture>, options: {
+  id: string | number; serverName?: string; toolName?: string;
+}) {
+  const serverName = options.serverName ?? "fixture_server";
+  const toolName = options.toolName ?? "collect";
+  const request = { id: options.id, method: "mcpServer/elicitation/request" as const, params: {
+    threadId: value.commandRequest.params.threadId, turnId: value.commandRequest.params.turnId,
+    serverName, mode: "form", message: `Allow the ${serverName} MCP server to run tool \"${toolName}\"?`,
+    requestedSchema: { type: "object", properties: {} },
+    _meta: { codex_approval_kind: "mcp_tool_call", persist: ["session", "always"],
+      tool_description: "Run one exact MCP tool call.", tool_params: {}, tool_params_display: [] },
+  } };
+  const approval = value.approvals.observeServerRequest(request, value.lineage);
+  value.approvals.recordDecision({ approvalId: approval.id, conversationId: approval.conversationId,
+    decision: "accept", expectedVersion: approval.version });
+  expect(value.approvals.responseEnvelope(approval.id)).toEqual({ id: options.id,
+    result: { action: "accept", content: {} } });
+  value.approvals.prepareResponseDelivery(approval.id);
+  value.approvals.markResponseSent(approval.id);
+  value.approvals.observeResolvedNotification({ requestId: options.id,
+    threadId: value.commandRequest.params.threadId });
+  return approval;
+}
+
 describe("persistent App Server Approval lifecycle", () => {
   test("crosses the App Server operation boundary exactly around one approved response", () => {
     const approved = fixture();
@@ -236,7 +260,7 @@ describe("persistent App Server Approval lifecycle", () => {
     const value = fixture({ toolName: "request_permissions", operationInput: {
       permissions: { fileSystem: { write: ["result.txt"] } },
     } });
-    expect(value.database.getMeta("approval_schema_version")).toBe("3");
+    expect(value.database.getMeta("approval_schema_version")).toBe("4");
     value.postTool.markAppServerExecution(value.context.mission.id, value.context.attempt.id,
       "execution-permissions-approved");
     const requestedPath = join(value.root, "requested-output");
@@ -328,6 +352,11 @@ describe("persistent App Server Approval lifecycle", () => {
     value.postTool.markAppServerExecution(value.context.mission.id, value.context.attempt.id, "execution-mcp-form");
     value.postTool.bindAppServerToolItem(value.context.mission.id, value.commandRequest.params.itemId, undefined,
       { mcpServerName: "fixture_server", mcpToolName: "collect" });
+    const native = approveNativeMcpPermission(value, { id: 0 });
+    expect(native).toMatchObject({ kind: "MCP_TOOL_CALL", phase: "MCP_TOOL_PERMISSION",
+      operationSequence: 1, predecessorApprovalId: null, risk: "MCP_TOOL_EXECUTION",
+      scope: "EXACT_REQUEST", sessionCaching: false, sandboxExpansion: false });
+    expect(value.repository.getOperation(value.operation.id)?.status).toBe("DISPATCHED");
     const mcpRequest = { id: 0, method: "mcpServer/elicitation/request" as const, params: {
       threadId: value.commandRequest.params.threadId, turnId: null, serverName: "fixture_server",
       mode: "form", message: "Provide one bounded note.", requestedSchema: {
@@ -338,7 +367,9 @@ describe("persistent App Server Approval lifecycle", () => {
       },
     } };
     const requested = value.approvals.observeServerRequest(mcpRequest, value.lineage);
+    expect(requested.id).not.toBe(native.id);
     expect(requested).toMatchObject({ kind: "MCP_ELICITATION", risk: "MCP_ELICITATION",
+      phase: "MCP_SERVER_FORM", operationSequence: 2, predecessorApprovalId: native.id,
       serverName: "fixture_server", elicitationMode: "form", elicitationMessage: "Provide one bounded note.",
       scope: "EXACT_REQUEST", sessionCaching: false, sandboxExpansion: false, status: "REQUESTED" });
     expect(() => value.repository.bindOperationExecution(value.operation.id,
@@ -362,6 +393,43 @@ describe("persistent App Server Approval lifecycle", () => {
     expect(value.postTool.settleAppServerToolItem(value.context.mission.id, value.commandRequest.params.itemId,
       "completed", { status: "completed", result: "accepted" },
       { mcpServerName: "fixture_server", mcpToolName: "collect" })).toMatchObject({ status: "COMPLETED" });
+    expect(value.database.sqlite.query(`SELECT operation_sequence,phase,COUNT(*) AS count
+      FROM approval_requests WHERE operation_id=? GROUP BY operation_sequence,phase ORDER BY operation_sequence`)
+      .all(value.operation.id)).toEqual([
+        { operation_sequence: 1, phase: "MCP_TOOL_PERMISSION", count: 1 },
+        { operation_sequence: 2, phase: "MCP_SERVER_FORM", count: 1 },
+      ]);
+    expect(value.database.sqlite.query("SELECT COUNT(*) AS count FROM approval_events WHERE conversation_id=?")
+      .get(value.lineage.conversationId)).toEqual({ count: 8 });
+    expect(value.database.deleteConversation(value.lineage.conversationId)).toBe(true);
+    expect(value.database.sqlite.query("SELECT COUNT(*) AS count FROM approval_requests").get()).toEqual({ count: 0 });
+    value.database.close();
+  });
+
+  test("rejects unrecognized or widened native MCP approval metadata before persistence", () => {
+    const value = fixture({ toolName: "mcp__fixture_server__collect",
+      operationInput: { server: "fixture_server", tool: "collect" } });
+    value.postTool.markAppServerExecution(value.context.mission.id, value.context.attempt.id,
+      "execution-mcp-meta-reject");
+    value.postTool.bindAppServerToolItem(value.context.mission.id, value.commandRequest.params.itemId, undefined,
+      { mcpServerName: "fixture_server", mcpToolName: "collect" });
+    const base = { id: "native-meta", method: "mcpServer/elicitation/request" as const, params: {
+      threadId: value.commandRequest.params.threadId, turnId: value.commandRequest.params.turnId,
+      serverName: "fixture_server", mode: "form", message: "Allow one MCP tool call?",
+      requestedSchema: { type: "object", properties: {} }, _meta: {
+        codex_approval_kind: "mcp_tool_call", persist: ["session", "always"],
+        tool_description: "Run one exact MCP tool call.", tool_params: {}, tool_params_display: [],
+      },
+    } };
+    expect(() => value.approvals.observeServerRequest({ ...base, id: "unknown-kind", params: { ...base.params,
+      _meta: { ...base.params._meta, codex_approval_kind: "session_grant" } } }, value.lineage))
+      .toThrow("discriminator is unsupported");
+    expect(() => value.approvals.observeServerRequest({ ...base, id: "widened-form", params: { ...base.params,
+      requestedSchema: { type: "object", properties: { note: { type: "string" } } } } }, value.lineage))
+      .toThrow("fixed empty form schema");
+    expect(() => value.approvals.observeServerRequest({ ...base, id: "bad-tool-params", params: { ...base.params,
+      _meta: { ...base.params._meta, tool_params: [] } } }, value.lineage)).toThrow("parameters are invalid");
+    expect(value.database.sqlite.query("SELECT COUNT(*) AS count FROM approval_requests").get()).toEqual({ count: 0 });
     value.database.close();
   });
 
@@ -377,7 +445,9 @@ describe("persistent App Server Approval lifecycle", () => {
       serverName: "fixture_server", mode: "form", message: "Confirm once.",
       requestedSchema: { type: "object", properties: { confirmed: { type: "boolean" } }, required: ["confirmed"] },
     } };
-    const approval = declined.approvals.observeServerRequest(request, declined.lineage);
+    expect(() => declined.approvals.observeServerRequest(request, declined.lineage))
+      .toThrow("requires one exact preceding native tool permission");
+    approveNativeMcpPermission(declined, { id: "mcp-native-decline" });
     expect(() => declined.approvals.observeServerRequest({ ...request, id: "mcp-request-2",
       params: { ...request.params, serverName: "other_server" } }, declined.lineage)).toThrow("server disagrees");
     expect(() => declined.approvals.observeServerRequest({ ...request, id: "mcp-request-3",
@@ -387,6 +457,7 @@ describe("persistent App Server Approval lifecycle", () => {
       params: { ...request.params, mode: "url", requestedSchema: undefined,
         elicitationId: "url-once", url: "https://example.invalid/authorize?token=secret" } }, declined.lineage))
       .toThrow("outside the implemented form slice");
+    const approval = declined.approvals.observeServerRequest(request, declined.lineage);
     declined.approvals.recordDecision({ approvalId: approval.id, conversationId: approval.conversationId,
       decision: "decline", expectedVersion: approval.version });
     expect(declined.approvals.responseEnvelope(approval.id)).toEqual({ id: request.id,
@@ -398,8 +469,11 @@ describe("persistent App Server Approval lifecycle", () => {
     const start = new Date();
     const timed = fixture({ now: start, timeoutMs: 1_000, toolName: "mcp__fixture_server__collect",
       operationInput: { server: "fixture_server", tool: "collect" } });
+    timed.postTool.markAppServerExecution(timed.context.mission.id, timed.context.attempt.id,
+      "execution-mcp-timeout");
     timed.postTool.bindAppServerToolItem(timed.context.mission.id, timed.commandRequest.params.itemId, undefined,
       { mcpServerName: "fixture_server", mcpToolName: "collect" });
+    approveNativeMcpPermission(timed, { id: "mcp-native-timeout" });
     const timedApproval = timed.approvals.observeServerRequest({ ...request, id: "mcp-timeout",
       params: { ...request.params, threadId: timed.commandRequest.params.threadId,
         turnId: timed.commandRequest.params.turnId } }, timed.lineage);
@@ -407,7 +481,40 @@ describe("persistent App Server Approval lifecycle", () => {
     timed.approvals.expireDue();
     expect(timed.approvals.responseEnvelope(timedApproval.id)).toEqual({ id: "mcp-timeout",
       result: { action: "cancel" } });
+    timed.approvals.prepareResponseDelivery(timedApproval.id);
+    timed.approvals.markResponseSent(timedApproval.id);
+    expect(timed.repository.getOperation(timed.operation.id)?.status).toBe("CANCELLED");
     timed.database.close();
+  });
+
+  test("native MCP permission decline is final and cannot open a server form", () => {
+    const value = fixture({ toolName: "mcp__fixture_server__collect",
+      operationInput: { server: "fixture_server", tool: "collect" } });
+    value.postTool.markAppServerExecution(value.context.mission.id, value.context.attempt.id,
+      "execution-mcp-native-decline");
+    value.postTool.bindAppServerToolItem(value.context.mission.id, value.commandRequest.params.itemId, undefined,
+      { mcpServerName: "fixture_server", mcpToolName: "collect" });
+    const nativeRequest = { id: "native-decline", method: "mcpServer/elicitation/request" as const, params: {
+      threadId: value.commandRequest.params.threadId, turnId: value.commandRequest.params.turnId,
+      serverName: "fixture_server", mode: "form", message: "Allow one MCP tool call?",
+      requestedSchema: { type: "object", properties: {} },
+      _meta: { codex_approval_kind: "mcp_tool_call", persist: ["session", "always"],
+        tool_description: "Run one exact MCP tool call.", tool_params: {}, tool_params_display: [] },
+    } };
+    const native = value.approvals.observeServerRequest(nativeRequest, value.lineage);
+    value.approvals.recordDecision({ approvalId: native.id, conversationId: native.conversationId,
+      decision: "decline", expectedVersion: native.version });
+    value.approvals.prepareResponseDelivery(native.id);
+    value.approvals.markResponseSent(native.id);
+    expect(value.repository.getOperation(value.operation.id)?.status).toBe("CANCELLED");
+    expect(() => value.approvals.observeServerRequest({ id: "form-after-decline",
+      method: "mcpServer/elicitation/request", params: {
+        threadId: value.commandRequest.params.threadId, turnId: null, serverName: "fixture_server",
+        mode: "form", message: "Provide one note.", requestedSchema: { type: "object",
+          properties: { note: { type: "string" } }, required: ["note"] },
+      } }, value.lineage)).toThrow("predecessor is not authoritatively approved");
+    expect(value.approvals.listPublic(value.lineage.conversationId)).toHaveLength(1);
+    value.database.close();
   });
 
   test("upgrades the pre-MCP Approval schema without changing existing rows or immutable events", () => {
@@ -419,15 +526,8 @@ describe("persistent App Server Approval lifecycle", () => {
     value.database.close();
 
     const legacy = new SqliteDatabase(value.databasePath, { strict: true });
-    const table = legacy.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='approval_requests'")
-      .get() as { sql: string };
     const eventTable = legacy.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='approval_events'")
       .get() as { sql: string };
-    const legacySql = table.sql
-      .replace(",'mcpServer/elicitation/request'", "")
-      .replace(",'MCP_ELICITATION'", "");
-    expect(legacySql).toContain("item/permissions/requestApproval");
-    expect(legacySql).not.toContain("mcpServer/elicitation/request");
     legacy.exec("PRAGMA foreign_keys=OFF");
     legacy.transaction(() => {
       legacy.exec(`
@@ -437,9 +537,59 @@ describe("persistent App Server Approval lifecycle", () => {
         DROP INDEX IF EXISTS idx_approval_events_conversation;
         ALTER TABLE approval_events RENAME TO approval_events_current_source;
         ALTER TABLE approval_requests RENAME TO approval_requests_current_source;
+        CREATE TABLE approval_requests (
+          id TEXT PRIMARY KEY,
+          conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+          mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+          step_id TEXT NOT NULL REFERENCES mission_steps(id) ON DELETE CASCADE,
+          attempt_id TEXT NOT NULL REFERENCES mission_attempts(id) ON DELETE CASCADE,
+          operation_id TEXT NOT NULL UNIQUE REFERENCES mission_operations(id) ON DELETE CASCADE,
+          request_identity_key TEXT NOT NULL UNIQUE,
+          server_request_id_json TEXT NOT NULL,
+          method TEXT NOT NULL CHECK (method IN ('item/commandExecution/requestApproval','item/fileChange/requestApproval','item/permissions/requestApproval','mcpServer/elicitation/request')),
+          kind TEXT NOT NULL CHECK (kind IN ('COMMAND','FILE_CHANGE','PERMISSIONS','MCP_ELICITATION')),
+          status TEXT NOT NULL CHECK (status IN ('REQUESTED','DECIDED','RESOLVED')),
+          decision TEXT NOT NULL CHECK (decision IN ('PENDING','APPROVED','DECLINED','CANCELLED','TIMED_OUT')),
+          response_state TEXT NOT NULL CHECK (response_state IN ('NONE','PENDING','SENT','UNKNOWN')),
+          app_server_thread_id TEXT NOT NULL,
+          app_server_turn_id TEXT NOT NULL,
+          app_server_item_id TEXT NOT NULL,
+          request_json TEXT NOT NULL,
+          request_hash TEXT NOT NULL,
+          operation_input_hash TEXT NOT NULL,
+          scope_json TEXT NOT NULL,
+          policy_json TEXT NOT NULL,
+          response_json TEXT,
+          response_hash TEXT,
+          decision_reason TEXT,
+          requested_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          decided_at TEXT,
+          response_sent_at TEXT,
+          resolved_at TEXT,
+          updated_at TEXT NOT NULL,
+          version INTEGER NOT NULL DEFAULT 1,
+          CHECK ((decision = 'PENDING' AND decided_at IS NULL AND response_json IS NULL AND response_hash IS NULL
+            AND response_state = 'NONE') OR (decision <> 'PENDING' AND decided_at IS NOT NULL
+            AND response_json IS NOT NULL AND response_hash IS NOT NULL AND response_state <> 'NONE')),
+          CHECK ((status = 'REQUESTED' AND decision = 'PENDING') OR status IN ('DECIDED','RESOLVED')),
+          CHECK ((response_state = 'SENT' AND response_sent_at IS NOT NULL)
+            OR (response_state <> 'SENT' AND response_sent_at IS NULL)),
+          CHECK ((status = 'RESOLVED' AND resolved_at IS NOT NULL)
+            OR (status <> 'RESOLVED' AND resolved_at IS NULL))
+        );
       `);
-      legacy.exec(legacySql);
-      legacy.exec("INSERT INTO approval_requests SELECT * FROM approval_requests_current_source");
+      legacy.exec(`INSERT INTO approval_requests(
+        id,conversation_id,mission_id,step_id,attempt_id,operation_id,request_identity_key,
+        server_request_id_json,method,kind,status,decision,response_state,app_server_thread_id,
+        app_server_turn_id,app_server_item_id,request_json,request_hash,operation_input_hash,scope_json,
+        policy_json,response_json,response_hash,decision_reason,requested_at,expires_at,decided_at,
+        response_sent_at,resolved_at,updated_at,version
+      ) SELECT id,conversation_id,mission_id,step_id,attempt_id,operation_id,request_identity_key,
+        server_request_id_json,method,kind,status,decision,response_state,app_server_thread_id,
+        app_server_turn_id,app_server_item_id,request_json,request_hash,operation_input_hash,scope_json,
+        policy_json,response_json,response_hash,decision_reason,requested_at,expires_at,decided_at,
+        response_sent_at,resolved_at,updated_at,version FROM approval_requests_current_source`);
       legacy.exec(eventTable.sql);
       legacy.exec("INSERT INTO approval_events SELECT * FROM approval_events_current_source");
       legacy.exec(`
@@ -456,11 +606,13 @@ describe("persistent App Server Approval lifecycle", () => {
     legacy.close();
 
     const upgraded = new WorkbenchDatabase(value.databasePath);
-    expect(upgraded.getMeta("approval_schema_version")).toBe("3");
+    expect(upgraded.getMeta("approval_schema_version")).toBe("4");
     expect((upgraded.sqlite.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='approval_requests'")
       .get() as { sql: string }).sql).toContain("mcpServer/elicitation/request");
-    expect(upgraded.sqlite.query("SELECT id,kind,status FROM approval_requests").all()).toEqual([{
-      id: requested.id, kind: "COMMAND", status: "REQUESTED",
+    expect(upgraded.sqlite.query(`SELECT id,kind,phase,operation_sequence,predecessor_approval_id,status
+      FROM approval_requests`).all()).toEqual([{
+      id: requested.id, kind: "COMMAND", phase: "TOOL_EXECUTION", operation_sequence: 1,
+      predecessor_approval_id: null, status: "REQUESTED",
     }]);
     expect(upgraded.sqlite.query("SELECT approval_id,event_type,sequence FROM approval_events").all()).toEqual([{
       approval_id: requested.id, event_type: "REQUESTED", sequence: 1,

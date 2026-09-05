@@ -228,10 +228,13 @@ describe("Workbench Approval HTTP and durable UI projection", () => {
     context.mission.fencingToken);
     repository.bindOperationExecution(operation.id, context.mission.fencingToken, { codexItemId: itemId,
       mcpServerName: "fixture_server", mcpToolName: "collect" });
-    const approval = handle.approvals.observeServerRequest({ id: 0,
-      method: "mcpServer/elicitation/request", params: { threadId, turnId: null, serverName: "fixture_server",
-        mode: "form", message: "Provide the release note.", requestedSchema: { type: "object",
-          properties: { note: { type: "string", minLength: 1, maxLength: 30 } }, required: ["note"] } } }, {
+    const native = handle.approvals.observeServerRequest({ id: "native-mcp-http",
+      method: "mcpServer/elicitation/request", params: { threadId, turnId, serverName: "fixture_server",
+        mode: "form", message: "Allow fixture_server to run collect?",
+        requestedSchema: { type: "object", properties: {} }, _meta: {
+          codex_approval_kind: "mcp_tool_call", persist: ["session", "always"],
+          tool_description: "Collect one exact bounded note.", tool_params: {}, tool_params_display: [],
+        } } }, {
       conversationId: conversation.id, missionId: context.mission.id, stepId: context.step.id,
       attemptId: context.attempt.id, operationId: operation.id,
     });
@@ -239,12 +242,39 @@ describe("Workbench Approval HTTP and durable UI projection", () => {
     const html = await rootResponse.text();
     const cookie = rootResponse.headers.get("set-cookie")!.split(";", 1)[0]!;
     const csrf = /name="workbench-csrf" content="([^"]+)"/.exec(html)![1]!;
+    const nativeRead = await (await fetch(`${handle.url}/api/conversations/${conversation.id}`,
+      { headers: new Headers({ cookie }) })).json();
+    expect(nativeRead.approvals).toEqual([expect.objectContaining({ id: native.id, kind: "MCP_TOOL_CALL",
+      phase: "MCP_TOOL_PERMISSION", operationSequence: 1, predecessorApprovalId: null,
+      serverName: "fixture_server", sessionCaching: false, sandboxExpansion: false })]);
+    const nativeResponse = await fetch(
+      `${handle.url}/api/conversations/${conversation.id}/approvals/${native.id}/decisions`, {
+        method: "POST", headers: new Headers({ cookie, origin: handle.url, "x-workbench-csrf": csrf,
+          "content-type": "application/json" }),
+        body: JSON.stringify({ decision: "accept", expectedVersion: native.version }),
+      });
+    expect(nativeResponse.status).toBe(200);
+    expect(delivered).toEqual([{ id: "native-mcp-http", result: { action: "accept", content: {} } }]);
+    handle.approvals.observeResolvedNotification({ requestId: "native-mcp-http", threadId });
+    expect(repository.getOperation(operation.id)?.status).toBe("DISPATCHED");
+    const approval = handle.approvals.observeServerRequest({ id: 0,
+      method: "mcpServer/elicitation/request", params: { threadId, turnId: null, serverName: "fixture_server",
+        mode: "form", message: "Provide the release note.", requestedSchema: { type: "object",
+          properties: { note: { type: "string", minLength: 1, maxLength: 30 } }, required: ["note"] } } }, {
+      conversationId: conversation.id, missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id, operationId: operation.id,
+    });
     const read = await (await fetch(`${handle.url}/api/conversations/${conversation.id}`,
       { headers: new Headers({ cookie }) })).json();
-    expect(read.approvals).toEqual([expect.objectContaining({ id: approval.id, kind: "MCP_ELICITATION",
-      serverName: "fixture_server", elicitationMode: "form", elicitationMessage: "Provide the release note.",
-      requestedSchema: { type: "object", properties: { note: { type: "string", minLength: 1, maxLength: 30 } },
-        required: ["note"] }, sessionCaching: false, sandboxExpansion: false })]);
+    expect(read.approvals).toEqual([
+      expect.objectContaining({ id: native.id, kind: "MCP_TOOL_CALL", phase: "MCP_TOOL_PERMISSION",
+        operationSequence: 1, predecessorApprovalId: null }),
+      expect.objectContaining({ id: approval.id, kind: "MCP_ELICITATION", phase: "MCP_SERVER_FORM",
+        operationSequence: 2, predecessorApprovalId: native.id, serverName: "fixture_server",
+        elicitationMode: "form", elicitationMessage: "Provide the release note.",
+        requestedSchema: { type: "object", properties: { note: { type: "string", minLength: 1, maxLength: 30 } },
+          required: ["note"] }, sessionCaching: false, sandboxExpansion: false }),
+    ]);
     const streamResponse = await fetch(`${handle.url}/api/conversations/${conversation.id}/events`,
       { headers: new Headers({ cookie }) });
     const streamReader = streamResponse.body!.getReader();
@@ -254,7 +284,8 @@ describe("Workbench Approval HTTP and durable UI projection", () => {
     await streamReader.cancel();
     const appAsset = await (await fetch(`${handle.url}/assets/app.js`,
       { headers: new Headers({ cookie }) })).text();
-    expect(appAsset).toContain("MCP 信息请求");
+    expect(appAsset).toContain("MCP 工具执行许可");
+    expect(appAsset).toContain("MCP 信息表单");
     expect(appAsset).toContain("approval-elicitation-input");
     const invalid = await fetch(
       `${handle.url}/api/conversations/${conversation.id}/approvals/${approval.id}/decisions`, {
@@ -263,7 +294,7 @@ describe("Workbench Approval HTTP and durable UI projection", () => {
         body: JSON.stringify({ decision: "accept", expectedVersion: approval.version, content: { note: "" } }),
       });
     expect(invalid.status).toBe(400);
-    expect(delivered).toEqual([]);
+    expect(delivered).toHaveLength(1);
     const response = await fetch(
       `${handle.url}/api/conversations/${conversation.id}/approvals/${approval.id}/decisions`, {
         method: "POST", headers: new Headers({ cookie, origin: handle.url, "x-workbench-csrf": csrf,
@@ -272,9 +303,15 @@ describe("Workbench Approval HTTP and durable UI projection", () => {
           content: { note: "release-ready" } }),
       });
     expect(response.status).toBe(200);
-    expect(delivered).toEqual([{ id: 0, result: { action: "accept", content: { note: "release-ready" } } }]);
+    expect(delivered).toEqual([
+      { id: "native-mcp-http", result: { action: "accept", content: {} } },
+      { id: 0, result: { action: "accept", content: { note: "release-ready" } } },
+    ]);
     handle.approvals.observeResolvedNotification({ requestId: 0, threadId });
-    expect(handle.approvals.listPublic(conversation.id)).toEqual([expect.objectContaining({ status: "RESOLVED" })]);
+    expect(handle.approvals.listPublic(conversation.id)).toEqual([
+      expect.objectContaining({ status: "RESOLVED", phase: "MCP_TOOL_PERMISSION" }),
+      expect.objectContaining({ status: "RESOLVED", phase: "MCP_SERVER_FORM" }),
+    ]);
     expect(repository.getOperation(operation.id)?.status).toBe("DISPATCHED");
     expect(handle.health()).toMatchObject({ pendingApprovals: 0, unresolvedApprovals: 0,
       unknownApprovalResponses: 0 });

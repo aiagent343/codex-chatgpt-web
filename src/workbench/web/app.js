@@ -201,19 +201,22 @@ function renderApprovals() {
     const title = document.createElement("strong");
     title.textContent = approval.kind === "COMMAND" ? "命令执行授权"
       : approval.kind === "FILE_CHANGE" ? "文件修改授权"
-        : approval.kind === "PERMISSIONS" ? "附加权限授权" : "MCP 信息请求";
+        : approval.kind === "PERMISSIONS" ? "附加权限授权"
+          : approval.kind === "MCP_TOOL_CALL" ? "MCP 工具执行许可" : "MCP 信息表单";
     const detail = document.createElement("div");
     detail.className = "approval-detail";
     detail.textContent = approval.command || approval.grantRoot || approval.permissionSummary
       || (approval.serverName && `${approval.serverName} · ${approval.elicitationMessage || approval.elicitationMode}`)
       || approval.cwd || "仅限当前请求";
     const meta = document.createElement("small");
-    meta.textContent = approval.status === "REQUESTED" ? `等待你的决定 · ${approval.risk} · 仅批准本次请求`
+    meta.textContent = approval.status === "REQUESTED"
+      ? `等待你的决定 · ${approval.phase || approval.risk} · 仅批准本次请求`
       : `${approval.decision} · ${approval.responseState}`;
     item.append(title, detail, meta);
     if (approval.status === "REQUESTED") {
       let elicitationInput = null;
-      if (approval.kind === "MCP_ELICITATION" && approval.elicitationMode !== "url") {
+      if (approval.kind === "MCP_ELICITATION" && approval.phase === "MCP_SERVER_FORM"
+        && approval.elicitationMode !== "url") {
         elicitationInput = document.createElement("textarea");
         elicitationInput.className = "approval-elicitation-input";
         elicitationInput.rows = 4;
@@ -234,6 +237,7 @@ function renderApprovals() {
           try {
             let content;
             if (decision === "accept" && approval.kind === "MCP_ELICITATION"
+              && approval.phase === "MCP_SERVER_FORM"
               && approval.elicitationMode !== "url") {
               try { content = JSON.parse(elicitationInput?.value || ""); }
               catch { throw new Error("请填写有效的 JSON 表单内容"); }

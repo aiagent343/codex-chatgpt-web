@@ -14,7 +14,9 @@ export function assertOperationApprovalReady(database: WorkbenchDatabase, operat
       AND datetime(tl.lease_expires_at)>datetime(?) THEN 1 ELSE 0 END AS thread_lease_active
     FROM approval_requests ar JOIN missions m ON m.id=ar.mission_id
     JOIN mission_attempts ma ON ma.id=ar.attempt_id
-    LEFT JOIN mission_thread_leases tl ON tl.mission_id=m.id WHERE ar.operation_id=?`)
+    LEFT JOIN mission_thread_leases tl ON tl.mission_id=m.id
+    WHERE ar.operation_id=? AND ar.phase<>'MCP_SERVER_FORM'
+    ORDER BY ar.operation_sequence LIMIT 1`)
     .get(now, now, operationId) as { decision: string; response_state: string; request_id: string | null;
       mission_lease_active: number; thread_lease_active: number } | null;
   if (!row) {

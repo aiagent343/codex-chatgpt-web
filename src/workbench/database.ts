@@ -549,12 +549,20 @@ export class WorkbenchDatabase {
     const row = this.sqlite.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='approval_requests'")
       .get() as { sql: string } | null;
     if (!row) return;
-    if (row.sql.includes("mcpServer/elicitation/request")) {
-      this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('approval_schema_version', '3')").run();
+    const columns = new Set((this.sqlite.query("PRAGMA table_info(approval_requests)").all() as Array<{ name: string }>)
+      .map(column => column.name));
+    if (columns.has("operation_sequence") && columns.has("predecessor_approval_id") && columns.has("phase")) {
+      this.sqlite.exec(`CREATE INDEX IF NOT EXISTS idx_approval_requests_operation_sequence
+        ON approval_requests(operation_id, operation_sequence)`);
+      this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('approval_schema_version', '4')").run();
       return;
     }
     this.sqlite.exec(`
       DROP TRIGGER IF EXISTS trg_approval_events_immutable_update;
+      DROP INDEX IF EXISTS idx_approval_requests_conversation;
+      DROP INDEX IF EXISTS idx_approval_requests_mission_status;
+      DROP INDEX IF EXISTS idx_approval_requests_operation_sequence;
+      DROP INDEX IF EXISTS idx_approval_events_conversation;
       ALTER TABLE approval_events RENAME TO approval_events_permissions_upgrade;
       ALTER TABLE approval_requests RENAME TO approval_requests_permissions_upgrade;
       CREATE TABLE approval_requests (
@@ -563,11 +571,14 @@ export class WorkbenchDatabase {
         mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
         step_id TEXT NOT NULL REFERENCES mission_steps(id) ON DELETE CASCADE,
         attempt_id TEXT NOT NULL REFERENCES mission_attempts(id) ON DELETE CASCADE,
-        operation_id TEXT NOT NULL UNIQUE REFERENCES mission_operations(id) ON DELETE CASCADE,
+        operation_id TEXT NOT NULL REFERENCES mission_operations(id) ON DELETE CASCADE,
+        operation_sequence INTEGER NOT NULL CHECK (operation_sequence > 0),
+        predecessor_approval_id TEXT REFERENCES approval_requests(id) ON DELETE CASCADE,
         request_identity_key TEXT NOT NULL UNIQUE,
         server_request_id_json TEXT NOT NULL,
         method TEXT NOT NULL CHECK (method IN ('item/commandExecution/requestApproval','item/fileChange/requestApproval','item/permissions/requestApproval','mcpServer/elicitation/request')),
-        kind TEXT NOT NULL CHECK (kind IN ('COMMAND','FILE_CHANGE','PERMISSIONS','MCP_ELICITATION')),
+        kind TEXT NOT NULL CHECK (kind IN ('COMMAND','FILE_CHANGE','PERMISSIONS','MCP_TOOL_CALL','MCP_ELICITATION')),
+        phase TEXT NOT NULL CHECK (phase IN ('TOOL_EXECUTION','MCP_TOOL_PERMISSION','MCP_SERVER_FORM')),
         status TEXT NOT NULL CHECK (status IN ('REQUESTED','DECIDED','RESOLVED')),
         decision TEXT NOT NULL CHECK (decision IN ('PENDING','APPROVED','DECLINED','CANCELLED','TIMED_OUT')),
         response_state TEXT NOT NULL CHECK (response_state IN ('NONE','PENDING','SENT','UNKNOWN')),
@@ -596,9 +607,28 @@ export class WorkbenchDatabase {
         CHECK ((response_state = 'SENT' AND response_sent_at IS NOT NULL)
           OR (response_state <> 'SENT' AND response_sent_at IS NULL)),
         CHECK ((status = 'RESOLVED' AND resolved_at IS NOT NULL)
-          OR (status <> 'RESOLVED' AND resolved_at IS NULL))
+          OR (status <> 'RESOLVED' AND resolved_at IS NULL)),
+        CHECK ((operation_sequence = 1 AND predecessor_approval_id IS NULL
+            AND phase IN ('TOOL_EXECUTION','MCP_TOOL_PERMISSION'))
+          OR (operation_sequence = 2 AND predecessor_approval_id IS NOT NULL AND phase = 'MCP_SERVER_FORM')),
+        CHECK ((kind IN ('COMMAND','FILE_CHANGE','PERMISSIONS') AND phase = 'TOOL_EXECUTION')
+          OR (kind = 'MCP_TOOL_CALL' AND phase = 'MCP_TOOL_PERMISSION')
+          OR (kind = 'MCP_ELICITATION' AND phase IN ('TOOL_EXECUTION','MCP_SERVER_FORM'))),
+        UNIQUE(operation_id, operation_sequence),
+        UNIQUE(operation_id, phase)
       );
-      INSERT INTO approval_requests SELECT * FROM approval_requests_permissions_upgrade;
+      INSERT INTO approval_requests(
+        id,conversation_id,mission_id,step_id,attempt_id,operation_id,operation_sequence,predecessor_approval_id,
+        request_identity_key,server_request_id_json,method,kind,phase,status,decision,response_state,
+        app_server_thread_id,app_server_turn_id,app_server_item_id,request_json,request_hash,operation_input_hash,
+        scope_json,policy_json,response_json,response_hash,decision_reason,requested_at,expires_at,decided_at,
+        response_sent_at,resolved_at,updated_at,version
+      ) SELECT id,conversation_id,mission_id,step_id,attempt_id,operation_id,1,NULL,
+        request_identity_key,server_request_id_json,method,kind,'TOOL_EXECUTION',status,decision,response_state,
+        app_server_thread_id,app_server_turn_id,app_server_item_id,request_json,request_hash,operation_input_hash,
+        scope_json,policy_json,response_json,response_hash,decision_reason,requested_at,expires_at,decided_at,
+        response_sent_at,resolved_at,updated_at,version
+      FROM approval_requests_permissions_upgrade;
       CREATE TABLE approval_events (
         id TEXT PRIMARY KEY,
         approval_id TEXT NOT NULL REFERENCES approval_requests(id) ON DELETE CASCADE,
@@ -618,9 +648,10 @@ export class WorkbenchDatabase {
       BEGIN SELECT RAISE(ABORT, 'approval event is immutable'); END;
       CREATE INDEX idx_approval_requests_conversation ON approval_requests(conversation_id, requested_at);
       CREATE INDEX idx_approval_requests_mission_status ON approval_requests(mission_id, status, requested_at);
+      CREATE INDEX idx_approval_requests_operation_sequence ON approval_requests(operation_id, operation_sequence);
       CREATE INDEX idx_approval_events_conversation ON approval_events(conversation_id, created_at);
     `);
-    this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('approval_schema_version', '3')").run();
+    this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('approval_schema_version', '4')").run();
   }
 
   getMeta(key: string): string | null {
