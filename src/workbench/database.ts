@@ -100,7 +100,7 @@ interface ArtifactRow {
   id: string;
   conversation_id: string;
   turn_id: string;
-  type: "pptx" | "markdown";
+  type: "pptx" | "markdown" | "docx" | "pdf";
   filename: string;
   absolute_path: string;
   mime_type: string;
@@ -114,6 +114,7 @@ interface ArtifactRow {
   generator_version: string | null;
   parser: string | null;
   parser_version: string | null;
+  preview_json: string;
   source_attachment_ids_json: string;
   verification_status: ArtifactRecord["verificationStatus"];
   download_disposition: ArtifactRecord["downloadDisposition"];
@@ -240,7 +241,7 @@ CREATE TABLE IF NOT EXISTS artifacts (
   id TEXT PRIMARY KEY,
   conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
   turn_id TEXT NOT NULL,
-  type TEXT NOT NULL CHECK (type IN ('pptx','markdown')),
+  type TEXT NOT NULL CHECK (type IN ('pptx','markdown','docx','pdf')),
   filename TEXT NOT NULL,
   absolute_path TEXT NOT NULL,
   mime_type TEXT NOT NULL,
@@ -254,6 +255,7 @@ CREATE TABLE IF NOT EXISTS artifacts (
   generator_version TEXT,
   parser TEXT,
   parser_version TEXT,
+  preview_json TEXT NOT NULL DEFAULT 'null',
   source_attachment_ids_json TEXT NOT NULL DEFAULT '[]',
   verification_status TEXT NOT NULL DEFAULT 'pending' CHECK (verification_status IN ('pending','passed','failed')),
   download_disposition TEXT NOT NULL DEFAULT 'attachment' CHECK (download_disposition IN ('attachment','inline')),
@@ -370,6 +372,11 @@ function artifactFromRow(row: ArtifactRow): ArtifactRecord {
   if (!lineage || typeof lineage !== "object" || Array.isArray(lineage)) {
     throw new Error(`Artifact ${row.id} has invalid lineage`);
   }
+  let preview: ArtifactRecord["preview"] = null;
+  try {
+    const parsed = JSON.parse(row.preview_json) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) preview = parsed as ArtifactRecord["preview"];
+  } catch {}
   return {
     id: row.id,
     conversationId: row.conversation_id,
@@ -388,6 +395,7 @@ function artifactFromRow(row: ArtifactRow): ArtifactRecord {
     generatorVersion: row.generator_version,
     parser: row.parser,
     parserVersion: row.parser_version,
+    preview,
     sourceAttachmentIds,
     verificationStatus: row.verification_status,
     downloadDisposition: row.download_disposition,
@@ -493,9 +501,12 @@ export class WorkbenchDatabase {
     const columns = new Set((this.sqlite.query("PRAGMA table_info(artifacts)").all() as Array<{ name: string }>)
       .map(column => column.name));
     const requiredColumns = ["managed_storage_id", "generator", "generator_version", "parser", "parser_version",
-      "source_attachment_ids_json", "verification_status", "download_disposition", "lineage_json"];
-    if (row.sql.includes("'markdown'") && row.sql.includes("'verifying'") && row.sql.includes("'removed'")
-      && requiredColumns.every(column => columns.has(column))) return;
+      "preview_json", "source_attachment_ids_json", "verification_status", "download_disposition", "lineage_json"];
+    if (row.sql.includes("'docx'") && row.sql.includes("'pdf'") && row.sql.includes("'verifying'") && row.sql.includes("'removed'")
+      && requiredColumns.every(column => columns.has(column))) {
+      this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('artifact_schema_version', '3')").run();
+      return;
+    }
     const value = (column: string, fallback: string): string => columns.has(column) ? column : fallback;
     this.sqlite.transaction(() => {
       this.sqlite.exec(`
@@ -503,7 +514,7 @@ export class WorkbenchDatabase {
           id TEXT PRIMARY KEY,
           conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
           turn_id TEXT NOT NULL,
-          type TEXT NOT NULL CHECK (type IN ('pptx','markdown')),
+          type TEXT NOT NULL CHECK (type IN ('pptx','markdown','docx','pdf')),
           filename TEXT NOT NULL,
           absolute_path TEXT NOT NULL,
           mime_type TEXT NOT NULL,
@@ -517,10 +528,12 @@ export class WorkbenchDatabase {
           generator_version TEXT,
           parser TEXT,
           parser_version TEXT,
+          preview_json TEXT NOT NULL DEFAULT 'null',
           source_attachment_ids_json TEXT NOT NULL DEFAULT '[]',
           verification_status TEXT NOT NULL DEFAULT 'pending' CHECK (verification_status IN ('pending','passed','failed')),
           download_disposition TEXT NOT NULL DEFAULT 'attachment' CHECK (download_disposition IN ('attachment','inline')),
           lineage_json TEXT NOT NULL DEFAULT '{}',
+          exact_source_key TEXT,
           error TEXT,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
@@ -529,8 +542,8 @@ export class WorkbenchDatabase {
         INSERT INTO artifacts_ledger_upgrade(
           id, conversation_id, turn_id, type, filename, absolute_path, mime_type, size_bytes, sha256, status,
           backend, slide_count, managed_storage_id, generator, generator_version, parser, parser_version,
-          source_attachment_ids_json, verification_status, download_disposition, lineage_json,
-          error, created_at, updated_at
+          preview_json, source_attachment_ids_json, verification_status, download_disposition, lineage_json,
+          exact_source_key, error, created_at, updated_at
         ) SELECT
           id, conversation_id, turn_id, type, filename, absolute_path, mime_type, size_bytes, sha256, status,
           backend, slide_count,
@@ -539,17 +552,18 @@ export class WorkbenchDatabase {
           ${value("generator_version", "NULL")},
           ${value("parser", "CASE type WHEN 'markdown' THEN 'architecture-markdown' ELSE 'presentation-markdown' END")},
           ${value("parser_version", "'1'")},
+          ${value("preview_json", "'null'")},
           ${value("source_attachment_ids_json", "'[]'")},
           ${value("verification_status", "CASE status WHEN 'ready' THEN 'passed' WHEN 'failed' THEN 'failed' ELSE 'pending' END")},
           ${value("download_disposition", "'attachment'")},
           ${value("lineage_json", "json_object('conversationId', conversation_id, 'turnId', turn_id)")},
-          error, created_at, updated_at
+          ${value("exact_source_key", "NULL")}, error, created_at, updated_at
         FROM artifacts;
         DROP TABLE artifacts;
         ALTER TABLE artifacts_ledger_upgrade RENAME TO artifacts;
         CREATE INDEX idx_artifacts_conversation ON artifacts(conversation_id, created_at);
       `);
-      this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('artifact_schema_version', '2')").run();
+      this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('artifact_schema_version', '3')").run();
     })();
   }
 
@@ -1059,7 +1073,7 @@ export class WorkbenchDatabase {
     id: string;
     conversationId: string;
     turnId: string;
-    type: "pptx" | "markdown";
+    type: "pptx" | "markdown" | "docx" | "pdf";
     filename: string;
     absolutePath: string;
     mimeType: string;
@@ -1076,16 +1090,17 @@ export class WorkbenchDatabase {
   }): ArtifactRecord {
     const createdAt = input.createdAt ?? now();
     const managedStorageId = input.managedStorageId ?? `artifact/${input.conversationId}/${input.id}`;
-    const parser = input.parser ?? (input.type === "markdown" ? "architecture-markdown" : "presentation-markdown");
+    const parser = input.parser ?? (input.type === "markdown" ? "architecture-markdown"
+      : input.type === "pptx" ? "presentation-markdown" : "structured-document-markdown");
     const parserVersion = input.parserVersion ?? "1";
     const lineage = input.lineage ?? { conversationId: input.conversationId, turnId: input.turnId };
     this.sqlite.query(`
       INSERT INTO artifacts(
         id, conversation_id, turn_id, type, filename, absolute_path, mime_type,
-        status, managed_storage_id, generator, generator_version, parser, parser_version,
+        status, managed_storage_id, generator, generator_version, parser, parser_version, preview_json,
         source_attachment_ids_json, verification_status, download_disposition, lineage_json,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'generating', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'generating', ?, ?, ?, ?, ?, 'null', ?, ?, ?, ?, ?, ?)
     `).run(input.id, input.conversationId, input.turnId, input.type, input.filename,
       input.absolutePath, input.mimeType, managedStorageId, input.generator ?? null, input.generatorVersion ?? null,
       parser, parserVersion, JSON.stringify(input.sourceAttachmentIds ?? []), input.verificationStatus ?? "pending",
@@ -1106,6 +1121,7 @@ export class WorkbenchDatabase {
     generatorVersion?: string | null;
     parser?: string | null;
     parserVersion?: string | null;
+    preview?: ArtifactRecord["preview"];
     sourceAttachmentIds?: string[];
     verificationStatus?: ArtifactRecord["verificationStatus"];
     downloadDisposition?: ArtifactRecord["downloadDisposition"];
@@ -1125,6 +1141,7 @@ export class WorkbenchDatabase {
     if (fields.generatorVersion !== undefined) entries.push(["generator_version", fields.generatorVersion]);
     if (fields.parser !== undefined) entries.push(["parser", fields.parser]);
     if (fields.parserVersion !== undefined) entries.push(["parser_version", fields.parserVersion]);
+    if (fields.preview !== undefined) entries.push(["preview_json", JSON.stringify(fields.preview)]);
     if (fields.sourceAttachmentIds !== undefined) entries.push(["source_attachment_ids_json", JSON.stringify(fields.sourceAttachmentIds)]);
     if (fields.verificationStatus !== undefined) entries.push(["verification_status", fields.verificationStatus]);
     if (fields.downloadDisposition !== undefined) entries.push(["download_disposition", fields.downloadDisposition]);

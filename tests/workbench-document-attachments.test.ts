@@ -293,12 +293,16 @@ describe("P5 safe DOCX/PDF attachment foundation", () => {
     upgraded.close();
   });
 
-  test("rejects an unimplemented DOCX/PDF output contract before creating a Turn", async () => {
+  test("routes one canonical DOCX output and rejects conflicting output types before creating a Turn", async () => {
     const item = harness();
     let dispatches = 0;
-    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn() {
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn(options, emit) {
       dispatches += 1;
-      throw new Error("must not dispatch");
+      expect(options.artifactType).toBe("docx");
+      await emit({ type: "thread.started", thread_id: "019ff0ab-30ef-7220-af3d-2d5c0b09082e" });
+      await emit({ type: "item.completed", item: { id: "document", type: "agent_message",
+        text: "# 稳定文档\n\n## 结果\nDOCX 输出链已验证。" } });
+      return { exitCode: 0, threadId: "019ff0ab-30ef-7220-af3d-2d5c0b09082e", stderr: "", cancelled: false };
     } };
     const manager = new ConversationManager(item.database, runner, new WorkbenchLogger(join(item.root, "workbench.log")),
       new ArtifactService(item.database, join(item.root, "artifacts")));
@@ -308,15 +312,22 @@ describe("P5 safe DOCX/PDF attachment foundation", () => {
     expect(resolveUnsupportedDocumentArtifactType("请生成一份 DOCX 文档")).toBe("docx");
     expect(resolveUnsupportedDocumentArtifactType("Please create a PDF document")).toBe("pdf");
     expect(resolveUnsupportedDocumentArtifactType("Create DOCX and PDF copies")).toBe("docx");
+    await manager.submitTurn(item.conversation.id, "请生成一份 DOCX 文档");
+    for (let index = 0; index < 500 && manager.activeTurnCount(); index += 1) await Bun.sleep(10);
+    expect(item.database.listArtifacts(item.conversation.id)[0]).toMatchObject({ type: "docx", status: "ready",
+      mimeType: DOCX_MIME, parser: "safe-docx-ooxml", verificationStatus: "passed" });
+    expect(dispatches).toBe(1);
+
+    const messagesBeforeConflict = item.database.listMessages(item.conversation.id).length;
     try {
-      await manager.submitTurn(item.conversation.id, "请生成一份 DOCX 文档");
+      await manager.submitTurn(item.conversation.id, "Create DOCX and PDF copies");
       throw new Error("Expected WorkbenchError");
     } catch (error) {
       expect(error).toBeInstanceOf(WorkbenchError);
-      expect((error as WorkbenchError).code).toBe("unsupported_artifact_type");
+      expect((error as WorkbenchError).code).toBe("ambiguous_artifact_type");
     }
-    expect(item.database.listMessages(item.conversation.id)).toHaveLength(0);
-    expect(dispatches).toBe(0);
+    expect(item.database.listMessages(item.conversation.id)).toHaveLength(messagesBeforeConflict);
+    expect(dispatches).toBe(1);
     item.database.close();
   });
 });

@@ -5,10 +5,18 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArtifactResult } from "../artifacts/cli";
+import { validateDocumentArtifactBytes } from "../artifacts/document-verifier";
 import { assertArtifactPath, generatePptx, PPTX_MIME, validatePptx } from "../artifacts/pptx";
+import {
+  generateStructuredDocumentBytes,
+  isStructuredDocumentArtifactType,
+  parseStructuredDocument,
+  structuredDocumentFilename,
+} from "../artifacts/semantic-office-document";
 import { parsePresentationMarkdown, presentationFilename } from "../artifacts/semantic-presentation";
 import { architectureDocumentFilename, MARKDOWN_MIME, validateMarkdownArtifact } from "../artifacts/semantic-document";
 import type { ArtifactGenerationRequest, ArtifactGenerationResult, ArtifactType } from "../artifacts/types";
+import { DOCX_MIME, PDF_MIME, SAFE_DOCUMENT_PARSER_VERSION } from "../documents/safe-document";
 import type { ArtifactRecord, PublicArtifactRecord } from "./types";
 import { WorkbenchDatabase } from "./database";
 import type { MissionAcceptanceContract } from "./mission/acceptance";
@@ -50,8 +58,21 @@ function hasExplicitArtifactIntent(prompt: string, target: RegExp, actionPattern
 export function resolveArtifactRequestType(prompt: string): ArtifactType | null {
   const presentation = hasExplicitArtifactIntent(prompt, PRESENTATION_TARGET);
   const architectureDocument = hasExplicitArtifactIntent(prompt, ARCHITECTURE_DOCUMENT_TARGET);
-  if (presentation === architectureDocument) return null;
-  return presentation ? "pptx" : "markdown";
+  const docx = hasExplicitArtifactIntent(prompt, DOCX_TARGET, DOCUMENT_OUTPUT_ACTION);
+  const pdf = hasExplicitArtifactIntent(prompt, PDF_TARGET, DOCUMENT_OUTPUT_ACTION);
+  const requested = [presentation ? "pptx" : null, architectureDocument ? "markdown" : null,
+    docx ? "docx" : null, pdf ? "pdf" : null].filter((value): value is ArtifactType => value !== null);
+  return requested.length === 1 ? requested[0]! : null;
+}
+
+export function resolveArtifactRequestConflict(prompt: string): ArtifactType[] {
+  const requested = [
+    hasExplicitArtifactIntent(prompt, PRESENTATION_TARGET) ? "pptx" : null,
+    hasExplicitArtifactIntent(prompt, ARCHITECTURE_DOCUMENT_TARGET) ? "markdown" : null,
+    hasExplicitArtifactIntent(prompt, DOCX_TARGET, DOCUMENT_OUTPUT_ACTION) ? "docx" : null,
+    hasExplicitArtifactIntent(prompt, PDF_TARGET, DOCUMENT_OUTPUT_ACTION) ? "pdf" : null,
+  ].filter((value): value is ArtifactType => value !== null);
+  return requested.length > 1 ? requested : [];
 }
 
 export function resolveUnsupportedDocumentArtifactType(prompt: string): "docx" | "pdf" | null {
@@ -316,7 +337,7 @@ export class ArtifactService {
       try {
         const stats = lstatSync(absolutePath);
         if (!stats.isSymbolicLink() && stats.isFile()) {
-          if (record.generator === "exact-source-copy") {
+          if (record.generator === "exact-source-copy" || isStructuredDocumentArtifactType(record.type)) {
             try { this.fileBytes(record); }
             catch { invalidReadyArtifacts += 1; continue; }
           }
@@ -373,7 +394,11 @@ export class ArtifactService {
   }
 
   unsupportedDocumentRequestType(prompt: string): "docx" | "pdf" | null {
-    return resolveUnsupportedDocumentArtifactType(prompt);
+    return resolveArtifactRequestType(prompt) ? null : resolveUnsupportedDocumentArtifactType(prompt);
+  }
+
+  requestConflict(prompt: string): ArtifactType[] {
+    return resolveArtifactRequestConflict(prompt);
   }
 
   subscribe(conversationId: string, subscriber: ArtifactSubscriber): () => void {
@@ -418,7 +443,18 @@ export class ArtifactService {
       if (!failed) throw new Error("Artifact candidate changed while preparing its repair successor");
       this.publish(failed);
     }
-    return this.prepare(conversationId, turnId, type, sourceAttachmentIds);
+    const prepared = this.prepare(conversationId, turnId, type, sourceAttachmentIds);
+    if (previous) {
+      const lineage = {
+        ...this.database.getArtifact(prepared.artifactId)!.lineage,
+        revisionOfArtifactId: previous.id,
+        lineageRootArtifactId: previous.lineage.lineageRootArtifactId ?? previous.id,
+        revisionNumber: (previous.lineage.revisionNumber ?? 1) + 1,
+      };
+      const updated = this.database.updateArtifact(prepared.artifactId, { lineage }, ["generating"]);
+      if (!updated) throw new Error("Artifact repair lineage changed while it was prepared");
+    }
+    return prepared;
   }
 
   prepare(
@@ -440,9 +476,11 @@ export class ArtifactService {
       outputRoot: this.root,
     };
     const requestPath = join(this.requestRoot, `${turnId}.json`);
-    const specPath = join(this.requestRoot, `${turnId}.${type === "pptx" ? "presentation" : "architecture"}.md`);
+    const specKind = type === "pptx" ? "presentation" : type === "markdown" ? "architecture" : "document";
+    const specPath = join(this.requestRoot, `${turnId}.${specKind}.md`);
     writeFileSync(requestPath, `${JSON.stringify(request)}\n`, { encoding: "utf8", mode: 0o600 });
-    const plannedFilename = type === "pptx" ? "presentation.pptx" : "architecture-document.md";
+    const plannedFilename = type === "pptx" ? "presentation.pptx"
+      : type === "markdown" ? "architecture-document.md" : `document.${type}`;
     const planned = assertArtifactPath(this.root, join(this.root, conversationId, artifactId, plannedFilename));
     const record = this.database.createArtifact({
       id: artifactId,
@@ -451,8 +489,10 @@ export class ArtifactService {
       type,
       filename: plannedFilename,
       absolutePath: planned,
-      mimeType: type === "pptx" ? PPTX_MIME : MARKDOWN_MIME,
+      mimeType: type === "pptx" ? PPTX_MIME : type === "markdown" ? MARKDOWN_MIME
+        : type === "docx" ? DOCX_MIME : PDF_MIME,
       sourceAttachmentIds: authoritativeSourceIds,
+      lineage: { conversationId, turnId, lineageRootArtifactId: artifactId, revisionNumber: 1 },
     });
     this.publish(record);
     return { artifactId, type, requestPath, specPath, request };
@@ -523,6 +563,9 @@ export class ArtifactService {
       if (prepared.type === "markdown") {
         return this.finishMarkdownFromAssistant(prepared, assistantText, exactSourceBinding ?? null);
       }
+      if (isStructuredDocumentArtifactType(prepared.type)) {
+        return this.finishStructuredDocumentFromAssistant(prepared, assistantText);
+      }
       const extracted = extractPresentationEnvelope(assistantText, prepared.request.nonce);
       writeFileSync(prepared.specPath, `${extracted.markdown}\n`, { encoding: "utf8", mode: 0o600 });
       const spec = parsePresentationMarkdown(extracted.markdown);
@@ -555,6 +598,70 @@ export class ArtifactService {
         try { unlinkSync(generatedPath); } catch {}
       }
       if (verificationOwned) this.failActiveArtifact(prepared.artifactId, error);
+      throw error;
+    }
+  }
+
+  private finishStructuredDocumentFromAssistant(
+    prepared: PreparedArtifact,
+    assistantText: string,
+  ): { record: ArtifactRecord; displayText: string } {
+    if (!isStructuredDocumentArtifactType(prepared.type)) throw new Error("Structured document type is invalid");
+    const spec = parseStructuredDocument(assistantText);
+    const filename = structuredDocumentFilename(spec.title, prepared.type);
+    const directory = assertArtifactPath(this.root, join(this.root, prepared.request.conversationId, prepared.artifactId));
+    mkdirSync(directory, { recursive: true });
+    const rootReal = realpathSync(this.root);
+    const directoryReal = realpathSync(directory);
+    if (!lexicalChild(rootReal, directoryReal) || pathIdentity(directoryReal) !== pathIdentity(directory)) {
+      throw new Error("Document managed directory resolved through an unsafe path");
+    }
+    const absolutePath = assertArtifactPath(this.root, resolve(directory, filename));
+    const temporaryPath = assertArtifactPath(this.root, resolve(directory, `.${filename}.${prepared.request.nonce}.tmp`));
+    try {
+      const generatedBytes = Buffer.from(generateStructuredDocumentBytes(spec, prepared.type));
+      const generated = validateDocumentArtifactBytes({ bytes: generatedBytes, filename, type: prepared.type,
+        expectedSpec: spec });
+      writeFileSync(prepared.specPath, `${assistantText.replace(/\r\n?/g, "\n").trim()}\n`,
+        { encoding: "utf8", mode: 0o600 });
+      writeFileSync(temporaryPath, generatedBytes, { mode: 0o600, flag: "wx" });
+      const staged = readFileSync(temporaryPath);
+      if (!staged.equals(generatedBytes)) throw new Error("Document staged bytes do not match generator output");
+      renameSync(temporaryPath, absolutePath);
+      const stats = lstatSync(absolutePath);
+      if (!stats.isFile() || stats.isSymbolicLink() || pathIdentity(realpathSync(absolutePath)) !== pathIdentity(absolutePath)) {
+        throw new Error("Document managed output is not a regular owned file");
+      }
+      const managedBytes = readFileSync(absolutePath);
+      const readback = validateDocumentArtifactBytes({ bytes: managedBytes, filename, type: prepared.type,
+        expectedSpec: spec });
+      if (!managedBytes.equals(generatedBytes) || readback.sizeBytes !== generated.sizeBytes
+        || readback.sha256 !== generated.sha256
+        || JSON.stringify(readback.analysis.preview) !== JSON.stringify(generated.analysis.preview)) {
+        throw new Error("Document managed bytes or parser preview changed during registration");
+      }
+      const record = this.database.updateArtifact(prepared.artifactId, {
+        filename,
+        absolutePath,
+        sizeBytes: readback.sizeBytes,
+        sha256: readback.sha256,
+        status: "ready",
+        backend: `deterministic-${prepared.type}`,
+        generator: "structured-document",
+        generatorVersion: "1",
+        parser: readback.analysis.parser,
+        parserVersion: readback.analysis.parserVersion,
+        preview: readback.analysis.preview,
+        verificationStatus: "passed",
+        slideCount: null,
+        error: null,
+      }, ["verifying"]);
+      if (!record) throw new Error("Artifact verification lost its active registry state");
+      this.publish(record);
+      return { record, displayText: `${prepared.type.toUpperCase()} 文档已生成：${filename}` };
+    } catch (error) {
+      try { unlinkSync(temporaryPath); } catch {}
+      try { unlinkSync(absolutePath); } catch {}
       throw error;
     }
   }
@@ -780,11 +887,33 @@ export class ArtifactService {
   }
 
   fileBytes(record: ArtifactRecord): Uint8Array {
-    this.assertRegisteredPath(record);
+    try { this.assertRegisteredPath(record); }
+    catch {
+      const failed = this.database.updateArtifact(record.id, { status: "failed", verificationStatus: "failed",
+        error: "Artifact managed path escaped its registered owner." }, ["ready"]);
+      if (failed) this.publish(failed);
+      throw new Error("Artifact bytes failed registry path validation");
+    }
     if (record.status !== "ready" || !existsSync(record.absolutePath)) throw new Error("Artifact file is unavailable");
+    let unsafeManagedPath = false;
+    try {
+      const owner = dirname(record.absolutePath);
+      const stats = lstatSync(record.absolutePath);
+      unsafeManagedPath = !stats.isFile() || stats.isSymbolicLink()
+        || pathIdentity(realpathSync(record.absolutePath)) !== pathIdentity(record.absolutePath)
+        || pathIdentity(realpathSync(owner)) !== pathIdentity(owner)
+        || !lexicalChild(realpathSync(this.root), realpathSync(owner));
+    } catch { unsafeManagedPath = true; }
+    if (unsafeManagedPath) {
+      const failed = this.database.updateArtifact(record.id, { status: "failed", verificationStatus: "failed",
+        error: "Artifact managed path is missing or unsafe." }, ["ready"]);
+      if (failed) this.publish(failed);
+      throw new Error("Artifact bytes failed registry path validation");
+    }
     const bytes = readFileSync(record.absolutePath);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     let sourceMismatch = false;
+    let documentMismatch = false;
     if (record.generator === "exact-source-copy") {
       const conversation = this.database.getConversation(record.conversationId);
       const sourcePath = record.lineage.sourcePath;
@@ -810,7 +939,16 @@ export class ArtifactService {
         } catch { sourceMismatch = true; }
       }
     }
-    if (record.sizeBytes === null || record.sha256 === null || sourceMismatch
+    if (isStructuredDocumentArtifactType(record.type)) {
+      try {
+        const validated = validateDocumentArtifactBytes({ bytes, filename: record.filename, type: record.type });
+        documentMismatch = record.mimeType !== validated.analysis.mimeType
+          || record.parser !== validated.analysis.parser
+          || record.parserVersion !== SAFE_DOCUMENT_PARSER_VERSION
+          || JSON.stringify(record.preview) !== JSON.stringify(validated.analysis.preview);
+      } catch { documentMismatch = true; }
+    }
+    if (record.sizeBytes === null || record.sha256 === null || sourceMismatch || documentMismatch
       || bytes.byteLength !== record.sizeBytes || sha256 !== record.sha256) {
       try { unlinkSync(record.absolutePath); } catch {}
       const failed = this.database.updateArtifact(record.id, {
@@ -818,7 +956,8 @@ export class ArtifactService {
         verificationStatus: "failed",
         error: sourceMismatch
           ? "Artifact source, managed storage, and download binding no longer match."
-          : "Artifact download revalidation did not match the registered bytes.",
+          : documentMismatch ? "Document parser, MIME, preview, and managed bytes no longer match."
+            : "Artifact download revalidation did not match the registered bytes.",
       }, ["ready"]);
       if (failed) this.publish(failed);
       throw new Error("Artifact bytes failed registry revalidation");
@@ -897,8 +1036,8 @@ export class ArtifactService {
   private assertRegisteredPath(record: ArtifactRecord): void {
     const actual = assertArtifactPath(this.root, record.absolutePath);
     const owner = resolve(this.root, record.conversationId, record.id);
-    const validExtension = record.type === "pptx" ? actual.toLowerCase().endsWith(".pptx")
-      : record.type === "markdown" && actual.toLowerCase().endsWith(".md");
+    const extension = record.type === "pptx" ? ".pptx" : record.type === "markdown" ? ".md" : `.${record.type}`;
+    const validExtension = actual.toLowerCase().endsWith(extension);
     if (dirname(actual) !== owner || !validExtension) throw new Error("Artifact registry path is invalid");
   }
 }

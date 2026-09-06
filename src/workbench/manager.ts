@@ -467,12 +467,12 @@ export class ConversationManager {
     if (!prompt || prompt.length > MAX_PROMPT_CHARS) {
       throw new WorkbenchError(`Prompt must contain 1 to ${MAX_PROMPT_CHARS} characters`, 400, "invalid_prompt");
     }
-    const unsupportedDocumentType = this.artifacts?.unsupportedDocumentRequestType(prompt) ?? null;
-    if (unsupportedDocumentType) {
+    const artifactConflict = this.artifacts?.requestConflict(prompt) ?? [];
+    if (artifactConflict.length > 0) {
       throw new WorkbenchError(
-        `${unsupportedDocumentType.toUpperCase()} output is not available in the current installed release.`,
-        415,
-        "unsupported_artifact_type",
+        `The current request names multiple output artifact types (${artifactConflict.join(", ")}); select exactly one.`,
+        409,
+        "ambiguous_artifact_type",
       );
     }
     if (conversation.archived) throw new WorkbenchError("Unarchive this conversation before continuing", 409, "archived");

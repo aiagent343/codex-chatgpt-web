@@ -1,5 +1,33 @@
 export type ArtifactStatus = "generating" | "ready" | "failed";
-export type ArtifactType = "pptx" | "markdown";
+export type ArtifactType = "pptx" | "markdown" | "docx" | "pdf";
+
+export interface DocumentHeadingBlock {
+  kind: "heading";
+  level: 1 | 2 | 3 | 4 | 5 | 6;
+  text: string;
+}
+
+export interface DocumentParagraphBlock {
+  kind: "paragraph";
+  text: string;
+}
+
+export interface DocumentTableBlock {
+  kind: "table";
+  rows: string[][];
+}
+
+export interface DocumentPageBreakBlock {
+  kind: "page-break";
+}
+
+export type DocumentBlock = DocumentHeadingBlock | DocumentParagraphBlock | DocumentTableBlock | DocumentPageBreakBlock;
+
+/** One bounded semantic document model is the source for both DOCX and PDF materialization. */
+export interface StructuredDocumentSpec {
+  title: string;
+  blocks: DocumentBlock[];
+}
 
 export interface PresentationSlideSpec {
   title: string;

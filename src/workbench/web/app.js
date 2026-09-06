@@ -422,7 +422,7 @@ function messageElement(message, toolOutputs) {
     card.className = `artifact-card ${artifact.status}${artifact.status === "ready" && !artifact.exists ? " missing" : ""}`;
     const icon = document.createElement("div");
     icon.className = "artifact-icon";
-    icon.textContent = artifact.type === "markdown" ? "MD" : "PPTX";
+    icon.textContent = ({ markdown: "MD", pptx: "PPTX", docx: "DOCX", pdf: "PDF" })[artifact.type] || "FILE";
     const detail = document.createElement("div");
     detail.className = "artifact-detail";
     const name = document.createElement("div");
@@ -432,15 +432,21 @@ function messageElement(message, toolOutputs) {
     meta.className = "artifact-meta";
     const size = artifact.sizeBytes ? `${(artifact.sizeBytes / 1024).toFixed(1)} KB` : "";
     const slides = artifact.slideCount ? `${artifact.slideCount} 页` : "";
+    const pages = artifact.preview?.pageCount ? `${artifact.preview.pageCount} 页` : "";
+    const structure = artifact.preview
+      ? [`${artifact.preview.headingCount} 个标题`, `${artifact.preview.tableCount} 个表格`].join(" · ") : "";
     const sha = artifact.sha256 ? `SHA-256 ${artifact.sha256.slice(0, 12)}…` : "";
     const sources = artifact.sourceAttachmentIds?.length ? `${artifact.sourceAttachmentIds.length} 个来源附件` : "";
+    const generatingLabel = artifact.type === "markdown" ? "正在生成可下载架构文档…"
+      : artifact.type === "pptx" ? "正在生成可编辑演示文稿…"
+        : `正在生成并独立验证 ${String(artifact.type).toUpperCase()} 文档…`;
     meta.textContent = artifact.status === "generating"
-      ? [artifact.type === "markdown" ? "正在生成可下载架构文档…" : "正在生成可编辑演示文稿…", sources]
+      ? [generatingLabel, sources]
         .filter(Boolean).join(" · ")
       : artifact.status === "verifying" ? ["正在验证产物…", sources].filter(Boolean).join(" · ")
         : artifact.status === "removed" ? ["文件已移除；登记与哈希保留供审计", sources].filter(Boolean).join(" · ")
       : artifact.status === "failed" ? [artifact.error || "生成失败", sources].filter(Boolean).join(" · ")
-        : artifact.exists ? [slides, size, sha, sources].filter(Boolean).join(" · ") : "文件已被移动或删除";
+        : artifact.exists ? [slides || pages, structure, size, sha, sources].filter(Boolean).join(" · ") : "文件已被移动或删除";
     detail.append(name, meta);
     const actions = document.createElement("div");
     actions.className = "artifact-actions";

@@ -8,6 +8,7 @@ import { acceptanceTargetForRequirement, createAcceptanceContract, type Acceptan
 import type { ArtifactRecord } from "../types";
 import type { MissionRepository } from "./repository";
 import { validateMarkdownArtifact } from "../../artifacts/semantic-document";
+import { validateDocumentArtifactBytes } from "../../artifacts/document-verifier";
 import { isOperationTerminal } from "./types";
 import { resolveWindowsKnownFolder, type KnownFolderResolver } from "../known-folders";
 import {
@@ -807,6 +808,20 @@ export class MissionVerifier {
             try { validateMarkdownArtifact(readFileSync(artifact.absolutePath, "utf8")); return false; }
             catch { return true; }
           });
+          const invalidDocument = ready.some(artifact => {
+            if (artifact.type !== "docx" && artifact.type !== "pdf") return false;
+            try {
+              const stats = lstatSync(artifact.absolutePath);
+              if (!stats.isFile() || stats.isSymbolicLink()
+                || resolve(realpathSync(artifact.absolutePath)) !== resolve(artifact.absolutePath)) return true;
+              const validated = validateDocumentArtifactBytes({ bytes: readFileSync(artifact.absolutePath),
+                filename: artifact.filename, type: artifact.type });
+              return artifact.mimeType !== validated.analysis.mimeType
+                || artifact.parser !== validated.analysis.parser
+                || artifact.parserVersion !== validated.analysis.parserVersion
+                || JSON.stringify(artifact.preview) !== JSON.stringify(validated.analysis.preview);
+            } catch { return true; }
+          });
           const exactSourceFailures = ready.flatMap(artifact => {
             const failure = exactSourceArtifactFailure(this.repository, artifact);
             return failure ? [failure] : [];
@@ -820,6 +835,9 @@ export class MissionVerifier {
             gaps.push(gap(gaps.length + 1, requirement, "valid PPTX/ZIP signature", "invalid")); }
           else if (invalidMarkdown) { current = resultFor(requirement, "FAIL", "Markdown architecture structure is invalid", evidenceRefs);
             gaps.push(gap(gaps.length + 1, requirement, "valid architecture Markdown structure", "invalid")); }
+          else if (invalidDocument) { current = resultFor(requirement, "FAIL", "DOCX/PDF parser, MIME, or preview evidence is invalid", evidenceRefs);
+            gaps.push(gap(gaps.length + 1, requirement,
+              "independently parsed safe document with matching preview metadata", "invalid")); }
           else if (exactSourceFailures.length) {
             current = resultFor(requirement, "FAIL", exactSourceFailures[0]!, evidenceRefs);
             gaps.push(gap(gaps.length + 1, requirement,

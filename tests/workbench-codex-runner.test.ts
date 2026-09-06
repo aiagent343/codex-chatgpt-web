@@ -109,6 +109,19 @@ describe("Workbench Codex runner contract", () => {
     expect(prompt).toContain("不要用 shell 写文件");
   });
 
+  test("requests one Harness-owned structured DOCX/PDF semantic document without executable content", () => {
+    for (const artifactType of ["docx", "pdf"] as const) {
+      const prompt = artifactAwarePrompt({ ...base, prompt: `生成 ${artifactType.toUpperCase()} 文档并提供下载`,
+        artifactNonce: "a".repeat(43), artifactType });
+      expect(prompt).toContain(`${artifactType.toUpperCase()} 文档文件请求`);
+      expect(prompt).toContain("Browser ChatGPT 只负责生成文档语义内容");
+      expect(prompt).toContain("最终回答只返回一份完整 Markdown 语义文档");
+      expect(prompt).toContain("同一结构化语义模型确定性生成");
+      expect(prompt).toContain("不要嵌入 HTML、宏、脚本、外链对象或可执行内容");
+      expect(prompt).not.toContain("用 shell");
+    }
+  });
+
   test("keeps the exact R0C r6 required-tool contract ahead of Markdown Artifact heuristics", () => {
     const markdown = [
       "# 智罗盘AI R0C 可用版验收",

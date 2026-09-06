@@ -846,7 +846,7 @@ describe("Markdown architecture artifact generation", () => {
       downloadDisposition: "attachment",
       lineage: { conversationId, turnId },
     });
-    expect(database.getMeta("artifact_schema_version")).toBe("2");
+    expect(database.getMeta("artifact_schema_version")).toBe("3");
     expect(database.integrityCheck()).toBe("ok");
     database.close();
   });

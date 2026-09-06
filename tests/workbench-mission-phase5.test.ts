@@ -21,6 +21,7 @@ import { formatVerificationGap } from "../src/workbench/manager";
 import type { CodexJsonEvent, CodexRunner, RunTurnOptions } from "../src/workbench/types";
 import type { CodexParsedRequest } from "../src/types";
 import { windowsNativeBaselineCommand } from "../src/adapters/chatgpt-web/windows-native-baseline";
+import { ArtifactService } from "../src/workbench/artifacts";
 
 const roots: string[] = [];
 const databases: WorkbenchDatabase[] = [];
@@ -1070,6 +1071,27 @@ Deterministic and independent verification.
     expect(item.verifier.verifyDeterministic(mission.id, item.root).status).toBe("FAIL_RECOVERABLE");
     item.database.updateArtifact("second", { sourceAttachmentIds: ["source-attachment"] }, ["ready"]);
     expect(item.verifier.verifyDeterministic(mission.id, item.root).status).toBe("PASS");
+  });
+
+  test("DOCX/PDF acceptance reopens managed bytes and rejects tampered preview metadata", async () => {
+    for (const type of ["docx", "pdf"] as const) {
+      const item = fixture(`请生成一份 ${type.toUpperCase()} 文档并提供下载`);
+      const service = new ArtifactService(item.database, join(item.root, "artifacts"));
+      const prepared = service.prepare(item.conversation.id, randomUUID(), type);
+      const completed = await service.finishFromAssistant(prepared, `# 稳定性报告
+
+## 结论
+Codex Harness 保持唯一语义 Agent。
+
+## 验收
+受管文件必须由独立解析器重新打开。`);
+      expect(item.verifier.verifyDeterministic(item.context.mission.id, item.root).status).toBe("PASS");
+      item.database.sqlite.query("UPDATE artifacts SET preview_json = ? WHERE id = ?")
+        .run(JSON.stringify({ ...completed.record.preview, pageCount: 99 }), completed.record.id);
+      const failed = item.verifier.verifyDeterministic(item.context.mission.id, item.root);
+      expect(failed.status).toBe("FAIL_RECOVERABLE");
+      expect(failed.gaps.some(value => value.actual === "invalid")).toBe(true);
+    }
   });
 
   test("exact-source Artifact ready gate binds source bytes, managed bytes, target, and trusted file operation", () => {

@@ -137,13 +137,16 @@ export interface ArtifactLineage {
   sourceFilename?: string | null;
   sourceSizeBytes?: number | null;
   sourceSha256?: string | null;
+  revisionOfArtifactId?: string | null;
+  lineageRootArtifactId?: string | null;
+  revisionNumber?: number | null;
 }
 
 export interface ArtifactRecord {
   id: string;
   conversationId: string;
   turnId: string;
-  type: "pptx" | "markdown";
+  type: "pptx" | "markdown" | "docx" | "pdf";
   filename: string;
   absolutePath: string;
   mimeType: string;
@@ -157,6 +160,7 @@ export interface ArtifactRecord {
   generatorVersion: string | null;
   parser: string | null;
   parserVersion: string | null;
+  preview: SafeDocumentPreview | null;
   sourceAttachmentIds: string[];
   verificationStatus: ArtifactVerificationStatus;
   downloadDisposition: ArtifactDownloadDisposition;
@@ -252,7 +256,7 @@ export interface RunTurnOptions {
   effort: string;
   threadId?: string;
   artifactNonce?: string;
-  artifactType?: "pptx" | "markdown";
+  artifactType?: "pptx" | "markdown" | "docx" | "pdf";
   /** Authoritative original Mission goal used when Artifact routing wraps a repair prompt. */
   artifactContractPrompt?: string;
   /** Per-run native Codex compaction threshold for bounded same-thread continuity turns. */

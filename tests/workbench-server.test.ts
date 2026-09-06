@@ -11,7 +11,7 @@ import { MissionRepository } from "../src/workbench/mission/repository";
 import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
 import type { CodexRunner } from "../src/workbench/types";
 import { missionSnapshotIsNewer } from "../src/workbench/web/mission-state.js";
-import { PDF_MIME } from "../src/documents/safe-document";
+import { DOCX_MIME, PDF_MIME } from "../src/documents/safe-document";
 
 const handles: WorkbenchServerHandle[] = [];
 const paths: string[] = [];
@@ -388,6 +388,36 @@ describe("Workbench HTTP server", () => {
     expect(prompts[0]).toContain("[PDF page 1] P5_SAFE_PDF_MARKER");
     expect(database.getAttachment(uploaded.attachment.id)?.messageId).not.toBeNull();
     for (let attempt = 0; handle.manager.activeTurnCount() !== 0 && attempt < 100; attempt += 1) await Bun.sleep(10);
+  });
+
+  test("downloads ready DOCX/PDF artifacts with canonical MIME and only public preview metadata", async () => {
+    const { handle, cookie, csrf, root } = await startHarness();
+    const created = await (await fetch(`${handle.url}/api/conversations`, {
+      method: "POST",
+      headers: authenticatedHeaders(cookie, {
+        origin: handle.url, "x-workbench-csrf": csrf, "content-type": "application/json",
+      }),
+      body: JSON.stringify({ cwd: root, model: "chatgpt-web/high" }),
+    })).json();
+    const semantic = "# 下载验证\n\n## 内容\nUnicode 中文与哈希保持一致。";
+    for (const type of ["docx", "pdf"] as const) {
+      const prepared = handle.artifacts.prepare(created.conversation.id, crypto.randomUUID(), type);
+      const completed = await handle.artifacts.finishFromAssistant(prepared, semantic);
+      const response = await fetch(`${handle.url}/api/conversations/${created.conversation.id}/artifacts/${completed.record.id}/download`, {
+        headers: authenticatedHeaders(cookie),
+      });
+      const bytes = Buffer.from(await response.arrayBuffer());
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toContain(type === "docx" ? DOCX_MIME : PDF_MIME);
+      expect(response.headers.get("content-disposition")).toContain("attachment");
+      expect(createHash("sha256").update(bytes).digest("hex")).toBe(completed.record.sha256!);
+      const refreshed = await (await fetch(`${handle.url}/api/conversations/${created.conversation.id}`, {
+        headers: authenticatedHeaders(cookie),
+      })).json();
+      const artifact = refreshed.artifacts.find((value: { id: string }) => value.id === completed.record.id);
+      expect(artifact.preview).toMatchObject({ kind: type });
+      expect(artifact.absolutePath).toBeUndefined();
+    }
   });
 
   test("Workbench composer exposes real upload, drag/drop, retry, durable cards, and Turn attachment binding", () => {

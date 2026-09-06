@@ -100,6 +100,8 @@ describe("TP-01 MissionAcceptanceContract", () => {
       "Your assistant final itself must be the complete Markdown architecture document.",
     ].join("\n\n"))).toEqual(["markdown"]);
     expect(requirementsFor("请生成一份 PPTX 演示文稿并给我下载")).toEqual(["pptx"]);
+    expect(requirementsFor("请生成一份 DOCX 文档并给我下载")).toEqual(["docx"]);
+    expect(requirementsFor("Please export a PDF document for download")).toEqual(["pdf"]);
     expect(requirementsFor("请同时生成 PPTX 和一份架构文档")).toEqual([]);
   });
 });
