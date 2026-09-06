@@ -8,6 +8,7 @@ export type WindowsNativeBaselineQueryKind = "memory" | "disk" | "process" | "ne
 export interface WindowsNativeBaselineAdaptation {
   kind: WindowsNativeBaselineQueryKind;
   toolName: string;
+  boundedWaitMs: number;
   originalCommandSha256: string;
   adaptedCommandSha256: string;
 }
@@ -27,6 +28,9 @@ const WINDOWS_NATIVE_BASELINE_COMMANDS: Readonly<Record<WindowsNativeBaselineQue
   process: "$processes=@(Get-Process -ErrorAction Stop|Sort-Object WorkingSet64 -Descending|Select-Object -First 20|ForEach-Object{[pscustomobject]@{id=$_.Id;name=$_.ProcessName;workingSetBytes=[uint64]$_.WorkingSet64;cpuSeconds=if($_.CPU -ne $null){[math]::Round([double]$_.CPU,2)}else{$null}}}); [pscustomobject]@{kind='process';processes=$processes}|ConvertTo-Json -Compress -Depth 4",
   network: "$connections=@(Get-NetTCPConnection -State Established -ErrorAction Stop|Sort-Object LocalAddress,LocalPort,RemoteAddress,RemotePort|Select-Object -First 50|ForEach-Object{[pscustomobject]@{localAddress=$_.LocalAddress;localPort=$_.LocalPort;remoteAddress=$_.RemoteAddress;remotePort=$_.RemotePort;state=[string]$_.State;owningProcess=$_.OwningProcess}}); [pscustomobject]@{kind='network';connections=$connections}|ConvertTo-Json -Compress -Depth 4",
 });
+
+const WINDOWS_NATIVE_BASELINE_BOUNDED_WAIT_MS = 30_000;
+const WINDOWS_NATIVE_BASELINE_MAX_OUTPUT_TOKENS = 16_384;
 
 const DIRECT_QUERY_ACTION = /(?:请|帮我|替我|给我)?\s*(?:查(?:询|看)?|查看|显示|获取|列出|报告|检查|看看|告诉我)|(?:check|show|display|list|get|report)\b/i;
 const EXPLANATION_OR_IMPLEMENTATION = /(?:为什么|原因|复盘|回顾|历史|之前|曾经|过去|修复|实现|代码|测试|适配|回归|文档|设计|how\s+to|why|fix|implement|code|test|adapter|historical|previous)/i;
@@ -77,8 +81,19 @@ function requestCommand(request: BrokerToolRequest): string | null {
 }
 
 function canonicalRequest(request: BrokerToolRequest, command: string): BrokerToolRequest {
-  const key = request.wireName.toLowerCase() === "exec_command" ? "cmd" : "command";
-  return { callId: request.callId, wireName: request.wireName, freeform: false, arguments: { [key]: command } };
+  const execCommand = request.wireName.toLowerCase() === "exec_command";
+  return {
+    callId: request.callId,
+    wireName: request.wireName,
+    freeform: false,
+    arguments: execCommand
+      ? {
+          cmd: command,
+          yield_time_ms: WINDOWS_NATIVE_BASELINE_BOUNDED_WAIT_MS,
+          max_output_tokens: WINDOWS_NATIVE_BASELINE_MAX_OUTPUT_TOKENS,
+        }
+      : { command, timeout_ms: WINDOWS_NATIVE_BASELINE_BOUNDED_WAIT_MS },
+  };
 }
 
 function sha256(value: string): string {
@@ -127,6 +142,7 @@ export function adaptWindowsNativeBaselineQueries(
     adaptations: [{
       kind,
       toolName: adapted.wireName,
+      boundedWaitMs: WINDOWS_NATIVE_BASELINE_BOUNDED_WAIT_MS,
       originalCommandSha256: sha256(original),
       adaptedCommandSha256: sha256(command),
     }],

@@ -44,8 +44,9 @@ for (const kind of Object.keys(prompts) as WindowsNativeBaselineQueryKind[]) {
   test(`adapts ${kind} to one bounded native Windows read-only command`, () => {
     const result = adaptWindowsNativeBaselineQueries(parsed(prompts[kind]), [request()], { platform: "win32" });
     expect(result.requests).toHaveLength(1);
-    expect(result.adaptations).toMatchObject([{ kind, toolName: "shell_command" }]);
+    expect(result.adaptations).toMatchObject([{ kind, toolName: "shell_command", boundedWaitMs: 30_000 }]);
     expect(result.requests[0]?.arguments?.command).toBe(windowsNativeBaselineCommand(kind));
+    expect(result.requests[0]?.arguments?.timeout_ms).toBe(30_000);
     expect(result.requests[0]?.arguments?.command).not.toContain("free -h");
     expect(classifyOperationSafety(result.requests[0]!)).toBe("READ_ONLY");
     expect(windowsNativeBaselineKindForOperation("shell_command", result.requests[0]!.arguments)).toBe(kind);
@@ -63,14 +64,27 @@ test("all canonical Windows baseline commands pass the real PowerShell parser", 
 
 test("the historical Chinese memory request never dispatches free -h on Windows", () => {
   const result = adaptWindowsNativeBaselineQueries(parsed("你帮我查一下现在的内存使用情况。"), [request("free -h")], { platform: "win32" });
-  expect(result.requests[0]?.arguments).toEqual({ command: windowsNativeBaselineCommand("memory") });
+  expect(result.requests[0]?.arguments).toEqual({
+    command: windowsNativeBaselineCommand("memory"),
+    timeout_ms: 30_000,
+  });
   expect(result.adaptations[0]?.originalCommandSha256).not.toBe(result.adaptations[0]?.adaptedCommandSha256);
 });
 
-test("a malicious or wrong-platform candidate is replaced, never merged with the native query", () => {
+test("a malicious or wrong-platform candidate and its execution controls are replaced, never merged with the native query", () => {
   const candidate = "Remove-Item -Recurse -Force C:\\\\sensitive; free -h";
-  const result = adaptWindowsNativeBaselineQueries(parsed(prompts.memory), [request(candidate)], { platform: "win32" });
-  expect(result.requests[0]?.arguments).toEqual({ command: windowsNativeBaselineCommand("memory") });
+  const supplied = request(candidate);
+  supplied.arguments = {
+    command: candidate,
+    timeout_ms: 3_600_000,
+    workdir: "C:\\",
+    sandbox_permissions: "require_escalated",
+  };
+  const result = adaptWindowsNativeBaselineQueries(parsed(prompts.memory), [supplied], { platform: "win32" });
+  expect(result.requests[0]?.arguments).toEqual({
+    command: windowsNativeBaselineCommand("memory"),
+    timeout_ms: 30_000,
+  });
   expect(JSON.stringify(result.requests[0])).not.toContain("Remove-Item");
   expect(JSON.stringify(result.requests[0])).not.toContain("free -h");
 });
@@ -85,9 +99,14 @@ test("supports the unnamespaced exec_command cmd contract", () => {
   const value = parsed("Please check current memory usage.");
   value.context.tools = [{ name: "exec_command", description: "Windows command", parameters: { type: "object" } }];
   const result = adaptWindowsNativeBaselineQueries(value, [{
-    callId: "call-exec", wireName: "exec_command", freeform: false, arguments: { cmd: "free -h" },
+    callId: "call-exec", wireName: "exec_command", freeform: false,
+    arguments: { cmd: "free -h", yield_time_ms: 999_999, max_output_tokens: 999_999, tty: true },
   }], { platform: "win32" });
-  expect(result.requests[0]?.arguments).toEqual({ cmd: windowsNativeBaselineCommand("memory") });
+  expect(result.requests[0]?.arguments).toEqual({
+    cmd: windowsNativeBaselineCommand("memory"),
+    yield_time_ms: 30_000,
+    max_output_tokens: 16_384,
+  });
   expect(classifyOperationSafety(result.requests[0]!)).toBe("READ_ONLY");
 });
 
