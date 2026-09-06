@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AppServerStdioTransport, openPinnedAppServerReadOnlyShadow } from "../src/workbench/app-server-stdio";
 
@@ -71,6 +73,42 @@ describe("App Server hidden stdio transport", () => {
     } finally {
       await transport.stop();
     }
+  });
+
+  test("waits for a killed hanging child before releasing its Windows working directory", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-app-server-stop-release-"));
+    const script = join(root, "hang.ts");
+    writeFileSync(script, "await new Promise(() => {});\n", "utf8");
+    const transport = new AppServerStdioTransport({
+      executable: process.execPath,
+      args: [script],
+      cwd: root,
+      stopTimeoutMs: 25,
+    });
+    try {
+      transport.start();
+      await expect(transport.receive(25)).rejects.toThrow("timed out");
+      await transport.stop();
+      expect(transport.running).toBeFalse();
+      rmSync(root, { recursive: true, force: true });
+      expect(existsSync(root)).toBeFalse();
+    } finally {
+      await transport.stop();
+      if (existsSync(root)) rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects pending receives on child exit and keeps stop idempotent", async () => {
+    const transport = new AppServerStdioTransport({
+      executable: process.execPath,
+      args: ["-e", "process.exit(17)"],
+      cwd: process.cwd(),
+    });
+    transport.start();
+    await expect(transport.receive(2_000)).rejects.toThrow("exited unexpectedly with code 17");
+    await transport.stop();
+    await transport.stop();
+    expect(transport.running).toBeFalse();
   });
 });
 

@@ -56,6 +56,9 @@ export interface ProcessAppServerCodexRunnerOptions {
   postToolRecovery: PostToolRecoveryCoordinator;
   env?: NodeJS.ProcessEnv;
   expectedExecutableSha256?: string | null;
+  /** Deadline for initialize/thread/start/turn/start request-response setup. */
+  setupReceiveTimeoutMs?: number;
+  /** Inactivity deadline after the App Server turn has been accepted. */
   receiveTimeoutMs?: number;
   /** Test-only executable prefix (for example a Bun script path). Production leaves this empty. */
   executableArgsPrefix?: readonly string[];
@@ -73,6 +76,7 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
   readonly postToolRecovery: PostToolRecoveryCoordinator;
   readonly env: NodeJS.ProcessEnv;
   readonly expectedExecutableSha256: string | null;
+  readonly setupReceiveTimeoutMs: number;
   readonly receiveTimeoutMs: number;
   readonly executableArgsPrefix: readonly string[];
   cliVersion: string | null = null;
@@ -89,6 +93,7 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
     this.expectedExecutableSha256 = options.expectedExecutableSha256 === undefined
       ? PINNED_CODEX_SHA256 : options.expectedExecutableSha256;
     this.receiveTimeoutMs = options.receiveTimeoutMs ?? RECEIVE_TIMEOUT_MS;
+    this.setupReceiveTimeoutMs = options.setupReceiveTimeoutMs ?? this.receiveTimeoutMs;
     this.executableArgsPrefix = Object.freeze([...(options.executableArgsPrefix ?? [])]);
   }
 
@@ -204,7 +209,8 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
         clientInfo: { name: "zhiluopan-workbench", title: "智罗盘AI", version: "2.0.3" },
         capabilities: typeof policy === "object" ? { experimentalApi: true } : null,
       } });
-      const initialized = await this.receiveResponse(active, initializeId, onEvent);
+      const initialized = await this.receiveResponse(active, initializeId, onEvent,
+        this.setupReceiveTimeoutMs, "initialize");
       const userAgent = asRecord(initialized.result)?.userAgent;
       if (typeof userAgent !== "string" || !new RegExp(`(?:^|/)${SUPPORTED_CODEX_VERSION.replaceAll(".", "\\.")}(?:$|\\s)`).test(userAgent)) {
         throw new Error("App Server initialize response does not prove the pinned Codex version");
@@ -224,7 +230,8 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
           cwd: options.cwd, model, approvalPolicy: policy, sandbox, ephemeral: false,
         } });
       }
-      const threadResponse = await this.receiveResponse(active, threadRequestId, onEvent);
+      const threadResponse = await this.receiveResponse(active, threadRequestId, onEvent,
+        this.setupReceiveTimeoutMs, options.threadId ? "thread/resume" : "thread/start");
       const thread = asRecord(asRecord(threadResponse.result)?.thread);
       const threadId = typeof thread?.id === "string" ? thread.id : active.threadId;
       if (!threadId) throw new Error("App Server thread response omitted thread identity");
@@ -241,7 +248,7 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
         sandboxPolicy: sandboxPolicy(sandbox),
         input: [{ type: "text", text: artifactAwarePrompt(options), text_elements: [] }],
       } });
-      await this.receiveResponse(active, turnRequestId, onEvent);
+      await this.receiveResponse(active, turnRequestId, onEvent, this.setupReceiveTimeoutMs, "turn/start");
 
       while (!completed && !cancelled) {
         const message = await transport.receive(this.receiveTimeoutMs);
@@ -369,9 +376,18 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
   }
 
   private async receiveResponse(active: ActiveAppServerSession, id: RpcId,
-    onEvent: (event: CodexJsonEvent) => void | Promise<void>): Promise<JsonRecord> {
+    onEvent: (event: CodexJsonEvent) => void | Promise<void>, timeoutMs: number,
+    phase: "initialize" | "thread/start" | "thread/resume" | "turn/start"): Promise<JsonRecord> {
     for (;;) {
-      const message = await active.transport.receive(this.receiveTimeoutMs);
+      let message: unknown;
+      try {
+        message = await active.transport.receive(timeoutMs);
+      } catch (error) {
+        if (error instanceof Error && error.message === `App Server receive timed out after ${timeoutMs}ms`) {
+          throw new Error(`App Server ${phase} response timed out after ${timeoutMs}ms`);
+        }
+        throw error;
+      }
       const record = requireRecord(message, "App Server message");
       if (record.id === id && (Object.prototype.hasOwnProperty.call(record, "result")
         || Object.prototype.hasOwnProperty.call(record, "error"))) {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WorkbenchDatabase } from "../src/workbench/database";
@@ -28,6 +28,8 @@ let duplicateReadOnly = false;
 let mismatchedReadOnly = false;
 const readOnlyCommand = "$os=Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop; $totalBytes=[uint64]$os.TotalVisibleMemorySize*1KB; $availableBytes=[uint64]$os.FreePhysicalMemory*1KB; $usedBytes=$totalBytes-$availableBytes; $usagePercent=if($totalBytes -gt 0){[math]::Round(($usedBytes*100.0)/$totalBytes,2)}else{$null}; [pscustomobject]@{kind='memory';totalBytes=$totalBytes;usedBytes=$usedBytes;availableBytes=$availableBytes;usagePercent=$usagePercent}|ConvertTo-Json -Compress";
 const send = value => console.log(JSON.stringify(value));
+const setupDelayMs = Number(process.env.FAKE_APP_SERVER_SETUP_DELAY_MS ?? 0);
+const setupDelay = async () => { if (setupDelayMs > 0) await Bun.sleep(setupDelayMs); };
 for (;;) {
   const { done, value } = await reader.read();
   if (done) break;
@@ -40,10 +42,16 @@ for (;;) {
     if (!line) continue;
     const message = JSON.parse(line);
     if (message.method === "initialize") {
+      await setupDelay();
       send({ id: message.id, result: { userAgent: "codex_cli_rs/0.146.1" } });
     } else if (message.method === "thread/start") {
+      await setupDelay();
       send({ id: message.id, result: { thread: { id: "app-thread-1" } } });
     } else if (message.method === "turn/start") {
+      await setupDelay();
+      if (process.env.FAKE_APP_SERVER_TURN_START_MARKER) {
+        await Bun.write(process.env.FAKE_APP_SERVER_TURN_START_MARKER, "turn/start");
+      }
       send({ id: message.id, result: { turn: { id: "app-turn-1", status: "inProgress", items: [] } } });
       send({ method: "turn/started", params: { threadId: "app-thread-1",
         turn: { id: "app-turn-1", status: "inProgress", items: [] } } });
@@ -712,7 +720,7 @@ describe("production App Server execution authority", () => {
     const approvals = new ApprovalLifecycleService(database, repository);
     const runner = new ProcessAppServerCodexRunner({ executable: process.execPath, executableArgsPrefix: [script],
       expectedExecutableSha256: null, codexHome: join(root, "codex-home"), repository,
-      postToolRecovery: postTool, receiveTimeoutMs: 100,
+      postToolRecovery: postTool, setupReceiveTimeoutMs: 2_000, receiveTimeoutMs: 100,
       env: { ...process.env, CODEX_WEB_GPT_WORKBENCH_APPROVAL_POLICY: "granular-permissions" } });
     const bridge = new AppServerApprovalBridge(approvals,
       { send: message => runner.sendApprovalResponse(message) }, request => runner.resolveApprovalLineage(request));
@@ -754,6 +762,71 @@ describe("production App Server execution authority", () => {
     expect(approvals.health()).toEqual({ pendingApprovals: 0, unresolvedApprovals: 0,
       unknownApprovalResponses: 0 });
     expect(repository.listOperations(context.mission.id)).toHaveLength(1);
+    database.close();
+  });
+
+  test("keeps cold setup response deadlines independent from the accepted-turn inactivity deadline", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-app-server-slow-setup-")); roots.push(root);
+    const script = join(root, "fake-app-server.ts");
+    const marker = join(root, "turn-started.marker");
+    writeFileSync(script, fakeAppServer, "utf8");
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
+    const repository = new MissionRepository(database);
+    const postTool = new PostToolRecoveryCoordinator(repository,
+      { instanceId: "app-server-slow-setup", leaseMs: 60_000, codexResumeAfterToolOutput: true });
+    const context = postTool.createTurnMission({ conversationId: conversation.id, title: "slow setup",
+      goal: "Keep setup and active turn deadlines separate", cwd: root });
+    const approvals = new ApprovalLifecycleService(database, repository);
+    const runner = new ProcessAppServerCodexRunner({ executable: process.execPath, executableArgsPrefix: [script],
+      expectedExecutableSha256: null, codexHome: join(root, "codex-home"), repository,
+      postToolRecovery: postTool, setupReceiveTimeoutMs: 2_000, receiveTimeoutMs: 25,
+      env: { ...process.env, FAKE_APP_SERVER_SETUP_DELAY_MS: "75",
+        FAKE_APP_SERVER_TURN_START_MARKER: marker } });
+    const bridge = new AppServerApprovalBridge(approvals,
+      { send: message => runner.sendApprovalResponse(message) }, request => runner.resolveApprovalLineage(request));
+    runner.installApprovalBridge(bridge);
+    const result = await runner.runTurn({ conversationId: conversation.id, prompt: "interrupt-now", cwd: root,
+      model: "chatgpt-web/high", effort: "high", missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id }, async () => {}, new AbortController().signal);
+    expect(result).toMatchObject({ exitCode: 1, cancelled: false, threadId: "app-thread-1" });
+    expect(result.stderr).toContain("interrupted");
+    expect(result.stderr).not.toContain("receive timed out after 25ms");
+    expect(existsSync(marker)).toBeTrue();
+    expect(approvals.health()).toEqual({ pendingApprovals: 0, unresolvedApprovals: 0,
+      unknownApprovalResponses: 0 });
+    database.close();
+  });
+
+  test("fails closed before turn dispatch when the explicit setup deadline expires", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-app-server-setup-timeout-")); roots.push(root);
+    const script = join(root, "fake-app-server.ts");
+    const marker = join(root, "turn-started.marker");
+    writeFileSync(script, fakeAppServer, "utf8");
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
+    const repository = new MissionRepository(database);
+    const postTool = new PostToolRecoveryCoordinator(repository,
+      { instanceId: "app-server-setup-timeout", leaseMs: 60_000, codexResumeAfterToolOutput: true });
+    const context = postTool.createTurnMission({ conversationId: conversation.id, title: "setup timeout",
+      goal: "Fail before physical turn dispatch", cwd: root });
+    const approvals = new ApprovalLifecycleService(database, repository);
+    const runner = new ProcessAppServerCodexRunner({ executable: process.execPath, executableArgsPrefix: [script],
+      expectedExecutableSha256: null, codexHome: join(root, "codex-home"), repository,
+      postToolRecovery: postTool, setupReceiveTimeoutMs: 25, receiveTimeoutMs: 2_000,
+      env: { ...process.env, FAKE_APP_SERVER_SETUP_DELAY_MS: "150",
+        FAKE_APP_SERVER_TURN_START_MARKER: marker } });
+    const bridge = new AppServerApprovalBridge(approvals,
+      { send: message => runner.sendApprovalResponse(message) }, request => runner.resolveApprovalLineage(request));
+    runner.installApprovalBridge(bridge);
+    const result = await runner.runTurn({ conversationId: conversation.id, prompt: "interrupt-now", cwd: root,
+      model: "chatgpt-web/high", effort: "high", missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id }, async () => {}, new AbortController().signal);
+    expect(result).toMatchObject({ exitCode: 1, cancelled: false, threadId: null });
+    expect(result.stderr).toContain("initialize response timed out after 25ms");
+    expect(existsSync(marker)).toBeFalse();
+    expect(approvals.health()).toEqual({ pendingApprovals: 0, unresolvedApprovals: 0,
+      unknownApprovalResponses: 0 });
     database.close();
   });
 });
