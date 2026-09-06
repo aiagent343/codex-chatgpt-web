@@ -994,7 +994,13 @@ export class ConversationManager {
     const mission = this.missionRecovery.repository.getMission(missionId);
     const conversation = mission ? this.database.getConversation(mission.conversationId) : null;
     if (!mission || !conversation) return false;
-    const lastAttempt = this.missionRecovery.repository.listAttempts(missionId).at(-1);
+    const attempts = this.missionRecovery.repository.listAttempts(missionId);
+    // Verification recovery is deliberately narrower than general component recovery. The durable
+    // candidate may be verified once after a qualified transient provider failure, but a failed
+    // restart must never create another verifier Attempt (or fall back to replaying WORK).
+    if (!this.missionRecovery.repository.latestCandidateFinal(missionId)
+      || attempts.some(attempt => attempt.component === "mission-verifier-restart")) return false;
+    const lastAttempt = attempts.at(-1);
     return this.scheduleContinuation(conversation, { missionId, kind: "RECOVERY",
       ...(mission.currentStepId ? { stepId: mission.currentStepId } : {}),
       ...(lastAttempt ? { attemptId: lastAttempt.id } : {}),
@@ -2015,6 +2021,7 @@ export class ConversationManager {
           try {
             verifierRun = await this.runner.runTurn({ conversationId: conversation.id, prompt,
               cwd: conversation.cwd, model: verifierModel, effort: verifierEffort,
+              missionId, stepId: verification.context.step.id, attemptId: verification.context.attempt.id,
               ...(threadId ? { threadId,
                 modelAutoCompactTokenLimit: modelVerifierAutoCompactTokenLimit(verifierModel, prompt) } : {}) }, event => {
               if (event.type === "thread.started" && typeof event.thread_id === "string"

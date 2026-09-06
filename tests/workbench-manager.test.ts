@@ -356,6 +356,7 @@ describe("ConversationManager", () => {
     const candidateFinal = "The returned action was `accept`.";
     const prompts: string[] = [];
     let physicalMcpExecutions = 0;
+    let workAttemptId: string | null = null;
     const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn(options, emit) {
       prompts.push(options.prompt);
       await emit({ type: "thread.started", thread_id: threadId });
@@ -363,6 +364,7 @@ describe("ConversationManager", () => {
         physicalMcpExecutions += 1;
         const mission = repository.latestMissionForConversation(options.conversationId)!;
         const attempt = repository.listAttempts(mission.id).at(-1)!;
+        workAttemptId = attempt.id;
         repository.prepareOperation({ missionId: mission.id, stepId: mission.currentStepId!, attemptId: attempt.id,
           operationKey: "manager-post-mcp-verifier-once", toolName,
           safetyClass: "VERIFIABLE_SIDE_EFFECT",
@@ -383,6 +385,15 @@ describe("ConversationManager", () => {
       }
       expect(options.threadId).toBe(threadId);
       expect(options.prompt).toContain("You are the independent completion verifier");
+      const mission = repository.latestMissionForConversation(options.conversationId)!;
+      const verifierAttempt = repository.listAttempts(mission.id).at(-1)!;
+      expect(options).toMatchObject({
+        missionId: mission.id,
+        stepId: mission.currentStepId,
+        attemptId: verifierAttempt.id,
+      });
+      expect(verifierAttempt.component).toMatch(/^mission-verifier(?:-restart)?$/);
+      expect(options.attemptId).not.toBe(workAttemptId);
       if (prompts.length === 2) {
         await emit({ type: "error", message: "chatgpt_transient_generation_error: temporary verifier Browser provider failure after MCP final candidate" });
         await emit({ type: "turn.completed" });
@@ -438,6 +449,51 @@ describe("ConversationManager", () => {
     expect(repository.listRecoveryEvents(mission.id)
       .some(event => event.eventType === "MISSION_RECOVERY_EXHAUSTED")).toBe(false);
     expect(attempts.some(attempt => ["CREATED", "STARTED", "ACTIVE"].includes(attempt.status))).toBe(false);
+    database.close();
+  });
+
+  test("a deterministic verifier App Server lineage guard fails closed without a restart loop", async () => {
+    const path = mkdtempSync(join(tmpdir(), "cww-manager-verifier-lineage-guard-"));
+    temporaryDirectories.push(path);
+    const database = new WorkbenchDatabase(join(path, "workbench.sqlite"));
+    const repository = new MissionRepository(database);
+    const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "manager-verifier-lineage-guard" });
+    const processRecovery = new MissionRecoveryCoordinator(repository,
+      new MissionJournalFlusher(database, join(path, "mission.jsonl")), {
+        instanceId: "manager-verifier-lineage-guard", sleep: async () => {},
+      });
+    const durableWorkTurns = new DurableWorkTurnCoordinator(database.sqlite, repository);
+    const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b0908e3";
+    let runnerCalls = 0;
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn(_options, emit) {
+      runnerCalls += 1;
+      await emit({ type: "thread.started", thread_id: threadId });
+      if (runnerCalls === 1) {
+        await emit({ type: "item.completed", item: { id: "lineage-candidate", type: "agent_message",
+          text: "TASK_DONE" } });
+        await emit({ type: "turn.completed" });
+        return { exitCode: 0, threadId, stderr: "", cancelled: false };
+      }
+      throw new Error("App Server execution requires durable Mission, Step, and Attempt lineage");
+    } };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(path, "workbench.log")),
+      undefined, recovery, processRecovery, undefined, undefined, undefined, durableWorkTurns);
+    const conversation = manager.createConversation({ cwd: path, model: "chatgpt-web/high", effort: "high" });
+
+    await manager.submitTurn(conversation.id, "Reply exactly TASK_DONE.");
+    await waitFor(() => repository.latestMissionForConversation(conversation.id)?.status === "WAITING_USER", 5_000);
+    await waitFor(() => manager.activeTurnCount() === 0, 5_000);
+
+    const mission = repository.latestMissionForConversation(conversation.id)!;
+    const attempts = repository.listAttempts(mission.id);
+    expect(runnerCalls).toBe(2);
+    expect(attempts.filter(attempt => attempt.component === "mission-verifier-restart")).toHaveLength(0);
+    expect(attempts.filter(attempt => attempt.component === "mission-verifier")).toEqual([
+      expect.objectContaining({ status: "FAILED_RECOVERABLE", failureClass: "NATIVE_TOOL_PREFLIGHT_FAILURE" }),
+    ]);
+    expect(repository.listRecoveryEvents(mission.id)
+      .filter(event => event.eventType === "COMPONENT_RESTART_STARTED")).toHaveLength(0);
+    expect(database.listMessages(conversation.id).filter(message => message.eventType === "ASSISTANT")).toHaveLength(0);
     database.close();
   });
 

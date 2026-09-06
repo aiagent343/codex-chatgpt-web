@@ -87,7 +87,7 @@ export function classifyMissionFailure(error: unknown): MissionFailureDomain {
   const code = typeof value?.code === "string" ? value.code : "";
   const message = typeof value?.message === "string" ? value.message : String(error ?? "");
   const text = `${code} ${message}`;
-  if (/native_tool_relay_pre_dispatch_(?:validator_rejected|validator_unavailable)|PowerShell (?:pre-dispatch validation|syntax validation).*(?:timed out|unavailable)/i.test(text)) {
+  if (/native_tool_relay_pre_dispatch_(?:validator_rejected|validator_unavailable)|PowerShell (?:pre-dispatch validation|syntax validation).*(?:timed out|unavailable)|App Server execution requires durable Mission, Step, and Attempt lineage|App Server Approval bridge is not installed|Workbench requires (?:pinned )?Codex (?:executable|CLI)|App Server initialize response does not prove the pinned Codex version/i.test(text)) {
     return "NATIVE_TOOL_PREFLIGHT_FAILURE";
   }
   if (/ran out of room in the model'?s context window|context window exhausted/i.test(text)) return "CONTEXT_WINDOW_EXHAUSTED";
