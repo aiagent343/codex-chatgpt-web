@@ -248,7 +248,11 @@ export class ConversationManager {
   }
 
   activeTurnCount(): number {
-    return this.active ? 1 : this.pendingCapacityRetries.size;
+    // Component recovery is active work even during the narrow handoff between a failed child
+    // turn and its resumed verifier. Reporting zero in that window can make quiescence gates race
+    // ahead of the durable recovery plan.
+    return this.active ? 1 : Math.max(this.pendingCapacityRetries.size,
+      this.processRecovery?.activeRecoveryCount() ?? 0);
   }
 
   activeConversationId(): string | null {
@@ -1006,49 +1010,95 @@ export class ConversationManager {
         const scheduled = await this.handleCompletionOutcome(conversation, runId, controller, outcome);
         if (!scheduled && this.active?.runId === runId) this.active = null;
       } catch (error) {
-        const normalizedFailure = normalizeModelProviderFailure(error, {
-          provider: "browser_chatgpt", model: conversation.model,
-        });
-        this.logger.write("error", "mission.verification_restart_failed", { missionId,
-          message: normalizedFailure.message });
-        if (this.active?.runId === runId) this.active = null;
-        if (this.missionRecovery?.repository.isMissionPaused(missionId)) return;
-        if (classifyMissionError(normalizedFailure) === "MODEL_CAPACITY_ERROR"
-          && this.handleModelCapacityFailure(conversation, runId, missionId, normalizedFailure)) return;
-        if (this.failureDiagnostics) {
-          try {
-            this.failureDiagnostics.capture({ taskId: runId, missionId, error: normalizedFailure,
-              errorMessage: normalizedFailure.message, model: conversation.model,
-              provider: normalizedFailure.provider,
-              lastState: this.missionRecovery?.repository.getMission(missionId)?.status ?? "UNKNOWN" });
-          } catch (diagnosticError) {
-            this.logger.write("error", "mission.verifier_error_report_failed", { missionId,
-              message: diagnosticError instanceof Error ? diagnosticError.message : String(diagnosticError) });
-          }
-        }
-        const failureDomain = classifyMissionFailure(normalizedFailure);
-        if (this.processRecovery) {
-          try {
-            this.missionRecovery!.markActiveAttemptFailure(missionId, failureDomain,
-              normalizedFailure.message);
-            const plan = this.processRecovery.planComponentFailure(missionId, failureDomain,
-              normalizedFailure.message);
-            await this.processRecovery.execute(plan, {
-              recreateBrowserPage: () => this.resumeVerification(missionId),
-              recreateBrowserWorker: () => this.resumeVerification(missionId),
-              restartBrowserProcess: () => this.resumeVerification(missionId),
-              resumeCodex: () => this.resumeVerification(missionId),
-              restartProvider: () => this.resumeVerification(missionId),
-              resumeWorkbench: () => this.resumeVerification(missionId),
-            });
-          } catch (recoveryError) {
-            this.logger.write("error", "mission.verifier_component_recovery_failed", { missionId,
-              message: recoveryError instanceof Error ? recoveryError.message : String(recoveryError) });
-          }
-        }
+        await this.handleMissionVerifierFailure(conversation, runId, missionId, error);
       }
       })();
     });
+  }
+
+  /**
+   * A model verifier is an independent, read-only child turn. Once the WORK turn has produced a
+   * durable candidate final, a verifier/provider failure must never unwind into WORK-turn replay
+   * handling. Resume only from the candidate checkpoint through the bounded component-recovery
+   * ladder; CompletionCoordinator.resume creates the sole verifier-restart Attempt and never a
+   * durable WORK dispatch or business Operation.
+   */
+  private async handleMissionVerifierFailure(conversation: ConversationRecord, runId: string,
+    missionId: string, error: unknown): Promise<void> {
+    const normalizedFailure = normalizeModelProviderFailure(error, {
+      provider: "browser_chatgpt", model: conversation.model,
+    });
+    const content = redactWorkbenchText(normalizedFailure.message);
+    this.logger.write("error", "mission.verification_restart_failed", { missionId,
+      message: normalizedFailure.message });
+    if (this.active?.runId === runId) this.active = null;
+    if (this.missionRecovery?.repository.isMissionPaused(missionId)) return;
+    if (classifyMissionError(normalizedFailure) === "MODEL_CAPACITY_ERROR"
+      && this.handleModelCapacityFailure(conversation, runId, missionId, normalizedFailure)) return;
+    if (this.failureDiagnostics) {
+      try {
+        this.failureDiagnostics.capture({ taskId: runId, missionId, error: normalizedFailure,
+          errorMessage: normalizedFailure.message, model: conversation.model,
+          provider: normalizedFailure.provider,
+          lastState: this.missionRecovery?.repository.getMission(missionId)?.status ?? "UNKNOWN" });
+      } catch (diagnosticError) {
+        this.logger.write("error", "mission.verifier_error_report_failed", { missionId,
+          message: diagnosticError instanceof Error ? diagnosticError.message : String(diagnosticError) });
+      }
+    }
+    const failureDomain = classifyMissionFailure(normalizedFailure);
+    this.missionRecovery?.markActiveAttemptFailure(missionId, failureDomain, content);
+    if (!this.missionRecovery || !this.processRecovery) {
+      this.database.updateConversation(conversation.id, { status: "idle" });
+      this.publishStatus(conversation.id,
+        "The independent verifier stopped after the work result was saved. Its candidate checkpoint is preserved for recovery.",
+        "mission_verifier_recovery_deferred", { missionId, runId, failureDomain,
+          workTurnReplayAllowed: false, duplicateToolExecutionAllowed: false });
+      return;
+    }
+    try {
+      const plan = this.processRecovery.planComponentFailure(missionId, failureDomain, content);
+      const candidate = this.missionRecovery.repository.latestCandidateFinal(missionId);
+      this.logger.write("warn", "mission.verifier_component_recovery_started", {
+        conversationId: conversation.id, missionId, runId, failureDomain,
+        candidateFinalHash: candidate?.hash ?? null,
+        workTurnReplayAllowed: false, duplicateToolExecutionAllowed: false,
+      });
+      const result = await this.processRecovery.execute(plan, {
+        recreateBrowserPage: () => this.resumeVerification(missionId),
+        recreateBrowserWorker: () => this.resumeVerification(missionId),
+        restartBrowserProcess: () => this.resumeVerification(missionId),
+        resumeCodex: () => this.resumeVerification(missionId),
+        restartProvider: () => this.resumeVerification(missionId),
+        resumeWorkbench: () => this.resumeVerification(missionId),
+      });
+      this.logger.write(result.status === "RECOVERED" ? "info" : "warn",
+        "mission.verifier_component_recovery_settled", {
+          conversationId: conversation.id, missionId, runId, failureDomain,
+          recoveryStatus: result.status, recoveryAttempt: result.plan.recoveryAttempt,
+          candidateFinalHash: candidate?.hash ?? null,
+          workTurnReplayAllowed: false, duplicateToolExecutionAllowed: false,
+        });
+      if (result.status === "WAITING_USER" || result.status === "TERMINAL") {
+        this.database.updateConversation(conversation.id, { status: result.status === "TERMINAL" ? "error" : "idle" });
+        this.publishStatus(conversation.id,
+          result.status === "TERMINAL"
+            ? "Independent completion verification exhausted its bounded recovery budget."
+            : "Independent completion verification is waiting for user direction after bounded recovery.",
+          result.status === "TERMINAL" ? "mission_verifier_recovery_terminal" : "mission_verifier_recovery_waiting_user",
+          { missionId, runId, failureDomain, candidateFinalHash: candidate?.hash ?? null,
+            workTurnReplayAllowed: false, duplicateToolExecutionAllowed: false });
+      }
+    } catch (recoveryError) {
+      this.database.updateConversation(conversation.id, { status: "idle" });
+      this.logger.write("error", "mission.verifier_component_recovery_failed", { missionId,
+        message: recoveryError instanceof Error ? recoveryError.message : String(recoveryError),
+        workTurnReplayAllowed: false, duplicateToolExecutionAllowed: false });
+      this.publishStatus(conversation.id,
+        "The independent verifier recovery could not be scheduled. The saved candidate remains unpublished and no work was replayed.",
+        "mission_verifier_recovery_deferred", { missionId, runId, failureDomain,
+          workTurnReplayAllowed: false, duplicateToolExecutionAllowed: false });
+    }
   }
 
   private async executeTurn(
@@ -1478,7 +1528,14 @@ export class ConversationManager {
         if (activeMissionId && this.completion) {
           this.publishStatus(conversation.id, "正在验证任务完成情况…", "mission_verifying", { runId, missionId: activeMissionId });
           const outcome = this.completion.begin(activeMissionId, acceptedCandidate.text, conversation.cwd);
-          const scheduled = await this.handleCompletionOutcome(conversation, runId, controller, outcome, acceptedCandidate.itemId);
+          let scheduled: boolean;
+          try {
+            scheduled = await this.handleCompletionOutcome(conversation, runId, controller, outcome, acceptedCandidate.itemId);
+          } catch (error) {
+            if (outcome.action !== "MODEL_VERIFY") throw error;
+            await this.handleMissionVerifierFailure(conversation, runId, activeMissionId, error);
+            return;
+          }
           if (scheduled) return;
         } else {
           this.publishAssistant(conversation.id, acceptedCandidate.text, acceptedCandidate.itemId);

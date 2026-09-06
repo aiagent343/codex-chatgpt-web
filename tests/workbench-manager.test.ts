@@ -340,6 +340,166 @@ describe("ConversationManager", () => {
     database.close();
   });
 
+  test("a provider failure in the post-MCP verifier resumes only the saved candidate and never replays WORK", async () => {
+    const path = mkdtempSync(join(tmpdir(), "cww-manager-post-mcp-verifier-recovery-"));
+    temporaryDirectories.push(path);
+    const database = new WorkbenchDatabase(join(path, "workbench.sqlite"));
+    const repository = new MissionRepository(database);
+    const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "manager-post-mcp-verifier-recovery" });
+    const processRecovery = new MissionRecoveryCoordinator(repository,
+      new MissionJournalFlusher(database, join(path, "mission.jsonl")), {
+        instanceId: "manager-post-mcp-verifier-recovery", sleep: async () => {},
+      });
+    const durableWorkTurns = new DurableWorkTurnCoordinator(database.sqlite, repository);
+    const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b0908e1";
+    const toolName = "mcp__fixture_server__request_release_note";
+    const candidateFinal = "The returned action was `accept`.";
+    const prompts: string[] = [];
+    let physicalMcpExecutions = 0;
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn(options, emit) {
+      prompts.push(options.prompt);
+      await emit({ type: "thread.started", thread_id: threadId });
+      if (prompts.length === 1) {
+        physicalMcpExecutions += 1;
+        const mission = repository.latestMissionForConversation(options.conversationId)!;
+        const attempt = repository.listAttempts(mission.id).at(-1)!;
+        repository.prepareOperation({ missionId: mission.id, stepId: mission.currentStepId!, attemptId: attempt.id,
+          operationKey: "manager-post-mcp-verifier-once", toolName,
+          safetyClass: "VERIFIABLE_SIDE_EFFECT",
+          operationInput: { server: "fixture_server", tool: "request_release_note" } }, mission.fencingToken);
+        await emit({ type: "item.started", transport: "app_server", item: { id: "mcp-r7-item",
+          type: "mcp_tool_call", server: "fixture_server", name: "request_release_note",
+          arguments: { confirmed: true }, status: "inProgress" } });
+        await emit({ type: "item.completed", transport: "app_server", item: { id: "mcp-r7-item",
+          type: "mcp_tool_call", server: "fixture_server", name: "request_release_note",
+          arguments: { confirmed: true }, status: "completed", result: {
+            content: [{ type: "text", text: "{\"action\":\"accept\"}" }],
+            structuredContent: { action: "accept" },
+          }, error: null } });
+        await emit({ type: "item.completed", item: { id: "mcp-r7-final", type: "agent_message",
+          text: candidateFinal } });
+        await emit({ type: "turn.completed" });
+        return { exitCode: 0, threadId, stderr: "", cancelled: false };
+      }
+      expect(options.threadId).toBe(threadId);
+      expect(options.prompt).toContain("You are the independent completion verifier");
+      if (prompts.length === 2) {
+        await emit({ type: "error", message: "chatgpt_transient_generation_error: temporary verifier Browser provider failure after MCP final candidate" });
+        await emit({ type: "turn.completed" });
+        return { exitCode: 1, threadId, stderr: "temporary verifier provider failure", cancelled: false };
+      }
+      const nonce = /<ZLP_VERIFY nonce="([a-f0-9]{32})">/.exec(options.prompt)?.[1];
+      if (!nonce) throw new Error("verifier recovery nonce missing");
+      await emit({ type: "item.completed", item: { id: "mcp-r7-verified", type: "agent_message",
+        text: `<ZLP_VERIFY nonce="${nonce}"><RESULT>PASS</RESULT><REASON_CODE>verified</REASON_CODE>`
+          + `<GAPS>NONE</GAPS></ZLP_VERIFY nonce="${nonce}">` } });
+      await emit({ type: "turn.completed" });
+      return { exitCode: 0, threadId, stderr: "", cancelled: false };
+    } };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(path, "workbench.log")),
+      undefined, recovery, processRecovery, undefined, undefined, undefined, durableWorkTurns);
+    const conversation = manager.createConversation({ cwd: path, model: "chatgpt-web/high", effort: "high" });
+
+    await manager.submitTurn(conversation.id,
+      `In this current task, call ${toolName} exactly once and return its non-empty action.`);
+    await waitFor(() => prompts.length === 3
+      || ["WAITING_USER", "FAILED_TERMINAL"].includes(
+        repository.latestMissionForConversation(conversation.id)?.status ?? ""), 5_000);
+    await waitFor(() => manager.activeTurnCount() === 0, 5_000);
+
+    const mission = repository.latestMissionForConversation(conversation.id)!;
+    const attempts = repository.listAttempts(mission.id);
+    const candidateCheckpoints = repository.listCheckpoints(mission.id).filter(checkpoint =>
+      (checkpoint.state as Record<string, unknown>)?.missionEvent === "MODEL_FINAL_CANDIDATE");
+    expect(prompts).toHaveLength(3);
+    expect(physicalMcpExecutions).toBe(1);
+    expect(mission.status).toBe("COMPLETED");
+    expect(repository.listOperations(mission.id)).toEqual([expect.objectContaining({
+      toolName, status: "COMPLETED",
+    })]);
+    expect(attempts.filter(attempt => attempt.component === "mission-verifier")).toEqual([
+      expect.objectContaining({ status: "FAILED_RECOVERABLE", failureClass: "GENERATION_TRANSIENT" }),
+    ]);
+    expect(attempts.filter(attempt => attempt.component === "mission-verifier-restart")).toEqual([
+      expect.objectContaining({ status: "SUCCEEDED" }),
+    ]);
+    expect(candidateCheckpoints).toHaveLength(1);
+    expect((candidateCheckpoints[0]?.state as Record<string, unknown>).text).toBe(candidateFinal);
+    expect(database.sqlite.query("SELECT transport,state FROM dispatch_attempts").all()).toEqual([
+      { transport: "exec_json", state: "SETTLED" },
+    ]);
+    expect(database.listMessages(conversation.id).filter(message => message.eventType === "USER")).toHaveLength(1);
+    expect(database.listMessages(conversation.id).filter(message => message.eventType === "ASSISTANT"))
+      .toEqual([expect.objectContaining({ content: candidateFinal })]);
+    expect(database.listMessages(conversation.id)
+      .some(message => message.metadata.code === "durable_work_turn_recovery_blocked")).toBe(false);
+    expect(repository.listRecoveryEvents(mission.id)
+      .some(event => event.eventType === "COMPONENT_RESTART_SUCCEEDED")).toBe(true);
+    expect(repository.listRecoveryEvents(mission.id)
+      .some(event => event.eventType === "MISSION_RECOVERY_EXHAUSTED")).toBe(false);
+    expect(attempts.some(attempt => ["CREATED", "STARTED", "ACTIVE"].includes(attempt.status))).toBe(false);
+    database.close();
+  });
+
+  test("a verifier context-window boundary terminates without replaying the saved WORK turn", async () => {
+    const path = mkdtempSync(join(tmpdir(), "cww-manager-verifier-context-boundary-"));
+    temporaryDirectories.push(path);
+    const database = new WorkbenchDatabase(join(path, "workbench.sqlite"));
+    const repository = new MissionRepository(database);
+    const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "manager-verifier-context-boundary" });
+    const processRecovery = new MissionRecoveryCoordinator(repository,
+      new MissionJournalFlusher(database, join(path, "mission.jsonl")), {
+        instanceId: "manager-verifier-context-boundary", sleep: async () => {},
+      });
+    const durableWorkTurns = new DurableWorkTurnCoordinator(database.sqlite, repository);
+    const threadId = "019ff0ab-30ef-7220-af3d-2d5c0b0908e2";
+    const candidateFinal = "TASK_DONE";
+    let runnerCalls = 0;
+    const runner: CodexRunner = { cliVersion: "0.146.1", async runTurn(options, emit) {
+      runnerCalls += 1;
+      await emit({ type: "thread.started", thread_id: threadId });
+      if (runnerCalls === 1) {
+        await emit({ type: "item.completed", item: { id: "context-candidate", type: "agent_message",
+          text: candidateFinal } });
+        await emit({ type: "turn.completed" });
+        return { exitCode: 0, threadId, stderr: "", cancelled: false };
+      }
+      expect(options.threadId).toBe(threadId);
+      expect(options.prompt).toContain("You are the independent completion verifier");
+      await emit({ type: "error", message: "ran out of room in the model's context window" });
+      await emit({ type: "turn.completed" });
+      return { exitCode: 1, threadId, stderr: "context window exhausted", cancelled: false };
+    } };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(path, "workbench.log")),
+      undefined, recovery, processRecovery, undefined, undefined, undefined, durableWorkTurns);
+    const conversation = manager.createConversation({ cwd: path, model: "chatgpt-web/high", effort: "high" });
+
+    await manager.submitTurn(conversation.id, "Reply exactly TASK_DONE.");
+    await waitFor(() => repository.latestMissionForConversation(conversation.id)?.status === "FAILED_TERMINAL", 5_000);
+    await waitFor(() => manager.activeTurnCount() === 0, 5_000);
+
+    const mission = repository.latestMissionForConversation(conversation.id)!;
+    const attempts = repository.listAttempts(mission.id);
+    expect(runnerCalls).toBe(2);
+    expect(mission.status).toBe("FAILED_TERMINAL");
+    expect(repository.listOperations(mission.id)).toHaveLength(0);
+    expect(database.sqlite.query("SELECT transport,state FROM dispatch_attempts").all()).toEqual([
+      { transport: "exec_json", state: "SETTLED" },
+    ]);
+    expect(attempts.filter(attempt => attempt.component.startsWith("mission-verifier"))).toEqual([
+      expect.objectContaining({ status: "FAILED_RECOVERABLE", failureClass: "CONTEXT_WINDOW_EXHAUSTED" }),
+    ]);
+    expect(repository.listCheckpoints(mission.id).filter(checkpoint =>
+      (checkpoint.state as Record<string, unknown>)?.missionEvent === "MODEL_FINAL_CANDIDATE")).toHaveLength(1);
+    expect(database.listMessages(conversation.id).filter(message => message.eventType === "ASSISTANT")).toHaveLength(0);
+    expect(database.listMessages(conversation.id)
+      .some(message => message.metadata.code === "durable_work_turn_recovery_blocked")).toBe(false);
+    expect(repository.listRecoveryEvents(mission.id)
+      .filter(event => event.eventType === "MISSION_RECOVERY_EXHAUSTED")).toHaveLength(1);
+    expect(attempts.some(attempt => ["CREATED", "STARTED", "ACTIVE"].includes(attempt.status))).toBe(false);
+    database.close();
+  });
+
   test("default mode applies bounded repair escalation before a same-thread handoff", async () => {
     const path = mkdtempSync(join(tmpdir(), "cww-manager-default-repair-escalation-"));
     temporaryDirectories.push(path);
