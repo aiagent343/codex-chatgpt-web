@@ -108,6 +108,7 @@
           <div class="mission-primary">
             <span id="mission-status" class="mission-status">空闲</span>
             <div>
+              <span id="mission-scope" class="mission-scope">当前任务</span>
               <strong id="mission-action">等待任务</strong>
               <div id="mission-reason" class="mission-reason hidden"></div>
             </div>
@@ -122,6 +123,18 @@
             <button id="pause-mission" class="secondary-button" type="button">暂停任务</button>
             <button id="resume-mission" class="secondary-button hidden" type="button">继续</button>
             <button id="mission-details-toggle" class="text-button" type="button">详情</button>
+          </div>
+          <div id="mission-visible-state" class="mission-visible-state" aria-label="SQLite 持久任务状态">
+            <div class="mission-visible-request"><span>任务</span><strong id="mission-request">—</strong></div>
+            <div><span>步骤</span><strong id="mission-step">—</strong></div>
+            <div><span>Attempt</span><strong id="mission-attempt">—</strong></div>
+            <div><span>Codex Thread / Turn</span><strong id="mission-codex">—</strong></div>
+            <div><span>工具 / 安全级别</span><strong id="mission-tool">—</strong></div>
+            <div><span>Operation</span><strong id="mission-operation">NONE</strong></div>
+            <div><span>Approval</span><strong id="mission-approval">NONE</strong></div>
+            <div><span>Checkpoint</span><strong id="mission-checkpoint">0</strong></div>
+            <div><span>Tool Result</span><strong id="mission-tool-result">尚无 Tool Result</strong></div>
+            <div><span>Verifier</span><strong id="mission-verifier-result">尚无 Verifier 结果</strong></div>
           </div>
           <div id="mission-details" class="mission-details hidden">
             <div class="acceptance-heading">

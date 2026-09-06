@@ -139,6 +139,8 @@ export interface MissionAcceptanceProgress {
 export interface MissionPublicState {
   missionId: string;
   conversationId: string;
+  title: string;
+  request: string;
   status: MissionUiStatus;
   durableStatus: MissionStatus;
   stepStatus: MissionStepStatus | null;
@@ -157,6 +159,41 @@ export interface MissionPublicState {
   activity: "ACTIVE" | "STALE" | "STABLE";
   acceptance: MissionAcceptanceProgress;
   timeline: Array<{ status: MissionUiStatus; at: string; detail: string | null }>;
+  currentStep: {
+    id: string;
+    ordinal: number;
+    title: string;
+    status: MissionStepStatus;
+  } | null;
+  currentAttempt: {
+    id: string;
+    attemptNo: number;
+    component: string;
+    status: MissionAttemptStatus;
+    startedAt: string | null;
+    lastProgressAt: string | null;
+    endedAt: string | null;
+  } | null;
+  codexRuntime: {
+    threadId: string | null;
+    turnId: string | null;
+  } | null;
+  latestOperation: {
+    id: string;
+    toolName: string;
+    safetyClass: OperationSafetyClass;
+    status: MissionOperationStatus;
+    trusted: boolean;
+    resultSummary: string;
+    outputHash: string | null;
+    updatedAt: string;
+  } | null;
+  verifier: {
+    status: string;
+    reasonCode: string;
+    summary: string;
+    checkedAt: string;
+  } | null;
   details: {
     stepId: string | null;
     attemptId: string | null;

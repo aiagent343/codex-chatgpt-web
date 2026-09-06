@@ -8,6 +8,7 @@ import type {
   MissionUiStatus,
 } from "./types";
 import { missionOperationTrustedForVerification } from "./tool-evidence";
+import { redactWorkbenchText } from "../logging";
 
 function latest<T extends { createdAt?: string | null; lastProgressAt?: string | null }>(values: T[]): string | null {
   const timestamps = values.flatMap(value => [value.createdAt, value.lastProgressAt])
@@ -104,6 +105,38 @@ function eventStatus(value: unknown): MissionUiStatus | null {
   return null;
 }
 
+function record(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function operationResultSummary(operation: ReturnType<MissionRepository["listOperations"]>[number]): string {
+  const output = record(operation.output);
+  const trusted = missionOperationTrustedForVerification(operation);
+  const parts: string[] = [];
+  if (typeof output?.exitCode === "number") parts.push(`退出代码 ${output.exitCode}`);
+  if (typeof output?.status === "string") parts.push(output.status);
+  if (output?.ok === true || output?.success === true) parts.push("成功");
+  const detail = [output?.summary, output?.message, output?.error, output?.output]
+    .find(value => typeof value === "string" && value.trim()) as string | undefined;
+  if (detail) parts.push(detail.replace(/\s+/g, " ").trim());
+  else if (typeof operation.output === "string" && operation.output.trim()) {
+    parts.push(operation.output.replace(/\s+/g, " ").trim());
+  }
+  const prefix = operation.status === "COMPLETED" && trusted ? "Tool Result 成功"
+    : operation.status === "COMPLETED" ? "Tool Result 未通过语义校验"
+    : operation.status === "FAILED" ? "Tool Result 失败"
+      : operation.status === "UNKNOWN" ? "Tool Result 未知，禁止自动重派"
+        : `Operation ${operation.status}`;
+  return redactWorkbenchText([prefix, ...parts].join(" · "), 480);
+}
+
+function verificationSummary(result: ReturnType<MissionRepository["listVerificationResults"]>[number]): string {
+  const gap = result.gaps.map(value => value.reason ?? value.actual).find(Boolean);
+  return redactWorkbenchText(result.status === "PASS"
+    ? `Verifier PASS · ${result.reasonCode}`
+    : `Verifier ${result.status} · ${result.reasonCode}${gap ? ` · ${gap}` : ""}`, 480);
+}
+
 export function missionPublicState(repository: MissionRepository, mission: MissionRecord,
   at = new Date()): MissionPublicState {
   const control = repository.getMissionControl(mission.id);
@@ -113,6 +146,8 @@ export function missionPublicState(repository: MissionRepository, mission: Missi
   const verification = repository.listVerificationResults(mission.id);
   const currentStep = steps.find(value => value.id === mission.currentStepId) ?? steps.at(-1) ?? null;
   const currentAttempt = attempts.find(value => value.id === currentStep?.currentAttemptId) ?? attempts.at(-1) ?? null;
+  const latestCodexAttempt = [...attempts].reverse()
+    .find(value => Boolean(value.codexThreadId || value.codexTurnId)) ?? null;
   const latestVerification = verification.at(-1);
   const latestRecovery = repository.listRecoveryEvents(mission.id).at(-1);
   const operations = repository.listOperations(mission.id);
@@ -147,6 +182,8 @@ export function missionPublicState(repository: MissionRepository, mission: Missi
   return {
     missionId: mission.id,
     conversationId: mission.conversationId,
+    title: redactWorkbenchText(mission.title, 512),
+    request: redactWorkbenchText(mission.goal, 4_096),
     status,
     durableStatus: mission.status,
     stepStatus: currentStep?.status ?? null,
@@ -172,6 +209,41 @@ export function missionPublicState(repository: MissionRepository, mission: Missi
     activity,
     acceptance: acceptanceProgress(repository, mission),
     timeline: timeline.slice(-12),
+    currentStep: currentStep ? {
+      id: currentStep.id,
+      ordinal: currentStep.ordinal,
+      title: redactWorkbenchText(currentStep.title, 512),
+      status: currentStep.status,
+    } : null,
+    currentAttempt: currentAttempt ? {
+      id: currentAttempt.id,
+      attemptNo: currentAttempt.attemptNo,
+      component: currentAttempt.component,
+      status: currentAttempt.status,
+      startedAt: currentAttempt.startedAt,
+      lastProgressAt: currentAttempt.lastProgressAt,
+      endedAt: currentAttempt.endedAt,
+    } : null,
+    codexRuntime: latestCodexAttempt ? {
+      threadId: latestCodexAttempt.codexThreadId,
+      turnId: latestCodexAttempt.codexTurnId,
+    } : null,
+    latestOperation: currentOperation ? {
+      id: currentOperation.id,
+      toolName: currentOperation.toolName,
+      safetyClass: currentOperation.safetyClass,
+      status: currentOperation.status,
+      trusted: missionOperationTrustedForVerification(currentOperation),
+      resultSummary: operationResultSummary(currentOperation),
+      outputHash: currentOperation.outputHash,
+      updatedAt: currentOperation.updatedAt,
+    } : null,
+    verifier: latestVerification ? {
+      status: latestVerification.status,
+      reasonCode: latestVerification.reasonCode,
+      summary: verificationSummary(latestVerification),
+      checkedAt: latestVerification.checkedAt,
+    } : null,
     details: {
       stepId: currentStep?.id ?? null,
       attemptId: currentAttempt?.id ?? null,

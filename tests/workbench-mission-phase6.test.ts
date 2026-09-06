@@ -187,14 +187,38 @@ describe("Mission Runtime Phase 6 durable control and UI", () => {
       safetyClass: "VERIFIABLE_SIDE_EFFECT", operationInput: { patch: "one" } }, item.context.mission.fencingToken);
     completed = item.repository.transitionOperation(completed.id, "DISPATCHING", item.context.mission.fencingToken);
     completed = item.repository.transitionOperation(completed.id, "COMPLETED", item.context.mission.fencingToken,
-      { output: { ok: true } });
+      { output: { ok: true, message: "token=should-never-reach-the-ui" } });
 
     const visible = missionPublicState(item.repository, item.repository.getMission(item.context.mission.id)!);
     expect(visible.details).toMatchObject({ attemptId: next.id, attemptStatus: "ACTIVE", operationId: completed.id,
       operationTool: "apply_patch", operationStatus: "COMPLETED", operationTrusted: true,
       unresolvedOperationCount: 0, currentUnknownOperationCount: 0 });
+    expect(visible).toMatchObject({ title: "show operation resolution", request: "show operation resolution",
+      currentStep: { id: item.context.step.id, title: "show operation resolution", status: "RUNNING" },
+      currentAttempt: { id: next.id, component: "codex-work-turn", status: "ACTIVE" },
+      codexRuntime: { threadId: "thread-phase6", turnId: null },
+      latestOperation: { id: completed.id, toolName: "apply_patch", safetyClass: "VERIFIABLE_SIDE_EFFECT",
+        status: "COMPLETED", trusted: true,
+        resultSummary: "Tool Result 成功 · 成功 · token=[REDACTED]" } });
+    expect(visible.latestOperation?.resultSummary).not.toContain("should-never-reach-the-ui");
     expect(item.repository.getOperation(historical.id)?.status).toBe("UNKNOWN");
     expect(item.repository.getOperation(completed.id)?.status).toBe("COMPLETED");
+  });
+
+  test("visible Tool Result never labels a semantically failed completion as success", () => {
+    const item = fixture("show semantic Tool Result failure");
+    let operation = item.repository.prepareOperation({ missionId: item.context.mission.id,
+      stepId: item.context.step.id, attemptId: item.context.attempt.id, operationKey: "semantic-failure",
+      toolName: "shell_command", safetyClass: "READ_ONLY", operationInput: { command: "example" } },
+    item.context.mission.fencingToken);
+    operation = item.repository.transitionOperation(operation.id, "DISPATCHING", item.context.mission.fencingToken);
+    operation = item.repository.transitionOperation(operation.id, "COMPLETED", item.context.mission.fencingToken,
+      { output: { exitCode: 1, output: "command failed" } });
+
+    const visible = missionPublicState(item.repository, item.repository.getMission(item.context.mission.id)!);
+    expect(visible.latestOperation).toMatchObject({ id: operation.id, status: "COMPLETED", trusted: false,
+      resultSummary: "Tool Result 未通过语义校验 · 退出代码 1 · command failed" });
+    expect(visible.latestOperation?.resultSummary).not.toContain("Tool Result 成功");
   });
 
   test("completed UI projects the latest durable verifier result instead of stale contract status", () => {
@@ -226,6 +250,8 @@ describe("Mission Runtime Phase 6 durable control and UI", () => {
 
     const completed = missionPublicState(item.repository, item.repository.getMission(item.context.mission.id)!);
     expect(completed.status).toBe("COMPLETED");
+    expect(completed.verifier).toMatchObject({ status: "PASS", reasonCode: "verified",
+      summary: "Verifier PASS · verified" });
     expect(completed.acceptance.satisfied).toBe(completed.acceptance.total);
     expect(completed.acceptance.requirements.every(value => value.status === "PASS")).toBe(true);
 

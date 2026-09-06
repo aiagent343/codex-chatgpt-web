@@ -512,6 +512,15 @@ describe("Workbench HTTP server", () => {
     const b = await (await fetch(`${handle.url}/api/conversations/${createdB.conversation.id}`,
       { headers: authenticatedHeaders(cookie) })).json();
     expect(a.mission?.conversationId).toBe(createdA.conversation.id);
+    expect(a.mission).toMatchObject({
+      title: "phase6",
+      request: "phase6",
+      currentStep: { ordinal: 1, title: "phase6", status: "RUNNING" },
+      currentAttempt: { attemptNo: 1, component: "codex", status: "ACTIVE" },
+      codexRuntime: { threadId: "thread-http-phase6", turnId: null },
+      latestOperation: null,
+      verifier: null,
+    });
     expect(b.mission).toBeNull();
     const list = await (await fetch(`${handle.url}/api/conversations`, { headers: authenticatedHeaders(cookie) })).json();
     expect(list.conversations.find((value: any) => value.id === createdA.conversation.id)?.mission?.missionId).toBe(a.mission.missionId);
@@ -597,11 +606,16 @@ describe("Workbench HTTP server", () => {
     const html = readFileSync(join(import.meta.dir, "..", "src", "workbench", "web", "index.html"), "utf8");
     const app = readFileSync(join(import.meta.dir, "..", "src", "workbench", "web", "app.js"), "utf8");
     expect(html).toContain('id="mission-evidence"');
+    expect(html).toContain('id="mission-visible-state"');
+    expect(html).toContain('aria-label="SQLite 持久任务状态"');
+    expect(app).toContain("missionVisibleFacts(mission, state.approvals)");
+    expect(app).toContain('byId("mission-tool-result").textContent');
+    expect(app).toContain('byId("mission-verifier-result").textContent');
     expect(app).toContain('mission.activity === "STALE"');
     expect(app).toContain('mission.activity === "ACTIVE"');
     expect(app).toContain("ids.currentUnknownOperationCount");
     expect(app).toContain("ids.verificationStatus");
-    expect(app).toContain('import { missionSnapshotIsNewer } from "./mission-state.js"');
+    expect(app).toContain('import { missionSnapshotIsNewer, missionVisibleFacts } from "./mission-state.js"');
     expect(app).toContain("if (!missionSnapshotIsNewer(mission, state.mission)) return;");
     expect(app).toContain("state.bootstrap.activeConversationId");
     const current = { missionId: "mission", activity: "ACTIVE" as const, verificationRound: 1,

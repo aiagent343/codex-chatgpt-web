@@ -1,5 +1,5 @@
 import { pairToolMessages, toolView } from "./tool-view.js";
-import { missionSnapshotIsNewer } from "./mission-state.js";
+import { missionSnapshotIsNewer, missionVisibleFacts } from "./mission-state.js";
 import { approvalSnapshotIsNewer } from "./approval-state.js";
 
 const csrf = document.querySelector('meta[name="workbench-csrf"]').content;
@@ -148,6 +148,18 @@ function renderMission() {
   const reason = mission.waitingReason || (mission.status === "FAILED" ? `${mission.failureReasonCode || "mission_failed"}：${mission.failureSummary || "任务未能完成"}` : "");
   byId("mission-reason").textContent = reason;
   byId("mission-reason").classList.toggle("hidden", !reason);
+  const visible = missionVisibleFacts(mission, state.approvals);
+  byId("mission-scope").textContent = visible.scope === "CURRENT" ? "当前任务" : "最近任务";
+  byId("mission-request").textContent = visible.request;
+  byId("mission-step").textContent = visible.step;
+  byId("mission-attempt").textContent = visible.attempt;
+  byId("mission-codex").textContent = visible.codex;
+  byId("mission-tool").textContent = visible.tool;
+  byId("mission-operation").textContent = visible.operation;
+  byId("mission-approval").textContent = visible.approval;
+  byId("mission-checkpoint").textContent = visible.checkpoint;
+  byId("mission-tool-result").textContent = visible.toolResult;
+  byId("mission-verifier-result").textContent = visible.verifier;
   const end = mission.completedAt ? new Date(mission.completedAt).getTime() : Date.now();
   byId("mission-elapsed").textContent = mission.startedAt ? duration(end - new Date(mission.startedAt).getTime()) : "00:00:00";
   byId("mission-progress").textContent = progressAgo(mission.lastSemanticProgressAt);
@@ -261,6 +273,10 @@ function renderApprovals() {
     return item;
   }));
   byId("approval-summary").textContent = pending.length ? `${pending.length} 项等待确认` : "没有待确认请求";
+  if (state.mission) {
+    const visible = missionVisibleFacts(state.mission, state.approvals);
+    byId("mission-approval").textContent = visible.approval;
+  }
 }
 
 function conversationTitle(title) {

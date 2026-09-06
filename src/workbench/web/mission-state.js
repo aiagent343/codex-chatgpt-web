@@ -17,3 +17,32 @@ export function missionSnapshotIsNewer(candidate, current) {
   if (current.activity === "ACTIVE" && candidate?.activity === "STALE") return true;
   return false;
 }
+
+export function missionVisibleFacts(mission, approvals = []) {
+  if (!mission) return null;
+  const pending = approvals.filter((approval) => approval.status === "REQUESTED").length;
+  const unknown = approvals.filter((approval) => approval.responseState === "UNKNOWN").length;
+  const delivering = approvals.filter((approval) => approval.status === "DECIDED"
+    || approval.responseState === "PENDING").length;
+  const resolved = approvals.filter((approval) => approval.status === "RESOLVED").length;
+  const approvalState = pending ? `PENDING · ${pending}` : unknown ? `UNKNOWN · ${unknown}`
+    : delivering ? `DELIVERING · ${delivering}` : resolved ? `RESOLVED · ${resolved}` : "NONE";
+  return {
+    scope: mission.activity === "ACTIVE" ? "CURRENT" : "RECENT",
+    request: mission.request || mission.title || "—",
+    step: mission.currentStep
+      ? `${mission.currentStep.ordinal}. ${mission.currentStep.title} · ${mission.currentStep.status}` : "—",
+    attempt: mission.currentAttempt
+      ? `${mission.currentAttempt.component} #${mission.currentAttempt.attemptNo} · ${mission.currentAttempt.status}` : "—",
+    codex: mission.codexRuntime
+      ? `${mission.codexRuntime.threadId || "thread —"} / ${mission.codexRuntime.turnId || "turn —"}` : "—",
+    tool: mission.latestOperation
+      ? `${mission.latestOperation.toolName} · ${mission.latestOperation.safetyClass}` : "—",
+    operation: mission.latestOperation?.status || "NONE",
+    approval: approvalState,
+    checkpoint: `${mission.details?.checkpointSequence || 0}${mission.details?.checkpointEvent
+      ? ` · ${mission.details.checkpointEvent}` : ""}`,
+    toolResult: mission.latestOperation?.resultSummary || "尚无 Tool Result",
+    verifier: mission.verifier?.summary || "尚无 Verifier 结果",
+  };
+}
