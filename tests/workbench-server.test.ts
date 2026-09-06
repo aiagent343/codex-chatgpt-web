@@ -11,6 +11,7 @@ import { MissionRepository } from "../src/workbench/mission/repository";
 import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
 import type { CodexRunner } from "../src/workbench/types";
 import { missionSnapshotIsNewer } from "../src/workbench/web/mission-state.js";
+import { PDF_MIME } from "../src/documents/safe-document";
 
 const handles: WorkbenchServerHandle[] = [];
 const paths: string[] = [];
@@ -59,6 +60,19 @@ async function startHarness(turnAdmissionCheck?: WorkbenchServerOptions["turnAdm
 
 function authenticatedHeaders(cookie: string, extra: Record<string, string> = {}): Headers {
   return new Headers({ cookie, ...extra });
+}
+
+function safePdfBytes(text: string): ArrayBuffer {
+  const stream = `BT /F1 12 Tf 72 720 Td (${text}) Tj ET`;
+  return Uint8Array.from(Buffer.from(`%PDF-1.4
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj
+4 0 obj << /Length ${stream.length} >> stream
+${stream}
+endstream endobj
+trailer << /Root 1 0 R >>
+%%EOF`, "latin1")).buffer;
 }
 
 describe("Workbench HTTP server", () => {
@@ -335,10 +349,52 @@ describe("Workbench HTTP server", () => {
     expect(existsSync(stored[0]!.storedPath)).toBe(false);
   });
 
+  test("uploads a PDF through the real API and injects only verified page-located text into Harness", async () => {
+    const { handle, database, cookie, csrf, root, prompts } = await startHarness();
+    const mutation = authenticatedHeaders(cookie, { origin: handle.url, "x-workbench-csrf": csrf });
+    const created = await (await fetch(`${handle.url}/api/conversations`, {
+      method: "POST",
+      headers: authenticatedHeaders(cookie, {
+        origin: handle.url, "x-workbench-csrf": csrf, "content-type": "application/json",
+      }),
+      body: JSON.stringify({ cwd: root, model: "chatgpt-web/medium" }),
+    })).json();
+    const bytes = safePdfBytes("P5_SAFE_PDF_MARKER");
+    const form = new FormData();
+    form.set("file", new File([bytes], "verified.pdf", { type: PDF_MIME }));
+    const upload = await fetch(`${handle.url}/api/conversations/${created.conversation.id}/attachments`, {
+      method: "POST", headers: mutation, body: form,
+    });
+    expect(upload.status).toBe(201);
+    const uploaded = await upload.json();
+    expect(uploaded.attachment).toMatchObject({
+      documentKind: "pdf",
+      mimeType: PDF_MIME,
+      parser: "safe-pdf-structural-text",
+      preview: { kind: "pdf", pageCount: 1, sourceLocatorCount: 1 },
+    });
+    expect(uploaded.attachment.storedPath).toBeUndefined();
+    expect(uploaded.attachment.extractedText).toBeUndefined();
+    const response = await fetch(`${handle.url}/api/conversations/${created.conversation.id}/turns`, {
+      method: "POST",
+      headers: authenticatedHeaders(cookie, {
+        origin: handle.url, "x-workbench-csrf": csrf, "content-type": "application/json",
+      }),
+      body: JSON.stringify({ prompt: "Analyze the attached PDF.", attachmentIds: [uploaded.attachment.id] }),
+    });
+    expect(response.status).toBe(202);
+    for (let attempt = 0; prompts.length === 0 && attempt < 100; attempt += 1) await Bun.sleep(10);
+    expect(prompts[0]).toContain("kind=pdf");
+    expect(prompts[0]).toContain("[PDF page 1] P5_SAFE_PDF_MARKER");
+    expect(database.getAttachment(uploaded.attachment.id)?.messageId).not.toBeNull();
+    for (let attempt = 0; handle.manager.activeTurnCount() !== 0 && attempt < 100; attempt += 1) await Bun.sleep(10);
+  });
+
   test("Workbench composer exposes real upload, drag/drop, retry, durable cards, and Turn attachment binding", () => {
     const html = readFileSync(join(import.meta.dir, "..", "src", "workbench", "web", "index.html"), "utf8");
     const app = readFileSync(join(import.meta.dir, "..", "src", "workbench", "web", "app.js"), "utf8");
     expect(html).toContain('id="attachment-input"');
+    expect(html).toContain(".docx,.pdf");
     expect(html).toContain('id="composer-attachments"');
     expect(html).toContain('id="add-attachment"');
     expect(app).toContain("new XMLHttpRequest()");
@@ -348,6 +404,7 @@ describe("Workbench HTTP server", () => {
     expect(app).toContain('action.textContent = "重试"');
     expect(app).toContain("payload.attachments");
     expect(app).toContain("message.metadata.attachments.map(persistedAttachmentCard)");
+    expect(app).toContain('attachment.preview?.kind === "pdf"');
     expect(app).toContain("JSON.stringify({ prompt, attachmentIds })");
     expect(app).toContain('/attachments/${item.id}`');
   });

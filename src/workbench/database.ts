@@ -133,6 +133,11 @@ interface AttachmentRow {
   mime_type: string;
   size_bytes: number;
   sha256: string;
+  document_kind: AttachmentRecord["documentKind"];
+  parser: string | null;
+  parser_version: string | null;
+  extracted_text: string | null;
+  preview_json: string;
   status: "ready" | "failed";
   error: string | null;
   created_at: string;
@@ -268,6 +273,11 @@ CREATE TABLE IF NOT EXISTS attachments (
   mime_type TEXT NOT NULL,
   size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
   sha256 TEXT NOT NULL,
+  document_kind TEXT NOT NULL DEFAULT 'text' CHECK (document_kind IN ('text','docx','pdf')),
+  parser TEXT,
+  parser_version TEXT,
+  extracted_text TEXT,
+  preview_json TEXT NOT NULL DEFAULT 'null',
   status TEXT NOT NULL CHECK (status IN ('ready','failed')),
   error TEXT,
   created_at TEXT NOT NULL,
@@ -389,6 +399,13 @@ function artifactFromRow(row: ArtifactRow): ArtifactRecord {
 }
 
 function attachmentFromRow(row: AttachmentRow): AttachmentRecord {
+  let preview: AttachmentRecord["preview"] = null;
+  try {
+    const parsed = JSON.parse(row.preview_json) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      preview = parsed as AttachmentRecord["preview"];
+    }
+  } catch {}
   return {
     id: row.id,
     conversationId: row.conversation_id,
@@ -398,6 +415,11 @@ function attachmentFromRow(row: AttachmentRow): AttachmentRecord {
     mimeType: row.mime_type,
     sizeBytes: row.size_bytes,
     sha256: row.sha256,
+    documentKind: row.document_kind,
+    parser: row.parser,
+    parserVersion: row.parser_version,
+    extractedText: row.extracted_text,
+    preview,
     status: row.status,
     error: row.error,
     createdAt: row.created_at,
@@ -447,6 +469,7 @@ export class WorkbenchDatabase {
     this.sqlite.exec(SCHEMA);
     this.upgradeArtifactLedger();
     this.upgradeExactSourceArtifactIdempotency();
+    this.upgradeDocumentAttachments();
     this.sqlite.transaction(() => {
       this.sqlite.exec(MISSION_SCHEMA);
       this.upgradeApprovalPersistence();
@@ -543,6 +566,23 @@ export class WorkbenchDatabase {
         ON artifacts(exact_source_key)
         WHERE exact_source_key IS NOT NULL AND status IN ('verifying','ready')`);
       this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('artifact_idempotency_schema_version', '1')").run();
+    })();
+  }
+
+  private upgradeDocumentAttachments(): void {
+    const columns = new Set((this.sqlite.query("PRAGMA table_info(attachments)").all() as Array<{ name: string }>)
+      .map(column => column.name));
+    this.sqlite.transaction(() => {
+      if (!columns.has("document_kind")) {
+        this.sqlite.exec("ALTER TABLE attachments ADD COLUMN document_kind TEXT NOT NULL DEFAULT 'text' CHECK (document_kind IN ('text','docx','pdf'))");
+      }
+      if (!columns.has("parser")) this.sqlite.exec("ALTER TABLE attachments ADD COLUMN parser TEXT");
+      if (!columns.has("parser_version")) this.sqlite.exec("ALTER TABLE attachments ADD COLUMN parser_version TEXT");
+      if (!columns.has("extracted_text")) this.sqlite.exec("ALTER TABLE attachments ADD COLUMN extracted_text TEXT");
+      if (!columns.has("preview_json")) {
+        this.sqlite.exec("ALTER TABLE attachments ADD COLUMN preview_json TEXT NOT NULL DEFAULT 'null'");
+      }
+      this.sqlite.query("INSERT OR REPLACE INTO workbench_meta(key, value) VALUES ('document_attachment_schema_version', '1')").run();
     })();
   }
 
@@ -1178,6 +1218,11 @@ export class WorkbenchDatabase {
     mimeType: string;
     sizeBytes: number;
     sha256: string;
+    documentKind?: AttachmentRecord["documentKind"];
+    parser?: string | null;
+    parserVersion?: string | null;
+    extractedText?: string | null;
+    preview?: AttachmentRecord["preview"];
     status?: "ready" | "failed";
     error?: string | null;
     createdAt?: string;
@@ -1186,10 +1231,13 @@ export class WorkbenchDatabase {
     this.sqlite.query(`
       INSERT INTO attachments(
         id, conversation_id, message_id, filename, stored_path, mime_type, size_bytes,
-        sha256, status, error, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        sha256, document_kind, parser, parser_version, extracted_text, preview_json,
+        status, error, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(input.id, input.conversationId, input.messageId ?? null, input.filename, input.storedPath,
-      input.mimeType, input.sizeBytes, input.sha256, input.status ?? "ready", input.error ?? null,
+      input.mimeType, input.sizeBytes, input.sha256, input.documentKind ?? "text", input.parser ?? null,
+      input.parserVersion ?? null, input.extractedText ?? null, JSON.stringify(input.preview ?? null),
+      input.status ?? "ready", input.error ?? null,
       createdAt, createdAt);
     return this.getAttachment(input.id)!;
   }

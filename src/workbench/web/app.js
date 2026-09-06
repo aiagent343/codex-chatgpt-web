@@ -296,14 +296,20 @@ function persistedAttachmentCard(attachment) {
   card.className = "message-attachment";
   const icon = document.createElement("span");
   icon.className = "attachment-icon";
-  icon.textContent = "FILE";
+  icon.textContent = attachment.documentKind === "docx" ? "DOCX" : attachment.documentKind === "pdf" ? "PDF" : "FILE";
   const detail = document.createElement("span");
   detail.className = "attachment-detail";
   const name = document.createElement("strong");
   name.textContent = attachment.filename || "附件";
   const meta = document.createElement("small");
   const hash = attachment.sha256 ? `SHA-256 ${attachment.sha256.slice(0, 12)}…` : "";
-  meta.textContent = [formatBytes(attachment.sizeBytes), hash, attachment.status === "ready" ? "内容已验证" : attachment.status]
+  const preview = attachment.preview?.kind === "pdf"
+    ? `${attachment.preview.pageCount || 0} 页安全文本预览`
+    : attachment.preview?.kind === "docx"
+      ? `${attachment.preview.paragraphCount} 段 · ${attachment.preview.tableCount} 表安全结构预览`
+      : "";
+  meta.textContent = [formatBytes(attachment.sizeBytes), hash, preview,
+    attachment.status === "ready" ? "内容已验证" : attachment.status]
     .filter(Boolean).join(" · ");
   detail.append(name, meta);
   card.append(icon, detail);
@@ -566,6 +572,8 @@ function hydrateAttachments(records, conversationId, preserveTransient = false) 
     filename: attachment.filename,
     sizeBytes: attachment.sizeBytes,
     sha256: attachment.sha256,
+    documentKind: attachment.documentKind,
+    preview: attachment.preview,
     status: "ready",
     progress: 100,
   }));

@@ -467,6 +467,14 @@ export class ConversationManager {
     if (!prompt || prompt.length > MAX_PROMPT_CHARS) {
       throw new WorkbenchError(`Prompt must contain 1 to ${MAX_PROMPT_CHARS} characters`, 400, "invalid_prompt");
     }
+    const unsupportedDocumentType = this.artifacts?.unsupportedDocumentRequestType(prompt) ?? null;
+    if (unsupportedDocumentType) {
+      throw new WorkbenchError(
+        `${unsupportedDocumentType.toUpperCase()} output is not available in the current installed release.`,
+        415,
+        "unsupported_artifact_type",
+      );
+    }
     if (conversation.archived) throw new WorkbenchError("Unarchive this conversation before continuing", 409, "archived");
     if (attachmentIds.length > 0 && !this.attachmentService) {
       throw new WorkbenchError("Attachment service is unavailable", 503, "attachment_service_unavailable");
@@ -533,6 +541,10 @@ export class ConversationManager {
       mimeType: record.mimeType,
       sizeBytes: record.sizeBytes,
       sha256: record.sha256,
+      documentKind: record.documentKind,
+      parser: record.parser,
+      parserVersion: record.parserVersion,
+      preview: record.preview,
       status: record.status,
     })) ?? [];
     const userMessage = attachmentMetadata.length > 0

@@ -1,3 +1,5 @@
+import type { SafeDocumentKind, SafeDocumentPreview } from "../documents/safe-document";
+
 export const WORKBENCH_EVENT_TYPES = [
   "USER",
   "ASSISTANT",
@@ -178,13 +180,18 @@ export interface AttachmentRecord {
   mimeType: string;
   sizeBytes: number;
   sha256: string;
+  documentKind: "text" | SafeDocumentKind;
+  parser: string | null;
+  parserVersion: string | null;
+  extractedText: string | null;
+  preview: SafeDocumentPreview | null;
   status: "ready" | "failed";
   error: string | null;
   createdAt: string;
   updatedAt: string;
 }
 
-export type PublicAttachmentRecord = Omit<AttachmentRecord, "storedPath">;
+export type PublicAttachmentRecord = Omit<AttachmentRecord, "storedPath" | "extractedText">;
 
 export interface WorkbenchHealth {
   status: "ok" | "degraded";

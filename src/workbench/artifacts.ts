@@ -16,8 +16,11 @@ import type { MissionOperationRecord, MissionRecord } from "./mission/types";
 import { missionOperationTrustedForVerification } from "./mission/tool-evidence";
 
 const ARTIFACT_ACTION = /(?:生成|创建|编写|撰写|制作|输出|交付|做成|导出(?:为|成)?|转换为|需要|想要|请(?:帮我)?|write|create|generate|produce|deliver|make|build|export|convert|need|want|please|require(?:s|d)?|must)/giu;
+const DOCUMENT_OUTPUT_ACTION = /(?:生成|创建|编写|撰写|制作|输出|交付|做成|导出(?:为|成)?|转换为|保存为|write|create|generate|produce|deliver|make|build|export|convert|save\s+as|require(?:s|d)?|must)/giu;
 const PRESENTATION_TARGET = /(?:\bpptx?\b|power\s*point|幻灯片|演示文稿)/giu;
 const ARCHITECTURE_DOCUMENT_TARGET = /(?:(?:markdown\s*)?(?:架构文档|架构设计文档|技术架构文档)|(?:markdown\s+)?(?:architecture|system\s+design)\s+(?:document|doc)|\bmarkdown\b)/giu;
+const DOCX_TARGET = /(?:\bdocx\b|\bword\s+(?:document|file)\b|word\s*文档)/giu;
+const PDF_TARGET = /(?:\bpdf\b|pdf\s*文档)/giu;
 const NEGATED_OUTPUT_CONTEXT = /(?:不要|不需要|无需|无须|禁止|别|并非|不是|\bnot\b|\bdo\s+not\b|\bdon['’]t\b|\bwithout\b|\binstead\s+of\b|\bforbid(?:s|den|ding)?\b|\bprohibit(?:s|ed|ing)?\b|\bexclude(?:s|d|ing)?\b)/iu;
 const NON_CURRENT_CONTEXT = /(?:历史(?:失败)?示例|失败示例|反例|旧证据|旧日志|提到|写着|previous\s+evidence|prior\s+evidence|old\s+log|historical(?:\s+failure)?\s+evidence|failure\s+evidence|counterexample|example|history|historical|mentioned|quoted)/iu;
 const CURRENT_SCOPE_CONTEXT = /(?:本次|现在|当前|这次|\bthis\s+time\b|\bright\s+now\b|\bnow\b|\bcurrent\s+request\b|\bcurrent\s+output\b)/iu;
@@ -29,13 +32,13 @@ function artifactIntentClauses(prompt: string): string[] {
     .filter(Boolean);
 }
 
-function hasExplicitArtifactIntent(prompt: string, target: RegExp): boolean {
+function hasExplicitArtifactIntent(prompt: string, target: RegExp, actionPattern = ARTIFACT_ACTION): boolean {
   return artifactIntentClauses(prompt).some(clause => {
     if (NON_CURRENT_CONTEXT.test(clause) && !CURRENT_SCOPE_CONTEXT.test(clause)) return false;
     return [...clause.matchAll(target)].some(match => {
       const targetIndex = match.index ?? 0;
       const prefix = clause.slice(Math.max(0, targetIndex - 64), targetIndex);
-      const actions = [...prefix.matchAll(ARTIFACT_ACTION)];
+      const actions = [...prefix.matchAll(actionPattern)];
       const action = actions.at(-1);
       if (!action || action.index === undefined) return false;
       const actionContext = prefix.slice(Math.max(0, action.index - 16));
@@ -49,6 +52,13 @@ export function resolveArtifactRequestType(prompt: string): ArtifactType | null 
   const architectureDocument = hasExplicitArtifactIntent(prompt, ARCHITECTURE_DOCUMENT_TARGET);
   if (presentation === architectureDocument) return null;
   return presentation ? "pptx" : "markdown";
+}
+
+export function resolveUnsupportedDocumentArtifactType(prompt: string): "docx" | "pdf" | null {
+  const docx = hasExplicitArtifactIntent(prompt, DOCX_TARGET, DOCUMENT_OUTPUT_ACTION);
+  const pdf = hasExplicitArtifactIntent(prompt, PDF_TARGET, DOCUMENT_OUTPUT_ACTION);
+  if (docx) return "docx";
+  return pdf ? "pdf" : null;
 }
 
 export interface PreparedArtifact {
@@ -360,6 +370,10 @@ export class ArtifactService {
 
   requestType(prompt: string): ArtifactType | null {
     return resolveArtifactRequestType(prompt);
+  }
+
+  unsupportedDocumentRequestType(prompt: string): "docx" | "pdf" | null {
+    return resolveUnsupportedDocumentArtifactType(prompt);
   }
 
   subscribe(conversationId: string, subscriber: ArtifactSubscriber): () => void {
