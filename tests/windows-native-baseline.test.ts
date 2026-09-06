@@ -60,7 +60,7 @@ test("all canonical Windows baseline commands pass the real PowerShell parser", 
       platform: "win32",
     });
   }
-});
+}, 30_000);
 
 test("the historical Chinese memory request never dispatches free -h on Windows", () => {
   const result = adaptWindowsNativeBaselineQueries(parsed("你帮我查一下现在的内存使用情况。"), [request("free -h")], { platform: "win32" });

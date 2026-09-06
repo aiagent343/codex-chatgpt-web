@@ -56,7 +56,9 @@ const failed = probe.historical.failedFreeH;
 const succeeded = probe.historical.successfulMemory;
 assert(failed.mission?.id === "868b23f9-f892-46eb-935b-01cf27be9812" && failed.operations.length === 1,
   "historical free -h failure evidence is missing");
-assert(JSON.parse(failed.operations[0].input_json).command === "free -h" && failed.operations[0].status === "FAILED",
+const failedOutput = JSON.parse(failed.operations[0].output_json);
+assert(JSON.parse(failed.operations[0].input_json).command === "free -h"
+  && failed.operations[0].status === "COMPLETED" && failedOutput.status === "failed" && failedOutput.exitCode !== 0,
   "historical free -h failure was rewritten");
 assert(succeeded.mission?.id === "448fd51e-8e62-48a6-8f30-7c7e8e063e9b" && succeeded.mission.status === "COMPLETED",
   "formal Windows memory query completion is missing");
