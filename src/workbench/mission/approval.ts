@@ -56,6 +56,16 @@ export interface ApprovalResponseTransport {
   send(message: ApprovalResponseEnvelope): void | Promise<void>;
 }
 
+export interface TrustedReadOnlyCommandApproval {
+  lineage: ApprovalLineage;
+  threadId: string;
+  turnId: string;
+  itemId: string;
+  command: string;
+  requestHash: string;
+  envelope: ApprovalResponseEnvelope;
+}
+
 export interface ApprovalPublicRecord {
   id: string;
   conversationId: string;
@@ -617,6 +627,40 @@ export class ApprovalLifecycleService {
     return { threadId, turnId, itemId, operationInputHash: operation.canonicalInputHash };
   }
 
+  trustedReadOnlyCommandApproval(request: AppServerApprovalRequest,
+    lineage: ApprovalLineage): TrustedReadOnlyCommandApproval | null {
+    if (request.method !== "item/commandExecution/requestApproval") return null;
+    if (!request.params || typeof request.params !== "object" || Array.isArray(request.params)) {
+      throw new ApprovalLifecycleError("Approval request params are invalid", "approval_request_invalid", 400);
+    }
+    const operation = this.repository.getOperation(lineage.operationId);
+    if (operation?.safetyClass !== "READ_ONLY") return null;
+    const params = request.params;
+    requestIdJson(request.id);
+    if (!Number.isSafeInteger(params.startedAtMs) || Number(params.startedAtMs) < 0
+      || typeof params.command !== "string" || !params.command || params.command.length > 32_768) {
+      throw new ApprovalLifecycleError("Read-only command Approval request is invalid", "approval_request_invalid", 400);
+    }
+    const prior = this.database.sqlite.query("SELECT COUNT(*) AS count FROM approval_requests WHERE operation_id=?")
+      .get(lineage.operationId) as { count: number };
+    if (prior.count !== 0) {
+      throw new ApprovalLifecycleError("Read-only operation is already bound to a persisted Approval",
+        "approval_operation_conflict");
+    }
+    const binding = this.assertLiveLineage(lineage, params, request.method);
+    const command = boundedString(params.command, "command", 32_768);
+    const requestHash = sha256(canonicalJson({ id: request.id, method: request.method, params }));
+    return {
+      lineage,
+      threadId: binding.threadId,
+      turnId: binding.turnId,
+      itemId: binding.itemId,
+      command,
+      requestHash,
+      envelope: { id: request.id, result: { decision: "accept" } },
+    };
+  }
+
   observeServerRequest(request: AppServerApprovalRequest, lineage: ApprovalLineage): ApprovalPublicRecord {
     if (!APPROVAL_REQUEST_METHODS.includes(request.method)) {
       throw new ApprovalLifecycleError("Unsupported Approval request method", "approval_method_unsupported", 400);
@@ -1159,6 +1203,29 @@ export class AppServerApprovalBridge {
         "approval_lineage_unresolved");
     }
     return this.approvals.observeServerRequest(request, lineage);
+  }
+
+  trustedReadOnlyCommand(message: unknown): TrustedReadOnlyCommandApproval | null {
+    if (!message || typeof message !== "object" || Array.isArray(message)) {
+      throw new ApprovalLifecycleError("App Server Approval message is invalid", "approval_message_invalid", 400);
+    }
+    const value = message as Record<string, unknown>;
+    if (value.method !== "item/commandExecution/requestApproval") return null;
+    if (!Object.prototype.hasOwnProperty.call(value, "id") || !value.params
+      || typeof value.params !== "object" || Array.isArray(value.params)) {
+      throw new ApprovalLifecycleError("App Server Approval params are invalid", "approval_message_invalid", 400);
+    }
+    const request: AppServerApprovalRequest = {
+      id: parseJson(requestIdJson(value.id as string | number)),
+      method: "item/commandExecution/requestApproval",
+      params: value.params as Record<string, unknown>,
+    };
+    const lineage = this.resolveLineage(request);
+    if (!lineage) {
+      throw new ApprovalLifecycleError("App Server Approval request has no unique active Mission lineage",
+        "approval_lineage_unresolved");
+    }
+    return this.approvals.trustedReadOnlyCommandApproval(request, lineage);
   }
 
   async sendPending(approvalId: string, conversationId?: string): Promise<ApprovalPublicRecord> {

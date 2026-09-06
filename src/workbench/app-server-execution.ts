@@ -33,6 +33,18 @@ interface ActiveAppServerSession {
   readonly options: RunTurnOptions;
   readonly transport: AppServerStdioTransport;
   readonly approvalRequests: Map<string, { id: RpcId; written: boolean }>;
+  readonly readOnlyCommandRequests: Map<string, {
+    id: RpcId;
+    requestHash: string;
+    missionId: string;
+    operationId: string;
+    itemId: string;
+    command: string;
+    threadId: string;
+    written: boolean;
+    deliveryUnknown: boolean;
+    resolved: boolean;
+  }>;
   threadId: string | null;
   turnId: string | null;
 }
@@ -163,6 +175,7 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
       options,
       transport,
       approvalRequests: new Map(),
+      readOnlyCommandRequests: new Map(),
       threadId: options.threadId ?? null,
       turnId: null,
     };
@@ -283,6 +296,35 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
           failed = new Error("App Server turn ended with an unresolved reverse request; it was abandoned without replay");
         }
       }
+      if (active.readOnlyCommandRequests.size > 0) {
+        const settlementFailures: string[] = [];
+        for (const [key, pending] of [...active.readOnlyCommandRequests.entries()]) {
+          try {
+            const operation = this.repository.getOperation(pending.operationId);
+            if (operation && !["COMPLETED", "FAILED", "UNKNOWN", "CANCELLED"].includes(operation.status)) {
+              this.postToolRecovery.settleAppServerToolItem(pending.missionId, pending.itemId,
+                pending.deliveryUnknown ? "unknown" : "failed", {
+                  status: pending.deliveryUnknown ? "unknown" : "failed",
+                  failure: pending.deliveryUnknown
+                    ? "READ_ONLY_APPROVAL_RESPONSE_DELIVERY_UNKNOWN"
+                    : "READ_ONLY_COMMAND_TERMINATED_WITHOUT_TOOL_RESULT",
+                  authoritativeToolResult: false,
+                }, { readOnlyApprovalResolved: pending.resolved, responseWritten: pending.written }, pending.command);
+              if (!cancelled && !failed) {
+                failed = new Error("App Server read-only command ended without an authoritative Tool Result");
+              }
+            }
+            active.readOnlyCommandRequests.delete(key);
+          } catch (error) {
+            settlementFailures.push(error instanceof Error ? error.message : String(error));
+          }
+        }
+        if (settlementFailures.length > 0) {
+          const settlementError = new Error(
+            `App Server read-only command termination settlement failed: ${settlementFailures.join("; ")}`);
+          failed = failed ? new Error(`${failed.message}; ${settlementError.message}`) : settlementError;
+        }
+      }
       await transport.stop().catch(() => {});
       if (this.active === active) this.active = null;
     }
@@ -360,8 +402,53 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
         // so the Approval transaction sees the same exact item identity.
         this.postToolRecovery.bindAppServerToolItem(active.options.missionId, request.params.itemId);
       }
-      const failureLineage = record.method === "mcpServer/elicitation/request"
-        ? this.resolveApprovalLineage(request) : null;
+      const failureLineage = this.resolveApprovalLineage(request);
+      if (record.method === "item/commandExecution/requestApproval") {
+        const key = rpcIdKey(request.id);
+        if (active.readOnlyCommandRequests.has(key)) {
+          throw new Error("App Server repeated a read-only command Approval request after its single response boundary");
+        }
+        let trusted: ReturnType<AppServerApprovalBridge["trustedReadOnlyCommand"]>;
+        try {
+          trusted = this.approvalBridge!.trustedReadOnlyCommand(request);
+        } catch (error) {
+          this.settleRejectedApprovalRequest(request, failureLineage);
+          throw error;
+        }
+        if (trusted) {
+          const pending = {
+            id: request.id,
+            requestHash: trusted.requestHash,
+            missionId: trusted.lineage.missionId,
+            operationId: trusted.lineage.operationId,
+            itemId: trusted.itemId,
+            command: trusted.command,
+            threadId: trusted.threadId,
+            written: false,
+            deliveryUnknown: false,
+            resolved: false,
+          };
+          active.readOnlyCommandRequests.set(key, pending);
+          try {
+            this.postToolRecovery.beginTrustedReadOnlyAppServerCommand(pending.missionId, pending.operationId);
+            pending.written = true;
+            await active.transport.send(trusted.envelope);
+            this.postToolRecovery.confirmTrustedReadOnlyAppServerCommand(pending.missionId, pending.operationId);
+          } catch (error) {
+            pending.deliveryUnknown = pending.written;
+            this.postToolRecovery.settleAppServerToolItem(pending.missionId, pending.itemId,
+              pending.deliveryUnknown ? "unknown" : "failed", {
+                status: pending.deliveryUnknown ? "unknown" : "failed",
+                failure: pending.deliveryUnknown
+                  ? "READ_ONLY_APPROVAL_RESPONSE_DELIVERY_UNKNOWN"
+                  : "READ_ONLY_APPROVAL_RESPONSE_REJECTED_BEFORE_SEND",
+                authoritativeToolResult: false,
+              }, { approvalResponseRejected: true, responseWritten: pending.written }, pending.command);
+            throw error;
+          }
+          return { turnCompleted: false, error: null };
+        }
+      }
       let approval: ReturnType<AppServerApprovalBridge["observe"]>;
       try {
         approval = this.approvalBridge!.observe(request);
@@ -370,22 +457,7 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
         // If its exact durable operation is already bound, settle that
         // operation before propagating the protocol error so it cannot remain
         // indefinitely PREPARED/DISPATCHED without an authoritative tool completion.
-        if (failureLineage) {
-          const operation = this.repository.getOperation(failureLineage.operationId);
-          const observed = asRecord(operation?.observedEffect);
-          const codexItemId = typeof observed?.codexItemId === "string" ? observed.codexItemId : null;
-          if (codexItemId) {
-            this.postToolRecovery.settleAppServerToolItem(failureLineage.missionId, codexItemId, "failed", {
-              status: "failed",
-              failure: "MCP_APPROVAL_REQUEST_REJECTED",
-              authoritativeToolResult: false,
-            }, {
-              ...(typeof observed?.mcpServerName === "string" ? { mcpServerName: observed.mcpServerName } : {}),
-              ...(typeof observed?.mcpToolName === "string" ? { mcpToolName: observed.mcpToolName } : {}),
-              approvalRequestRejected: true,
-            });
-          }
-        }
+        this.settleRejectedApprovalRequest(request, failureLineage);
         throw error;
       }
       if (!approval) throw new Error("App Server Approval request was not durably observed");
@@ -397,11 +469,22 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
     }
 
     if (record.method === "serverRequest/resolved") {
-      this.approvalBridge!.observe(record);
       const params = asRecord(record.params);
       if (params && (typeof params.requestId === "string" || typeof params.requestId === "number")) {
-        active.approvalRequests.delete(rpcIdKey(params.requestId));
+        const key = rpcIdKey(params.requestId);
+        const readOnly = active.readOnlyCommandRequests.get(key);
+        if (readOnly) {
+          if (params.threadId !== readOnly.threadId || !readOnly.written || readOnly.resolved) {
+            throw new Error("Resolved read-only command request disagrees with its single live response boundary");
+          }
+          readOnly.resolved = true;
+          return { turnCompleted: false, error: null };
+        }
+        this.approvalBridge!.observe(record);
+        active.approvalRequests.delete(key);
+        return { turnCompleted: false, error: null };
       }
+      this.approvalBridge!.observe(record);
       return { turnCompleted: false, error: null };
     }
     const params = asRecord(record.params);
@@ -423,6 +506,17 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
       if (!item) throw new Error(`${record.method} omitted item`);
       const event = appServerItemEvent(record.method, item);
       if (event) await onEvent(event);
+      if (record.method === "item/completed" && typeof item.id === "string") {
+        for (const [key, pending] of active.readOnlyCommandRequests) {
+          if (pending.itemId !== item.id) continue;
+          if (!pending.resolved) throw new Error("Read-only command completed before its reverse request was resolved");
+          const operation = this.repository.getOperation(pending.operationId);
+          if (!operation || !["COMPLETED", "FAILED", "UNKNOWN", "CANCELLED"].includes(operation.status)) {
+            throw new Error("Read-only command item completed without durable Tool Result settlement");
+          }
+          active.readOnlyCommandRequests.delete(key);
+        }
+      }
       return { turnCompleted: false, error: null };
     }
     if (record.method === "turn/completed") {
@@ -444,6 +538,25 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
       await onEvent({ type: "error", transport: "app_server", error: { message: messageText } });
     }
     return { turnCompleted: false, error: null };
+  }
+
+  private settleRejectedApprovalRequest(request: AppServerApprovalRequest, lineage: ApprovalLineage | null): void {
+    if (!lineage) return;
+    const operation = this.repository.getOperation(lineage.operationId);
+    const observed = asRecord(operation?.observedEffect);
+    const codexItemId = typeof observed?.codexItemId === "string" ? observed.codexItemId : null;
+    if (!codexItemId || (request.method !== "mcpServer/elicitation/request"
+      && operation?.safetyClass !== "READ_ONLY")) return;
+    this.postToolRecovery.settleAppServerToolItem(lineage.missionId, codexItemId, "failed", {
+      status: "failed",
+      failure: request.method === "mcpServer/elicitation/request"
+        ? "MCP_APPROVAL_REQUEST_REJECTED" : "READ_ONLY_APPROVAL_REQUEST_REJECTED",
+      authoritativeToolResult: false,
+    }, {
+      ...(typeof observed?.mcpServerName === "string" ? { mcpServerName: observed.mcpServerName } : {}),
+      ...(typeof observed?.mcpToolName === "string" ? { mcpToolName: observed.mcpToolName } : {}),
+      approvalRequestRejected: true,
+    }, typeof request.params.command === "string" ? request.params.command : "");
   }
 }
 

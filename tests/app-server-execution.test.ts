@@ -23,6 +23,10 @@ let buffered = "";
 let malformedMcpForm = false;
 let terminalMcpForm = false;
 let hangingMcpForm = false;
+let terminalReadOnly = false;
+let duplicateReadOnly = false;
+let mismatchedReadOnly = false;
+const readOnlyCommand = "$os=Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop; $totalBytes=[uint64]$os.TotalVisibleMemorySize*1KB; $availableBytes=[uint64]$os.FreePhysicalMemory*1KB; $usedBytes=$totalBytes-$availableBytes; $usagePercent=if($totalBytes -gt 0){[math]::Round(($usedBytes*100.0)/$totalBytes,2)}else{$null}; [pscustomobject]@{kind='memory';totalBytes=$totalBytes;usedBytes=$usedBytes;availableBytes=$availableBytes;usagePercent=$usagePercent}|ConvertTo-Json -Compress";
 const send = value => console.log(JSON.stringify(value));
 for (;;) {
   const { done, value } = await reader.read();
@@ -86,6 +90,22 @@ for (;;) {
         } });
         continue;
       }
+      if (message.params.input?.[0]?.text?.includes("read-only-command")) {
+        terminalReadOnly = message.params.input?.[0]?.text?.includes("read-only-command-terminal") === true;
+        duplicateReadOnly = message.params.input?.[0]?.text?.includes("read-only-command-duplicate") === true;
+        mismatchedReadOnly = message.params.input?.[0]?.text?.includes("read-only-command-mismatch") === true;
+        send({ method: "item/started", params: { threadId: "app-thread-1", turnId: "app-turn-1",
+          item: { id: "read-item-1", type: "commandExecution", command: readOnlyCommand,
+            status: "inProgress", aggregatedOutput: "", exitCode: null } } });
+        const readRequest = { id: 75, method: "item/commandExecution/requestApproval", params: {
+          threadId: "app-thread-1", turnId: "app-turn-1", itemId: "read-item-1",
+          startedAtMs: Date.now(), command: mismatchedReadOnly ? "Get-Process" : readOnlyCommand, cwd: message.params.cwd,
+          reason: "Read current Windows memory without side effects",
+        } };
+        send(readRequest);
+        if (duplicateReadOnly) send(readRequest);
+        continue;
+      }
       if (message.params.input?.[0]?.text?.includes("interrupt-now")) {
         send({ method: "turn/completed", params: { threadId: "app-thread-1",
           turn: { id: "app-turn-1", status: "interrupted", items: [], error: null } } });
@@ -118,6 +138,20 @@ for (;;) {
           status: "completed", success: true, contentItems: [] } } });
       send({ method: "turn/completed", params: { threadId: "app-thread-1",
         turn: { id: "app-turn-1", status: "completed", items: [], error: null } } });
+    } else if (message.id === 75 && message.result?.decision === "accept") {
+      send({ method: "serverRequest/resolved", params: { requestId: 75, threadId: "app-thread-1" } });
+      if (terminalReadOnly) {
+        send({ method: "turn/completed", params: { threadId: "app-thread-1",
+          turn: { id: "app-turn-1", status: "failed", items: [], error: "provider ended before tool result" } } });
+      } else {
+        send({ method: "item/completed", params: { threadId: "app-thread-1", turnId: "app-turn-1",
+          item: { id: "read-item-1", type: "commandExecution", command: readOnlyCommand,
+            status: "completed", aggregatedOutput: '{"kind":"memory","totalBytes":17179869184,"usedBytes":8589934592,"availableBytes":8589934592,"usagePercent":50}', exitCode: 0 } } });
+        send({ method: "item/completed", params: { threadId: "app-thread-1", turnId: "app-turn-1",
+          item: { id: "message-item-read", type: "agentMessage", text: "Read complete." } } });
+        send({ method: "turn/completed", params: { threadId: "app-thread-1",
+          turn: { id: "app-turn-1", status: "completed", items: [], error: null } } });
+      }
     } else if (message.id === 73 && message.result?.action === "accept"
       && Object.keys(message.result?.content ?? {}).length === 0) {
       send({ method: "serverRequest/resolved", params: { requestId: 73, threadId: "app-thread-1" } });
@@ -151,7 +185,142 @@ for (;;) {
 }
 `;
 
+const canonicalMemoryCommand = "$os=Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop; $totalBytes=[uint64]$os.TotalVisibleMemorySize*1KB; $availableBytes=[uint64]$os.FreePhysicalMemory*1KB; $usedBytes=$totalBytes-$availableBytes; $usagePercent=if($totalBytes -gt 0){[math]::Round(($usedBytes*100.0)/$totalBytes,2)}else{$null}; [pscustomobject]@{kind='memory';totalBytes=$totalBytes;usedBytes=$usedBytes;availableBytes=$availableBytes;usagePercent=$usagePercent}|ConvertTo-Json -Compress";
+
 describe("production App Server execution authority", () => {
+  test("accepts one exact trusted read-only command at the reverse-approval boundary without a user Approval", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-app-server-read-only-")); roots.push(root);
+    const script = join(root, "fake-app-server.ts");
+    writeFileSync(script, fakeAppServer, "utf8");
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
+    const repository = new MissionRepository(database);
+    const postTool = new PostToolRecoveryCoordinator(repository,
+      { instanceId: "app-server-read-only", leaseMs: 60_000, codexResumeAfterToolOutput: true });
+    const context = postTool.createTurnMission({ conversationId: conversation.id, title: "read once",
+      goal: "Run one read-only command", cwd: root });
+    const operation = repository.prepareOperation({ missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id, operationKey: "read-once", toolName: "shell_command",
+      safetyClass: "READ_ONLY", operationInput: { command: canonicalMemoryCommand, timeout_ms: 30_000, cwd: root } },
+    context.mission.fencingToken);
+    const approvals = new ApprovalLifecycleService(database, repository);
+    const runner = new ProcessAppServerCodexRunner({ executable: process.execPath, executableArgsPrefix: [script],
+      expectedExecutableSha256: null, codexHome: join(root, "codex-home"), repository,
+      postToolRecovery: postTool, receiveTimeoutMs: 2_000 });
+    const bridge = new AppServerApprovalBridge(approvals,
+      { send: message => runner.sendApprovalResponse(message) }, request => runner.resolveApprovalLineage(request));
+    runner.installApprovalBridge(bridge);
+    const statuses: string[] = [];
+    const result = await runner.runTurn({ conversationId: conversation.id, prompt: "read-only-command", cwd: root,
+      model: "chatgpt-web/high", effort: "high", missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id }, async event => {
+      if (event.type === "thread.started" && event.thread_id) {
+        postTool.bindThread(context.mission.id, context.attempt.id, event.thread_id);
+      } else if (event.type === "turn.started" && event.thread_id && event.turn_id) {
+        postTool.bindAppServerTurn(context.mission.id, context.attempt.id, event.thread_id, event.turn_id);
+      } else if (event.type === "item.started" && event.item?.type === "command_execution"
+        && event.item.id && event.item.command) {
+        statuses.push(postTool.bindAppServerToolItem(context.mission.id, event.item.id, event.item.command)!.status);
+      } else if (event.type === "item.completed" && event.item?.type === "command_execution"
+        && event.item.id && event.item.command) {
+        statuses.push(postTool.settleAppServerToolItem(context.mission.id, event.item.id,
+          event.item.status ?? "unknown", { output: event.item.aggregated_output, exitCode: event.item.exit_code },
+          undefined, event.item.command)!.status);
+      }
+    }, new AbortController().signal);
+    expect(result).toMatchObject({ exitCode: 0, cancelled: false, threadId: "app-thread-1" });
+    expect(statuses).toEqual(["PREPARED", "COMPLETED"]);
+    expect(repository.getOperation(operation.id)).toMatchObject({ status: "COMPLETED",
+      observedEffect: { codexItemId: "read-item-1" } });
+    expect(approvals.listPublic(conversation.id)).toEqual([]);
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM approval_events").get()).toEqual({ count: 0 });
+    database.close();
+  });
+
+  test("terminalizes an accepted read-only command when the turn ends before an authoritative Tool Result", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-app-server-read-only-terminal-")); roots.push(root);
+    const script = join(root, "fake-app-server.ts");
+    writeFileSync(script, fakeAppServer, "utf8");
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
+    const repository = new MissionRepository(database);
+    const postTool = new PostToolRecoveryCoordinator(repository,
+      { instanceId: "app-server-read-only-terminal", leaseMs: 60_000, codexResumeAfterToolOutput: true });
+    const context = postTool.createTurnMission({ conversationId: conversation.id, title: "read terminal",
+      goal: "Fail one interrupted read-only command closed", cwd: root });
+    const operation = repository.prepareOperation({ missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id, operationKey: "read-terminal", toolName: "shell_command",
+      safetyClass: "READ_ONLY", operationInput: { command: "Get-Date", cwd: root } }, context.mission.fencingToken);
+    const approvals = new ApprovalLifecycleService(database, repository);
+    const runner = new ProcessAppServerCodexRunner({ executable: process.execPath, executableArgsPrefix: [script],
+      expectedExecutableSha256: null, codexHome: join(root, "codex-home"), repository,
+      postToolRecovery: postTool, receiveTimeoutMs: 2_000 });
+    runner.installApprovalBridge(new AppServerApprovalBridge(approvals,
+      { send: message => runner.sendApprovalResponse(message) }, request => runner.resolveApprovalLineage(request)));
+    const result = await runner.runTurn({ conversationId: conversation.id, prompt: "read-only-command-terminal", cwd: root,
+      model: "chatgpt-web/high", effort: "high", missionId: context.mission.id, stepId: context.step.id,
+      attemptId: context.attempt.id }, async event => {
+      if (event.type === "thread.started" && event.thread_id) {
+        postTool.bindThread(context.mission.id, context.attempt.id, event.thread_id);
+      } else if (event.type === "turn.started" && event.thread_id && event.turn_id) {
+        postTool.bindAppServerTurn(context.mission.id, context.attempt.id, event.thread_id, event.turn_id);
+      } else if (event.type === "item.started" && event.item?.type === "command_execution"
+        && event.item.id && event.item.command) {
+        postTool.bindAppServerToolItem(context.mission.id, event.item.id, event.item.command);
+      }
+    }, new AbortController().signal);
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("provider ended before tool result");
+    expect(repository.getOperation(operation.id)).toMatchObject({ status: "FAILED",
+      output: { status: "failed", failure: "READ_ONLY_COMMAND_TERMINATED_WITHOUT_TOOL_RESULT",
+        authoritativeToolResult: false } });
+    expect(approvals.listPublic(conversation.id)).toEqual([]);
+    database.close();
+  });
+
+  for (const scenario of ["duplicate", "mismatch"] as const) {
+    test(`fails closed and terminalizes the read-only operation on a ${scenario} reverse request`, async () => {
+      const root = mkdtempSync(join(tmpdir(), `cww-app-server-read-only-${scenario}-`)); roots.push(root);
+      const script = join(root, "fake-app-server.ts");
+      writeFileSync(script, fakeAppServer, "utf8");
+      const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+      const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
+      const repository = new MissionRepository(database);
+      const postTool = new PostToolRecoveryCoordinator(repository,
+        { instanceId: `app-server-read-only-${scenario}`, leaseMs: 60_000, codexResumeAfterToolOutput: true });
+      const context = postTool.createTurnMission({ conversationId: conversation.id, title: `read ${scenario}`,
+        goal: "Fail an invalid read-only reverse request closed", cwd: root });
+      const operation = repository.prepareOperation({ missionId: context.mission.id, stepId: context.step.id,
+        attemptId: context.attempt.id, operationKey: `read-${scenario}`, toolName: "shell_command",
+        safetyClass: "READ_ONLY", operationInput: { command: canonicalMemoryCommand, timeout_ms: 30_000, cwd: root } },
+      context.mission.fencingToken);
+      const approvals = new ApprovalLifecycleService(database, repository);
+      const runner = new ProcessAppServerCodexRunner({ executable: process.execPath, executableArgsPrefix: [script],
+        expectedExecutableSha256: null, codexHome: join(root, "codex-home"), repository,
+        postToolRecovery: postTool, receiveTimeoutMs: 2_000 });
+      runner.installApprovalBridge(new AppServerApprovalBridge(approvals,
+        { send: message => runner.sendApprovalResponse(message) }, request => runner.resolveApprovalLineage(request)));
+      const result = await runner.runTurn({ conversationId: conversation.id,
+        prompt: `read-only-command-${scenario}`, cwd: root, model: "chatgpt-web/high", effort: "high",
+        missionId: context.mission.id, stepId: context.step.id, attemptId: context.attempt.id }, async event => {
+        if (event.type === "thread.started" && event.thread_id) {
+          postTool.bindThread(context.mission.id, context.attempt.id, event.thread_id);
+        } else if (event.type === "turn.started" && event.thread_id && event.turn_id) {
+          postTool.bindAppServerTurn(context.mission.id, context.attempt.id, event.thread_id, event.turn_id);
+        } else if (event.type === "item.started" && event.item?.type === "command_execution"
+          && event.item.id && event.item.command) {
+          postTool.bindAppServerToolItem(context.mission.id, event.item.id, event.item.command);
+        }
+      }, new AbortController().signal);
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain(scenario === "duplicate"
+        ? "repeated a read-only command Approval request" : "Approval command disagrees");
+      expect(repository.getOperation(operation.id)?.status).toBe(scenario === "duplicate" ? "FAILED" : "CANCELLED");
+      expect(approvals.listPublic(conversation.id)).toEqual([]);
+      database.close();
+    });
+  }
+
   test("keeps one live session from reverse Approval request through tool completion", async () => {
     const root = mkdtempSync(join(tmpdir(), "cww-app-server-execution-")); roots.push(root);
     const script = join(root, "fake-app-server.ts");

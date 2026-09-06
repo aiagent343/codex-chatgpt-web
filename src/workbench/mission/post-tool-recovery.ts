@@ -384,11 +384,33 @@ export class PostToolRecoveryCoordinator {
       ...(command ? { command } : {}),
       ...metadata,
     });
-    if (operation.safetyClass === "READ_ONLY" && operation.status === "PREPARED") {
-      operation = this.repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
-      operation = this.repository.transitionOperation(operation.id, "DISPATCHED", mission.fencingToken);
-    }
     return operation;
+  }
+
+  beginTrustedReadOnlyAppServerCommand(missionId: string, operationId: string): MissionOperationRecord {
+    const mission = this.ensureLease(missionId);
+    if (!mission) throw new MissionRuntimeError("Mission lease is unavailable for read-only App Server dispatch",
+      "mission_lease_inactive");
+    const operation = this.repository.getOperation(operationId);
+    if (!operation || operation.missionId !== missionId || operation.safetyClass !== "READ_ONLY"
+      || operation.status !== "PREPARED") {
+      throw new MissionRuntimeError("Read-only App Server command is not at its prepared dispatch boundary",
+        "operation_dispatch_boundary_invalid");
+    }
+    return this.repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
+  }
+
+  confirmTrustedReadOnlyAppServerCommand(missionId: string, operationId: string): MissionOperationRecord {
+    const mission = this.ensureLease(missionId);
+    if (!mission) throw new MissionRuntimeError("Mission lease is unavailable for read-only App Server dispatch",
+      "mission_lease_inactive");
+    const operation = this.repository.getOperation(operationId);
+    if (!operation || operation.missionId !== missionId || operation.safetyClass !== "READ_ONLY"
+      || operation.status !== "DISPATCHING") {
+      throw new MissionRuntimeError("Read-only App Server command did not cross the expected dispatch boundary",
+        "operation_dispatch_boundary_invalid");
+    }
+    return this.repository.transitionOperation(operation.id, "DISPATCHED", mission.fencingToken);
   }
 
   markToolStarted(missionId: string, command: string, codexItemId?: string): MissionOperationRecord | null {
