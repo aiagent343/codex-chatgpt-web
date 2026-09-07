@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   artifactAwarePrompt,
   buildCodexArguments,
   isolatedCodexChildEnvironment,
+  resolveCodexExecutable,
 } from "../src/workbench/codex-runner";
 
 const base = {
@@ -16,6 +18,17 @@ const base = {
 };
 
 describe("Workbench Codex runner contract", () => {
+  test("resolves only the managed fixed-version executable and rejects polluted overrides", () => {
+    const root = mkdtempSync(join(tmpdir(), "managed codex home "));
+    const managed = join(root, ".sandbox-bin", process.platform === "win32" ? "codex.exe" : "codex");
+    mkdirSync(join(root, ".sandbox-bin"));
+    writeFileSync(managed, "", { flag: "wx" });
+    expect(resolveCodexExecutable({ CODEX_WEB_GPT_CODEX_HOME: root, CODEX_WEB_GPT_CODEX_BIN: managed }))
+      .toBe(managed);
+    expect(() => resolveCodexExecutable({ CODEX_WEB_GPT_CODEX_HOME: root,
+      CODEX_WEB_GPT_CODEX_BIN: join(root, "public-codex.exe") }))
+      .toThrow("outside the managed fixed-version authority");
+  });
   test("keeps every native Codex subprocess window hidden on Windows", () => {
     const source = readFileSync(join(import.meta.dir, "..", "src", "workbench", "codex-runner.ts"), "utf8");
     expect(source.match(/windowsHide:\s*true/g)).toHaveLength(2);

@@ -81,7 +81,7 @@ function launchIsolatedCodexCli({
     {
       cwd,
       detached: true,
-      env: { ...env, CODEX_HOME: codexHome },
+      env: { ...env, CODEX_HOME: codexHome, CODEX_WEB_GPT_CODEX_BIN: verifiedCodexExe },
       stdio: "ignore",
       windowsHide: true,
       shell: false,

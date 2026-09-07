@@ -209,6 +209,8 @@ export interface WorkbenchHealth {
   messages: number;
   databasePath: string;
   codexCliVersion: string | null;
+  codexCliExecutablePath: string | null;
+  codexCliExecutableSha256: string | null;
   executionAuthority: "exec_json" | "app_server";
   appServerMode: "disabled" | "read_only_shadow" | "execution_authority";
   activeMissions: number;
@@ -276,6 +278,8 @@ export interface CodexRunResult {
 
 export interface CodexRunner {
   readonly cliVersion: string | null;
+  readonly executable?: string;
+  readonly cliExecutableSha256?: string | null;
   runTurn(
     options: RunTurnOptions,
     onEvent: (event: CodexJsonEvent) => void | Promise<void>,

@@ -7,7 +7,7 @@ const { writePrivateFileAtomic } = require("./atomic-file.cjs");
 const { embeddedRuntimeInvocation, runtimeInvocation } = require("./runtime-command.cjs");
 const { redactText } = require("./logging.cjs");
 const { DETACH_OWNED_CHILD, terminateOwnedProcessTree } = require("./process-tree.cjs");
-const { locateCodexExecutable, repairCodexWindowsSandbox } = require("./codex-sandbox-repair.cjs");
+const { verifyPinnedCodexExecutable } = require("./codex-binary-authority.cjs");
 const { launchIsolatedCodexCli } = require("./codex-cli-launcher.cjs");
 
 const MAX_CAPTURE_BYTES = 8 * 1024 * 1024;
@@ -182,12 +182,15 @@ class RuntimeHost {
     runtimeRootProvider,
     browserDescriptorPath,
     codexHome,
+    codexExecutablePath,
     codexJournalPath,
     desktopCodexHome,
     launchAgentsDir,
     platform = process.platform,
     publishOperation,
     supervisor,
+    codexAuthorityVerifier = verifyPinnedCodexExecutable,
+    launchCodexCliProcess = launchIsolatedCodexCli,
   }) {
     this.app = app;
     this.logger = logger;
@@ -201,6 +204,9 @@ class RuntimeHost {
       : process.env.CODEX_HOME?.trim()
         ? resolveUserPath(process.env.CODEX_HOME.trim())
         : path.join(os.homedir(), ".codex");
+    this.codexExecutablePath = codexExecutablePath || null;
+    this.codexAuthorityVerifier = codexAuthorityVerifier;
+    this.launchCodexCliProcess = launchCodexCliProcess;
     this.codexJournalPath = codexJournalPath ? resolveUserPath(codexJournalPath) : null;
     this.desktopCodexHome = desktopCodexHome
       ? resolveUserPath(desktopCodexHome)
@@ -436,6 +442,9 @@ class RuntimeHost {
     this.publishOperation?.({ name, status: "running", message: options.message || name });
     this.logger.info("runtime.operation_started", { name, args: args.map((arg) => /key|token/i.test(arg) ? "[redacted]" : arg) });
     try {
+      const codexAuthority = this.codexExecutablePath
+        ? this.codexAuthorityVerifier(this.codexExecutablePath)
+        : null;
       const invocation = options.embedded
         ? embeddedRuntimeInvocation({ app: this.app, sourceRoot: this.sourceRoot, args })
         : this.command(args);
@@ -451,6 +460,7 @@ class RuntimeHost {
               : {}),
             CODEX_CHATGPT_WEB_BROWSER_HOST_DESCRIPTOR: this.browserDescriptorPath,
             ...(options.env || {}),
+            ...(codexAuthority ? { CODEX_WEB_GPT_CODEX_BIN: codexAuthority.executable } : {}),
           },
           stdio: ["ignore", "pipe", "pipe"],
           windowsHide: true,
@@ -686,8 +696,10 @@ class RuntimeHost {
     if (runtime.status !== "ready") {
       throw new Error(`Local runtime is ${runtime.status}${runtime.detail ? `: ${runtime.detail}` : ""}`);
     }
-    return launchIsolatedCodexCli({
-      codexExe: locateCodexExecutable(),
+    if (!this.codexExecutablePath) throw new Error("Managed Codex executable authority is not configured");
+    const codexAuthority = this.codexAuthorityVerifier(this.codexExecutablePath);
+    return this.launchCodexCliProcess({
+      codexExe: codexAuthority.executable,
       codexHome: this.codexHome,
       cwd: os.homedir(),
       platform: this.platform,
@@ -851,19 +863,7 @@ class RuntimeHost {
 
   async setupCore() {
     if (this.currentOperation()) throw new Error(`Another launcher operation is active: ${this.currentOperation()}`);
-    if (this.platform === "win32") {
-      const sandboxRepair = repairCodexWindowsSandbox({
-        codexHome: this.desktopCodexHome,
-        smoke: true,
-      });
-      this.logger.info("codex.windows_sandbox_ready", {
-        version: sandboxRepair.version,
-        releaseName: sandboxRepair.releaseName,
-        changed: sandboxRepair.changed,
-        smokeTested: sandboxRepair.smokeTested,
-        smokeOk: sandboxRepair.smokeOk,
-      });
-    }
+    if (this.codexExecutablePath) this.codexAuthorityVerifier(this.codexExecutablePath);
     const existing = this.runtimeConfigSnapshot();
     const mode = existing.mode;
     const args = [
@@ -884,25 +884,7 @@ class RuntimeHost {
 
   async upgradeManagedRuntime() {
     if (this.currentOperation()) throw new Error(`Another launcher operation is active: ${this.currentOperation()}`);
-    if (this.platform === "win32") {
-      try {
-        const sandboxRepair = repairCodexWindowsSandbox({
-          codexHome: this.desktopCodexHome,
-          smoke: false,
-        });
-        this.logger.info("codex.windows_sandbox_startup_check", {
-          version: sandboxRepair.version,
-          releaseName: sandboxRepair.releaseName,
-          changed: sandboxRepair.changed,
-          smokeTested: sandboxRepair.smokeTested,
-          smokeOk: sandboxRepair.smokeOk,
-        });
-      } catch (error) {
-        this.logger.warn("codex.windows_sandbox_startup_check_failed", {
-          message: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
+    if (this.codexExecutablePath) this.codexAuthorityVerifier(this.codexExecutablePath);
     const existing = this.runtimeConfigSnapshot();
     const currentVersion = this.app.getVersion();
     if (existing.owner !== "launcher" || existing.config?.releaseVersion === currentVersion) {

@@ -1,7 +1,7 @@
 export { launchWorkbench, type WorkbenchServerHandle, type WorkbenchServerOptions } from "./server";
 export { WorkbenchDatabase, deterministicTitle } from "./database";
 export { ConversationManager, WorkbenchError } from "./manager";
-export { buildCodexArguments, ProcessCodexRunner, SUPPORTED_CODEX_VERSION } from "./codex-runner";
+export { buildCodexArguments, PINNED_CODEX_SHA256, ProcessCodexRunner, SUPPORTED_CODEX_VERSION } from "./codex-runner";
 export { importCodexHistory } from "./importer";
 export { ArtifactService } from "./artifacts";
 export { AutonomousModeController, autonomousEngineerModeEnabled, AUTONOMOUS_ENGINEER_MODE_ENV } from "./autonomous/controller";

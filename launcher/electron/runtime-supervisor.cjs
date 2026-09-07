@@ -11,6 +11,7 @@ const {
 } = require("./process-tree.cjs");
 const { runtimeInvocation } = require("./runtime-command.cjs");
 const { runtimeSystemProxyEnvironment } = require("./system-proxy.cjs");
+const { verifyPinnedCodexExecutable } = require("./codex-binary-authority.cjs");
 
 const RESTART_WINDOW_MS = 60_000;
 const MAX_RESTARTS_PER_WINDOW = 5;
@@ -263,12 +264,14 @@ class RuntimeSupervisor {
     runtimeRootProvider,
     coreHome,
     codexHome,
+    codexExecutablePath,
     codexJournalPath,
     browserDescriptorPath,
     publishOperation,
     runtimeInvocationFactory = runtimeInvocation,
     spawnProcess = spawn,
     systemProxyEnvironment = runtimeSystemProxyEnvironment,
+    codexAuthorityVerifier = verifyPinnedCodexExecutable,
   }) {
     this.app = app;
     this.logger = logger;
@@ -278,6 +281,9 @@ class RuntimeSupervisor {
     this.runtimeRootProvider = runtimeRootProvider;
     this.coreHome = coreHome;
     this.codexHome = codexHome || null;
+    this.codexExecutablePath = codexExecutablePath || null;
+    this.codexAuthorityVerifier = codexAuthorityVerifier;
+    this.verifiedCodexAuthority = null;
     this.codexJournalPath = codexJournalPath || null;
     this.browserDescriptorPath = browserDescriptorPath;
     this.publishOperation = publishOperation;
@@ -413,6 +419,7 @@ class RuntimeSupervisor {
   }
 
   spawnChild(name, invocation) {
+    const codexAuthority = this.verifyCodexAuthority(true);
     const inheritedEnvironment = { ...process.env };
     const proxyEnvironment = this.systemProxyEnvironment({ env: inheritedEnvironment });
     const child = this.spawnProcess(invocation.executable, invocation.args, {
@@ -422,6 +429,7 @@ class RuntimeSupervisor {
         ...inheritedEnvironment,
         ...proxyEnvironment,
         ...(this.codexHome ? { CODEX_HOME: this.codexHome } : {}),
+        ...(codexAuthority ? { CODEX_WEB_GPT_CODEX_BIN: codexAuthority.executable } : {}),
         ...(this.codexJournalPath
           ? { CODEX_CHATGPT_WEB_CODEX_JOURNAL: this.codexJournalPath }
           : {}),
@@ -440,6 +448,9 @@ class RuntimeSupervisor {
       executable: invocation.executable,
       cwd: invocation.cwd,
       detached: DETACH_OWNED_CHILD,
+      codexExecutable: codexAuthority?.executable || null,
+      codexVersion: codexAuthority?.version || null,
+      codexSha256: codexAuthority?.sha256 || null,
     });
     this.lastChildFailure[name] = null;
     this.lastChildOutput[name] = null;
@@ -512,6 +523,13 @@ class RuntimeSupervisor {
       installedRuntimeRoot: this.installedRuntimeRoot,
       args,
     });
+  }
+
+  verifyCodexAuthority(refresh = false) {
+    if (!this.codexExecutablePath) return null;
+    if (!refresh && this.verifiedCodexAuthority) return this.verifiedCodexAuthority;
+    this.verifiedCodexAuthority = this.codexAuthorityVerifier(this.codexExecutablePath);
+    return this.verifiedCodexAuthority;
   }
 
   assertTunnelClientReady(config) {
@@ -1389,10 +1407,16 @@ class RuntimeSupervisor {
   async runTunnelCommand(config, args, timeoutMs, label) {
     const tunnel = config.tunnel;
     if (!tunnel) throw new Error("launcher-owned tunnel has no runtime configuration");
+    const codexAuthority = this.verifyCodexAuthority();
     return await new Promise((resolve, reject) => {
       const child = spawn(tunnel.binaryPath, args, {
         cwd: tunnel.profileDir,
         detached: DETACH_OWNED_CHILD,
+        env: {
+          ...process.env,
+          ...(this.codexHome ? { CODEX_HOME: this.codexHome } : {}),
+          ...(codexAuthority ? { CODEX_WEB_GPT_CODEX_BIN: codexAuthority.executable } : {}),
+        },
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       });

@@ -146,6 +146,49 @@ test("Provider children inherit the isolated Codex home and route journal", () =
   assert.equal(lifecycleEvents[1].detail.code, 0);
 });
 
+test("Provider children pin the verified managed Codex binary despite inherited environment pollution", () => {
+  const root = path.join(os.tmpdir(), `codex-web-gpt-supervisor-codex-authority-${process.pid}`);
+  const managed = path.join(root, "codex-cli", ".sandbox-bin", "codex.exe");
+  let invocation;
+  const child = new EventEmitter();
+  Object.assign(child, { pid: 124, exitCode: null, signalCode: null,
+    stdout: new PassThrough(), stderr: new PassThrough() });
+  const previous = process.env.CODEX_WEB_GPT_CODEX_BIN;
+  process.env.CODEX_WEB_GPT_CODEX_BIN = "C:\\public\\codex.exe";
+  try {
+    const supervisor = new RuntimeSupervisor({
+      app: {}, logger: { info() {}, warn() {}, error() {} }, sourceRoot: root, coreHome: root,
+      codexHome: path.join(root, "codex-cli"), codexExecutablePath: managed,
+      browserDescriptorPath: path.join(root, "launcher.json"),
+      codexAuthorityVerifier(executable) {
+        assert.equal(executable, managed);
+        return { executable: managed, version: "0.146.1", sha256: "A".repeat(64) };
+      },
+      spawnProcess(executable, args, options) { invocation = { executable, args, options }; return child; },
+    });
+    supervisor.spawnChild("daemon", { executable: process.execPath, args: [], cwd: root });
+    assert.equal(invocation.options.env.CODEX_WEB_GPT_CODEX_BIN, managed);
+    child.stdout.end(); child.stderr.end(); child.emit("exit", 0, null); child.emit("close", 0, null);
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_WEB_GPT_CODEX_BIN;
+    else process.env.CODEX_WEB_GPT_CODEX_BIN = previous;
+  }
+});
+
+test("Provider child is not spawned when the managed Codex authority cannot be verified", () => {
+  const root = path.join(os.tmpdir(), `codex-web-gpt-supervisor-codex-reject-${process.pid}`);
+  let spawnCount = 0;
+  const supervisor = new RuntimeSupervisor({
+    app: {}, logger: { info() {}, warn() {}, error() {} }, sourceRoot: root, coreHome: root,
+    codexExecutablePath: path.join(root, "codex.exe"), browserDescriptorPath: path.join(root, "launcher.json"),
+    codexAuthorityVerifier() { throw new Error("digest mismatch"); },
+    spawnProcess() { spawnCount += 1; throw new Error("must not spawn"); },
+  });
+  assert.throws(() => supervisor.spawnChild("daemon", { executable: process.execPath, args: [], cwd: root }),
+    /digest mismatch/);
+  assert.equal(spawnCount, 0);
+});
+
 test("supervisor persists the reason and result of an idle stop request", async () => {
   const root = path.join(os.tmpdir(), `codex-web-gpt-supervisor-stop-reason-${process.pid}`);
   const lifecycleEvents = [];

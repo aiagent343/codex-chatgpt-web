@@ -3,20 +3,6 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const sandboxRepairModule = require("../electron/codex-sandbox-repair.cjs");
-const sandboxRepairCalls = [];
-let sandboxRepairFailure = null;
-sandboxRepairModule.repairCodexWindowsSandbox = (options) => {
-  sandboxRepairCalls.push(options);
-  if (sandboxRepairFailure) throw sandboxRepairFailure;
-  return {
-    version: "test",
-    releaseName: "test",
-    changed: false,
-    smokeTested: options?.smoke === true,
-    smokeOk: true,
-  };
-};
 const {
   RuntimeHost,
   classifyIntegrationJournalFile,
@@ -70,24 +56,15 @@ test("core setup never authorizes replacement outside its isolated Codex CLI hom
   assert.equal(fixture.invocation().args.includes("--replace-codex-route"), false);
 });
 
-test("core setup remains fail-closed when Windows Codex sandbox repair fails", async () => {
+test("core setup fails closed on managed Codex authority failure without repairing public Codex", async () => {
   const fixture = hostFor(null);
   fixture.host.platform = "win32";
-  sandboxRepairCalls.length = 0;
-  sandboxRepairFailure = new Error("synthetic Windows sandbox repair failure");
-  try {
-    await assert.rejects(
-      fixture.host.setupCore(),
-      /synthetic Windows sandbox repair failure/,
-    );
-    assert.equal(fixture.invocation(), undefined);
-    assert.equal(sandboxRepairCalls.length, 1);
-    assert.equal(sandboxRepairCalls[0].codexHome, fixture.host.desktopCodexHome);
-    assert.equal(sandboxRepairCalls[0].smoke, true);
-  } finally {
-    sandboxRepairFailure = null;
-    sandboxRepairCalls.length = 0;
-  }
+  fixture.host.codexExecutablePath = "C:\\managed\\codex.exe";
+  fixture.host.codexAuthorityVerifier = () => {
+    throw new Error("synthetic managed Codex authority failure");
+  };
+  await assert.rejects(fixture.host.setupCore(), /synthetic managed Codex authority failure/);
+  assert.equal(fixture.invocation(), undefined);
 });
 
 test("every managed runtime command receives the isolated Codex home and journal", async () => {
@@ -104,6 +81,50 @@ test("every managed runtime command receives the isolated Codex home and journal
     journal: fixture.host.codexJournalPath,
   });
   assert.notEqual(fixture.host.codexHome, fixture.host.desktopCodexHome);
+});
+
+test("every managed runtime command overrides polluted Codex discovery with the verified managed binary", async () => {
+  const fixture = hostFor(null);
+  const managed = path.join(os.tmpdir(), "fixed managed codex", "codex.exe");
+  fixture.host.codexExecutablePath = managed;
+  fixture.host.codexAuthorityVerifier = executable => {
+    assert.equal(executable, managed);
+    return { executable: managed, version: "0.146.1", sha256: "A".repeat(64) };
+  };
+  fixture.host.command = () => ({
+    executable: process.execPath,
+    args: ["-e", "process.stdout.write(process.env.CODEX_WEB_GPT_CODEX_BIN || '')"],
+    cwd: os.tmpdir(),
+  });
+  const previous = process.env.CODEX_WEB_GPT_CODEX_BIN;
+  process.env.CODEX_WEB_GPT_CODEX_BIN = "C:\\public\\Codex\\bin\\codex.exe";
+  try {
+    const result = await fixture.host.run("codex-authority-probe", []);
+    assert.equal(result.stdout, managed);
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_WEB_GPT_CODEX_BIN;
+    else process.env.CODEX_WEB_GPT_CODEX_BIN = previous;
+  }
+});
+
+test("interactive CLI launch uses the same verified managed Codex authority", async () => {
+  const root = path.join(os.tmpdir(), `codex-web-gpt-cli-authority-${process.pid}`);
+  const managed = path.join(root, "codex-cli", ".sandbox-bin", "codex.exe");
+  let launchOptions;
+  const host = new RuntimeHost({
+    app: { getPath: () => root, getVersion: () => "1.1.3" }, logger: { info() {}, warn() {}, error() {} },
+    sourceRoot: root, browserDescriptorPath: path.join(root, "launcher-browser.json"),
+    codexHome: path.join(root, "codex-cli"), codexExecutablePath: managed,
+    codexAuthorityVerifier: executable => ({ executable, version: "0.146.1", sha256: "A".repeat(64) }),
+    launchCodexCliProcess(options) { launchOptions = options; return { pid: 42 }; },
+    supervisor: { readConfig: () => ({ mode: "browser-only" }), readSetupConfig: () => ({ mode: "browser-only" }),
+      startIfConfigured: async () => ({ status: "ready" }) },
+  });
+  host.bridgeStatus = async () => ({ installed: true, active: true, catalogActive: true });
+  const result = await host.launchCodexCli();
+  assert.deepEqual(result, { pid: 42 });
+  assert.equal(launchOptions.codexExe, managed);
+  assert.equal(launchOptions.codexHome, path.join(root, "codex-cli"));
 });
 
 test("legacy Desktop routing is restored once before isolated CLI ownership begins", async () => {

@@ -26,6 +26,8 @@ export function createAppServerPrimaryRuntimePort(appServerRunner: CodexRunner):
   });
   return Object.freeze({
     get cliVersion(): string | null { return appServerRunner.cliVersion; },
+    get executable(): string | undefined { return appServerRunner.executable; },
+    get cliExecutableSha256(): string | null | undefined { return appServerRunner.cliExecutableSha256; },
     capabilities: () => capabilities,
     runTurn: (turn: RunTurnOptions, onEvent: (event: CodexJsonEvent) => void | Promise<void>, signal: AbortSignal) =>
       appServerRunner.runTurn(turn, onEvent, signal),
@@ -86,6 +88,8 @@ export function createExecPrimaryRuntimePort(
     get cliVersion(): string | null {
       return options.execRunner.cliVersion;
     },
+    get executable(): string | undefined { return options.execRunner.executable; },
+    get cliExecutableSha256(): string | null | undefined { return options.execRunner.cliExecutableSha256; },
     capabilities(): Readonly<CodexRuntimeCapabilities> {
       return capabilities;
     },

@@ -28,6 +28,8 @@ async function startHarness(turnAdmissionCheck?: WorkbenchServerOptions["turnAdm
   const prompts: string[] = [];
   const runner: CodexRunner = {
     cliVersion: "0.146.1",
+    executable: join(root, "codex-cli", ".sandbox-bin", "codex.exe"),
+    cliExecutableSha256: "A".repeat(64),
     async runTurn(options, emit) {
       prompts.push(options.prompt);
       const threadId = options.threadId ?? "019ff0ab-30ef-7220-af3d-2d5c0b09082e";
@@ -133,7 +135,7 @@ describe("Workbench HTTP server", () => {
   });
 
   test("serves a local-only CSP page and authenticated bootstrap without exposing the session secret", async () => {
-    const { handle, cookie, html } = await startHarness();
+    const { handle, cookie, html, root: dataRoot } = await startHarness();
     expect(html).toContain("智罗盘AI");
     expect(html).not.toContain(cookie.split("=")[1]!);
     const root = await fetch(handle.url);
@@ -145,6 +147,8 @@ describe("Workbench HTTP server", () => {
     expect(payload.models.find((model: { slug: string }) => model.slug === "chatgpt-web/gpt-5.5"))
       .toMatchObject({ backendModelId: "gpt-5.5", displayName: "ChatGPT Web — GPT-5.5", defaultEffort: "medium" });
     expect(payload.health.codexCliVersion).toBe("0.146.1");
+    expect(payload.health.codexCliExecutablePath).toBe(join(dataRoot, "codex-cli", ".sandbox-bin", "codex.exe"));
+    expect(payload.health.codexCliExecutableSha256).toBe("A".repeat(64));
     expect(payload.activeMission).toBeNull();
     expect(JSON.stringify(payload)).not.toContain(cookie.split("=")[1]!);
     const toolView = await fetch(`${handle.url}/assets/tool-view.js`);

@@ -13,6 +13,7 @@ import {
   artifactAwarePrompt,
   isolatedCodexChildEnvironment,
   resolveCodexExecutable,
+  PINNED_CODEX_SHA256,
   SUPPORTED_CODEX_VERSION,
 } from "./codex-runner";
 import {
@@ -22,7 +23,6 @@ import {
 } from "../chatgpt-web-models";
 import type { CodexJsonEvent, CodexRunResult, CodexRunner, RunTurnOptions } from "./types";
 
-const PINNED_CODEX_SHA256 = "AE9D865F3D346A1A2A60C4E84775622D74E3E7EF53E0DEDE9C68B81EAB306CCA";
 const RECEIVE_TIMEOUT_MS = 20 * 60_000;
 
 type RpcId = string | number;
@@ -80,6 +80,7 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
   readonly receiveTimeoutMs: number;
   readonly executableArgsPrefix: readonly string[];
   cliVersion: string | null = null;
+  cliExecutableSha256: string | null = null;
   private versionPromise: Promise<string> | null = null;
   private approvalBridge: AppServerApprovalBridge | null = null;
   private active: ActiveAppServerSession | null = null;
@@ -113,6 +114,7 @@ export class ProcessAppServerCodexRunner implements CodexRunner {
         if (digest !== this.expectedExecutableSha256) {
           throw new Error(`Workbench requires pinned Codex executable ${this.expectedExecutableSha256}; found ${digest}`);
         }
+        this.cliExecutableSha256 = digest;
       }
       const child = Bun.spawn([this.executable, ...this.executableArgsPrefix, "--version"], {
         stdout: "pipe", stderr: "pipe", windowsHide: true,

@@ -1,5 +1,6 @@
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
 import type { CodexJsonEvent, CodexRunResult, CodexRunner, RunTurnOptions } from "./types";
 import { isolatedCodexHome } from "./paths";
 import { missionRequiresSuccessfulToolOperation } from "./mission/verifier";
@@ -11,6 +12,7 @@ import {
 
 const MAX_STDERR_CHARS = 128 * 1024;
 const SUPPORTED_CODEX_VERSION = "0.146.1";
+const PINNED_CODEX_SHA256 = "AE9D865F3D346A1A2A60C4E84775622D74E3E7EF53E0DEDE9C68B81EAB306CCA";
 const THREAD_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EFFORTS = new Set(["minimal", "low", "medium", "high", "xhigh", "ultra"]);
 export type WindowsSandboxBackend = "elevated";
@@ -89,24 +91,31 @@ ${options.prompt}`;
 }
 
 function executableCandidates(env: NodeJS.ProcessEnv): string[] {
+  const managed = join(isolatedCodexHome(env), ".sandbox-bin", process.platform === "win32" ? "codex.exe" : "codex");
   const configured = env.CODEX_WEB_GPT_CODEX_BIN?.trim();
-  const candidates = [
-    ...(configured ? [configured] : []),
-    ...(process.platform === "win32" && env.LOCALAPPDATA
-      ? [join(env.LOCALAPPDATA, "Programs", "OpenAI", "Codex", "bin", "codex.exe")]
-      : []),
-  ];
-  const fromPath = Bun.which(process.platform === "win32" ? "codex.exe" : "codex");
-  if (fromPath) candidates.push(fromPath);
-  return [...new Set(candidates)];
+  const identity = (value: string): string => {
+    const resolved = resolve(value);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+  if (configured && identity(configured) !== identity(managed)) {
+    throw new Error("Workbench refused a Codex executable outside the managed fixed-version authority");
+  }
+  return [managed];
 }
 
 export function resolveCodexExecutable(env: NodeJS.ProcessEnv = process.env): string {
   const executable = executableCandidates(env).find(candidate => existsSync(candidate));
   if (!executable) {
-    throw new Error("Codex CLI executable was not found. Install Codex Desktop or set CODEX_WEB_GPT_CODEX_BIN.");
+    throw new Error("Managed Codex CLI executable was not found in the isolated product home.");
   }
-  return executable;
+  const identity = (value: string): string => {
+    const resolved = resolve(value);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+  if (!lstatSync(executable).isFile() || identity(realpathSync(executable)) !== identity(executable)) {
+    throw new Error("Managed Codex CLI executable must be a direct regular file, not a link or junction.");
+  }
+  return realpathSync(executable);
 }
 
 export function buildCodexArguments(
@@ -176,8 +185,10 @@ async function readStream(
 export class ProcessCodexRunner implements CodexRunner {
   readonly executable: string;
   readonly codexHome: string;
+  readonly expectedExecutableSha256: string | null;
   readonly windowsSandboxBackend: WindowsSandboxBackend | undefined;
   cliVersion: string | null = null;
+  cliExecutableSha256: string | null = null;
   private versionPromise: Promise<string> | null = null;
 
   constructor(options: {
@@ -185,16 +196,26 @@ export class ProcessCodexRunner implements CodexRunner {
     codexHome?: string;
     env?: NodeJS.ProcessEnv;
     windowsSandboxBackend?: WindowsSandboxBackend;
+    /** Test-only digest override. Production pins the authoritative Codex digest. */
+    expectedExecutableSha256?: string | null;
   } = {}) {
     const env = options.env ?? process.env;
     this.executable = options.executable ?? resolveCodexExecutable(env);
     this.codexHome = options.codexHome ?? isolatedCodexHome(env);
     this.windowsSandboxBackend = options.windowsSandboxBackend;
+    this.expectedExecutableSha256 = options.expectedExecutableSha256 === undefined
+      ? PINNED_CODEX_SHA256 : options.expectedExecutableSha256;
   }
 
   async verifyVersion(): Promise<string> {
     if (this.versionPromise) return this.versionPromise;
     this.versionPromise = (async () => {
+      const digest = createHash("sha256").update(Buffer.from(await Bun.file(this.executable).arrayBuffer()))
+        .digest("hex").toUpperCase();
+      if (this.expectedExecutableSha256 && digest !== this.expectedExecutableSha256) {
+        throw new Error(`Workbench requires pinned Codex executable ${this.expectedExecutableSha256}; found ${digest}`);
+      }
+      this.cliExecutableSha256 = digest;
       const child = Bun.spawn([this.executable, "--version"], {
         stdout: "pipe",
         stderr: "pipe",
@@ -278,4 +299,4 @@ export class ProcessCodexRunner implements CodexRunner {
   }
 }
 
-export { SUPPORTED_CODEX_VERSION };
+export { PINNED_CODEX_SHA256, SUPPORTED_CODEX_VERSION };

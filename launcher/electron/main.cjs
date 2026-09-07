@@ -24,6 +24,7 @@ const {
 } = require("./system-browser.cjs");
 const { BrowserControlServer } = require("./control-server.cjs");
 const { isolatedCodexPaths } = require("./codex-cli-launcher.cjs");
+const { managedCodexExecutablePath } = require("./codex-binary-authority.cjs");
 const { getAutostart, setAutostart } = require("./autostart.cjs");
 const {
   createLifecycleLogger,
@@ -62,6 +63,7 @@ const CORE_HOME = process.env.CODEX_CHATGPT_WEB_HOME?.trim()
   : path.join(os.homedir(), ".codex-chatgpt-web");
 const DESKTOP_CODEX_HOME = path.join(os.homedir(), ".codex");
 const ISOLATED_CODEX = isolatedCodexPaths(CORE_HOME);
+const MANAGED_CODEX_EXECUTABLE = managedCodexExecutablePath(CORE_HOME);
 const BROWSER_DESCRIPTOR_PATH = path.join(CORE_HOME, "runtime", "launcher-browser.json");
 const BROWSER_HELPER_PATH = app.isPackaged
   ? path.join(process.resourcesPath, "runtime", "app", "browser-helper.cjs")
@@ -840,6 +842,7 @@ async function start() {
     runtimeRootProvider,
     coreHome: CORE_HOME,
     codexHome: ISOLATED_CODEX.codexHome,
+    codexExecutablePath: MANAGED_CODEX_EXECUTABLE,
     codexJournalPath: ISOLATED_CODEX.journalPath,
     browserDescriptorPath: BROWSER_DESCRIPTOR_PATH,
     publishOperation,
@@ -852,6 +855,7 @@ async function start() {
     runtimeRootProvider,
     browserDescriptorPath: BROWSER_DESCRIPTOR_PATH,
     codexHome: ISOLATED_CODEX.codexHome,
+    codexExecutablePath: MANAGED_CODEX_EXECUTABLE,
     codexJournalPath: ISOLATED_CODEX.journalPath,
     desktopCodexHome: DESKTOP_CODEX_HOME,
     publishOperation,

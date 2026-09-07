@@ -805,6 +805,8 @@ export function launchWorkbench(options: WorkbenchServerOptions = {}): Workbench
       messages: counts.messages,
       databasePath: createHash("sha256").update(databasePath).digest("hex").slice(0, 16),
       codexCliVersion: runner.cliVersion,
+      codexCliExecutablePath: runner.executable ?? null,
+      codexCliExecutableSha256: runner.cliExecutableSha256 ?? null,
       executionAuthority: runner.capabilities().executionAuthority,
       appServerMode: runner.capabilities().appServerMode,
       ...recoveryHealth,
