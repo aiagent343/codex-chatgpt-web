@@ -1,9 +1,37 @@
 import { strToU8, zipSync, type Zippable, type ZipOptions } from "fflate";
+import { existsSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ArtifactType, DocumentBlock, StructuredDocumentSpec } from "./types";
 
 export const MAX_STRUCTURED_DOCUMENT_BYTES = 512 * 1024;
 const ZIP_EPOCH = new Date("1980-01-01T00:00:00.000Z");
-const MAX_PDF_LINES_PER_PAGE = 42;
+const PDF_EPOCH = new Date("1980-01-01T00:00:00.000Z");
+const PDF_PAGE = { width: 595.28, height: 841.89, margin: 54, footerY: 813 } as const;
+const PDF_BODY_WIDTH = PDF_PAGE.width - PDF_PAGE.margin * 2;
+const PDF_CONTENT_BOTTOM = PDF_PAGE.height - PDF_PAGE.margin;
+const PDF_FONT_FILES = [
+  { name: "NotoSansSC", packageName: "@fontsource/noto-sans-sc", filename: "noto-sans-sc-chinese-simplified-400-normal.woff" },
+  { name: "NotoSans", packageName: "@fontsource/noto-sans", filename: "noto-sans-greek-400-normal.woff" },
+  { name: "NotoSansSymbols2", packageName: "@fontsource/noto-sans-symbols-2", filename: "noto-sans-symbols-2-symbols-400-normal.woff" },
+] as const;
+type PdfFontName = typeof PDF_FONT_FILES[number]["name"];
+type PdfDocument = typeof import("pdfkit");
+interface PdfDocumentOptions {
+  autoFirstPage?: boolean;
+  bufferPages?: boolean;
+  compress?: boolean;
+  pdfVersion?: "1.7";
+  info?: Record<string, string | Date>;
+}
+type PdfDocumentConstructor = new(options?: PdfDocumentOptions) => PdfDocument;
+interface PdfFontCoverage { hasGlyphForCodePoint(codePoint: number): boolean }
+interface PdfRun { font: PdfFontName; text: string }
+interface PdfLayoutState { doc: PdfDocument; y: number; pageHasContent: boolean }
+const nodeRequire = createRequire(import.meta.url);
+let pdfDocumentConstructor: PdfDocumentConstructor | null = null;
+let pdfFontAssets: Array<typeof PDF_FONT_FILES[number] & { path: string; coverage: PdfFontCoverage }> | null = null;
 
 function normalizedInput(value: string): string {
   if (value.includes("\0")) throw new Error("Document semantic source must not contain NUL bytes");
@@ -136,92 +164,244 @@ function docxBytes(spec: StructuredDocumentSpec): Uint8Array {
   return zipSync(entries, { level: 6, mtime: ZIP_EPOCH });
 }
 
-function wrappedLines(value: string, width = 72): string[] {
-  const output: string[] = [];
-  for (const sourceLine of value.split("\n")) {
-    const chars = Array.from(sourceLine);
-    if (chars.length === 0) { output.push(""); continue; }
-    for (let offset = 0; offset < chars.length; offset += width) output.push(chars.slice(offset, offset + width).join(""));
+function resolvedPdfFontAsset(packageName: string, filename: string): string {
+  try { return nodeRequire.resolve(`${packageName}/files/${filename}`); }
+  catch {
+    const bundled = join(dirname(fileURLToPath(import.meta.url)), "artifacts", "fonts", filename);
+    if (existsSync(bundled)) return bundled;
+    throw new Error(`Bundled PDF font asset is unavailable: ${filename}`);
   }
-  return output;
 }
 
-interface PdfSemanticLine { text: string; kind: "heading" | "paragraph" | "table" | "spacing"; level?: number }
+function loadedPdfFonts(): NonNullable<typeof pdfFontAssets> {
+  if (pdfFontAssets) return pdfFontAssets;
+  const fontkit = nodeRequire("fontkit") as { create(bytes: Uint8Array): PdfFontCoverage };
+  pdfFontAssets = PDF_FONT_FILES.map(font => {
+    const path = resolvedPdfFontAsset(font.packageName, font.filename);
+    return { ...font, path, coverage: fontkit.create(readFileSync(path)) };
+  });
+  return pdfFontAssets;
+}
 
-function pdfSemanticLines(spec: StructuredDocumentSpec): PdfSemanticLine[][] {
-  const pages: PdfSemanticLine[][] = [[]];
-  const push = (line: PdfSemanticLine): void => {
-    if (pages.at(-1)!.length >= MAX_PDF_LINES_PER_PAGE) pages.push([]);
-    pages.at(-1)!.push(line);
-  };
-  for (const block of spec.blocks) {
-    if (block.kind === "page-break") {
-      if (pages.at(-1)!.length > 0) pages.push([]);
+function loadedPdfDocument(): PdfDocumentConstructor {
+  return pdfDocumentConstructor ??= nodeRequire("pdfkit") as PdfDocumentConstructor;
+}
+
+const graphemeSegmenter = new Intl.Segmenter("und", { granularity: "grapheme" });
+const wordSegmenter = new Intl.Segmenter("und", { granularity: "word" });
+const graphemes = (value: string): string[] => Array.from(graphemeSegmenter.segment(value), item => item.segment);
+
+function pdfFontForGrapheme(value: string): PdfFontName {
+  const codePoints = Array.from(value, character => character.codePointAt(0)!);
+  const font = loadedPdfFonts().find(candidate => codePoints.every(codePoint => candidate.coverage.hasGlyphForCodePoint(codePoint)));
+  if (!font) {
+    const labels = codePoints.map(codePoint => `U+${codePoint.toString(16).toUpperCase().padStart(4, "0")}`).join(",");
+    throw new Error(`PDF font coverage is unavailable for ${labels}`);
+  }
+  return font.name;
+}
+
+function pdfRuns(value: string): PdfRun[] {
+  const runs: PdfRun[] = [];
+  for (const grapheme of graphemes(value)) {
+    const font = pdfFontForGrapheme(grapheme);
+    const previous = runs.at(-1);
+    if (previous?.font === font) previous.text += grapheme;
+    else runs.push({ font, text: grapheme });
+  }
+  return runs;
+}
+
+function pdfTextWidth(doc: PdfDocument, value: string, size: number): number {
+  return pdfRuns(value).reduce((width, run) => width + doc.font(run.font).fontSize(size).widthOfString(run.text), 0);
+}
+
+function splitPdfToken(doc: PdfDocument, value: string, size: number, maxWidth: number): string[] {
+  const parts: string[] = [];
+  let current = "";
+  for (const grapheme of graphemes(value)) {
+    const candidate = current + grapheme;
+    if (current && pdfTextWidth(doc, candidate, size) > maxWidth + 0.01) {
+      parts.push(current);
+      current = grapheme;
+    } else current = candidate;
+    if (pdfTextWidth(doc, current, size) > maxWidth + 0.01) {
+      throw new Error("A PDF grapheme exceeds the available line width");
+    }
+  }
+  if (current) parts.push(current);
+  return parts;
+}
+
+function pdfWrappedLines(doc: PdfDocument, value: string, size: number, maxWidth: number): string[] {
+  const output: string[] = [];
+  const sourceLines = value.split("\n");
+  for (const [sourceIndex, sourceLine] of sourceLines.entries()) {
+    if (!sourceLine) {
+      output.push(sourceIndex + 1 < sourceLines.length ? " " : "");
       continue;
     }
-    const lines = block.kind === "table" ? block.rows.map(row => row.join("  |  ")) : wrappedLines(block.text);
-    for (const line of lines) push({ text: line, kind: block.kind === "heading" ? "heading" : block.kind,
-      ...(block.kind === "heading" ? { level: block.level } : {}) });
-    push({ text: "", kind: "spacing" });
+    let current = "";
+    for (const item of wordSegmenter.segment(sourceLine)) {
+      const segment = item.segment;
+      const candidate = current + segment;
+      if (pdfTextWidth(doc, candidate, size) <= maxWidth + 0.01) {
+        current = candidate;
+        continue;
+      }
+      if (current) output.push(current);
+      current = "";
+      for (const part of splitPdfToken(doc, segment, size, maxWidth)) {
+        if (!current) current = part;
+        else if (pdfTextWidth(doc, current + part, size) <= maxWidth + 0.01) current += part;
+        else { output.push(current); current = part; }
+      }
+    }
+    if (current) output.push(current);
+    if (sourceIndex + 1 < sourceLines.length) output[output.length - 1] += " ";
   }
-  while (pages.length > 1 && pages.at(-1)!.length === 0) pages.pop();
-  return pages.map(page => page.length ? page : [{ text: spec.title, kind: "heading", level: 1 }]);
+  return output.length ? output : [""];
 }
 
-function utf16BeHex(value: string): string {
-  const bytes: number[] = [0xfe, 0xff];
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
-    bytes.push((code >>> 8) & 0xff, code & 0xff);
+function drawPdfLine(doc: PdfDocument, value: string, x: number, y: number, size: number,
+  maxWidth: number, color = "#17212B"): void {
+  const width = pdfTextWidth(doc, value, size);
+  if (width > maxWidth + 0.05) {
+    throw new Error(`PDF line exceeds its bounded width by ${(width - maxWidth).toFixed(2)} points: ${JSON.stringify(value)}`);
   }
-  return Buffer.from(bytes).toString("hex").toUpperCase();
-}
-
-function pdfCharacterSpacing(value: string): number {
-  const characters = Array.from(value);
-  if (!characters.length) return 0;
-  const narrow = characters.filter(character => character.codePointAt(0)! <= 0x024f).length / characters.length;
-  return narrow >= 0.8 ? -4.5 : narrow >= 0.45 ? -2 : 0;
-}
-
-function pdfLineCommands(line: PdfSemanticLine, index: number): string[] {
-  const size = line.kind === "heading" ? line.level === 1 ? 20 : line.level === 2 ? 16 : 13 : 11;
-  const y = 790 - index * 20;
-  if (!line.text) return [];
-  return [`/F1 ${size} Tf`, `${pdfCharacterSpacing(line.text)} Tc`, `1 0 0 1 54 ${y} Tm`,
-    `<${utf16BeHex(line.text)}> Tj`];
-}
-
-function pdfBytes(spec: StructuredDocumentSpec): Uint8Array {
-  const pages = pdfSemanticLines(spec);
-  const firstPageObject = 5;
-  const objects: string[] = [];
-  const pageRefs = pages.map((_, index) => `${firstPageObject + index * 2} 0 R`).join(" ");
-  objects[1] = "<< /Type /Catalog /Pages 2 0 R >>";
-  objects[2] = `<< /Type /Pages /Count ${pages.length} /Kids [${pageRefs}] >>`;
-  objects[3] = "<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H /DescendantFonts [4 0 R] >>";
-  objects[4] = "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> /DW 1000 >>";
-  for (const [index, lines] of pages.entries()) {
-    const pageObject = firstPageObject + index * 2;
-    const contentObject = pageObject + 1;
-    const commands = ["BT", ...lines.flatMap(pdfLineCommands), "ET"].join("\n");
-    objects[pageObject] = `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentObject} 0 R >>`;
-    objects[contentObject] = `<< /Length ${Buffer.byteLength(commands, "latin1")} >>\nstream\n${commands}\nendstream`;
+  let cursor = x;
+  for (const run of pdfRuns(value)) {
+    doc.font(run.font).fontSize(size).fillColor(color).text(run.text, cursor, y, { lineBreak: false });
+    cursor += doc.font(run.font).fontSize(size).widthOfString(run.text);
   }
-  let body = "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n";
-  const offsets: number[] = [0];
-  for (let id = 1; id < objects.length; id += 1) {
-    offsets[id] = Buffer.byteLength(body, "latin1");
-    body += `${id} 0 obj\n${objects[id]}\nendobj\n`;
-  }
-  const xref = Buffer.byteLength(body, "latin1");
-  body += `xref\n0 ${objects.length}\n0000000000 65535 f \n`;
-  for (let id = 1; id < objects.length; id += 1) body += `${String(offsets[id]).padStart(10, "0")} 00000 n \n`;
-  body += `trailer\n<< /Size ${objects.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
-  return Buffer.from(body, "latin1");
 }
 
-export function generateStructuredDocumentBytes(spec: StructuredDocumentSpec, type: "docx" | "pdf"): Uint8Array {
+function addPdfPage(state: PdfLayoutState): void {
+  state.doc.addPage({ size: "A4", margins: { top: PDF_PAGE.margin, right: PDF_PAGE.margin,
+    bottom: PDF_PAGE.margin, left: PDF_PAGE.margin } });
+  state.y = PDF_PAGE.margin;
+  state.pageHasContent = false;
+}
+
+function ensurePdfSpace(state: PdfLayoutState, height: number): void {
+  if (state.y + height <= PDF_CONTENT_BOTTOM + 0.01) return;
+  addPdfPage(state);
+}
+
+function drawPdfTextBlock(state: PdfLayoutState, value: string, size: number, lineHeight: number,
+  before: number, after: number, color?: string): void {
+  const lines = pdfWrappedLines(state.doc, value, size, PDF_BODY_WIDTH);
+  ensurePdfSpace(state, before + Math.min(lines.length, 2) * lineHeight);
+  state.y += before;
+  for (const line of lines) {
+    ensurePdfSpace(state, lineHeight);
+    if (line) drawPdfLine(state.doc, line, PDF_PAGE.margin, state.y, size, PDF_BODY_WIDTH, color);
+    state.y += lineHeight;
+    state.pageHasContent = true;
+  }
+  state.y += after;
+}
+
+function tableCellLines(doc: PdfDocument, value: string, width: number): string[] {
+  return pdfWrappedLines(doc, value, 9.5, width - 12);
+}
+
+function drawPdfTableRowChunk(state: PdfLayoutState, chunks: string[][], columnWidth: number,
+  header: boolean): void {
+  const lineHeight = 14;
+  const rowHeight = Math.max(...chunks.map(lines => Math.max(1, lines.length))) * lineHeight + 10;
+  ensurePdfSpace(state, rowHeight);
+  for (const [column, lines] of chunks.entries()) {
+    const x = PDF_PAGE.margin + column * columnWidth;
+    state.doc.save().lineWidth(0.65).rect(x, state.y, columnWidth, rowHeight)
+      .fillAndStroke(header ? "#E8EEF5" : "#FFFFFF", "#64748B").restore();
+    for (const [lineIndex, line] of lines.entries()) {
+      if (line) drawPdfLine(state.doc, line, x + 6, state.y + 5 + lineIndex * lineHeight,
+        9.5, columnWidth - 12, header ? "#0F172A" : "#17212B");
+    }
+  }
+  state.y += rowHeight;
+  state.pageHasContent = true;
+}
+
+function drawPdfTable(state: PdfLayoutState, rows: string[][]): void {
+  const columnWidth = PDF_BODY_WIDTH / rows[0]!.length;
+  const headerLines = rows[0]!.map(value => tableCellLines(state.doc, value, columnWidth));
+  const headerHeight = Math.max(...headerLines.map(lines => Math.max(1, lines.length))) * 14 + 10;
+  ensurePdfSpace(state, headerHeight);
+  drawPdfTableRowChunk(state, headerLines, columnWidth, true);
+  for (const row of rows.slice(1)) {
+    let remaining = row.map(value => tableCellLines(state.doc, value, columnWidth));
+    let continuation = false;
+    while (remaining.some(lines => lines.length > 0)) {
+      const available = PDF_CONTENT_BOTTOM - state.y;
+      const completeHeight = Math.max(...remaining.map(lines => Math.max(1, lines.length))) * 14 + 10;
+      if (completeHeight > available + 0.01 && available < PDF_CONTENT_BOTTOM - PDF_PAGE.margin - headerHeight) {
+        addPdfPage(state);
+        drawPdfTableRowChunk(state, headerLines, columnWidth, true);
+      }
+      const maximumLines = Math.max(1, Math.floor((PDF_CONTENT_BOTTOM - state.y - 10) / 14));
+      const chunk = remaining.map(lines => lines.slice(0, maximumLines));
+      drawPdfTableRowChunk(state, chunk, columnWidth, false);
+      remaining = remaining.map(lines => lines.slice(maximumLines));
+      if (remaining.some(lines => lines.length > 0)) {
+        continuation = true;
+        addPdfPage(state);
+        drawPdfTableRowChunk(state, headerLines, columnWidth, true);
+      }
+    }
+    if (continuation) state.y += 2;
+  }
+  state.y += 10;
+}
+
+async function pdfBytes(spec: StructuredDocumentSpec): Promise<Uint8Array> {
+  const PDFDocument = loadedPdfDocument();
+  const doc = new PDFDocument({ autoFirstPage: false, bufferPages: true, compress: false, pdfVersion: "1.7",
+    info: { Title: spec.title, Author: "智罗盘AI", Subject: "Structured document Artifact",
+      Keywords: "zhiluopan structured document", Creator: "ZhiluopanAI",
+      Producer: "ZhiluopanAI deterministic PDF generator 2", CreationDate: PDF_EPOCH, ModDate: PDF_EPOCH } });
+  const chunks: Buffer[] = [];
+  const finished = new Promise<void>((resolve, reject) => { doc.on("end", resolve); doc.on("error", reject); });
+  doc.on("data", (chunk: Uint8Array) => chunks.push(Buffer.from(chunk)));
+  for (const font of loadedPdfFonts()) doc.registerFont(font.name, font.path);
+  const state: PdfLayoutState = { doc, y: PDF_PAGE.margin, pageHasContent: false };
+  addPdfPage(state);
+  for (const block of spec.blocks) {
+    if (block.kind === "page-break") {
+      if (state.pageHasContent) addPdfPage(state);
+      continue;
+    }
+    if (block.kind === "heading") {
+      const size = block.level === 1 ? 20 : block.level === 2 ? 15 : block.level === 3 ? 13 : 11.5;
+      const lineHeight = size * 1.45;
+      drawPdfTextBlock(state, block.text, size, lineHeight, block.level === 1 ? 0 : 5,
+        block.level === 1 ? 13 : 7, "#0F172A");
+      continue;
+    }
+    if (block.kind === "paragraph") {
+      drawPdfTextBlock(state, block.text, 11, 17, 0, 9);
+      continue;
+    }
+    ensurePdfSpace(state, 24);
+    drawPdfTable(state, block.rows);
+  }
+  const range = doc.bufferedPageRange();
+  for (let page = range.start; page < range.start + range.count; page += 1) {
+    doc.switchToPage(page);
+    const label = `${page - range.start + 1} / ${range.count}`;
+    const width = pdfTextWidth(doc, label, 8.5);
+    drawPdfLine(doc, label, (PDF_PAGE.width - width) / 2, PDF_PAGE.footerY, 8.5, width + 0.01, "#64748B");
+  }
+  doc.end();
+  await finished;
+  const bytes = Buffer.concat(chunks);
+  if (!bytes.subarray(0, 8).toString("latin1").startsWith("%PDF-1.")) throw new Error("PDFKit did not produce a PDF document");
+  return bytes;
+}
+
+export async function generateStructuredDocumentBytes(spec: StructuredDocumentSpec,
+  type: "docx" | "pdf"): Promise<Uint8Array> {
   return type === "docx" ? docxBytes(spec) : pdfBytes(spec);
 }
 

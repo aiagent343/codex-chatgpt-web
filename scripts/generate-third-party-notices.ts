@@ -16,9 +16,15 @@ const includeLauncher = argumentsList.includes("--include-launcher");
 const destinationArgument = argumentsList.find(argument => argument !== "--include-launcher");
 const visited = new Map<string, { directory: string; manifest: PackageJson }>();
 const bundledLicenseOverrides = new Map([
+  ["brotli@1.3.3", join(root, "LICENSES", "devon-govett-MIT.txt")],
+  ["dfa@1.2.0", join(root, "LICENSES", "devon-govett-MIT.txt")],
+  ["fontkit@2.0.4", join(root, "LICENSES", "devon-govett-MIT.txt")],
   ["https@1.0.0", join(root, "LICENSES", "https-ISC.txt")],
   ["isarray@1.0.0", join(root, "LICENSES", "isarray-MIT.txt")],
   ["tiktoken@1.0.22", join(root, "LICENSES", "tiktoken-MIT.txt")],
+]);
+const bundledLicenseTypes = new Map([
+  ["png-js@2.0.0", "MIT"],
 ]);
 
 function packageDirectory(name: string, from: string): string | undefined {
@@ -41,7 +47,10 @@ function visit(name: string, from: string, optional = false): void {
   }
   if (visited.has(directory)) return;
   const manifest = JSON.parse(readFileSync(join(directory, "package.json"), "utf8")) as PackageJson;
-  if (!manifest.name || !manifest.version || !manifest.license) throw new Error(`Incomplete package metadata: ${directory}`);
+  const identity = `${manifest.name}@${manifest.version}`;
+  if (!manifest.name || !manifest.version || (!manifest.license && !bundledLicenseTypes.has(identity))) {
+    throw new Error(`Incomplete package metadata: ${directory}`);
+  }
   visited.set(directory, { directory, manifest });
   for (const dependency of Object.keys(manifest.dependencies ?? {})) visit(dependency, directory);
   for (const dependency of Object.keys(manifest.optionalDependencies ?? {})) visit(dependency, directory, true);
@@ -69,7 +78,8 @@ const sections = [...visited.values()]
     const override = bundledLicenseOverrides.get(identity);
     if (files.length === 0 && !override) throw new Error(`No license/notice file found for ${identity}`);
     if (override && !existsSync(override)) throw new Error(`Bundled license override is missing for ${identity}`);
-    const license = typeof manifest.license === "string" ? manifest.license : manifest.license?.type ?? "unknown";
+    const license = typeof manifest.license === "string" ? manifest.license
+      : manifest.license?.type ?? bundledLicenseTypes.get(identity) ?? "unknown";
     return [
       "=".repeat(80),
       `${identity} (${license})`,
@@ -78,6 +88,16 @@ const sections = [...visited.values()]
         : files.flatMap(file => ["-".repeat(80), file, "-".repeat(80), readFileSync(join(directory, file), "utf8").trim()])),
     ].join("\n");
   });
+
+const notoLicense = readFileSync(join(root, "node_modules", "@fontsource", "noto-sans-sc", "LICENSE"), "utf8").trim();
+sections.push([
+  "=".repeat(80),
+  "Noto Sans SC, Noto Sans, and Noto Sans Symbols 2 PDF font assets (OFL-1.1)",
+  "-".repeat(80),
+  "@fontsource/noto-sans-sc@5.3.0; @fontsource/noto-sans@5.3.0; @fontsource/noto-sans-symbols-2@5.3.0",
+  "-".repeat(80),
+  notoLicense,
+].join("\n"));
 
 const bunLicense = readFileSync(join(root, "LICENSES", "Bun-1.3.14.md"), "utf8").trim();
 const output = [

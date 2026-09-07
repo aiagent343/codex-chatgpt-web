@@ -48,8 +48,8 @@ const semanticSource = `# 智罗盘文档输出验收
 
 Unicode 内容：中文、Résumé、Δ、完成。`;
 const spec = parseStructuredDocument(semanticSource);
-const docx = generateStructuredDocumentBytes(spec, "docx");
-const pdf = generateStructuredDocumentBytes(spec, "pdf");
+const docx = await generateStructuredDocumentBytes(spec, "docx");
+const pdf = await generateStructuredDocumentBytes(spec, "pdf");
 const docxName = "P5_DOCX_OUTPUT_AND_PREVIEW_R2.docx";
 const pdfName = "P5_PDF_OUTPUT_AND_PREVIEW_R2.pdf";
 const docxValidation = validateDocumentArtifactBytes({ bytes: docx, filename: docxName, type: "docx", expectedSpec: spec });

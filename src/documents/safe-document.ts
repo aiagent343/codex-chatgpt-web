@@ -34,6 +34,10 @@ export interface SafeDocumentPreview {
   outline: string[];
   pages: DocumentPreviewPage[];
   externalRelationshipsIgnored: number;
+  fontResourceCount?: number;
+  embeddedFontCount?: number;
+  toUnicodeFontCount?: number;
+  tableCellRectangleCount?: number;
 }
 
 export interface SafeDocumentAnalysis {
@@ -320,22 +324,93 @@ function decodePdfHex(value: string): string {
   return decodePdfTextBytes(Uint8Array.from(even.match(/../g)?.map(pair => Number.parseInt(pair, 16)) ?? []));
 }
 
-function pdfTextFromStream(bytes: Uint8Array): string {
+function decodePdfUtf16BeHex(value: string): string {
+  const cleaned = value.replace(/\s+/g, "");
+  if (!/^(?:[0-9a-f]{4})+$/iu.test(cleaned)) return "";
+  let output = "";
+  for (let index = 0; index < cleaned.length; index += 4) {
+    output += String.fromCharCode(Number.parseInt(cleaned.slice(index, index + 4), 16));
+  }
+  return output;
+}
+
+function pdfToUnicodeMap(bytes: Uint8Array): Map<string, string> {
+  const content = Buffer.from(bytes).toString("latin1");
+  const map = new Map<string, string>();
+  for (const section of content.matchAll(/beginbfchar([\s\S]*?)endbfchar/giu)) {
+    for (const pair of section[1]!.matchAll(/<([0-9a-f]+)>\s*<([0-9a-f]+)>/giu)) {
+      const decoded = decodePdfUtf16BeHex(pair[2]!);
+      if (decoded) map.set(pair[1]!.toUpperCase(), decoded);
+    }
+  }
+  for (const section of content.matchAll(/beginbfrange([\s\S]*?)endbfrange/giu)) {
+    for (const range of section[1]!.matchAll(/<([0-9a-f]+)>\s*<([0-9a-f]+)>\s*(\[[^\]]*\]|<[0-9a-f]+>)/giu)) {
+      const startHex = range[1]!.toUpperCase();
+      const endHex = range[2]!.toUpperCase();
+      const start = Number.parseInt(startHex, 16);
+      const end = Number.parseInt(endHex, 16);
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start || end - start > 65_535) {
+        fail("PDF ToUnicode CMap contains an invalid range.", "document_pdf_invalid");
+      }
+      const destination = range[3]!;
+      if (destination.startsWith("[")) {
+        const values = Array.from(destination.matchAll(/<([0-9a-f]+)>/giu), item => item[1]!);
+        if (values.length !== end - start + 1) {
+          fail("PDF ToUnicode CMap range length is inconsistent.", "document_pdf_invalid");
+        }
+        for (let offset = 0; offset < values.length; offset += 1) {
+          const decoded = decodePdfUtf16BeHex(values[offset]!);
+          if (decoded) map.set((start + offset).toString(16).toUpperCase().padStart(startHex.length, "0"), decoded);
+        }
+      } else {
+        const baseHex = /<([0-9a-f]+)>/iu.exec(destination)?.[1];
+        if (!baseHex || baseHex.length !== 4) continue;
+        const base = Number.parseInt(baseHex, 16);
+        for (let offset = 0; offset <= end - start; offset += 1) {
+          map.set((start + offset).toString(16).toUpperCase().padStart(startHex.length, "0"),
+            String.fromCharCode(base + offset));
+        }
+      }
+    }
+  }
+  return map;
+}
+
+function decodePdfHexWithMap(value: string, map: Map<string, string> | undefined): string {
+  const cleaned = value.replace(/\s+/g, "").toUpperCase();
+  if (!map || map.size === 0) return decodePdfHex(cleaned);
+  const codeWidth = [...map.keys()].reduce((width, key) => Math.max(width, key.length), 0);
+  if (!codeWidth || cleaned.length % codeWidth !== 0) return "";
+  let output = "";
+  for (let index = 0; index < cleaned.length; index += codeWidth) {
+    const decoded = map.get(cleaned.slice(index, index + codeWidth));
+    if (decoded === undefined) return "";
+    output += decoded;
+  }
+  return output;
+}
+
+function pdfTextFromStream(bytes: Uint8Array, fontMaps: Map<string, Map<string, string>>): string {
   const content = Buffer.from(bytes).toString("latin1");
   const values: string[] = [];
-  const operator = /(\((?:\\[\s\S]|[^\\()])*\)|<[0-9a-f\s]+>)\s*Tj\b|\[([\s\S]*?)\]\s*TJ\b/giu;
+  let activeFont: string | null = null;
+  const operator = /\/([A-Za-z0-9]+)\s+(?:-?\d+(?:\.\d+)?)\s+Tf\b|(\((?:\\[\s\S]|[^\\()])*\)|<[0-9a-f\s]+>)\s*Tj\b|\[([\s\S]*?)\]\s*TJ\b/giu;
   for (const match of content.matchAll(operator)) {
-    const tokens = match[2] !== undefined
-      ? Array.from(match[2].matchAll(/\((?:\\[\s\S]|[^\\()])*\)|<[0-9a-f\s]+>/giu), token => token[0])
-      : [match[1]!];
+    if (match[1]) {
+      activeFont = match[1];
+      continue;
+    }
+    const tokens = match[3] !== undefined
+      ? Array.from(match[3].matchAll(/\((?:\\[\s\S]|[^\\()])*\)|<[0-9a-f\s]+>/giu), token => token[0])
+      : [match[2]!];
     const text = tokens.map(token => token.startsWith("(")
       ? decodePdfLiteral(token.slice(1, -1))
-      : decodePdfHex(token.slice(1, -1))).join("");
+      : decodePdfHexWithMap(token.slice(1, -1), activeFont ? fontMaps.get(activeFont) : undefined)).join("");
     const normalized = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "")
-      .replace(/[ \t]+/g, " ").trim();
+      .replace(/[ \t]+/g, " ");
     if (normalized) values.push(normalized);
   }
-  return values.join(" ");
+  return values.join("").trim();
 }
 
 function pdfStreamFromObject(body: string): Uint8Array | null {
@@ -390,7 +465,41 @@ function analyzePdf(bytes: Uint8Array): SafeDocumentAnalysis {
   if (pages.length === 0) fail("PDF contains no page objects.", "document_pdf_invalid");
   const located: string[] = [];
   const pagePreview: DocumentPreviewPage[] = [];
+  const fontObjectKeys = new Set<string>();
+  const toUnicodeObjectKeys = new Set<string>();
+  const embeddedFontObjectKeys = new Set<string>();
+  let tableCellRectangleCount = 0;
   for (const [pageIndex, [, pageObject]] of pages.entries()) {
+    const pageFontMaps = new Map<string, Map<string, string>>();
+    const resourcesRef = /\/Resources\s+(\d+)\s+(\d+)\s+R/u.exec(pageObject.body);
+    const resourcesBody = resourcesRef ? objects.get(`${resourcesRef[1]}:${resourcesRef[2]}`)?.body : pageObject.body;
+    const fontDictionary = resourcesBody ? /\/Font\s*<<([\s\S]*?)>>/u.exec(resourcesBody)?.[1] : undefined;
+    if (fontDictionary) {
+      for (const fontRef of fontDictionary.matchAll(/\/([A-Za-z0-9]+)\s+(\d+)\s+(\d+)\s+R/gu)) {
+        const resourceName = fontRef[1]!;
+        const fontKey = `${fontRef[2]}:${fontRef[3]}`;
+        const fontObject = objects.get(fontKey);
+        if (!fontObject) fail("PDF page references a missing font object.", "document_pdf_invalid");
+        fontObjectKeys.add(fontKey);
+        const toUnicodeRef = /\/ToUnicode\s+(\d+)\s+(\d+)\s+R/u.exec(fontObject.body);
+        if (toUnicodeRef) {
+          const toUnicodeKey = `${toUnicodeRef[1]}:${toUnicodeRef[2]}`;
+          const toUnicodeObject = objects.get(toUnicodeKey);
+          if (!toUnicodeObject) fail("PDF font references a missing ToUnicode CMap.", "document_pdf_invalid");
+          const cmapStream = pdfStreamFromObject(toUnicodeObject.body);
+          if (!cmapStream) fail("PDF ToUnicode CMap has no stream.", "document_pdf_invalid");
+          const cmap = pdfToUnicodeMap(cmapStream);
+          if (!cmap.size) fail("PDF ToUnicode CMap has no usable mappings.", "document_pdf_invalid");
+          toUnicodeObjectKeys.add(fontKey);
+          pageFontMaps.set(resourceName, cmap);
+        }
+        const descendantRef = /\/DescendantFonts\s*\[\s*(\d+)\s+(\d+)\s+R/u.exec(fontObject.body);
+        const descendant = descendantRef ? objects.get(`${descendantRef[1]}:${descendantRef[2]}`) : undefined;
+        const descriptorRef = descendant ? /\/FontDescriptor\s+(\d+)\s+(\d+)\s+R/u.exec(descendant.body) : undefined;
+        const descriptor = descriptorRef ? objects.get(`${descriptorRef[1]}:${descriptorRef[2]}`) : undefined;
+        if (descriptor && /\/FontFile(?:2|3)?\s+\d+\s+\d+\s+R/u.test(descriptor.body)) embeddedFontObjectKeys.add(fontKey);
+      }
+    }
     const contentBodies: string[] = [];
     const contents = /\/Contents\s*(\[[^\]]+\]|\d+\s+\d+\s+R)/u.exec(pageObject.body)?.[1];
     if (contents) {
@@ -404,8 +513,10 @@ function analyzePdf(bytes: Uint8Array): SafeDocumentAnalysis {
     }
     const text = contentBodies.map(body => {
       const stream = pdfStreamFromObject(body);
-      return stream ? pdfTextFromStream(stream) : "";
-    }).filter(Boolean).join(" ").trim();
+      if (stream) tableCellRectangleCount += Buffer.from(stream).toString("latin1")
+        .match(/(?:-?\d+(?:\.\d+)?\s+){4}re\b/gu)?.length ?? 0;
+      return stream ? pdfTextFromStream(stream, pageFontMaps) : "";
+    }).filter(Boolean).join("").trim();
     pagePreview.push({ page: pageIndex + 1, textChars: text.length });
     if (text) located.push(`[PDF page ${pageIndex + 1}] ${text}`);
   }
@@ -431,6 +542,10 @@ function analyzePdf(bytes: Uint8Array): SafeDocumentAnalysis {
       outline: [],
       pages: pagePreview,
       externalRelationshipsIgnored: 0,
+      fontResourceCount: fontObjectKeys.size,
+      embeddedFontCount: embeddedFontObjectKeys.size,
+      toUnicodeFontCount: toUnicodeObjectKeys.size,
+      tableCellRectangleCount,
     },
   };
 }

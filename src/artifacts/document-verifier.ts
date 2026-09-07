@@ -29,6 +29,19 @@ export function validateDocumentArtifactBytes(input: {
     throw new Error("Generated document must not contain external relationships");
   }
   if (input.expectedSpec) {
+    if (input.type === "pdf") {
+      const fontCount = analysis.preview.fontResourceCount ?? 0;
+      if (fontCount < 1 || analysis.preview.embeddedFontCount !== fontCount
+        || analysis.preview.toUnicodeFontCount !== fontCount) {
+        throw new Error("PDF fonts must be embedded and carry complete ToUnicode mappings");
+      }
+      const expectedTableCells = input.expectedSpec.blocks.filter(block => block.kind === "table")
+        .reduce((count, block) => count + (block.kind === "table"
+          ? block.rows.reduce((cells, row) => cells + row.length, 0) : 0), 0);
+      if ((analysis.preview.tableCellRectangleCount ?? 0) < expectedTableCells) {
+        throw new Error("PDF table geometry does not match the semantic document model");
+      }
+    }
     const evidence = normalizedEvidence(analysis.extractedText);
     const missing = structuredDocumentPlainTexts(input.expectedSpec)
       .map(normalizedEvidence).filter(Boolean).filter(value => !evidence.includes(value));

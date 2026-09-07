@@ -564,7 +564,7 @@ export class ArtifactService {
         return this.finishMarkdownFromAssistant(prepared, assistantText, exactSourceBinding ?? null);
       }
       if (isStructuredDocumentArtifactType(prepared.type)) {
-        return this.finishStructuredDocumentFromAssistant(prepared, assistantText);
+        return await this.finishStructuredDocumentFromAssistant(prepared, assistantText);
       }
       const extracted = extractPresentationEnvelope(assistantText, prepared.request.nonce);
       writeFileSync(prepared.specPath, `${extracted.markdown}\n`, { encoding: "utf8", mode: 0o600 });
@@ -602,10 +602,10 @@ export class ArtifactService {
     }
   }
 
-  private finishStructuredDocumentFromAssistant(
+  private async finishStructuredDocumentFromAssistant(
     prepared: PreparedArtifact,
     assistantText: string,
-  ): { record: ArtifactRecord; displayText: string } {
+  ): Promise<{ record: ArtifactRecord; displayText: string }> {
     if (!isStructuredDocumentArtifactType(prepared.type)) throw new Error("Structured document type is invalid");
     const spec = parseStructuredDocument(assistantText);
     const filename = structuredDocumentFilename(spec.title, prepared.type);
@@ -619,7 +619,7 @@ export class ArtifactService {
     const absolutePath = assertArtifactPath(this.root, resolve(directory, filename));
     const temporaryPath = assertArtifactPath(this.root, resolve(directory, `.${filename}.${prepared.request.nonce}.tmp`));
     try {
-      const generatedBytes = Buffer.from(generateStructuredDocumentBytes(spec, prepared.type));
+      const generatedBytes = Buffer.from(await generateStructuredDocumentBytes(spec, prepared.type));
       const generated = validateDocumentArtifactBytes({ bytes: generatedBytes, filename, type: prepared.type,
         expectedSpec: spec });
       writeFileSync(prepared.specPath, `${assistantText.replace(/\r\n?/g, "\n").trim()}\n`,
@@ -648,7 +648,7 @@ export class ArtifactService {
         status: "ready",
         backend: `deterministic-${prepared.type}`,
         generator: "structured-document",
-        generatorVersion: "1",
+        generatorVersion: "2",
         parser: readback.analysis.parser,
         parserVersion: readback.analysis.parserVersion,
         preview: readback.analysis.preview,

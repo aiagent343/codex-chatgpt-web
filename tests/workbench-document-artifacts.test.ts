@@ -25,7 +25,7 @@ function semanticDocument(newline = "\n"): string {
     "# 智罗盘AI 稳定性报告",
     "",
     "## 摘要",
-    "Unicode 内容：中文、English、✓ 与路径 C:\\Tools\\repos。",
+    "Unicode 内容：中文、English、✓、Ω 与路径 C:\\Tools\\repos。",
     "",
     "| 指标 | 结论 |",
     "|---|---|",
@@ -37,6 +37,19 @@ function semanticDocument(newline = "\n"): string {
     "## 验收",
     "源文件、受管存储和下载哈希必须一致。",
   ].join(newline);
+}
+
+function legacyUnembeddedPdf(): Uint8Array {
+  const stream = "BT /F1 12 Tf 72 720 Td (Legacy title) Tj 0 -20 Td (Legacy body) Tj ET";
+  return Buffer.from(`%PDF-1.4
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj
+4 0 obj << /Length ${stream.length} >> stream
+${stream}
+endstream endobj
+trailer << /Root 1 0 R >>
+%%EOF`, "latin1");
 }
 
 function harness() {
@@ -57,26 +70,87 @@ describe("P5 DOCX/PDF output and preview", () => {
     expect(resolveArtifactRequestConflict("Create both DOCX and PDF documents")).toEqual(["docx", "pdf"]);
   });
 
-  test("uses one semantic model for deterministic DOCX and PDF with independent structural readback", () => {
+  test("uses one semantic model for deterministic DOCX and PDF with independent structural readback", async () => {
     const spec = parseStructuredDocument(semanticDocument("\r\n"));
     for (const type of ["docx", "pdf"] as const) {
-      const first = Buffer.from(generateStructuredDocumentBytes(spec, type));
-      const second = Buffer.from(generateStructuredDocumentBytes(spec, type));
+      const first = Buffer.from(await generateStructuredDocumentBytes(spec, type));
+      const second = Buffer.from(await generateStructuredDocumentBytes(spec, type));
       expect(first.equals(second)).toBe(true);
       const validation = validateDocumentArtifactBytes({ bytes: first, filename: `report.${type}`, type,
         expectedSpec: spec });
       expect(validation.sha256).toBe(createHash("sha256").update(first).digest("hex"));
       expect(validation.analysis.extractedText).toContain("智罗盘AI 稳定性报告");
-      expect(validation.analysis.extractedText).toContain("Unicode 内容：中文、English、✓ 与路径 C:\\Tools\\repos。");
+      expect(validation.analysis.extractedText).toContain("Unicode 内容：中文、English、✓、Ω 与路径 C:\\Tools\\repos。");
       expect(validation.analysis.extractedText).toContain("字节校验");
       if (type === "docx") {
         expect(validation.analysis.preview).toMatchObject({ headingCount: 3, tableCount: 1,
           explicitPageBreaks: 1, externalRelationshipsIgnored: 0 });
       } else {
         expect(validation.analysis.preview).toMatchObject({ pageCount: 2,
-          pages: [{ page: 1 }, { page: 2 }], externalRelationshipsIgnored: 0 });
+          pages: [{ page: 1 }, { page: 2 }], externalRelationshipsIgnored: 0,
+          fontResourceCount: 3, embeddedFontCount: 3, toUnicodeFontCount: 3,
+          tableCellRectangleCount: 6 });
+        const withoutToUnicode = Buffer.from(first.toString("latin1").replaceAll("/ToUnicode", "/NoUnicode"), "latin1");
+        expect(() => validateDocumentArtifactBytes({ bytes: withoutToUnicode, filename: "no-cmap.pdf", type: "pdf",
+          expectedSpec: spec })).toThrow("ToUnicode");
+        const withoutEmbeddedFont = Buffer.from(first.toString("latin1").replaceAll("/FontFile2", "/NoFontFil"), "latin1");
+        expect(() => validateDocumentArtifactBytes({ bytes: withoutEmbeddedFont, filename: "no-font.pdf", type: "pdf",
+          expectedSpec: spec })).toThrow("fonts must be embedded");
+        const withoutTableGeometry = Buffer.from(first.toString("latin1").replaceAll(" re\n", " zz\n"), "latin1");
+        expect(() => validateDocumentArtifactBytes({ bytes: withoutTableGeometry, filename: "no-grid.pdf", type: "pdf",
+          expectedSpec: spec })).toThrow("table geometry");
       }
     }
+  });
+
+  test("keeps long mixed-script text and narrow tables inside deterministic multi-page PDF geometry", async () => {
+    const longToken = `LONG_UNBROKEN_${"A".repeat(180)}`;
+    const rows = Array.from({ length: 44 }, (_, index) =>
+      `| Row ${String(index + 1).padStart(2, "0")} | 通过 | ${index === 0 ? longToken
+        : `第 ${index + 1} 行中文与 Latin evidence ${longToken}`} |`);
+    const source = [
+      "# PDF 布局边界验收",
+      "",
+      "这是一段需要按真实字宽换行的中文与 Latin mixed paragraph。".repeat(14),
+      "",
+      "## 窄三列表格",
+      "| 项目 | 状态 | 证据 |",
+      "| --- | --- | --- |",
+      ...rows,
+      "",
+      "<!-- pagebreak -->",
+      "",
+      "## 显式分页后的表头表",
+      "| Header A | Header B |",
+      "| --- | --- |",
+      "",
+      "稳定运行 ✓ / 中文 / Ω",
+    ].join("\n");
+    const spec = parseStructuredDocument(source);
+    const first = Buffer.from(await generateStructuredDocumentBytes(spec, "pdf"));
+    const second = Buffer.from(await generateStructuredDocumentBytes(spec, "pdf"));
+    expect(first.equals(second)).toBe(true);
+    const validation = validateDocumentArtifactBytes({ bytes: first, filename: "bounded.pdf", type: "pdf",
+      expectedSpec: spec });
+    expect(validation.analysis.preview.pageCount).toBeGreaterThan(3);
+    expect(validation.analysis.preview.fontResourceCount).toBe(3);
+    expect(validation.analysis.preview.embeddedFontCount).toBe(3);
+    expect(validation.analysis.preview.toUnicodeFontCount).toBe(3);
+    expect(validation.analysis.preview.tableCellRectangleCount).toBeGreaterThanOrEqual(137);
+    expect(validation.analysis.extractedText).toContain(longToken);
+    expect(validation.analysis.extractedText).toContain("稳定运行 ✓ / 中文 / Ω");
+  }, 120_000);
+
+  test("fails closed on empty table cells and unsupported PDF glyphs", async () => {
+    expect(() => parseStructuredDocument("# 表格\n\n| A | |\n| --- | --- |")).toThrow("non-empty cell");
+    const unsupported = parseStructuredDocument(`# 字体\n\n无法嵌入的码点：${String.fromCodePoint(0x10ffff)}`);
+    await expect(generateStructuredDocumentBytes(unsupported, "pdf")).rejects.toThrow("font coverage");
+  });
+
+  test("rejects a readable legacy PDF that lacks embedded fonts and ToUnicode", () => {
+    const spec = parseStructuredDocument("# Legacy title\n\nLegacy body");
+    expect(() => validateDocumentArtifactBytes({ bytes: legacyUnembeddedPdf(), filename: "legacy.pdf", type: "pdf",
+      expectedSpec: spec })).toThrow("fonts must be embedded");
   });
 
   test("registers, reopens, previews, and downloads both document formats from verified managed bytes", async () => {
@@ -87,7 +161,7 @@ describe("P5 DOCX/PDF output and preview", () => {
       const completed = await item.service.finishFromAssistant(prepared, semanticDocument());
       const bytes = Buffer.from(item.service.fileBytes(completed.record));
       expect(completed.record).toMatchObject({ type, status: "ready", generator: "structured-document",
-        generatorVersion: "1", verificationStatus: "passed", slideCount: null,
+        generatorVersion: "2", verificationStatus: "passed", slideCount: null,
         mimeType: type === "docx" ? DOCX_MIME : PDF_MIME,
         preview: { kind: type, externalRelationshipsIgnored: 0 } });
       expect(completed.record.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));

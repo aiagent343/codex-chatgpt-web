@@ -40,6 +40,17 @@ if (!build.success) {
 cpSync(join(root, "src", "workbench", "web"), join(appDir, "workbench"), { recursive: true });
 mkdirSync(join(appDir, "artifacts"), { recursive: true });
 copyFileSync(join(root, "src", "artifacts", "pptx", "create-presentation.ps1"), join(appDir, "artifacts", "create-presentation.ps1"));
+const artifactFontsDir = join(appDir, "artifacts", "fonts");
+mkdirSync(artifactFontsDir, { recursive: true });
+const bundledPdfFonts = [
+  ["@fontsource/noto-sans-sc", "noto-sans-sc-chinese-simplified-400-normal.woff"],
+  ["@fontsource/noto-sans", "noto-sans-greek-400-normal.woff"],
+  ["@fontsource/noto-sans-symbols-2", "noto-sans-symbols-2-symbols-400-normal.woff"],
+] as const;
+for (const [packageName, filename] of bundledPdfFonts) {
+  copyFileSync(join(root, "node_modules", ...packageName.split("/"), "files", filename), join(artifactFontsDir, filename));
+}
+copyFileSync(join(root, "node_modules", "@fontsource", "noto-sans-sc", "LICENSE"), join(artifactFontsDir, "OFL-1.1.txt"));
 
 const browserHelperBuild = await Bun.build({
   entrypoints: [join(root, "src", "adapters", "chatgpt-web", "browser-helper-main.ts")],
@@ -111,6 +122,10 @@ for (const relativePath of [
   "app/workbench/app.js",
   "app/workbench/tool-view.js",
   "app/artifacts/create-presentation.ps1",
+  "app/artifacts/fonts/noto-sans-sc-chinese-simplified-400-normal.woff",
+  "app/artifacts/fonts/noto-sans-greek-400-normal.woff",
+  "app/artifacts/fonts/noto-sans-symbols-2-symbols-400-normal.woff",
+  "app/artifacts/fonts/OFL-1.1.txt",
 ]) {
   bundleId.update(relativePath);
   bundleId.update("\0");
