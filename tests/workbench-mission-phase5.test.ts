@@ -1025,6 +1025,45 @@ Independent verification.
     expect(item.verifier.verifyDeterministic(item.context.mission.id, item.root).status).toBe("PASS");
   });
 
+  test("Artifact acceptance binds an explicitly requested managed filename", () => {
+    const item = fixture("生成一份 Markdown 架构文档，文件名为 expected.md");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const contract = item.repository.getAcceptanceContract(mission.id)!;
+    const artifactRequirement = contract.requirements.find(value => value.type === "ARTIFACT_READY")!;
+    expect(artifactRequirement.expected).toMatchObject({ artifactType: "markdown", count: 1,
+      filename: "expected.md" });
+    const path = join(item.root, "managed.md");
+    const bytes = Buffer.from(`# Architecture
+
+## Scope
+Bounded scope.
+
+## Components
+Harness and Provider.
+
+## Data Flow
+Durable Turn flow.
+
+## Security
+Harness owns authorization.
+
+## Reliability
+Checkpoint recovery.
+
+## Verification
+Independent verification.
+`, "utf8");
+    writeFileSync(path, bytes);
+    const id = randomUUID();
+    item.database.createArtifact({ id, conversationId: item.conversation.id, turnId: "artifact-turn",
+      type: "markdown", filename: "wrong.md", absolutePath: path, mimeType: "text/markdown; charset=utf-8" });
+    item.database.updateArtifact(id, { status: "ready", sizeBytes: bytes.length,
+      sha256: createHash("sha256").update(bytes).digest("hex") });
+    expect(item.verifier.verifyDeterministic(mission.id, item.root).status).toBe("FAIL_RECOVERABLE");
+    item.database.updateArtifact(id, { filename: "expected.md" }, ["ready"]);
+    expect(item.verifier.verifyDeterministic(mission.id, item.root).status).toBe("PASS");
+  });
+
   test("artifact acceptance rejects multiple ready Mission artifacts and missing attachment lineage", () => {
     const goal = "Create a Markdown architecture document";
     const item = fixture(goal);

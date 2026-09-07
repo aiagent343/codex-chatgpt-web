@@ -216,17 +216,58 @@ function pathOccurrenceMode(goal: string, index: number, length: number): "PRESE
   return positiveIntent.test(clause) || positiveIntent.test(suffix) ? "PRESENT" : "REFERENCE";
 }
 
+function artifactFilenameExtensionMatches(raw: string,
+  artifactType: ReturnType<typeof resolveArtifactRequestType>): boolean {
+  if (!artifactType || isAbsolute(raw)) return false;
+  const extension = raw.toLowerCase().split(".").at(-1);
+  const matchingExtensions: Record<NonNullable<ReturnType<typeof resolveArtifactRequestType>>, string[]> = {
+    markdown: ["md", "markdown"], pptx: ["ppt", "pptx"], docx: ["docx"], pdf: ["pdf"],
+  };
+  return !!extension && matchingExtensions[artifactType].includes(extension);
+}
+
+function artifactManagedFilenameOnly(goal: string, index: number, raw: string,
+  artifactType: ReturnType<typeof resolveArtifactRequestType>): boolean {
+  if (!artifactFilenameExtensionMatches(raw, artifactType)) return false;
+  // Artifact filenames name the managed download, not a second filesystem side effect. Only an
+  // explicit workspace/location qualifier turns the same basename into a local FILE_EXISTS target.
+  // Bound the qualifier to the filename's own clause so a mixed request can create one workspace
+  // file and independently name one managed Artifact in the same sentence.
+  const prefix = goal.slice(Math.max(0, index - 200), index);
+  const boundary = Math.max(prefix.lastIndexOf("。"), prefix.lastIndexOf("；"), prefix.lastIndexOf("\n"),
+    prefix.lastIndexOf("，"), prefix.lastIndexOf(","));
+  const clause = prefix.slice(boundary + 1);
+  const explicitWorkspaceLocation = /(?:当前|此|该)?(?:工作目录|工作区|项目目录|仓库目录|本地目录|本地文件系统)|(?:保存|写入|创建)(?:到|在|于)\s*(?:当前|此|该)?(?:目录|路径|文件夹|工作区)|桌面|\b(?:cwd|workspace|working\s+directory|local\s+filesystem|project\s+directory|repository\s+directory|desktop)\b/iu;
+  const explicitWorkspaceFileAction = /(?:apply_patch|file_change)|(?:创建|写入|修改)(?:文件)?\s*$|\b(?:create|write|edit|modify)(?:\s+(?:the\s+)?file)?\s*$/iu;
+  return !explicitWorkspaceLocation.test(clause) && !explicitWorkspaceFileAction.test(clause);
+}
+
+function explicitPathMatches(goal: string): RegExpMatchArray[] {
+  return [...goal.matchAll(/(?:^|[\s“”"'`：:、])([A-Za-z]:[\\/][^\r\n“”"'`，。,;；、]+?\.[A-Za-z0-9]{1,16}|[\w\-.\u4e00-\u9fff]+\.[A-Za-z0-9]{1,16})(?=[\s“”"'`，。,;；、]|$)/g)];
+}
+
+function artifactManagedFilename(goal: string,
+  artifactType: ReturnType<typeof resolveArtifactRequestType>): string | null {
+  const matches = explicitPathMatches(goal).flatMap(match => {
+    const raw = match[1]!.trim();
+    return pathOccurrenceMode(goal, match.index ?? 0, match[0].length) === "PRESENT"
+      && artifactFilenameExtensionMatches(raw, artifactType) ? [raw] : [];
+  });
+  return matches.length === 1 ? matches[0]! : null;
+}
+
 function explicitFileRequirements(goal: string, cwd: string, requirements: AcceptanceRequirement[], targets: AcceptanceTarget[],
-  knownFolder: KnownFolderResolver): void {
+  knownFolder: KnownFolderResolver, artifactType: ReturnType<typeof resolveArtifactRequestType>): void {
   // Keep the trailing delimiter as a look-ahead so adjacent targets such as
   // `a.py、b.py 和 README.md` are all discoverable. Consuming the delimiter
   // made every following filename lose the boundary required by the next match.
-  const pathMatches = [...goal.matchAll(/(?:^|[\s“”"'`：:、])([A-Za-z]:[\\/][^\r\n“”"'`，。,;；、]+?\.[A-Za-z0-9]{1,16}|[\w\-.\u4e00-\u9fff]+\.[A-Za-z0-9]{1,16})(?=[\s“”"'`，。,;；、]|$)/g)];
+  const pathMatches = explicitPathMatches(goal);
   const exact = exactContent(goal);
   for (const match of pathMatches) {
     const raw = match[1]!.trim();
     const occurrenceMode = pathOccurrenceMode(goal, match.index ?? 0, match[0].length);
     if (occurrenceMode === "REFERENCE") continue;
+    if (occurrenceMode === "PRESENT" && artifactManagedFilenameOnly(goal, match.index ?? 0, raw, artifactType)) continue;
     const semanticLocation = !isAbsolute(raw) && desktopRequested(goal) ? "DESKTOP" : undefined;
     const path = isAbsolute(raw) ? resolve(raw)
       : semanticLocation === "DESKTOP" ? join(knownFolder("Desktop"), raw) : resolve(cwd, raw);
@@ -286,8 +327,9 @@ export function createAcceptanceContract(input: {
     required: true, verificationMode: "DETERMINISTIC" });
   addRequirement(requirements, { description: "All dispatched operations are durably resolved", type: "OPERATION_RESOLUTION",
     required: true, verificationMode: "TOOL_EVIDENCE" });
+  const artifactType = resolveArtifactRequestType(input.originalUserRequest);
   explicitFileRequirements(input.originalUserRequest, input.cwd, requirements, targets,
-    input.knownFolder ?? resolveWindowsKnownFolder);
+    input.knownFolder ?? resolveWindowsKnownFolder, artifactType);
   const exactFinal = exactFinalAnswer(input.originalUserRequest);
   if (exactFinal) addRequirement(requirements, {
     description: "Candidate final exactly matches the explicit output contract",
@@ -301,13 +343,14 @@ export function createAcceptanceContract(input: {
       expected: { content: marker, matchMode: "EXACT_LINE", ...authoritativeBytes(marker) },
     });
   }
-  const artifactType = resolveArtifactRequestType(input.originalUserRequest);
   if (artifactType) {
     const label = artifactType === "pptx" ? "presentation" : artifactType === "markdown"
       ? "architecture document" : `${artifactType.toUpperCase()} document`;
+    const managedFilename = artifactManagedFilename(input.originalUserRequest, artifactType);
     addRequirement(requirements, { description: `Requested ${label} artifact is registered, present, and valid`,
       type: "ARTIFACT_READY", required: true, verificationMode: "ARTIFACT_EVIDENCE",
-      expected: { artifactType, count: 1 } });
+      expected: { artifactType, count: 1,
+        ...(managedFilename ? { filename: managedFilename } : {}) } });
   }
   if (/分析|梳理|总结|识别|列出|analy[sz]e|review|summari[sz]e|identify|explain/i.test(goal)) {
     addRequirement(requirements, { description: `Semantic completeness of the requested analysis: ${goal}`,

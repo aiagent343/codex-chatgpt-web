@@ -1203,6 +1203,107 @@ export class WorkbenchDatabase {
     }
   }
 
+  claimStructuredDocumentArtifact(input: {
+    artifactId: string;
+    identityKey: string;
+    lineageRootArtifactId: string;
+    lineage: ArtifactRecord["lineage"];
+  }): { disposition: "CLAIMED" | "REUSED_READY" | "CONFLICT_ACTIVE"; record: ArtifactRecord } {
+    if (!/^[a-f0-9]{64}$/.test(input.identityKey) || !input.lineageRootArtifactId) {
+      throw new Error("Structured-document Artifact identity is invalid");
+    }
+    return this.sqlite.transaction(() => {
+      const current = this.getArtifact(input.artifactId);
+      if (!current || current.status !== "verifying" || (current.type !== "docx" && current.type !== "pdf")) {
+        throw new Error("Structured-document Artifact claim lost its verifying registry owner");
+      }
+      const sameIdentity = this.sqlite.query(`SELECT * FROM artifacts
+        WHERE exact_source_key = ? AND id <> ? AND status IN ('verifying','ready')
+        ORDER BY CASE status WHEN 'ready' THEN 0 ELSE 1 END, created_at ASC LIMIT 1`)
+        .get(input.identityKey, input.artifactId) as ArtifactRow | null;
+      if (sameIdentity) {
+        return { disposition: sameIdentity.status === "ready" ? "REUSED_READY" as const : "CONFLICT_ACTIVE" as const,
+          record: artifactFromRow(sameIdentity) };
+      }
+      const activeLineage = this.sqlite.query(`SELECT * FROM artifacts
+        WHERE id <> ? AND conversation_id = ? AND type = ? AND status = 'verifying'
+          AND json_extract(lineage_json, '$.lineageRootArtifactId') = ?
+        ORDER BY created_at ASC LIMIT 1`)
+        .get(input.artifactId, current.conversationId, current.type, input.lineageRootArtifactId) as ArtifactRow | null;
+      if (activeLineage) return { disposition: "CONFLICT_ACTIVE" as const, record: artifactFromRow(activeLineage) };
+      try {
+        const result = this.sqlite.query(`UPDATE artifacts
+          SET exact_source_key = ?, lineage_json = ?, updated_at = ?
+          WHERE id = ? AND status = 'verifying' AND exact_source_key IS NULL`)
+          .run(input.identityKey, JSON.stringify(input.lineage), now(), input.artifactId);
+        if (result.changes !== 1) throw new Error("Structured-document Artifact claim changed concurrently");
+      } catch (error) {
+        if (!(error instanceof Error) || !/UNIQUE constraint failed: artifacts\.exact_source_key/i.test(error.message)) {
+          throw error;
+        }
+        const winner = this.sqlite.query(`SELECT * FROM artifacts
+          WHERE exact_source_key = ? AND id <> ? AND status IN ('verifying','ready')
+          ORDER BY CASE status WHEN 'ready' THEN 0 ELSE 1 END, created_at ASC LIMIT 1`)
+          .get(input.identityKey, input.artifactId) as ArtifactRow | null;
+        if (!winner) throw error;
+        return { disposition: winner.status === "ready" ? "REUSED_READY" as const : "CONFLICT_ACTIVE" as const,
+          record: artifactFromRow(winner) };
+      }
+      return { disposition: "CLAIMED" as const, record: this.getArtifact(input.artifactId)! };
+    })();
+  }
+
+  commitStructuredDocumentArtifact(input: {
+    artifactId: string;
+    lineageRootArtifactId: string;
+    filename: string;
+    absolutePath: string;
+    sizeBytes: number;
+    sha256: string;
+    backend: string;
+    generator: string;
+    generatorVersion: string;
+    parser: string;
+    parserVersion: string;
+    preview: NonNullable<ArtifactRecord["preview"]>;
+  }): { record: ArtifactRecord; superseded: ArtifactRecord[] } {
+    return this.sqlite.transaction(() => {
+      const current = this.getArtifact(input.artifactId);
+      if (!current || current.status !== "verifying" || (current.type !== "docx" && current.type !== "pdf")) {
+        throw new Error("Structured-document Artifact commit lost its verifying registry owner");
+      }
+      const supersededRows = this.sqlite.query(`SELECT * FROM artifacts
+        WHERE id <> ? AND conversation_id = ? AND type = ? AND status = 'ready'
+          AND json_extract(lineage_json, '$.lineageRootArtifactId') = ?
+        ORDER BY created_at ASC`)
+        .all(current.id, current.conversationId, current.type, input.lineageRootArtifactId) as ArtifactRow[];
+      const superseded = supersededRows.map(row => {
+        const failed = this.updateArtifact(row.id, { status: "failed", verificationStatus: "failed",
+          error: `Artifact ${row.id} was atomically superseded by structured-document revision ${current.id}.` }, ["ready"]);
+        if (!failed) throw new Error("Structured-document prior authority changed during atomic commit");
+        return failed;
+      });
+      const record = this.updateArtifact(current.id, {
+        filename: input.filename,
+        absolutePath: input.absolutePath,
+        sizeBytes: input.sizeBytes,
+        sha256: input.sha256,
+        status: "ready",
+        backend: input.backend,
+        generator: input.generator,
+        generatorVersion: input.generatorVersion,
+        parser: input.parser,
+        parserVersion: input.parserVersion,
+        preview: input.preview,
+        verificationStatus: "passed",
+        slideCount: null,
+        error: null,
+      }, ["verifying"]);
+      if (!record) throw new Error("Structured-document Artifact changed during atomic commit");
+      return { record, superseded };
+    })();
+  }
+
   getArtifact(id: string): ArtifactRecord | null {
     const row = this.sqlite.query("SELECT * FROM artifacts WHERE id = ?").get(id) as ArtifactRow | null;
     return row ? artifactFromRow(row) : null;

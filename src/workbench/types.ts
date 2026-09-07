@@ -137,6 +137,7 @@ export interface ArtifactLineage {
   sourceFilename?: string | null;
   sourceSizeBytes?: number | null;
   sourceSha256?: string | null;
+  structuredDocumentSourceSha256?: string | null;
   revisionOfArtifactId?: string | null;
   lineageRootArtifactId?: string | null;
   revisionNumber?: number | null;

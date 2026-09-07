@@ -66,6 +66,7 @@ describe("P5 DOCX/PDF output and preview", () => {
     expect(resolveArtifactRequestType("Historical example: create DOCX. This time export a PDF document, not DOCX."))
       .toBe("pdf");
     expect(resolveArtifactRequestType("分析附件 report.pdf 并总结，不要生成 PDF")).toBeNull();
+    expect(resolveArtifactRequestType("在当前工作目录创建 report.pdf，然后读回该文件")).toBeNull();
     expect(resolveArtifactRequestType("Create both DOCX and PDF documents")).toBeNull();
     expect(resolveArtifactRequestConflict("Create both DOCX and PDF documents")).toEqual(["docx", "pdf"]);
   });
@@ -87,6 +88,7 @@ describe("P5 DOCX/PDF output and preview", () => {
           explicitPageBreaks: 1, externalRelationshipsIgnored: 0 });
       } else {
         expect(validation.analysis.preview).toMatchObject({ pageCount: 2,
+          headingCount: 3, tableCount: 1, explicitPageBreaks: 1,
           pages: [{ page: 1 }, { page: 2 }], externalRelationshipsIgnored: 0,
           fontResourceCount: 3, embeddedFontCount: 3, toUnicodeFontCount: 3,
           tableCellRectangleCount: 6 });
@@ -164,6 +166,13 @@ describe("P5 DOCX/PDF output and preview", () => {
         generatorVersion: "2", verificationStatus: "passed", slideCount: null,
         mimeType: type === "docx" ? DOCX_MIME : PDF_MIME,
         preview: { kind: type, externalRelationshipsIgnored: 0 } });
+      if (type === "pdf") {
+        expect(completed.record.preview).toMatchObject({ headingCount: 3, tableCount: 1,
+          explicitPageBreaks: 1, structureBinding: {
+            schemaVersion: 1, source: "structured-document-spec", artifactId: completed.record.id,
+            generatorVersion: "2", documentSha256: completed.record.sha256,
+          } });
+      }
       expect(completed.record.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));
       expect(item.service.toPublic(completed.record)).not.toHaveProperty("absolutePath");
       records.push(completed.record);
@@ -229,11 +238,102 @@ describe("P5 DOCX/PDF output and preview", () => {
     const ready = await item.service.finishFromAssistant(original, semanticDocument());
     const repair = item.service.prepareRepairForPrompt(item.conversation.id, crypto.randomUUID(),
       "请生成 DOCX 文档", ready.record.id)!;
-    expect(item.database.getArtifact(ready.record.id)?.status).toBe("failed");
+    expect(item.database.getArtifact(ready.record.id)?.status).toBe("ready");
     expect(item.database.getArtifact(repair.artifactId)).toMatchObject({ sourceAttachmentIds: [attachmentId],
       lineage: { revisionOfArtifactId: ready.record.id, lineageRootArtifactId: ready.record.id, revisionNumber: 2 } });
-    await item.service.finishFromAssistant(repair, semanticDocument());
+    const reused = await item.service.finishFromAssistant(repair, semanticDocument());
+    expect(reused.record.id).toBe(ready.record.id);
+    expect(item.database.getArtifact(repair.artifactId)).toMatchObject({ status: "failed",
+      error: `Reused authoritative structured-document Artifact ${ready.record.id}.` });
     expect(item.database.listArtifacts(item.conversation.id).filter(record => record.status === "ready")).toHaveLength(1);
     item.database.close();
   });
+
+  test("binds PDF semantic structure to source, Artifact identity, filename, generator, and final bytes", async () => {
+    const item = harness();
+    const prepared = item.service.prepare(item.conversation.id, crypto.randomUUID(), "pdf");
+    const completed = await item.service.finishFromAssistant(prepared, semanticDocument());
+    const binding = completed.record.preview?.structureBinding;
+    expect(binding).toMatchObject({ schemaVersion: 1, source: "structured-document-spec",
+      artifactId: completed.record.id, filename: completed.record.filename,
+      generatorVersion: completed.record.generatorVersion, documentSha256: completed.record.sha256 });
+    expect(binding?.semanticSourceSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(binding?.semanticStructureSha256).toMatch(/^[a-f0-9]{64}$/);
+
+    const sourceHashTamper = { ...completed.record.preview!, structureBinding: {
+      ...binding!, semanticSourceSha256: "0".repeat(64),
+    } };
+    expect(() => validateDocumentArtifactBytes({ bytes: readFileSync(completed.record.absolutePath),
+      filename: completed.record.filename, type: "pdf", expectedPreview: sourceHashTamper,
+      artifactId: completed.record.id, generatorVersion: completed.record.generatorVersion! }))
+      .toThrow("bound source projection");
+
+    const tamperedPreview = { ...completed.record.preview!, headingCount: completed.record.preview!.headingCount + 1 };
+    item.database.sqlite.query("UPDATE artifacts SET preview_json = ? WHERE id = ?")
+      .run(JSON.stringify(tamperedPreview), completed.record.id);
+    expect(() => item.service.fileBytes(item.database.getArtifact(completed.record.id)!))
+      .toThrow("revalidation");
+    expect(item.database.getArtifact(completed.record.id)).toMatchObject({ status: "failed",
+      verificationStatus: "failed" });
+    item.database.close();
+  }, 120_000);
+
+  test("serializes active structured-document identity claims before managed bytes are visible", () => {
+    const item = harness();
+    const original = item.service.prepare(item.conversation.id, crypto.randomUUID(), "pdf");
+    const repair = item.service.prepareRepairForPrompt(item.conversation.id, crypto.randomUUID(),
+      "请生成 PDF 文档", original.artifactId)!;
+    const originalRecord = item.database.updateArtifact(original.artifactId, { status: "verifying" }, ["generating"])!;
+    const lineageRootArtifactId = originalRecord.lineage.lineageRootArtifactId!;
+    expect(item.database.claimStructuredDocumentArtifact({ artifactId: originalRecord.id,
+      identityKey: "a".repeat(64), lineageRootArtifactId, lineage: originalRecord.lineage }).disposition)
+      .toBe("CLAIMED");
+    const repairRecord = item.database.updateArtifact(repair.artifactId, { status: "verifying" }, ["generating"])!;
+    expect(item.database.claimStructuredDocumentArtifact({ artifactId: repairRecord.id,
+      identityKey: "a".repeat(64), lineageRootArtifactId, lineage: repairRecord.lineage }).disposition)
+      .toBe("CONFLICT_ACTIVE");
+    expect(item.database.claimStructuredDocumentArtifact({ artifactId: repairRecord.id,
+      identityKey: "b".repeat(64), lineageRootArtifactId, lineage: repairRecord.lineage }).disposition)
+      .toBe("CONFLICT_ACTIVE");
+    expect(item.database.updateArtifact(originalRecord.id, { status: "failed",
+      verificationStatus: "failed", error: "simulated crash settlement" }, ["verifying"]))
+      .not.toBeNull();
+    expect(item.database.claimStructuredDocumentArtifact({ artifactId: repairRecord.id,
+      identityKey: "b".repeat(64), lineageRootArtifactId, lineage: repairRecord.lineage }).disposition)
+      .toBe("CLAIMED");
+    item.database.close();
+  });
+
+  test("atomically converges same-lineage structured repairs and preserves distinct requests", async () => {
+    const item = harness();
+    const original = item.service.prepare(item.conversation.id, crypto.randomUUID(), "docx");
+    const first = await item.service.finishFromAssistant(original, semanticDocument());
+    const repairA = item.service.prepareRepairForPrompt(item.conversation.id, crypto.randomUUID(),
+      "请生成 DOCX 文档", first.record.id)!;
+    const repairB = item.service.prepareRepairForPrompt(item.conversation.id, crypto.randomUUID(),
+      "请生成 DOCX 文档", first.record.id)!;
+    const [sameA, sameB] = await Promise.all([
+      item.service.finishFromAssistant(repairA, semanticDocument()),
+      item.service.finishFromAssistant(repairB, semanticDocument()),
+    ]);
+    expect(sameA.record.id).toBe(first.record.id);
+    expect(sameB.record.id).toBe(first.record.id);
+    expect(item.database.listArtifacts(item.conversation.id).filter(record => record.status === "ready"))
+      .toHaveLength(1);
+
+    const changedRepair = item.service.prepareRepairForPrompt(item.conversation.id, crypto.randomUUID(),
+      "请生成 DOCX 文档", first.record.id)!;
+    const changed = await item.service.finishFromAssistant(changedRepair,
+      semanticDocument().replace("本文件", "该文件").replace("源文件、受管存储", "权威源、受管存储"));
+    expect(changed.record.id).toBe(changedRepair.artifactId);
+    expect(item.database.getArtifact(first.record.id)?.status).toBe("failed");
+    expect(item.database.listArtifacts(item.conversation.id).filter(record => record.status === "ready"))
+      .toHaveLength(1);
+
+    const separate = item.service.prepare(item.conversation.id, crypto.randomUUID(), "docx");
+    await item.service.finishFromAssistant(separate, semanticDocument());
+    expect(item.database.listArtifacts(item.conversation.id).filter(record => record.status === "ready"))
+      .toHaveLength(2);
+    item.database.close();
+  }, 120_000);
 });

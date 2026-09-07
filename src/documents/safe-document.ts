@@ -38,6 +38,17 @@ export interface SafeDocumentPreview {
   embeddedFontCount?: number;
   toUnicodeFontCount?: number;
   tableCellRectangleCount?: number;
+  /** Semantic structure that a byte parser cannot recover losslessly (notably PDF headings/tables). */
+  structureBinding?: {
+    schemaVersion: 1;
+    source: "structured-document-spec";
+    semanticSourceSha256: string;
+    semanticStructureSha256: string;
+    documentSha256: string;
+    filename: string;
+    artifactId: string;
+    generatorVersion: string;
+  };
 }
 
 export interface SafeDocumentAnalysis {

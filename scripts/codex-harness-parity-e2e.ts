@@ -1,4 +1,4 @@
-export {};
+import { formalJourneyTerminalState } from "../src/workbench/mission/journey-observer";
 
 const urlIndex = process.argv.indexOf("--url");
 const baseUrl = urlIndex >= 0 ? process.argv[urlIndex + 1]! : "http://127.0.0.1:17842";
@@ -44,10 +44,14 @@ let state: any;
 for (;;) {
   state = await api(`/api/conversations/${conversationId}`);
   const assistant = state.messages.filter((message: any) => message.eventType === "ASSISTANT").at(-1);
-  if (state.conversation.status === "error") {
+  const terminal = formalJourneyTerminalState(state);
+  if (terminal === "FAILED" || terminal === "CANCELLED") {
     throw new Error(`Harness parity E2E failed: ${JSON.stringify(state.messages.slice(-10))}`);
   }
-  if (state.conversation.status === "idle" && assistant && state.mission?.durableStatus === "COMPLETED") break;
+  if (terminal === "WAITING_USER") {
+    throw new Error(`Harness parity E2E requires user input: ${JSON.stringify(state.messages.slice(-10))}`);
+  }
+  if (terminal === "COMPLETED" && assistant) break;
   if (Date.now() >= deadline) throw new Error("Harness parity E2E timed out");
   await Bun.sleep(1_000);
 }

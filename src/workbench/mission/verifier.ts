@@ -780,8 +780,11 @@ export class MissionVerifier {
           ? requirement.expected.artifactType : null;
         const expectedCount = typeof requirement.expected?.count === "number"
           ? requirement.expected.count : null;
+        const expectedFilename = typeof requirement.expected?.filename === "string"
+          ? requirement.expected.filename : null;
         const missionArtifacts = artifacts.filter(artifact => artifact.createdAt >= missionArtifactStart);
         const ready = missionArtifacts.filter(artifact => (!expectedType || artifact.type === expectedType)
+          && (!expectedFilename || artifact.filename === expectedFilename)
           && artifact.status === "ready" && artifact.sha256 && existsSync(artifact.absolutePath));
         if (!ready.length) {
           current = resultFor(requirement, "FAIL", `No ready ${expectedType ?? ""} artifact with a readable file and SHA exists`.replace("  ", " "));
@@ -815,7 +818,9 @@ export class MissionVerifier {
               if (!stats.isFile() || stats.isSymbolicLink()
                 || resolve(realpathSync(artifact.absolutePath)) !== resolve(artifact.absolutePath)) return true;
               const validated = validateDocumentArtifactBytes({ bytes: readFileSync(artifact.absolutePath),
-                filename: artifact.filename, type: artifact.type });
+                filename: artifact.filename, type: artifact.type, expectedPreview: artifact.preview,
+                artifactId: artifact.id,
+                ...(artifact.generatorVersion ? { generatorVersion: artifact.generatorVersion } : {}) });
               return artifact.mimeType !== validated.analysis.mimeType
                 || artifact.parser !== validated.analysis.parser
                 || artifact.parserVersion !== validated.analysis.parserVersion

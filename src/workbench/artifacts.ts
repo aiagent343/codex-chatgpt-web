@@ -5,7 +5,7 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArtifactResult } from "../artifacts/cli";
-import { validateDocumentArtifactBytes } from "../artifacts/document-verifier";
+import { structuredDocumentSemanticSourceSha256, validateDocumentArtifactBytes } from "../artifacts/document-verifier";
 import { assertArtifactPath, generatePptx, PPTX_MIME, validatePptx } from "../artifacts/pptx";
 import {
   generateStructuredDocumentBytes,
@@ -25,10 +25,10 @@ import { missionOperationTrustedForVerification } from "./mission/tool-evidence"
 
 const ARTIFACT_ACTION = /(?:生成|创建|编写|撰写|制作|输出|交付|做成|导出(?:为|成)?|转换为|需要|想要|请(?:帮我)?|write|create|generate|produce|deliver|make|build|export|convert|need|want|please|require(?:s|d)?|must)/giu;
 const DOCUMENT_OUTPUT_ACTION = /(?:生成|创建|编写|撰写|制作|输出|交付|做成|导出(?:为|成)?|转换为|保存为|write|create|generate|produce|deliver|make|build|export|convert|save\s+as|require(?:s|d)?|must)/giu;
-const PRESENTATION_TARGET = /(?:\bpptx?\b|power\s*point|幻灯片|演示文稿)/giu;
+const PRESENTATION_TARGET = /(?:(?<!\.)\bpptx?\b|power\s*point|幻灯片|演示文稿)/giu;
 const ARCHITECTURE_DOCUMENT_TARGET = /(?:(?:markdown\s*)?(?:架构文档|架构设计文档|技术架构文档)|(?:markdown\s+)?(?:architecture|system\s+design)\s+(?:document|doc)|\bmarkdown\b)/giu;
-const DOCX_TARGET = /(?:\bdocx\b|\bword\s+(?:document|file)\b|word\s*文档)/giu;
-const PDF_TARGET = /(?:\bpdf\b|pdf\s*文档)/giu;
+const DOCX_TARGET = /(?:(?<!\.)\bdocx\b|\bword\s+(?:document|file)\b|word\s*文档)/giu;
+const PDF_TARGET = /(?:(?<!\.)\bpdf\b|pdf\s*文档)/giu;
 const NEGATED_OUTPUT_CONTEXT = /(?:不要|不需要|无需|无须|禁止|别|并非|不是|\bnot\b|\bdo\s+not\b|\bdon['’]t\b|\bwithout\b|\binstead\s+of\b|\bforbid(?:s|den|ding)?\b|\bprohibit(?:s|ed|ing)?\b|\bexclude(?:s|d|ing)?\b)/iu;
 const NON_CURRENT_CONTEXT = /(?:历史(?:失败)?示例|失败示例|反例|旧证据|旧日志|提到|写着|previous\s+evidence|prior\s+evidence|old\s+log|historical(?:\s+failure)?\s+evidence|failure\s+evidence|counterexample|example|history|historical|mentioned|quoted)/iu;
 const CURRENT_SCOPE_CONTEXT = /(?:本次|现在|当前|这次|\bthis\s+time\b|\bright\s+now\b|\bnow\b|\bcurrent\s+request\b|\bcurrent\s+output\b)/iu;
@@ -434,7 +434,8 @@ export class ArtifactService {
       ? artifacts.find(record => record.id === previousArtifactId && record.type === type)
       : [...artifacts].reverse().find(record => record.type === type && record.status !== "removed");
     const sourceAttachmentIds = previous?.sourceAttachmentIds ?? [];
-    if (previous?.status === "ready" && previous.generator !== "exact-source-copy") {
+    if (previous?.status === "ready" && previous.generator !== "exact-source-copy"
+      && !isStructuredDocumentArtifactType(previous.type)) {
       const failed = this.database.updateArtifact(previous.id, {
         status: "failed",
         verificationStatus: "failed",
@@ -610,18 +611,52 @@ export class ArtifactService {
     const spec = parseStructuredDocument(assistantText);
     const filename = structuredDocumentFilename(spec.title, prepared.type);
     const directory = assertArtifactPath(this.root, join(this.root, prepared.request.conversationId, prepared.artifactId));
-    mkdirSync(directory, { recursive: true });
-    const rootReal = realpathSync(this.root);
-    const directoryReal = realpathSync(directory);
-    if (!lexicalChild(rootReal, directoryReal) || pathIdentity(directoryReal) !== pathIdentity(directory)) {
-      throw new Error("Document managed directory resolved through an unsafe path");
-    }
     const absolutePath = assertArtifactPath(this.root, resolve(directory, filename));
     const temporaryPath = assertArtifactPath(this.root, resolve(directory, `.${filename}.${prepared.request.nonce}.tmp`));
     try {
       const generatedBytes = Buffer.from(await generateStructuredDocumentBytes(spec, prepared.type));
       const generated = validateDocumentArtifactBytes({ bytes: generatedBytes, filename, type: prepared.type,
-        expectedSpec: spec });
+        expectedSpec: spec, artifactId: prepared.artifactId, generatorVersion: "2" });
+      const current = this.database.getArtifact(prepared.artifactId);
+      if (!current) throw new Error("Document registry row disappeared during identity binding");
+      const lineageRootArtifactId = current.lineage.lineageRootArtifactId ?? current.id;
+      const semanticSourceSha256 = structuredDocumentSemanticSourceSha256(spec);
+      const lineage = { ...current.lineage, structuredDocumentSourceSha256: semanticSourceSha256 };
+      const identityKey = createHash("sha256").update(JSON.stringify({
+        schemaVersion: 1,
+        conversationId: prepared.request.conversationId,
+        lineageRootArtifactId,
+        type: prepared.type,
+        filename,
+        semanticSourceSha256,
+        documentSha256: generated.sha256,
+      })).digest("hex");
+      const claim = this.database.claimStructuredDocumentArtifact({ artifactId: prepared.artifactId,
+        identityKey, lineageRootArtifactId, lineage });
+      if (claim.disposition === "CONFLICT_ACTIVE") {
+        throw new Error("Structured-document Artifact finalization is already active for this durable lineage");
+      }
+      if (claim.disposition === "REUSED_READY") {
+        const authoritative = Buffer.from(this.fileBytes(claim.record));
+        if (claim.record.filename !== filename || claim.record.sha256 !== generated.sha256
+          || claim.record.sizeBytes !== generated.sizeBytes || !authoritative.equals(generatedBytes)) {
+          throw new Error("Structured-document Artifact identity resolved to mismatched authoritative bytes");
+        }
+        const failed = this.database.updateArtifact(prepared.artifactId, {
+          status: "failed", verificationStatus: "failed",
+          error: `Reused authoritative structured-document Artifact ${claim.record.id}.`,
+        }, ["verifying"]);
+        if (!failed) throw new Error("Duplicate structured-document Artifact candidate changed before reuse");
+        this.publish(failed);
+        return { record: claim.record,
+          displayText: `${prepared.type.toUpperCase()} 文档已复用权威登记：${claim.record.filename}` };
+      }
+      mkdirSync(directory, { recursive: true });
+      const rootReal = realpathSync(this.root);
+      const directoryReal = realpathSync(directory);
+      if (!lexicalChild(rootReal, directoryReal) || pathIdentity(directoryReal) !== pathIdentity(directory)) {
+        throw new Error("Document managed directory resolved through an unsafe path");
+      }
       writeFileSync(prepared.specPath, `${assistantText.replace(/\r\n?/g, "\n").trim()}\n`,
         { encoding: "utf8", mode: 0o600 });
       writeFileSync(temporaryPath, generatedBytes, { mode: 0o600, flag: "wx" });
@@ -634,31 +669,29 @@ export class ArtifactService {
       }
       const managedBytes = readFileSync(absolutePath);
       const readback = validateDocumentArtifactBytes({ bytes: managedBytes, filename, type: prepared.type,
-        expectedSpec: spec });
+        expectedSpec: spec, artifactId: prepared.artifactId, generatorVersion: "2" });
       if (!managedBytes.equals(generatedBytes) || readback.sizeBytes !== generated.sizeBytes
         || readback.sha256 !== generated.sha256
         || JSON.stringify(readback.analysis.preview) !== JSON.stringify(generated.analysis.preview)) {
         throw new Error("Document managed bytes or parser preview changed during registration");
       }
-      const record = this.database.updateArtifact(prepared.artifactId, {
+      const committed = this.database.commitStructuredDocumentArtifact({
+        artifactId: prepared.artifactId,
+        lineageRootArtifactId,
         filename,
         absolutePath,
         sizeBytes: readback.sizeBytes,
         sha256: readback.sha256,
-        status: "ready",
         backend: `deterministic-${prepared.type}`,
         generator: "structured-document",
         generatorVersion: "2",
         parser: readback.analysis.parser,
         parserVersion: readback.analysis.parserVersion,
         preview: readback.analysis.preview,
-        verificationStatus: "passed",
-        slideCount: null,
-        error: null,
-      }, ["verifying"]);
-      if (!record) throw new Error("Artifact verification lost its active registry state");
-      this.publish(record);
-      return { record, displayText: `${prepared.type.toUpperCase()} 文档已生成：${filename}` };
+      });
+      for (const superseded of committed.superseded) this.publish(superseded);
+      this.publish(committed.record);
+      return { record: committed.record, displayText: `${prepared.type.toUpperCase()} 文档已生成：${filename}` };
     } catch (error) {
       try { unlinkSync(temporaryPath); } catch {}
       try { unlinkSync(absolutePath); } catch {}
@@ -941,7 +974,9 @@ export class ArtifactService {
     }
     if (isStructuredDocumentArtifactType(record.type)) {
       try {
-        const validated = validateDocumentArtifactBytes({ bytes, filename: record.filename, type: record.type });
+        const validated = validateDocumentArtifactBytes({ bytes, filename: record.filename, type: record.type,
+          expectedPreview: record.preview, artifactId: record.id,
+          ...(record.generatorVersion ? { generatorVersion: record.generatorVersion } : {}) });
         documentMismatch = record.mimeType !== validated.analysis.mimeType
           || record.parser !== validated.analysis.parser
           || record.parserVersion !== SAFE_DOCUMENT_PARSER_VERSION
