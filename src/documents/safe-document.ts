@@ -112,10 +112,10 @@ function decodeXmlText(value: string): string {
 
 function wordText(fragment: string): string {
   const parts: string[] = [];
-  const token = /<w:(t|tab|br)\b[^>]*>(?:([\s\S]*?)<\/w:t>)?/giu;
+  const token = /<w:t\b[^>]*>([\s\S]*?)<\/w:t>|<w:(tab|br)\b[^>]*\/?>/giu;
   for (const match of fragment.matchAll(token)) {
-    if (match[1]?.toLowerCase() === "t") parts.push(decodeXmlText(match[2] ?? ""));
-    else if (match[1]?.toLowerCase() === "tab") parts.push("\t");
+    if (match[1] !== undefined) parts.push(decodeXmlText(match[1]));
+    else if (match[2]?.toLowerCase() === "tab") parts.push("\t");
     else parts.push("\n");
   }
   return parts.join("").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
