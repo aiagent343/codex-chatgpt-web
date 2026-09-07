@@ -5,12 +5,17 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const {
+  createBoundedReadOnlyProcessAudit,
   planOwnedProcesses,
   probeRenameRoundTrip,
   runWindowsInstallTransaction,
   safeControllerErrorEvidence,
   safeModelCatalogWarmupError,
 } = require("../electron/windows-install-controller.cjs");
+const {
+  prepareActivationReservation,
+  verifyPreparedActivationReservation,
+} = require("../electron/windows-install-preparation.cjs");
 
 const MAIN = "C:\\Program Files\\ZhiluopanAI\\Codex Web GPT.exe";
 const BUN = "C:\\Users\\PC\\.codex-chatgpt-web\\versions\\2.0.3-win32-x64\\runtime\\bun.exe";
@@ -129,6 +134,10 @@ function controllerFixture(overrides = {}) {
       calls.push(`preflight:${input.locked}`);
       return readiness({ maintenanceLockPresent: input.locked, maintenanceLockOwned: input.locked });
     },
+    verifyPreparedActivation: async input => {
+      calls.push("prepared");
+      return { prepared: true, operationIdentity: input.operationIdentity, stagedRoot: input.stagedRoot };
+    },
     listProcesses: async input => { calls.push(`audit:${input.phase}`); audits += 1; return processAudit({ afterStop: audits > 1 }); },
     acquireMaintenanceLock: async () => { calls.push("lock"); },
     releaseMaintenanceLock: async () => { calls.push("unlock"); },
@@ -200,6 +209,168 @@ test("process ownership rejects a child older than its claimed parent pid", () =
   });
 });
 
+test("bounded read-only process audit retries only ETIMEDOUT and preserves bounded evidence", async () => {
+  const evidence = [];
+  const inputs = [];
+  let calls = 0;
+  const audit = createBoundedReadOnlyProcessAudit({
+    maxAttempts: 2,
+    retryDelayMs: 1,
+    sleep: async delayMs => assert.equal(delayMs, 1),
+    onEvidence: record => evidence.push(record),
+    audit: async input => {
+      inputs.push(input);
+      calls += 1;
+      if (calls === 1) {
+        const error = new Error("PowerShell output with Bearer secret");
+        error.code = "ETIMEDOUT";
+        throw error;
+      }
+      return processAudit();
+    },
+  });
+  const result = await audit({ phase: "activation-sample-2" });
+  assert.equal(result.queryCompleted, true);
+  assert.deepEqual(inputs.map(input => [input.phase, input.readOnly, input.auditAttempt]), [
+    ["activation-sample-2", true, 1],
+    ["activation-sample-2", true, 2],
+  ]);
+  assert.deepEqual(evidence, [
+    { type: "read-only-process-audit-attempt", phase: "activation-sample-2", attempt: 1,
+      result: "RETRYING", code: "ETIMEDOUT" },
+    { type: "read-only-process-audit-attempt", phase: "activation-sample-2", attempt: 2,
+      result: "PASS", code: null },
+  ]);
+  assert.equal(JSON.stringify(evidence).includes("secret"), false);
+});
+
+test("bounded read-only process audit does not retry unknown or incomplete evidence", async () => {
+  let unknownCalls = 0;
+  const unknown = createBoundedReadOnlyProcessAudit({
+    retryDelayMs: 0,
+    audit: async () => {
+      unknownCalls += 1;
+      throw new Error("unknown secret");
+    },
+  });
+  await assert.rejects(unknown({ phase: "before-stop" }), error => {
+    assert.equal(error.code, "read_only_process_audit_failed");
+    assert.deepEqual(error.details, { phase: "before-stop", attempts: 1, lastCode: "UNKNOWN" });
+    assert.equal(JSON.stringify(error).includes("secret"), false);
+    return true;
+  });
+  assert.equal(unknownCalls, 1);
+
+  let incompleteCalls = 0;
+  const incomplete = createBoundedReadOnlyProcessAudit({
+    retryDelayMs: 0,
+    audit: async () => {
+      incompleteCalls += 1;
+      return { queryCompleted: false, moduleAuditComplete: false, processes: [] };
+    },
+  });
+  await assert.rejects(incomplete({ phase: "after-stop" }), error => {
+    assert.equal(error.code, "process_audit_incomplete");
+    return true;
+  });
+  assert.equal(incompleteCalls, 1);
+});
+
+test("bounded read-only process audit exhausts timeout without unbounded replay", async () => {
+  let calls = 0;
+  const audit = createBoundedReadOnlyProcessAudit({
+    maxAttempts: 2,
+    retryDelayMs: 0,
+    audit: async () => {
+      calls += 1;
+      const error = new Error("private process output");
+      error.code = "ETIMEDOUT";
+      throw error;
+    },
+  });
+  await assert.rejects(audit({ phase: "activation-sample-3" }), error => {
+    assert.equal(error.code, "read_only_process_audit_timeout");
+    assert.deepEqual(error.details, {
+      phase: "activation-sample-3",
+      attempts: 2,
+      lastCode: "ETIMEDOUT",
+    });
+    assert.equal(JSON.stringify(error).includes("private process output"), false);
+    return true;
+  });
+  assert.equal(calls, 2);
+  assert.throws(() => createBoundedReadOnlyProcessAudit({ audit: async () => processAudit(), maxAttempts: 3 }),
+    error => {
+      assert.equal(error.code, "invalid_install_contract");
+      return true;
+    });
+});
+
+test("activation reservation is prepared once and verified before installer dispatch", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zhiluopan-activation-preparation-"));
+  const activationRoot = path.join(root, "activation");
+  const activationParent = path.join(activationRoot, "install-r3");
+  fs.mkdirSync(activationRoot);
+  const input = {
+    activationRoot,
+    stagedRoot: path.join(activationParent, "staged"),
+    displacedRoot: path.join(activationParent, "displaced"),
+    operationIdentity: "formal-install-r3-unique",
+  };
+  try {
+    const prepared = prepareActivationReservation(input);
+    assert.equal(prepared.reservation.installerDispatchCount, 0);
+    assert.deepEqual(verifyPreparedActivationReservation(input).reservation, prepared.reservation);
+    assert.throws(() => prepareActivationReservation(input), error => {
+      assert.equal(error.code, "prepared_activation_identity_claimed");
+      return true;
+    });
+    assert.throws(() => verifyPreparedActivationReservation({ ...input, operationIdentity: "different" }), error => {
+      assert.equal(error.code, "prepared_activation_reservation_mismatch");
+      return true;
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("activation reservation rejects missing, escaped, and linked parents with stable codes", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zhiluopan-activation-invalid-"));
+  const activationRoot = path.join(root, "activation");
+  fs.mkdirSync(activationRoot);
+  const parent = path.join(activationRoot, "install-r4");
+  const input = {
+    activationRoot,
+    stagedRoot: path.join(parent, "staged"),
+    displacedRoot: path.join(parent, "displaced"),
+    operationIdentity: "formal-install-r4-unique",
+  };
+  try {
+    assert.throws(() => verifyPreparedActivationReservation(input), error => {
+      assert.equal(error.code, "prepared_activation_parent_missing");
+      return true;
+    });
+    assert.throws(() => prepareActivationReservation({
+      ...input,
+      stagedRoot: path.join(root, "escaped", "staged"),
+    }), error => {
+      assert.equal(error.code, "invalid_activation_preparation_contract");
+      return true;
+    });
+    prepareActivationReservation(input);
+    const linkedIo = Object.create(fs);
+    linkedIo.lstatSync = target => target === parent
+      ? { isDirectory: () => true, isSymbolicLink: () => true }
+      : fs.lstatSync(target);
+    assert.throws(() => verifyPreparedActivationReservation(input, linkedIo), error => {
+      assert.equal(error.code, "prepared_activation_parent_invalid");
+      return true;
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("dry-run records the exact stop plan without lock, stop, rename, claim, install, or rollback", async () => {
   const value = controllerFixture({ input: { mode: "DRY_RUN" } });
   try {
@@ -209,6 +380,130 @@ test("dry-run records the exact stop plan without lock, stop, rename, claim, ins
     assert.deepEqual(result.preservedPids, [20, 21]);
     assert.deepEqual(value.calls, ["preflight:false", "audit:dry-run"]);
     assert.equal(result.history.at(-1).state, "DRY_RUN_READY");
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("install transaction recovers one after-stop ETIMEDOUT without replaying installer or runtime effects", async () => {
+  let audits = 0;
+  const evidence = [];
+  const value = controllerFixture({
+    input: {
+      processAuditMaxAttempts: 2,
+      processAuditRetryDelayMs: 0,
+      processAuditSleep: async () => {},
+      onReadOnlyProcessAuditEvidence: record => evidence.push(record),
+    },
+    adapters: {
+      listProcesses: async input => {
+        value.calls.push(`audit:${input.phase}:${input.auditAttempt}`);
+        audits += 1;
+        if (audits === 1) return processAudit();
+        if (audits === 2) {
+          const error = new Error("PowerShell process snapshot timed out with private output");
+          error.code = "ETIMEDOUT";
+          throw error;
+        }
+        return processAudit({ afterStop: true });
+      },
+    },
+  });
+  try {
+    const result = await runWindowsInstallTransaction(value.input);
+    assert.equal(result.ok, true);
+    assert.equal(result.installerDispatchCount, 1);
+    assert.equal(value.calls.filter(call => call === "installer").length, 1);
+    assert.equal(value.calls.filter(call => call === "start").length, 1);
+    assert.equal(value.calls.filter(call => call === "warm:candidate").length, 1);
+    assert.deepEqual(value.calls.filter(call => call.startsWith("audit:")), [
+      "audit:before-stop:1",
+      "audit:after-stop:1",
+      "audit:after-stop:2",
+    ]);
+    assert.deepEqual(evidence.map(record => [record.phase, record.attempt, record.result]), [
+      ["before-stop", 1, "PASS"],
+      ["after-stop", 1, "RETRYING"],
+      ["after-stop", 2, "PASS"],
+    ]);
+    assert.equal(JSON.stringify(result).includes("private output"), false);
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("activation barrier retries one read-only audit timeout without duplicating any side effect", async () => {
+  let activationAudits = 0;
+  const value = controllerFixture({ adapters: {
+    activateCandidate: async () => {
+      value.calls.push("activate");
+      const boundedAudit = createBoundedReadOnlyProcessAudit({
+        maxAttempts: 2,
+        retryDelayMs: 0,
+        audit: async input => {
+          value.calls.push(`activation-audit:${input.auditAttempt}`);
+          activationAudits += 1;
+          if (activationAudits === 1) {
+            const error = new Error("frozen full-machine module enumeration timed out");
+            error.code = "ETIMEDOUT";
+            throw error;
+          }
+          return processAudit({ afterStop: true });
+        },
+      });
+      await boundedAudit({ phase: "activation-sample-2" });
+      activatePayload(value.files);
+      return { ok: true };
+    },
+  } });
+  try {
+    const result = await runWindowsInstallTransaction(value.input);
+    assert.equal(result.ok, true);
+    assert.equal(result.installerDispatchCount, 1);
+    for (const call of ["installer", "activate", "start", "warm:candidate"]) {
+      assert.equal(value.calls.filter(value => value === call).length, 1);
+    }
+    assert.deepEqual(value.calls.filter(call => call.startsWith("activation-audit:")), [
+      "activation-audit:1", "activation-audit:2",
+    ]);
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("activation barrier timeout exhaustion rolls back exactly once without runtime or warm-up dispatch", async () => {
+  const value = controllerFixture({ adapters: {
+    activateCandidate: async () => {
+      value.calls.push("activate");
+      const boundedAudit = createBoundedReadOnlyProcessAudit({
+        maxAttempts: 2,
+        retryDelayMs: 0,
+        audit: async input => {
+          value.calls.push(`activation-audit:${input.auditAttempt}`);
+          const error = new Error("private PowerShell output");
+          error.code = "ETIMEDOUT";
+          throw error;
+        },
+      });
+      await boundedAudit({ phase: "activation-sample-2" });
+      throw new Error("unreachable");
+    },
+  } });
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "read_only_process_audit_timeout");
+      assert.equal(error.details.installerDispatchCount, 1);
+      assert.deepEqual(error.details.originalDetails, {
+        phase: "activation-sample-2", attempts: 2, lastCode: "ETIMEDOUT",
+      });
+      assert.equal(JSON.stringify(error).includes("private PowerShell output"), false);
+      return true;
+    });
+    assert.equal(value.calls.filter(call => call === "installer").length, 1);
+    assert.equal(value.calls.filter(call => call === "rollback").length, 1);
+    assert.equal(value.calls.filter(call => call === "verify-rollback").length, 1);
+    assert.equal(value.calls.includes("start"), false);
+    assert.equal(value.calls.includes("warm:candidate"), false);
   } finally {
     fs.rmSync(value.files.root, { recursive: true, force: true });
   }
@@ -225,6 +520,29 @@ test("current UNKNOWN blocks before lock or process enumeration", async () => {
       return true;
     });
     assert.deepEqual(value.calls, ["preflight:false"]);
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("missing prepared activation parent fails before lock and installer dispatch", async () => {
+  const value = controllerFixture({ adapters: {
+    verifyPreparedActivation: async () => {
+      value.calls.push("prepared");
+      const error = new (require("../electron/windows-install-controller.cjs").WindowsInstallControllerError)(
+        "prepared_activation_parent_missing", "reserved parent missing");
+      throw error;
+    },
+  } });
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "prepared_activation_parent_missing");
+      assert.equal(error.details.installerDispatchCount, 0);
+      return true;
+    });
+    assert.deepEqual(value.calls, ["preflight:false", "prepared"]);
+    assert.equal(value.calls.includes("lock"), false);
+    assert.equal(value.calls.includes("installer"), false);
   } finally {
     fs.rmSync(value.files.root, { recursive: true, force: true });
   }
@@ -279,7 +597,7 @@ test("happy install dispatches once, verifies exact bytes, preserves browser, an
     assert.equal(result.payload.payloadFiles, 3);
     assert.deepEqual(result.catalogWarmup, catalogWarmup());
     assert.deepEqual(value.calls, [
-      "preflight:false", "lock", "preflight:true", "audit:before-stop", "stop:10,11,12", "wait",
+      "preflight:false", "prepared", "lock", "preflight:true", "audit:before-stop", "stop:10,11,12", "wait",
       "audit:after-stop", "claim", "installer", "materialize", "activate", "start", "warm:candidate",
       "postflight", "unlock",
     ]);

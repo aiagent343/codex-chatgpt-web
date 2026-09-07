@@ -66,6 +66,97 @@ function normalizeProcessAudit(value) {
   return Object.freeze(processes);
 }
 
+function boundedNonNegativeInteger(value, fallback, { minimum = 0, maximum, label }) {
+  const resolved = value === undefined ? fallback : value;
+  if (!Number.isInteger(resolved) || resolved < minimum || resolved > maximum) {
+    fail("invalid_install_contract", `${label} must be an integer from ${minimum} through ${maximum}`);
+  }
+  return resolved;
+}
+
+function safeNativeErrorCode(error) {
+  return typeof error?.code === "string" && /^[A-Z0-9_]+$/.test(error.code)
+    ? error.code : "UNKNOWN";
+}
+
+function createBoundedReadOnlyProcessAudit({
+  audit,
+  maxAttempts = 2,
+  retryDelayMs = 250,
+  sleep = delayMs => new Promise(resolve => setTimeout(resolve, delayMs)),
+  onEvidence = null,
+} = {}) {
+  if (typeof audit !== "function" || typeof sleep !== "function"
+    || (onEvidence !== null && typeof onEvidence !== "function")) {
+    fail("invalid_install_contract", "Read-only process audit callbacks must be functions");
+  }
+  const attempts = boundedNonNegativeInteger(maxAttempts, 2, {
+    minimum: 1, maximum: 2, label: "processAuditMaxAttempts",
+  });
+  const delayMs = boundedNonNegativeInteger(retryDelayMs, 250, {
+    minimum: 0, maximum: 5_000, label: "processAuditRetryDelayMs",
+  });
+
+  return async rawInput => {
+    const phase = requiredString(rawInput?.phase, "process audit phase");
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      try {
+        const value = await audit(Object.freeze({
+          ...(rawInput ?? {}),
+          phase,
+          readOnly: true,
+          auditAttempt: attempt,
+        }));
+        normalizeProcessAudit(value);
+        onEvidence?.(Object.freeze({
+          type: "read-only-process-audit-attempt",
+          phase,
+          attempt,
+          result: "PASS",
+          code: null,
+        }));
+        return value;
+      } catch (error) {
+        if (error instanceof WindowsInstallControllerError) {
+          onEvidence?.(Object.freeze({
+            type: "read-only-process-audit-attempt",
+            phase,
+            attempt,
+            result: "FAIL_CLOSED",
+            code: error.code,
+          }));
+          throw error;
+        }
+        const code = safeNativeErrorCode(error);
+        const retrying = code === "ETIMEDOUT" && attempt < attempts;
+        onEvidence?.(Object.freeze({
+          type: "read-only-process-audit-attempt",
+          phase,
+          attempt,
+          result: retrying ? "RETRYING" : "FAIL_CLOSED",
+          code,
+        }));
+        if (code !== "ETIMEDOUT") {
+          fail("read_only_process_audit_failed", `${phase} read-only process audit failed closed`, {
+            phase,
+            attempts: attempt,
+            lastCode: code,
+          });
+        }
+        if (!retrying) {
+          fail("read_only_process_audit_timeout", `${phase} read-only process audit exhausted its bounded timeout recovery`, {
+            phase,
+            attempts: attempt,
+            lastCode: code,
+          });
+        }
+        if (delayMs > 0) await sleep(delayMs);
+      }
+    }
+    fail("read_only_process_audit_timeout", `${phase} read-only process audit exhausted its bounded timeout recovery`);
+  };
+}
+
 function descendantsOf(processes, seedPids) {
   const selected = new Set(seedPids);
   const byPid = new Map(processes.map(process => [process.pid, process]));
@@ -280,12 +371,25 @@ function safeStoredModelCatalogWarmupDetails(value) {
 
 function safeControllerErrorEvidence(error) {
   if (error instanceof WindowsInstallControllerError) {
+    const processAuditDetails = error?.details;
+    const boundedProcessAuditDetails = ["read_only_process_audit_failed", "read_only_process_audit_timeout"]
+      .includes(error.code) ? Object.freeze({
+        phase: typeof processAuditDetails?.phase === "string"
+          && /^[a-z0-9][a-z0-9-]{0,63}$/.test(processAuditDetails.phase)
+          ? processAuditDetails.phase : null,
+        attempts: Number.isInteger(processAuditDetails?.attempts)
+          && processAuditDetails.attempts >= 1 && processAuditDetails.attempts <= 2
+          ? processAuditDetails.attempts : null,
+        lastCode: typeof processAuditDetails?.lastCode === "string"
+          && /^[A-Z0-9_]+$/.test(processAuditDetails.lastCode)
+          ? processAuditDetails.lastCode : null,
+      }) : null;
     return Object.freeze({
       name: "WindowsInstallControllerError",
       code: typeof error.code === "string" && /^[a-z0-9_]+$/.test(error.code)
         ? error.code : "install_controller_error",
       details: error.code === "model_catalog_warmup_failed"
-        ? safeStoredModelCatalogWarmupDetails(error.details) : null,
+        ? safeStoredModelCatalogWarmupDetails(error.details) : boundedProcessAuditDetails,
     });
   }
   return Object.freeze({ name: "Error", code: "adapter_error", details: null });
@@ -360,6 +464,16 @@ function validateContract(input) {
       fail("invalid_install_contract", "Every allowed installer extra must have one exact SHA-256 binding");
     }
   }
+  boundedNonNegativeInteger(input.processAuditMaxAttempts, 2, {
+    minimum: 1, maximum: 2, label: "processAuditMaxAttempts",
+  });
+  boundedNonNegativeInteger(input.processAuditRetryDelayMs, 250, {
+    minimum: 0, maximum: 5_000, label: "processAuditRetryDelayMs",
+  });
+  if (input.onReadOnlyProcessAuditEvidence !== undefined
+    && typeof input.onReadOnlyProcessAuditEvidence !== "function") {
+    fail("invalid_install_contract", "onReadOnlyProcessAuditEvidence must be a function");
+  }
   return Object.freeze({ ...input, expectedIdentity: Object.freeze({ ...expectedIdentity }) });
 }
 
@@ -371,10 +485,17 @@ async function runWindowsInstallTransaction(rawInput) {
     "stopProcesses", "waitForProcessExit", "claimOperationIdentity", "runInstaller", "materializeCandidate",
     "activateCandidate", "startRuntime", "warmModelCatalog",
     "postflight", "restorePreviousRuntime", "verifyPreviousRuntime", "stopNewRuntime", "rollback",
-    "verifyRollback");
+    "verifyRollback", "verifyPreparedActivation");
   for (const name of requiredAdapters) {
     if (typeof adapters[name] !== "function") fail("invalid_install_contract", `adapters.${name} is required`);
   }
+  const listProcesses = createBoundedReadOnlyProcessAudit({
+    audit: adapters.listProcesses,
+    maxAttempts: input.processAuditMaxAttempts,
+    retryDelayMs: input.processAuditRetryDelayMs,
+    sleep: input.processAuditSleep,
+    onEvidence: input.onReadOnlyProcessAuditEvidence,
+  });
 
   const history = [];
   const notify = input.onStateChange;
@@ -415,7 +536,7 @@ async function runWindowsInstallTransaction(rawInput) {
     transition(history, "PREFLIGHT_VERIFIED", null, notify);
 
     if (input.mode === "DRY_RUN") {
-      const audit = await adapters.listProcesses({ phase: "dry-run" });
+      const audit = await listProcesses({ phase: "dry-run" });
       const plan = planOwnedProcesses({
         processes: audit,
         stoppableExecutablePaths: input.stoppableExecutablePaths,
@@ -439,6 +560,19 @@ async function runWindowsInstallTransaction(rawInput) {
       });
     }
 
+    const preparedActivation = await adapters.verifyPreparedActivation(Object.freeze({
+      operationIdentity: input.operationIdentity,
+      stagedRoot: input.stagedRoot,
+    }));
+    if (!preparedActivation || preparedActivation.prepared !== true
+      || preparedActivation.operationIdentity !== input.operationIdentity
+      || windowsPathKey(preparedActivation.stagedRoot, "preparedActivation.stagedRoot")
+        !== windowsPathKey(input.stagedRoot, "stagedRoot")) {
+      fail("prepared_activation_not_verified",
+        "Activation reservation must be prepared and bound before maintenance or installer work");
+    }
+    transition(history, "ACTIVATION_RESERVATION_VERIFIED", null, notify);
+
     await adapters.acquireMaintenanceLock(input.operationIdentity);
     lockAcquired = true;
     transition(history, "LOCK_ACQUIRED", null, notify);
@@ -446,7 +580,7 @@ async function runWindowsInstallTransaction(rawInput) {
       { lockExpected: true });
     transition(history, "LOCKED_PREFLIGHT_VERIFIED", null, notify);
 
-    const audit = await adapters.listProcesses({ phase: "before-stop" });
+    const audit = await listProcesses({ phase: "before-stop" });
     const plan = planOwnedProcesses({
       processes: audit,
       stoppableExecutablePaths: input.stoppableExecutablePaths,
@@ -470,7 +604,7 @@ async function runWindowsInstallTransaction(rawInput) {
     }
     transition(history, "OWNED_PROCESSES_STOPPED", null, notify);
 
-    const afterStopAudit = await adapters.listProcesses({ phase: "after-stop" });
+    const afterStopAudit = await listProcesses({ phase: "after-stop" });
     const afterStopProcesses = normalizeProcessAudit(afterStopAudit);
     const afterStopPlan = planOwnedProcesses({
       processes: afterStopAudit,
@@ -674,6 +808,7 @@ async function runWindowsInstallTransaction(rawInput) {
 
 module.exports = {
   WindowsInstallControllerError,
+  createBoundedReadOnlyProcessAudit,
   mappedModuleOwners,
   planOwnedProcesses,
   probeRenameRoundTrip,
