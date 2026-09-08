@@ -275,7 +275,6 @@ function validateFormalRegistryFile(installRoot, relativePath, label, io = fs) {
 
 function exactRegistryBinding(value, expected) {
   return value?.present === true
-    && value.displayName === expected.displayName
     && value.displayIcon === expected.displayIcon
     && value.uninstallString === expected.uninstallString
     && value.quietUninstallString === expected.quietUninstallString;

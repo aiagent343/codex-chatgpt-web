@@ -3,6 +3,7 @@ const { spawn } = require("node:child_process");
 
 const SAFE_ERROR_CODES = new Set([
   "installer_exit_timeout",
+  "installer_process_audit_failed",
   "installer_tree_settlement_failed",
   "installer_identity_unproved",
   "installer_tree_termination_failed",
@@ -105,6 +106,14 @@ function safeInstallerLifecycleError(error) {
       rootIdentity: boundedIdentities(details.rootIdentity ? [details.rootIdentity] : [])[0] ?? null,
       trackedIdentities: boundedIdentities(details.trackedIdentities),
       liveIdentities: boundedIdentities(details.liveIdentities),
+      auditPhase: ["installer-running", "installer-timeout-settlement"].includes(details.auditPhase)
+        ? details.auditPhase : null,
+      adapterCode: typeof details.adapterCode === "string"
+        && /^[A-Z0-9_]{1,64}$/.test(details.adapterCode) ? details.adapterCode : null,
+      adapterElapsedMs: Number.isFinite(details.adapterElapsedMs) && details.adapterElapsedMs >= 0
+        ? details.adapterElapsedMs : null,
+      adapterTimeoutMs: Number.isInteger(details.adapterTimeoutMs) && details.adapterTimeoutMs >= 1
+        ? details.adapterTimeoutMs : null,
     }),
   });
 }
@@ -167,9 +176,15 @@ async function auditTree(context, auditProcesses, phase) {
       readOnly: true,
       rootPid: context.rootPid,
     }));
-  } catch {
-    fail("installer_tree_settlement_failed", "Installer process tree audit failed closed",
-      makeDetails(context));
+  } catch (error) {
+    const adapterCode = typeof error?.code === "string" && /^[A-Z0-9_]{1,64}$/.test(error.code)
+      ? error.code : "UNKNOWN";
+    const adapterElapsedMs = Number.isFinite(error?.details?.elapsedMs) && error.details.elapsedMs >= 0
+      ? error.details.elapsedMs : null;
+    const adapterTimeoutMs = Number.isInteger(error?.details?.timeoutMs) && error.details.timeoutMs >= 1
+      ? error.details.timeoutMs : null;
+    fail("installer_process_audit_failed", "Installer process tree audit adapter failed closed",
+      makeDetails(context, { auditPhase: phase, adapterCode, adapterElapsedMs, adapterTimeoutMs }));
   }
   const rows = normalizeAudit(value);
   context.auditSamples += 1;

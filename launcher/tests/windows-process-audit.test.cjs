@@ -2,8 +2,11 @@ const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const { test } = require("node:test");
 const {
+  createWindowsInstallerLifecycleAuditAdapter,
   createWindowsProcessAuditAdapter,
+  processIdentityAuditPowerShellScript,
   runBoundedCommand,
+  runBoundedWindowsProcessIdentityAudit,
   runBoundedWindowsProcessAudit,
   processAuditPowerShellScript,
   terminateExactProcessIdentities,
@@ -25,6 +28,16 @@ const auditValue = () => ({
     { pid: 20, parentPid: 1, createdAtMs: 100, executablePath: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", commandLine: markers[0], modules: [], mainWindowHandle: 0 },
   ],
 });
+const identityAuditValue = () => ({
+  queryCompleted: true,
+  auditScope: "process-identity-only",
+  stageTimings: { cimMs: 2, serializationMs: 1, totalMs: 3 },
+  processCount: 2,
+  processes: [
+    { pid: 40, parentPid: 4, createdAtMs: 100, executablePath: "C:\\candidate\\installer.exe" },
+    { pid: 41, parentPid: 40, createdAtMs: 101, executablePath: "C:\\candidate\\helper.exe" },
+  ],
+});
 
 test("PowerShell process audit limits module enumeration to owned processes and binds exact rename scope", () => {
   const script = processAuditPowerShellScript();
@@ -33,6 +46,87 @@ test("PowerShell process audit limits module enumeration to owned processes and 
   assert.match(script, /owned-processes-plus-exact-rename-round-trip/);
   assert.equal((script.match(/\$live\.Modules/g) ?? []).length, 1);
   for (const value of [...roots, ...markers, ...modules]) assert.equal(script.includes(value), false);
+});
+
+test("installer lifecycle audit script reads only process identity fields and never enumerates modules", () => {
+  const script = processIdentityAuditPowerShellScript();
+  assert.match(script, /Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,ExecutablePath/);
+  assert.match(script, /auditScope='process-identity-only'/);
+  assert.doesNotMatch(script, /Get-Process/);
+  assert.doesNotMatch(script, /\.Modules/);
+  assert.doesNotMatch(script, /CommandLine/);
+  assert.doesNotMatch(script, /ZHILUOPAN_PROCESS_AUDIT_CONTRACT_B64/);
+});
+
+test("bounded installer lifecycle audit emits identity-only evidence", async () => {
+  const evidence = [];
+  const value = await runBoundedWindowsProcessIdentityAudit({
+    phase: "installer-lifecycle-sample-5",
+    onEvidence: item => evidence.push(item),
+    runCommand: async (_command, args) => {
+      const encoded = args.at(-1);
+      const script = Buffer.from(encoded, "base64").toString("utf16le");
+      assert.equal(script, processIdentityAuditPowerShellScript());
+      return {
+        stdout: JSON.stringify(identityAuditValue()), stderr: "", stdoutBytes: 1, stderrBytes: 0,
+        status: 0, signal: null, timedOut: false, outputExceeded: false,
+        processId: 46, processStartedAt: "2026-09-08T00:00:00.000Z", elapsedMs: 4,
+      };
+    },
+  });
+  assert.deepEqual(value, identityAuditValue());
+  assert.deepEqual(evidence, [{
+    type: "windows-process-identity-audit", phase: "installer-lifecycle-sample-5",
+    result: "PASS", code: null, processId: 46, elapsedMs: 4,
+    processCount: 2, auditScope: "process-identity-only",
+    stageTimings: identityAuditValue().stageTimings,
+  }]);
+});
+
+test("installer lifecycle audit adapter preserves per-sample phases", async () => {
+  const phases = [];
+  const adapter = createWindowsInstallerLifecycleAuditAdapter({
+    onEvidence: item => phases.push(item.phase),
+    runCommand: async () => ({
+      stdout: JSON.stringify(identityAuditValue()), stderr: "", stdoutBytes: 1, stderrBytes: 0,
+      status: 0, signal: null, timedOut: false, outputExceeded: false,
+      processId: 47, processStartedAt: "2026-09-08T00:00:00.000Z", elapsedMs: 4,
+    }),
+  });
+  for (let sample = 1; sample <= 7; sample += 1) {
+    const value = await adapter({ phase: `installer-lifecycle-sample-${sample}` });
+    assert.equal(value.auditScope, "process-identity-only");
+  }
+  assert.deepEqual(phases, Array.from({ length: 7 }, (_, index) => `installer-lifecycle-sample-${index + 1}`));
+});
+
+test("installer lifecycle audit timeout fails closed with bounded timing and no output", async () => {
+  const evidence = [];
+  await assert.rejects(runBoundedWindowsProcessIdentityAudit({
+    timeoutMs: 5_000,
+    phase: "installer-lifecycle-sample-6",
+    onEvidence: item => evidence.push(item),
+    runCommand: async () => ({
+      stdout: "Bearer secret", stderr: "private", stdoutBytes: 13, stderrBytes: 7,
+      status: 1, signal: null, timedOut: true, outputExceeded: false,
+      processId: 48, processStartedAt: "2026-09-08T00:00:00.000Z", elapsedMs: 5_001,
+    }),
+  }), error => {
+    assert.equal(error.code, "ETIMEDOUT");
+    assert.deepEqual(error.details, {
+      phase: "installer-lifecycle-sample-6", timeoutMs: 5_000,
+      processId: 48, processStartedAt: "2026-09-08T00:00:00.000Z",
+      elapsedMs: 5_001, stdoutBytes: 13, stderrBytes: 7,
+    });
+    assert.equal(JSON.stringify(error).includes("secret"), false);
+    assert.equal(JSON.stringify(error).includes("private"), false);
+    return true;
+  });
+  assert.deepEqual(evidence, [{
+    type: "windows-process-identity-audit", phase: "installer-lifecycle-sample-6",
+    result: "FAIL_CLOSED", code: "ETIMEDOUT", timeoutMs: 5_000,
+    processId: 48, elapsedMs: 5_001,
+  }]);
 });
 
 test("bounded audit accepts complete owned-scope evidence and emits stage diagnostics", async () => {

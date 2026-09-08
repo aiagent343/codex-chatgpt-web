@@ -172,6 +172,7 @@ foreach($row in $rows){
   foreach($marker in $markers){if($command.IndexOf($marker,[StringComparison]::OrdinalIgnoreCase)-ge 0){$matchesMarker=$true;break}}
   if($matchesRoot-or$matchesMarker){$owned[[int]$row.ProcessId]=$true}
 }
+
 $stage.Restart()
 $liveByPid=@{}
 $inspectionFailures=@()
@@ -219,6 +220,141 @@ $total.Stop()
   processes=$records
 }|ConvertTo-Json -Compress -Depth 7
 `;
+}
+
+function processIdentityAuditPowerShellScript() {
+  return String.raw`
+$ErrorActionPreference='Stop'
+$total=[Diagnostics.Stopwatch]::StartNew()
+$stage=[Diagnostics.Stopwatch]::StartNew()
+$rows=@(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,ExecutablePath)
+$stage.Stop();$cimMs=$stage.ElapsedMilliseconds
+$stage.Restart()
+$records=@(foreach($row in $rows){
+  if([int]$row.ProcessId-lt 1){continue}
+  [pscustomobject]@{
+    pid=[int]$row.ProcessId
+    parentPid=[int]$row.ParentProcessId
+    createdAtMs=if($row.CreationDate){([DateTimeOffset]$row.CreationDate).ToUnixTimeMilliseconds()}else{0}
+    executablePath=if($row.ExecutablePath){[string]$row.ExecutablePath}else{''}
+  }
+})
+$stage.Stop();$serializationMs=$stage.ElapsedMilliseconds
+$total.Stop()
+[pscustomobject]@{
+  queryCompleted=$true
+  auditScope='process-identity-only'
+  stageTimings=[pscustomobject]@{cimMs=$cimMs;serializationMs=$serializationMs;totalMs=$total.ElapsedMilliseconds}
+  processCount=$records.Count
+  processes=$records
+}|ConvertTo-Json -Compress -Depth 5
+`;
+}
+
+function validateProcessIdentityAuditResult(value) {
+  if (!value || value.queryCompleted !== true || value.auditScope !== "process-identity-only"
+    || !Array.isArray(value.processes) || !value.stageTimings
+    || !Number.isInteger(value.processCount) || value.processCount !== value.processes.length
+    || !Number.isFinite(value.stageTimings.totalMs) || value.stageTimings.totalMs < 0) {
+    fail("process_identity_audit_incomplete", "Installer lifecycle process identity audit returned incomplete evidence");
+  }
+  const pids = new Set();
+  for (const [index, row] of value.processes.entries()) {
+    if (!row || !Number.isInteger(row.pid) || row.pid < 1
+      || !Number.isInteger(row.parentPid) || row.parentPid < 0
+      || !Number.isFinite(row.createdAtMs) || row.createdAtMs < 0
+      || typeof row.executablePath !== "string" || pids.has(row.pid)) {
+      fail("process_identity_audit_incomplete", `Installer lifecycle process identity row ${index} was invalid`);
+    }
+    pids.add(row.pid);
+  }
+  return value;
+}
+
+async function runBoundedWindowsProcessIdentityAudit(options = {}) {
+  const phase = typeof options.phase === "string" && options.phase.trim()
+    ? options.phase.trim() : "installer-lifecycle";
+  const timeoutMs = boundedInteger(options.timeoutMs, 5_000, {
+    minimum: 1_000, maximum: 15_000, label: "timeoutMs",
+  });
+  const runner = options.runCommand ?? runBoundedCommand;
+  if (typeof runner !== "function") {
+    fail("invalid_process_audit_contract", "runCommand must be a function");
+  }
+  const script = processIdentityAuditPowerShellScript();
+  const encoded = Buffer.from(script, "utf16le").toString("base64");
+  let result;
+  try {
+    result = await runner(options.powershellExecutable ?? "powershell.exe", [
+      "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded,
+    ], { timeoutMs, maxOutputBytes: options.maxOutputBytes, env: options.env ?? process.env });
+  } catch (error) {
+    options.onEvidence?.(Object.freeze({
+      type: "windows-process-identity-audit", phase, result: "FAIL_CLOSED",
+      code: typeof error?.code === "string" ? error.code : "UNKNOWN",
+      elapsedMs: Number.isFinite(error?.details?.elapsedMs) ? error.details.elapsedMs : null,
+      timeoutMs,
+    }));
+    throw error;
+  }
+  const failureDetails = {
+    phase,
+    timeoutMs,
+    processId: Number.isInteger(result?.processId) ? result.processId : null,
+    processStartedAt: typeof result?.processStartedAt === "string" ? result.processStartedAt : null,
+    elapsedMs: Number.isFinite(result?.elapsedMs) ? result.elapsedMs : null,
+    stdoutBytes: Number.isInteger(result?.stdoutBytes) ? result.stdoutBytes : null,
+    stderrBytes: Number.isInteger(result?.stderrBytes) ? result.stderrBytes : null,
+  };
+  if (result?.timedOut === true) {
+    options.onEvidence?.(Object.freeze({
+      type: "windows-process-identity-audit", phase, result: "FAIL_CLOSED",
+      code: "ETIMEDOUT", timeoutMs, processId: failureDetails.processId, elapsedMs: failureDetails.elapsedMs,
+    }));
+    fail("ETIMEDOUT", "Installer lifecycle process identity audit exceeded its deadline", failureDetails);
+  }
+  if (result?.outputExceeded === true) {
+    options.onEvidence?.(Object.freeze({
+      type: "windows-process-identity-audit", phase, result: "FAIL_CLOSED",
+      code: "ENOBUFS", timeoutMs, processId: failureDetails.processId, elapsedMs: failureDetails.elapsedMs,
+    }));
+    fail("ENOBUFS", "Installer lifecycle process identity audit exceeded its output limit", failureDetails);
+  }
+  if (result?.status !== 0) {
+    options.onEvidence?.(Object.freeze({
+      type: "windows-process-identity-audit", phase, result: "FAIL_CLOSED",
+      code: "PROCESS_IDENTITY_AUDIT_EXIT", timeoutMs,
+      processId: failureDetails.processId, elapsedMs: failureDetails.elapsedMs,
+    }));
+    fail("PROCESS_IDENTITY_AUDIT_EXIT", "Installer lifecycle process identity audit exited unsuccessfully", {
+      ...failureDetails,
+      status: Number.isInteger(result?.status) ? result.status : null,
+      signal: typeof result?.signal === "string" ? result.signal : null,
+    });
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(result.stdout);
+  } catch {
+    fail("PROCESS_IDENTITY_AUDIT_OUTPUT_INVALID", "Installer lifecycle process identity audit returned invalid JSON", failureDetails);
+  }
+  const value = validateProcessIdentityAuditResult(parsed);
+  options.onEvidence?.(Object.freeze({
+    type: "windows-process-identity-audit", phase, result: "PASS", code: null,
+    processId: failureDetails.processId, elapsedMs: failureDetails.elapsedMs,
+    processCount: value.processCount, auditScope: value.auditScope,
+    stageTimings: Object.freeze({ ...value.stageTimings }),
+  }));
+  return value;
+}
+
+function createWindowsInstallerLifecycleAuditAdapter(options = {}) {
+  const defaults = Object.freeze({ ...options });
+  return async input => runBoundedWindowsProcessIdentityAudit({
+    ...defaults,
+    phase: typeof input?.phase === "string" && input.phase.trim()
+      ? input.phase.trim() : defaults.phase,
+  });
 }
 
 function validateAuditResult(value) {
@@ -391,10 +527,14 @@ async function terminateExactProcessIdentities(identities, options = {}) {
 
 module.exports = {
   WindowsProcessAuditError,
+  createWindowsInstallerLifecycleAuditAdapter,
   createWindowsProcessAuditAdapter,
+  processIdentityAuditPowerShellScript,
   runBoundedCommand,
+  runBoundedWindowsProcessIdentityAudit,
   runBoundedWindowsProcessAudit,
   terminateExactProcessIdentities,
   processAuditPowerShellScript,
   validateAuditResult,
+  validateProcessIdentityAuditResult,
 };

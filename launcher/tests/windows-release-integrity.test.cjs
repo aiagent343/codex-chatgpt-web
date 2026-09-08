@@ -355,6 +355,27 @@ test("exact rollback uninstall registry is idempotent and performs no write", as
   }
 });
 
+test("localized DisplayName encoding variance does not rebind exact authoritative registry paths", async () => {
+  const files = registryFixture();
+  let writes = 0;
+  try {
+    for (const displayName of ["������AI", "??AI", null]) {
+      const result = await ensureFormalUninstallRegistryBinding({
+        installRoot: files.root,
+        displayName: "智罗盘AI",
+        expectedUninstallerSha256: files.uninstallerSha256,
+        readRegistry: async () => ({ ...expectedRegistry(files), displayName }),
+        writeRegistry: async () => { writes += 1; return { written: true }; },
+      });
+      assert.equal(result.restored, true);
+      assert.equal(result.writeCount, 0);
+    }
+    assert.equal(writes, 0);
+  } finally {
+    fs.rmSync(files.root, { recursive: true, force: true });
+  }
+});
+
 test("redirected rollback uninstall registry is rebound once", async () => {
   const files = registryFixture();
   let registry = { ...expectedRegistry(files), uninstallString: "C:\\capture\\uninstall.exe /S" };

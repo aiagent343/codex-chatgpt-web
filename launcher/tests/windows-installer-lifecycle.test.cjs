@@ -61,6 +61,72 @@ test("tracked installer waits for exact descendants after the root exits", async
   assert.equal(evidence.filter(value => value.type === "installer-settled").length, 1);
 });
 
+test("tracked installer remains bounded beyond four identity-only lifecycle samples", async () => {
+  let clock = 0;
+  let spawnCount = 0;
+  const phases = [];
+  const child = childProcess();
+  const result = await runTrackedWindowsInstaller({
+    installerPath: INSTALLER,
+    args: ["/S"],
+    timeoutMs: 120,
+    terminationTimeoutMs: 40,
+    pollMs: 10,
+    stableAbsentSamples: 2,
+    now: () => clock,
+    sleep: async delay => {
+      clock += delay;
+      if (clock === 50) child.emit("close", 0, null);
+    },
+    spawnImpl: () => { spawnCount += 1; return child; },
+    auditProcesses: async input => {
+      phases.push(input.phase);
+      return {
+        queryCompleted: true,
+        auditScope: "process-identity-only",
+        processes: clock < 50
+          ? [row(40, 4, 100, INSTALLER), row(41, 40, 101)]
+          : [],
+      };
+    },
+    terminateIdentities: async () => { throw new Error("must not terminate"); },
+  });
+  assert.equal(result.treeSettled, true);
+  assert.equal(result.auditSamples, 7);
+  assert.equal(result.stableAbsentSamples, 2);
+  assert.equal(phases.length, 7);
+  assert.equal(phases.every(phase => phase === "installer-running"), true);
+  assert.equal(spawnCount, 1);
+});
+
+test("lifecycle exposes bounded adapter timing when a process identity sample fails", async () => {
+  const child = childProcess();
+  await assert.rejects(runTrackedWindowsInstaller({
+    installerPath: INSTALLER,
+    args: ["/S"],
+    timeoutMs: 100,
+    terminationTimeoutMs: 40,
+    pollMs: 10,
+    spawnImpl: () => child,
+    auditProcesses: async () => {
+      const error = new Error("Bearer private-token");
+      error.code = "ETIMEDOUT";
+      error.details = { elapsedMs: 5_001, timeoutMs: 5_000 };
+      throw error;
+    },
+    terminateIdentities: async () => ({ terminated: true }),
+  }), error => {
+    assert.equal(error.code, "installer_process_audit_failed");
+    const safe = safeInstallerLifecycleError(error);
+    assert.equal(safe.details.auditPhase, "installer-running");
+    assert.equal(safe.details.adapterCode, "ETIMEDOUT");
+    assert.equal(safe.details.adapterElapsedMs, 5_001);
+    assert.equal(safe.details.adapterTimeoutMs, 5_000);
+    assert.equal(JSON.stringify(safe).includes("private-token"), false);
+    return true;
+  });
+});
+
 test("timeout terminates the exact tracked tree once and preserves bounded evidence", async () => {
   let clock = 0;
   let terminated = false;
