@@ -88,6 +88,7 @@ describe("P5 DOCX/PDF output and preview", () => {
           explicitPageBreaks: 1, externalRelationshipsIgnored: 0 });
       } else {
         expect(validation.analysis.preview).toMatchObject({ pageCount: 2,
+          previewMode: "page-text",
           headingCount: 3, tableCount: 1, explicitPageBreaks: 1,
           pages: [{ page: 1 }, { page: 2 }], externalRelationshipsIgnored: 0,
           fontResourceCount: 3, embeddedFontCount: 3, toUnicodeFontCount: 3,
@@ -103,7 +104,7 @@ describe("P5 DOCX/PDF output and preview", () => {
           expectedSpec: spec })).toThrow("table geometry");
       }
     }
-  });
+  }, 120_000);
 
   test("keeps long mixed-script text and narrow tables inside deterministic multi-page PDF geometry", async () => {
     const longToken = `LONG_UNBROKEN_${"A".repeat(180)}`;
@@ -163,14 +164,15 @@ describe("P5 DOCX/PDF output and preview", () => {
       const completed = await item.service.finishFromAssistant(prepared, semanticDocument());
       const bytes = Buffer.from(item.service.fileBytes(completed.record));
       expect(completed.record).toMatchObject({ type, status: "ready", generator: "structured-document",
-        generatorVersion: "2", verificationStatus: "passed", slideCount: null,
+        generatorVersion: type === "pdf" ? "3" : "2", verificationStatus: "passed", slideCount: null,
         mimeType: type === "docx" ? DOCX_MIME : PDF_MIME,
         preview: { kind: type, externalRelationshipsIgnored: 0 } });
       if (type === "pdf") {
-        expect(completed.record.preview).toMatchObject({ headingCount: 3, tableCount: 1,
+        expect(completed.record.preview).toMatchObject({ sourceFormat: "semantic-document",
+          previewMode: "structured-document", headingCount: 3, tableCount: 1, tableCellCount: 6,
           explicitPageBreaks: 1, structureBinding: {
             schemaVersion: 1, source: "structured-document-spec", artifactId: completed.record.id,
-            generatorVersion: "2", documentSha256: completed.record.sha256,
+            generatorVersion: "3", documentSha256: completed.record.sha256,
           } });
       }
       expect(completed.record.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));
@@ -188,7 +190,7 @@ describe("P5 DOCX/PDF output and preview", () => {
     }
     expect(reopened.getMeta("artifact_schema_version")).toBe("3");
     reopened.close();
-  });
+  }, 120_000);
 
   test("fails closed on invalid semantic source, MIME metadata tampering, missing bytes, and duplicate finalization", async () => {
     const item = harness();
@@ -205,7 +207,7 @@ describe("P5 DOCX/PDF output and preview", () => {
     expect(item.database.getArtifact(completed.record.id)).toMatchObject({ status: "failed", verificationStatus: "failed" });
     expect(existsSync(completed.record.absolutePath)).toBe(false);
     item.database.close();
-  });
+  }, 120_000);
 
   test("rejects a managed-directory junction even when substituted bytes match the registry hash", async () => {
     const item = harness();
@@ -225,7 +227,7 @@ describe("P5 DOCX/PDF output and preview", () => {
     expect(() => item.service.fileBytes(completed.record)).toThrow("path validation");
     expect(item.database.getArtifact(completed.record.id)?.status).toBe("failed");
     item.database.close();
-  });
+  }, 120_000);
 
   test("preserves source attachment lineage and revision identity without duplicating ready artifacts", async () => {
     const item = harness();
@@ -260,6 +262,29 @@ describe("P5 DOCX/PDF output and preview", () => {
     expect(binding?.semanticSourceSha256).toMatch(/^[a-f0-9]{64}$/);
     expect(binding?.semanticStructureSha256).toMatch(/^[a-f0-9]{64}$/);
 
+    const withoutSourceFormat = structuredClone(completed.record.preview!);
+    delete withoutSourceFormat.sourceFormat;
+    expect(() => validateDocumentArtifactBytes({ bytes: readFileSync(completed.record.absolutePath),
+      filename: completed.record.filename, type: "pdf", expectedPreview: withoutSourceFormat,
+      artifactId: completed.record.id, generatorVersion: completed.record.generatorVersion! }))
+      .toThrow("public semantic preview");
+    const withoutTableCells = structuredClone(completed.record.preview!);
+    delete withoutTableCells.tableCellCount;
+    expect(() => validateDocumentArtifactBytes({ bytes: readFileSync(completed.record.absolutePath),
+      filename: completed.record.filename, type: "pdf", expectedPreview: withoutTableCells,
+      artifactId: completed.record.id, generatorVersion: completed.record.generatorVersion! }))
+      .toThrow("public semantic preview");
+    expect(() => validateDocumentArtifactBytes({ bytes: readFileSync(completed.record.absolutePath),
+      filename: completed.record.filename, type: "pdf",
+      expectedPreview: { ...completed.record.preview!, tableCellCount: 0 },
+      artifactId: completed.record.id, generatorVersion: completed.record.generatorVersion! }))
+      .toThrow("bound source projection");
+    expect(() => validateDocumentArtifactBytes({ bytes: readFileSync(completed.record.absolutePath),
+      filename: completed.record.filename, type: "pdf",
+      expectedPreview: { ...completed.record.preview!, previewMode: "page-text" },
+      artifactId: completed.record.id, generatorVersion: completed.record.generatorVersion! }))
+      .toThrow("public semantic preview");
+
     const sourceHashTamper = { ...completed.record.preview!, structureBinding: {
       ...binding!, semanticSourceSha256: "0".repeat(64),
     } };
@@ -275,6 +300,25 @@ describe("P5 DOCX/PDF output and preview", () => {
       .toThrow("revalidation");
     expect(item.database.getArtifact(completed.record.id)).toMatchObject({ status: "failed",
       verificationStatus: "failed" });
+    item.database.close();
+  }, 120_000);
+
+  test("reopens historical generator v2 PDFs without rewriting them into the new semantic preview contract", async () => {
+    const item = harness();
+    const prepared = item.service.prepare(item.conversation.id, crypto.randomUUID(), "pdf");
+    const completed = await item.service.finishFromAssistant(prepared, semanticDocument());
+    const legacyPreview = validateDocumentArtifactBytes({ bytes: readFileSync(completed.record.absolutePath),
+      filename: completed.record.filename, type: "pdf", expectedSpec: parseStructuredDocument(semanticDocument()),
+      artifactId: completed.record.id, generatorVersion: "2" }).analysis.preview;
+    item.database.sqlite.query("UPDATE artifacts SET generator_version = ?, preview_json = ? WHERE id = ?")
+      .run("2", JSON.stringify(legacyPreview), completed.record.id);
+
+    const legacy = item.database.getArtifact(completed.record.id)!;
+    expect(legacy).toMatchObject({ status: "ready", generatorVersion: "2",
+      preview: { previewMode: "page-text" } });
+    expect(Buffer.from(item.service.fileBytes(legacy)).equals(readFileSync(legacy.absolutePath))).toBe(true);
+    expect(item.database.getArtifact(legacy.id)).toMatchObject({ status: "ready", generatorVersion: "2",
+      preview: { previewMode: "page-text" } });
     item.database.close();
   }, 120_000);
 

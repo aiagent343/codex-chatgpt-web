@@ -208,6 +208,96 @@ Codex Harness 是唯一语义 Agent；Browser ChatGPT 仅作为模型 Provider�
     database.close();
   });
 
+  test("exact PDF R2 path completes from one tool turn and one bound semantic Artifact", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-manager-pdf-semantic-authority-"));
+    roots.push(root);
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const artifacts = new ArtifactService(database, join(root, "artifacts"));
+    const repository = new MissionRepository(database);
+    const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "pdf-semantic-authority-test" });
+    const goal = [
+      "请恰好一次调用 shell_command 运行 bun test .\\journey-verification.test.ts，成功后不得再次调用工具。",
+      "然后生成且只生成 PDF 文档“智罗盘_PDF_稳定性真实验收.pdf”并提供下载。",
+    ].join("\n");
+    const semanticSource = `# 智罗盘 PDF 稳定性真实验收
+
+Browser ChatGPT 作为模型 Provider，Codex Harness 作为唯一语义 Agent，本文件用于隔离验证长期稳定的 PDF 任务链路。
+
+## 执行摘要
+
+本次验收覆盖工具执行、结构化文档、持久化、刷新恢复与下载校验。
+
+## 验证表
+
+| 项目 | 状态 | 证据 |
+| --- | --- | --- |
+| Provider | 通过 | 浏览器 ChatGPT 只提供模型内容 |
+| 工具结果 | 通过 | PDF_TOOL_RESULT_87A4C47_R1_21E4623AA832 |
+
+## 持续能力
+
+- 持续执行
+- 状态恢复
+- 下载校验
+
+稳定运行 ✓ / 中文 / Ω
+
+<!-- pagebreak -->
+
+## 第二页复核
+
+PDF_PAGE_TWO_87A4C47_R1_21E4623AA832`;
+    let runnerCalls = 0;
+    const runner: CodexRunner = {
+      cliVersion: "0.146.1",
+      async runTurn(_options, emit) {
+        runnerCalls += 1;
+        if (runnerCalls !== 1) throw new Error("PDF semantic authority dispatched a redundant verifier or repair turn");
+        await emit({ type: "thread.started", thread_id: "thread-pdf-semantic-authority" });
+        const mission = repository.latestMissionForConversation(owner.id)!;
+        const step = repository.listSteps(mission.id).find(value => value.id === mission.currentStepId)!;
+        const attempt = repository.listAttempts(mission.id).find(value => value.id === step.currentAttemptId)!;
+        let operation = repository.prepareOperation({ missionId: mission.id, stepId: step.id, attemptId: attempt.id,
+          operationKey: "pdf-r2-verification", toolName: "shell_command", safetyClass: "READ_ONLY",
+          operationInput: { command: "bun test .\\journey-verification.test.ts", workdir: root } }, mission.fencingToken);
+        operation = repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
+        operation = repository.transitionOperation(operation.id, "DISPATCHED", mission.fencingToken);
+        repository.transitionOperation(operation.id, "COMPLETED", mission.fencingToken, { output: {
+          status: "completed", exitCode: 0, output: "PDF_TOOL_RESULT_87A4C47_R1_21E4623AA832",
+        } });
+        await emit({ type: "item.completed", item: { id: "pdf-semantic-source", type: "agent_message",
+          text: semanticSource } });
+        await emit({ type: "turn.completed" });
+        return { exitCode: 0, threadId: "thread-pdf-semantic-authority", stderr: "", cancelled: false };
+      },
+    };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(root, "workbench.log")),
+      artifacts, recovery);
+    const owner = manager.createConversation({ cwd: root });
+    await manager.submitTurn(owner.id, goal);
+    for (let index = 0; index < 12_000 && manager.activeTurnCount(); index += 1) await Bun.sleep(10);
+
+    const mission = repository.latestMissionForConversation(owner.id)!;
+    const records = database.listArtifacts(owner.id);
+    const ready = records.filter(value => value.status === "ready");
+    expect(runnerCalls).toBe(1);
+    expect(mission.status).toBe("COMPLETED");
+    expect(repository.listOperations(mission.id)).toHaveLength(1);
+    expect(repository.listAttempts(mission.id).filter(value => value.component.startsWith("mission-verifier")))
+      .toHaveLength(0);
+    expect(ready).toHaveLength(1);
+    expect(records.filter(value => value.status === "failed")).toHaveLength(0);
+    expect(ready[0]).toMatchObject({ filename: "智罗盘_PDF_稳定性真实验收.pdf",
+      sizeBytes: 41022, sha256: "0735b023917b124e175bf943a16e7cd6a2ba55bfbc0e8991b823994c105137a2",
+      generator: "structured-document", generatorVersion: "3", verificationStatus: "passed",
+      lineage: { artifactMissionId: mission.id }, preview: { sourceFormat: "semantic-document",
+        previewMode: "structured-document", pageCount: 2, paragraphCount: 5, headingCount: 5,
+        tableCount: 1, tableCellCount: 9, explicitPageBreaks: 1 } });
+    expect(database.listMessages(owner.id).filter(value => value.eventType === "ASSISTANT")
+      .map(value => value.content)).toEqual(["PDF 文档已生成：智罗盘_PDF_稳定性真实验收.pdf"]);
+    database.close();
+  }, 120_000);
+
   test("registers a deterministic PPTX from the nonce-bound assistant semantic envelope", async () => {
     const root = mkdtempSync(join(tmpdir(), "cww-manager-artifact-"));
     roots.push(root);

@@ -35,6 +35,10 @@ export class MissionCompletionCoordinator {
     this.recovery.beginVerification(missionId, candidateFinal);
     const deterministic = this.verifier.verifyDeterministic(missionId, cwd, candidateFinal);
     const candidateFinalHash = sha256(candidateFinal);
+    if (deterministic.structuredArtifactSemanticAuthority
+      && deterministic.modelAssistedPending.length === 0 && !deterministic.gaps.length) {
+      return this.finish(missionId, candidateFinal, candidateFinalHash, deterministic, cwd);
+    }
     if (!deterministic.gaps.length && deterministic.status !== "WAITING_USER") {
       const nonce = verifierNonce();
       const context = this.recovery.beginModelVerifierAttempt(missionId);
@@ -51,6 +55,10 @@ export class MissionCompletionCoordinator {
     const deterministic = this.verifier.verifyDeterministic(missionId, cwd, candidate.text);
     const mission = this.recovery.repository.getMission(missionId);
     if (mission?.status !== "VERIFYING") this.recovery.beginVerification(missionId, candidate.text);
+    if (deterministic.structuredArtifactSemanticAuthority
+      && deterministic.modelAssistedPending.length === 0 && !deterministic.gaps.length) {
+      return this.finish(missionId, candidate.text, candidate.hash, deterministic, cwd);
+    }
     if (!deterministic.gaps.length && deterministic.status !== "WAITING_USER") {
       const nonce = verifierNonce();
       const context = this.recovery.beginModelVerifierAttempt(missionId, "mission-verifier-restart");

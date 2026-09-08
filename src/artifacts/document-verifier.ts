@@ -28,9 +28,12 @@ export function structuredDocumentSemanticSourceSha256(spec: StructuredDocumentS
 }
 
 function byteDerivedPreview(preview: SafeDocumentPreview): Omit<SafeDocumentPreview,
-  "explicitPageBreaks" | "paragraphCount" | "headingCount" | "tableCount" | "outline" | "structureBinding"> {
-  const { explicitPageBreaks: _pageBreaks, paragraphCount: _paragraphs, headingCount: _headings,
-    tableCount: _tables, outline: _outline, structureBinding: _binding, ...result } = preview;
+  "previewMode" | "sourceFormat" | "explicitPageBreaks" | "paragraphCount" | "headingCount" | "tableCount"
+  | "tableCellCount" | "outline" | "structureBinding"> {
+  const { previewMode: _previewMode, sourceFormat: _sourceFormat,
+    explicitPageBreaks: _pageBreaks, paragraphCount: _paragraphs, headingCount: _headings,
+    tableCount: _tables, tableCellCount: _tableCells, outline: _outline,
+    structureBinding: _binding, ...result } = preview;
   return result;
 }
 
@@ -55,6 +58,18 @@ function validatedBoundPreview(input: {
   if (stable(byteDerivedPreview(input.parsed)) !== stable(byteDerivedPreview(input.expected))) {
     throw new Error("Document byte-derived preview changed after semantic structure binding");
   }
+  const structuredProjection = input.generatorVersion === "3";
+  if (structuredProjection && (input.expected.previewMode !== "structured-document"
+    || input.expected.sourceFormat !== "semantic-document"
+    || !Number.isSafeInteger(input.expected.tableCellCount)
+    || input.expected.tableCellCount! < 0
+    || input.expected.tableCellCount! > (input.parsed.tableCellRectangleCount ?? 0))) {
+    throw new Error("Document public semantic preview does not match its structured source binding");
+  }
+  if (!structuredProjection && (input.expected.previewMode === "structured-document"
+    || input.expected.sourceFormat !== undefined || input.expected.tableCellCount !== undefined)) {
+    throw new Error("Legacy document generator cannot claim the structured public preview contract");
+  }
   const counts = [input.expected.explicitPageBreaks, input.expected.paragraphCount,
     input.expected.headingCount, input.expected.tableCount];
   if (counts.some(value => !Number.isSafeInteger(value) || value < 0)
@@ -62,15 +77,17 @@ function validatedBoundPreview(input: {
     || input.expected.explicitPageBreaks + 1 > input.expected.pageCount) {
     throw new Error("Document semantic structure counts are invalid");
   }
+  const structureForHash = {
+    explicitPageBreaks: input.expected.explicitPageBreaks,
+    paragraphCount: input.expected.paragraphCount,
+    headingCount: input.expected.headingCount,
+    tableCount: input.expected.tableCount,
+    outline: input.expected.outline,
+    ...(structuredProjection ? { tableCellCount: input.expected.tableCellCount } : {}),
+  };
   const structureSha256 = createHash("sha256").update(stable({
     semanticSourceSha256: binding.semanticSourceSha256,
-    structure: {
-      explicitPageBreaks: input.expected.explicitPageBreaks,
-      paragraphCount: input.expected.paragraphCount,
-      headingCount: input.expected.headingCount,
-      tableCount: input.expected.tableCount,
-      outline: input.expected.outline,
-    },
+    structure: structureForHash,
   })).digest("hex");
   if (binding.semanticStructureSha256 !== structureSha256) {
     throw new Error("Document semantic structure counts do not match their bound source projection");
@@ -98,15 +115,15 @@ export function validateDocumentArtifactBytes(input: {
   }
   const documentSha256 = createHash("sha256").update(input.bytes).digest("hex");
   if (input.expectedSpec) {
+    const expectedTableCells = input.expectedSpec.blocks.filter(block => block.kind === "table")
+      .reduce((count, block) => count + (block.kind === "table"
+        ? block.rows.reduce((cells, row) => cells + row.length, 0) : 0), 0);
     if (input.type === "pdf") {
       const fontCount = analysis.preview.fontResourceCount ?? 0;
       if (fontCount < 1 || analysis.preview.embeddedFontCount !== fontCount
         || analysis.preview.toUnicodeFontCount !== fontCount) {
         throw new Error("PDF fonts must be embedded and carry complete ToUnicode mappings");
       }
-      const expectedTableCells = input.expectedSpec.blocks.filter(block => block.kind === "table")
-        .reduce((count, block) => count + (block.kind === "table"
-          ? block.rows.reduce((cells, row) => cells + row.length, 0) : 0), 0);
       if ((analysis.preview.tableCellRectangleCount ?? 0) < expectedTableCells) {
         throw new Error("PDF table geometry does not match the semantic document model");
       }
@@ -131,6 +148,7 @@ export function validateDocumentArtifactBytes(input: {
     }
     if (input.type === "pdf") {
       const semanticSourceSha256 = structuredDocumentSemanticSourceSha256(input.expectedSpec);
+      const structuredProjection = input.generatorVersion === "3";
       const structure = {
         explicitPageBreaks: pageBreaks,
         paragraphCount: paragraphs,
@@ -139,13 +157,21 @@ export function validateDocumentArtifactBytes(input: {
         outline: input.expectedSpec.blocks.filter(block => block.kind === "heading")
           .map(block => block.kind === "heading" ? block.text.slice(0, 200) : "").filter(Boolean).slice(0, 64),
       };
-      analysis = { ...analysis, preview: { ...analysis.preview, ...structure,
+      const structureForHash = structuredProjection ? { ...structure, tableCellCount: expectedTableCells }
+        : structure;
+      analysis = { ...analysis, preview: { ...analysis.preview,
+        ...(structuredProjection ? {
+          sourceFormat: "semantic-document" as const,
+          previewMode: "structured-document" as const,
+          tableCellCount: expectedTableCells,
+        } : {}),
+        ...structure,
         ...(input.artifactId && input.generatorVersion ? { structureBinding: {
           schemaVersion: 1 as const,
           source: "structured-document-spec" as const,
           semanticSourceSha256,
           semanticStructureSha256: createHash("sha256").update(stable({
-            semanticSourceSha256, structure,
+            semanticSourceSha256, structure: structureForHash,
           })).digest("hex"),
           documentSha256,
           filename: input.filename,

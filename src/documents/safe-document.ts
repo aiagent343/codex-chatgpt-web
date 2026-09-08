@@ -23,7 +23,9 @@ export interface DocumentPreviewPage {
 export interface SafeDocumentPreview {
   schemaVersion: 1;
   kind: SafeDocumentKind;
-  previewMode: "structured-text" | "page-text";
+  previewMode: "structured-text" | "page-text" | "structured-document";
+  /** Present only when the public preview is bound to the semantic document source. */
+  sourceFormat?: "semantic-document";
   pageCount: number | null;
   explicitPageBreaks: number;
   paragraphCount: number;
@@ -37,6 +39,8 @@ export interface SafeDocumentPreview {
   fontResourceCount?: number;
   embeddedFontCount?: number;
   toUnicodeFontCount?: number;
+  /** Semantic table cell count from the bound structured document source. */
+  tableCellCount?: number;
   tableCellRectangleCount?: number;
   /** Semantic structure that a byte parser cannot recover losslessly (notably PDF headings/tables). */
   structureBinding?: {

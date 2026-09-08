@@ -600,6 +600,9 @@ export class ConversationManager {
       throw new WorkbenchError(`Acceptance target resolution failed: ${error instanceof Error ? error.message : String(error)}`,
         503, "acceptance_target_resolution_failed");
     }
+    if (artifact && missionContext && this.artifacts) {
+      this.artifacts.bindMission(artifact, missionContext.mission.id);
+    }
     const baseInitialPrompt = missionContext && this.autonomousMode?.enabled
       ? this.autonomousMode.initialTurnPrompt(missionContext.mission.id, prompt)
       : prompt;

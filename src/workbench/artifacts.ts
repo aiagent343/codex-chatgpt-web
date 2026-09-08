@@ -499,6 +499,19 @@ export class ArtifactService {
     return { artifactId, type, requestPath, specPath, request };
   }
 
+  bindMission(prepared: PreparedArtifact, missionId: string): ArtifactRecord {
+    const current = this.database.getArtifact(prepared.artifactId);
+    if (!current) throw new Error("Artifact registry row disappeared before Mission binding");
+    if (current.lineage.artifactMissionId && current.lineage.artifactMissionId !== missionId) {
+      throw new Error("Artifact is already bound to a different Mission");
+    }
+    const updated = this.database.updateArtifact(prepared.artifactId, {
+      lineage: { ...current.lineage, artifactMissionId: missionId },
+    }, ["generating"]);
+    if (!updated) throw new Error("Artifact changed before Mission binding");
+    return updated;
+  }
+
   finishFromToolOutput(prepared: PreparedArtifact, output: string): ArtifactRecord | null {
     if (prepared.type !== "pptx") return null;
     const result = parseArtifactResult(output);
@@ -610,13 +623,14 @@ export class ArtifactService {
     if (!isStructuredDocumentArtifactType(prepared.type)) throw new Error("Structured document type is invalid");
     const spec = parseStructuredDocument(assistantText);
     const filename = structuredDocumentFilename(spec.title, prepared.type);
+    const generatorVersion = prepared.type === "pdf" ? "3" : "2";
     const directory = assertArtifactPath(this.root, join(this.root, prepared.request.conversationId, prepared.artifactId));
     const absolutePath = assertArtifactPath(this.root, resolve(directory, filename));
     const temporaryPath = assertArtifactPath(this.root, resolve(directory, `.${filename}.${prepared.request.nonce}.tmp`));
     try {
       const generatedBytes = Buffer.from(await generateStructuredDocumentBytes(spec, prepared.type));
       const generated = validateDocumentArtifactBytes({ bytes: generatedBytes, filename, type: prepared.type,
-        expectedSpec: spec, artifactId: prepared.artifactId, generatorVersion: "2" });
+        expectedSpec: spec, artifactId: prepared.artifactId, generatorVersion });
       const current = this.database.getArtifact(prepared.artifactId);
       if (!current) throw new Error("Document registry row disappeared during identity binding");
       const lineageRootArtifactId = current.lineage.lineageRootArtifactId ?? current.id;
@@ -669,7 +683,7 @@ export class ArtifactService {
       }
       const managedBytes = readFileSync(absolutePath);
       const readback = validateDocumentArtifactBytes({ bytes: managedBytes, filename, type: prepared.type,
-        expectedSpec: spec, artifactId: prepared.artifactId, generatorVersion: "2" });
+        expectedSpec: spec, artifactId: prepared.artifactId, generatorVersion });
       if (!managedBytes.equals(generatedBytes) || readback.sizeBytes !== generated.sizeBytes
         || readback.sha256 !== generated.sha256
         || JSON.stringify(readback.analysis.preview) !== JSON.stringify(generated.analysis.preview)) {
@@ -684,7 +698,7 @@ export class ArtifactService {
         sha256: readback.sha256,
         backend: `deterministic-${prepared.type}`,
         generator: "structured-document",
-        generatorVersion: "2",
+        generatorVersion,
         parser: readback.analysis.parser,
         parserVersion: readback.analysis.parserVersion,
         preview: readback.analysis.preview,

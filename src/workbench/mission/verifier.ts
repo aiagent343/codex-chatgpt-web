@@ -9,7 +9,7 @@ import type { ArtifactRecord } from "../types";
 import type { MissionRepository } from "./repository";
 import { validateMarkdownArtifact } from "../../artifacts/semantic-document";
 import { validateDocumentArtifactBytes } from "../../artifacts/document-verifier";
-import { isOperationTerminal } from "./types";
+import { isOperationTerminal, type MissionOperationRecord } from "./types";
 import { resolveWindowsKnownFolder, type KnownFolderResolver } from "../known-folders";
 import {
   durableToolFailureSignal,
@@ -527,6 +527,63 @@ export interface DeterministicVerification {
   status: VerificationStatus;
   reasonCode: string;
   candidateClaimMismatchCount: number;
+  structuredArtifactSemanticAuthority?: {
+    artifactId: string;
+    requirementId: string;
+    evidenceRefs: string[];
+  };
+}
+
+function structuredArtifactSemanticAuthority(input: {
+  missionId: string;
+  missionArtifactStart: string;
+  contract: MissionAcceptanceContract;
+  requirements: VerificationRequirementResult[];
+  artifacts: ArtifactRecord[];
+  operations: MissionOperationRecord[];
+  candidateFinal?: string;
+}): DeterministicVerification["structuredArtifactSemanticAuthority"] {
+  if (!input.candidateFinal || input.operations.length !== 1
+    || !missionOperationTrustedForVerification(input.operations[0]!)
+    || !operationOutputText(input.operations[0]!.output).trim()) return undefined;
+  const requested = input.contract.requirements.filter(requirement => requirement.required
+    && requirement.type === "ARTIFACT_READY"
+    && requirement.expected?.artifactType === "pdf"
+    && requirement.expected?.count === 1);
+  if (requested.length !== 1) return undefined;
+  const requirement = requested[0]!;
+  const verified = input.requirements.find(value => value.requirementId === requirement.requirementId);
+  if (verified?.status !== "PASS") return undefined;
+  const operationResolution = input.contract.requirements.filter(requirement => requirement.required
+    && requirement.type === "OPERATION_RESOLUTION");
+  if (operationResolution.length !== 1) return undefined;
+  const operationVerified = input.requirements.find(value =>
+    value.requirementId === operationResolution[0]!.requirementId);
+  if (operationVerified?.status !== "PASS"
+    || !operationVerified.evidenceRefs.includes(`operation:${input.operations[0]!.id}`)) return undefined;
+  const type = "pdf" as const;
+  const filename = typeof requirement.expected?.filename === "string" ? requirement.expected.filename : null;
+  const ready = input.artifacts.filter(artifact => artifact.createdAt >= input.missionArtifactStart
+    && artifact.type === type && (!filename || artifact.filename === filename)
+    && artifact.status === "ready" && artifact.verificationStatus === "passed");
+  if (ready.length !== 1) return undefined;
+  const artifact = ready[0]!;
+  const preview = artifact.preview;
+  const binding = preview?.structureBinding;
+  if (artifact.generator !== "structured-document" || artifact.generatorVersion !== "3"
+    || artifact.lineage.artifactMissionId !== input.missionId
+    || !preview || preview.previewMode !== "structured-document" || preview.sourceFormat !== "semantic-document"
+    || !Number.isSafeInteger(preview.tableCellCount) || preview.tableCellCount! < 0
+    || !binding || binding.source !== "structured-document-spec" || binding.artifactId !== artifact.id
+    || binding.filename !== artifact.filename || binding.generatorVersion !== artifact.generatorVersion
+    || binding.documentSha256 !== artifact.sha256
+    || artifact.lineage.structuredDocumentSourceSha256 !== binding.semanticSourceSha256) return undefined;
+  const label = artifact.type.toUpperCase();
+  const final = input.candidateFinal.trim();
+  if (final !== `${label} 文档已生成：${artifact.filename}`
+    && final !== `${label} 文档已复用权威登记：${artifact.filename}`) return undefined;
+  return { artifactId: artifact.id, requirementId: requirement.requirementId,
+    evidenceRefs: [...verified.evidenceRefs, ...operationVerified.evidenceRefs] };
 }
 
 export class MissionVerifier {
@@ -1025,16 +1082,30 @@ export class MissionVerifier {
       requirements.push(resultFor(synthetic, "FAIL", `${incompleteSteps.length} required Step(s) incomplete`));
       gaps.push(gap(gaps.length + 1, synthetic, "all prior Steps COMPLETED", incompleteSteps.map(value => `${value.id}:${value.status}`).join(", ")));
     }
+    const artifactSemanticAuthority = gaps.length ? undefined : structuredArtifactSemanticAuthority({
+      missionId,
+      missionArtifactStart,
+      contract,
+      requirements,
+      artifacts,
+      operations,
+      ...(candidateFinal ? { candidateFinal } : {}),
+    });
+    // Explicit MODEL_ASSISTED requirements may describe analysis beyond the file delivery itself;
+    // a bound Artifact must never satisfy those by implication.
+    const unresolvedModelAssisted = modelAssistedPending;
     const status: VerificationStatus = waitingUser ? "WAITING_USER" : gaps.length ? "FAIL_RECOVERABLE"
-      : modelAssistedPending.length ? "FAIL_RECOVERABLE" : "PASS";
+      : unresolvedModelAssisted.length ? "FAIL_RECOVERABLE" : "PASS";
     const durableContract = { ...contract, requirements: contract.requirements.map(requirement => {
       const verified = requirements.find(value => value.requirementId === requirement.requirementId);
       return verified ? { ...requirement, status: verified.status, evidenceRefs: [...verified.evidenceRefs] } : requirement;
     }) };
     this.repository.updateAcceptanceContractVerification(missionId, durableContract, mission.fencingToken);
-    return { contract: durableContract, requirements, evidence, gaps, modelAssistedPending, status,
+    return { contract: durableContract, requirements, evidence, gaps, modelAssistedPending: unresolvedModelAssisted, status,
       reasonCode: waitingUser ? "user_confirmation_or_unsafe_unknown" : gaps.length ? "deterministic_gaps"
-        : modelAssistedPending.length ? "model_assisted_pending" : "deterministic_pass",
+        : unresolvedModelAssisted.length ? "model_assisted_pending"
+          : artifactSemanticAuthority ? "structured_artifact_semantic_authority" : "deterministic_pass",
+      ...(artifactSemanticAuthority ? { structuredArtifactSemanticAuthority: artifactSemanticAuthority } : {}),
       candidateClaimMismatchCount: claimMismatches.length + explicitFinalMismatchCount + failedVerificationCommands.length
         + (missingRequiredVerification ? 1 : 0) + (invalidSuccessfulRequiredTool ? 1 : 0) };
   }
@@ -1048,10 +1119,13 @@ export class MissionVerifier {
       expected: "semantic requirement satisfied", actual: description,
       repairInstruction: `Resolve only this semantic verification gap: ${description}`,
     }));
-    // Deterministic evidence is necessary but never sufficient for Mission completion. Every
-    // candidate must also carry an explicit decision from the independent verifier turn.
+    // The only deterministic completion exception is a structured document whose public semantic
+    // projection, managed bytes, Mission lineage, and sole trusted ToolOutput are all bound together.
+    // Ordinary files, prose, and unbound documents still require an independent verifier decision.
+    const boundArtifactAuthority = Boolean(deterministic.structuredArtifactSemanticAuthority
+      && deterministic.modelAssistedPending.length === 0);
     const status = deterministic.status === "WAITING_USER" || deterministic.gaps.length ? deterministic.status
-      : modelDecision?.status ?? "FAIL_RECOVERABLE";
+      : modelDecision?.status ?? (boundArtifactAuthority ? "PASS" : "FAIL_RECOVERABLE");
     const modelEvidenceRefs = deterministic.evidence.map(value => value.evidenceId);
     return { verificationId: randomUUID(), missionId, checkedAt: new Date().toISOString(),
       contractVersion: deterministic.contract.contractVersion, status,
@@ -1061,7 +1135,8 @@ export class MissionVerifier {
           evidenceRefs: modelDecision ? modelEvidenceRefs : requirement.evidenceRefs } : requirement),
       evidence: deterministic.evidence, gaps: [...deterministic.gaps, ...modelGaps],
       reasonCode: deterministic.gaps.length || deterministic.status === "WAITING_USER" ? deterministic.reasonCode
-        : modelDecision?.reasonCode ?? deterministic.reasonCode,
+        : modelDecision?.reasonCode ?? (boundArtifactAuthority
+          ? "structured_artifact_semantic_authority" : deterministic.reasonCode),
       recommendedNextAction: status === "PASS" ? "COMPLETE" : status === "FAIL_RECOVERABLE" ? "REPAIR_GAPS"
         : status === "WAITING_USER" ? "ASK_USER" : "TERMINAL",
       candidateFinalHash, repairAttempt: prior };

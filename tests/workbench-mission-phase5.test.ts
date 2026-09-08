@@ -1131,7 +1131,115 @@ Codex Harness 保持唯一语义 Agent。
       expect(failed.status).toBe("FAIL_RECOVERABLE");
       expect(failed.gaps.some(value => value.actual === "invalid")).toBe(true);
     }
-  });
+  }, 120_000);
+
+  test("bound structured PDF is the semantic delivery authority without a redundant prose verifier", async () => {
+    const item = fixture("请生成且只生成智罗盘_PDF_稳定性真实验收.pdf，并提供下载");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const service = new ArtifactService(item.database, join(item.root, "artifacts"));
+    const prepared = service.prepare(item.conversation.id, randomUUID(), "pdf");
+    service.bindMission(prepared, mission.id);
+    completedOperation(item, "bun test .\\journey-verification.test.ts", 0,
+      "PDF_TOOL_RESULT_87A4C47_R1_21E4623AA832");
+    const completed = await service.finishFromAssistant(prepared, `# 智罗盘 PDF 稳定性真实验收
+
+Browser ChatGPT 作为模型 Provider，Codex Harness 作为唯一语义 Agent，本文件用于隔离验证长期稳定的 PDF 任务链路。
+
+## 执行摘要
+
+本次验收覆盖工具执行、结构化文档、持久化、刷新恢复与下载校验。
+
+## 验证表
+
+| 项目 | 状态 | 证据 |
+| --- | --- | --- |
+| Provider | 通过 | 浏览器 ChatGPT 只提供模型内容 |
+| 工具结果 | 通过 | PDF_TOOL_RESULT_87A4C47_R1_21E4623AA832 |
+
+## 持续能力
+
+- 持续执行
+- 状态恢复
+- 下载校验
+
+稳定运行 ✓ / 中文 / Ω
+
+<!-- pagebreak -->
+
+## 第二页复核
+
+PDF_PAGE_TWO_87A4C47_R1_21E4623AA832`);
+    expect(completed.record).toMatchObject({ filename: "智罗盘_PDF_稳定性真实验收.pdf",
+      sizeBytes: 41022, sha256: "0735b023917b124e175bf943a16e7cd6a2ba55bfbc0e8991b823994c105137a2",
+      preview: { sourceFormat: "semantic-document", previewMode: "structured-document",
+        pageCount: 2, paragraphCount: 5, headingCount: 5, tableCount: 1, tableCellCount: 9,
+        explicitPageBreaks: 1 } });
+    const contract = item.repository.getAcceptanceContract(mission.id)!;
+    contract.requirements = [
+      requirement("REQ_OPERATION", "OPERATION_RESOLUTION"),
+      requirement("REQ_ARTIFACT", "ARTIFACT_READY", {
+        artifactType: "pdf", filename: completed.record.filename, count: 1,
+      }),
+    ];
+    item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+
+    const candidateFinal = `PDF 文档已生成：${completed.record.filename}`;
+    const deterministic = item.verifier.verifyDeterministic(mission.id, item.root, candidateFinal);
+    expect(deterministic.structuredArtifactSemanticAuthority).toMatchObject({ artifactId: completed.record.id });
+    expect(item.verifier.createResult(mission.id, deterministic,
+      createHash("sha256").update(candidateFinal).digest("hex"), {
+        status: "FAIL_RECOVERABLE", reasonCode: "explicit_verifier_conflict", gaps: ["semantic mismatch"],
+      }).status).toBe("FAIL_RECOVERABLE");
+    const outcome = item.completion.begin(mission.id, candidateFinal, item.root);
+
+    expect(outcome.action).toBe("COMPLETE");
+    if (outcome.action !== "COMPLETE") throw new Error("bound structured PDF did not complete");
+    expect(outcome.result).toMatchObject({ status: "PASS",
+      reasonCode: "structured_artifact_semantic_authority" });
+    expect(item.repository.getMission(mission.id)?.status).toBe("COMPLETED");
+    expect(item.repository.listAttempts(mission.id)
+      .filter(value => value.component.startsWith("mission-verifier"))).toHaveLength(0);
+    expect(item.repository.listOperations(mission.id)).toHaveLength(1);
+    expect(item.database.listArtifacts(item.conversation.id)
+      .filter(value => value.status === "ready")).toHaveLength(1);
+    expect(service.fileBytes(completed.record).byteLength).toBe(completed.record.sizeBytes!);
+  }, 120_000);
+
+  test("unbound or inaccurately described structured PDF still requires independent verification", async () => {
+    const makePdf = async (bindMission: boolean, candidateFinal: string) => {
+      const item = fixture("请生成结构化语义验收 PDF，并提供下载");
+      const mission = item.repository.getMission(item.context.mission.id)!;
+      const service = new ArtifactService(item.database, join(item.root, "artifacts"));
+      const prepared = service.prepare(item.conversation.id, randomUUID(), "pdf");
+      if (bindMission) service.bindMission(prepared, mission.id);
+      completedOperation(item, "render-structured-pdf", 0, "PDF render completed");
+      const completed = await service.finishFromAssistant(prepared, `# 结构化语义验收
+
+## 结论
+结构化交付必须绑定真实字节与 Mission。
+
+## 验证
+未绑定或不准确的完成文案不得成为权威。`);
+      const contract = item.repository.getAcceptanceContract(mission.id)!;
+      contract.requirements = [
+        requirement("REQ_OPERATION", "OPERATION_RESOLUTION"),
+        requirement("REQ_ARTIFACT", "ARTIFACT_READY", {
+          artifactType: "pdf", filename: completed.record.filename, count: 1,
+        }),
+        { ...requirement("REQ_SEMANTIC", "SEMANTIC_COMPLETENESS"), verificationMode: "MODEL_ASSISTED" },
+      ];
+      item.repository.setAcceptanceContract(mission.id, contract, mission.fencingToken);
+      return { item, completed, outcome: item.completion.begin(mission.id,
+        candidateFinal.replace("$FILENAME", completed.record.filename), item.root) };
+    };
+
+    const unbound = await makePdf(false, "PDF 文档已生成：$FILENAME");
+    expect(unbound.outcome.action).toBe("MODEL_VERIFY");
+    const inaccurate = await makePdf(true, "任务已完成，正文都在文件里：$FILENAME");
+    expect(inaccurate.outcome.action).toBe("MODEL_VERIFY");
+    const explicitSemantic = await makePdf(true, "PDF 文档已生成：$FILENAME");
+    expect(explicitSemantic.outcome.action).toBe("MODEL_VERIFY");
+  }, 120_000);
 
   test("exact-source Artifact ready gate binds source bytes, managed bytes, target, and trusted file operation", () => {
     const filename = "R0C_USABLE_RELEASE_ACCEPTANCE_8DBDE84_R8.md";
