@@ -1,0 +1,182 @@
+const assert = require("node:assert/strict");
+const { spawn } = require("node:child_process");
+const { test } = require("node:test");
+const {
+  createWindowsProcessAuditAdapter,
+  runBoundedCommand,
+  runBoundedWindowsProcessAudit,
+  processAuditPowerShellScript,
+} = require("../electron/windows-process-audit.cjs");
+const { runWindowsInstallTransaction } = require("../electron/windows-install-controller.cjs");
+
+const roots = ["C:\\Program Files\\Zhiluopan", "C:\\Users\\PC\\.codex-chatgpt-web\\versions\\2.0.3-win32-x64"];
+const markers = ["C:\\Users\\PC\\AppData\\Local\\ZhiluopanAI\\ModelBrowserProfile"];
+const modules = ["C:\\Program Files\\Zhiluopan\\Zhiluopan.exe", "C:\\Program Files\\Zhiluopan\\d3dcompiler_47.dll"];
+const auditValue = () => ({
+  queryCompleted: true,
+  moduleAuditComplete: true,
+  moduleAuditScope: "owned-processes-plus-exact-rename-round-trip",
+  stageTimings: { cimMs: 1, ownedWindowMs: 2, ownedModuleMs: 3, serializationMs: 1, totalMs: 7 },
+  processCount: 2,
+  ownedProcessCount: 1,
+  processes: [
+    { pid: 10, parentPid: 1, createdAtMs: 100, executablePath: roots[0], commandLine: "", modules: [], mainWindowHandle: 0 },
+    { pid: 20, parentPid: 1, createdAtMs: 100, executablePath: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", commandLine: markers[0], modules: [], mainWindowHandle: 0 },
+  ],
+});
+
+test("PowerShell process audit limits module enumeration to owned processes and binds exact rename scope", () => {
+  const script = processAuditPowerShellScript();
+  assert.match(script, /Get-CimInstance Win32_Process/);
+  assert.equal((script.match(/foreach\(\$pidValue in @\(\$owned\.Keys\)\)/g) ?? []).length, 2);
+  assert.match(script, /owned-processes-plus-exact-rename-round-trip/);
+  assert.equal((script.match(/\$live\.Modules/g) ?? []).length, 1);
+  for (const value of [...roots, ...markers, ...modules]) assert.equal(script.includes(value), false);
+});
+
+test("bounded audit accepts complete owned-scope evidence and emits stage diagnostics", async () => {
+  const evidence = [];
+  const value = await runBoundedWindowsProcessAudit({
+    ownedExecutableRoots: roots,
+    preservedCommandMarkers: markers,
+    requiredModulePaths: modules,
+    phase: "preflight",
+    onEvidence: item => evidence.push(item),
+    runCommand: async (_command, _args, options) => {
+      const contract = JSON.parse(Buffer.from(options.env.ZHILUOPAN_PROCESS_AUDIT_CONTRACT_B64, "base64").toString("utf8"));
+      assert.deepEqual(contract, { ownedExecutableRoots: roots, preservedCommandMarkers: markers, requiredModulePaths: modules });
+      return { stdout: JSON.stringify(auditValue()), stderr: "", stdoutBytes: 1, stderrBytes: 0, status: 0, signal: null, timedOut: false, outputExceeded: false, processId: 42, processStartedAt: "2026-09-08T00:00:00.000Z", elapsedMs: 8 };
+    },
+  });
+  assert.equal(value.processes.length, 2);
+  assert.deepEqual(evidence, [{
+    type: "windows-process-audit", phase: "preflight", result: "PASS", code: null,
+    processId: 42, elapsedMs: 8, processCount: 2, ownedProcessCount: 1,
+    moduleAuditScope: "owned-processes-plus-exact-rename-round-trip",
+    stageTimings: auditValue().stageTimings,
+  }]);
+});
+
+test("one awaited bounded adapter drives preflight and controller dry-run before any mutable install phase", async () => {
+  const phases = [];
+  const adapter = createWindowsProcessAuditAdapter({
+    ownedExecutableRoots: roots,
+    preservedCommandMarkers: markers,
+    requiredModulePaths: modules,
+    onEvidence: item => phases.push(item.phase),
+    runCommand: async () => ({
+      stdout: JSON.stringify(auditValue()), stderr: "", stdoutBytes: 1, stderrBytes: 0,
+      status: 0, signal: null, timedOut: false, outputExceeded: false,
+      processId: 43, processStartedAt: "2026-09-08T00:00:00.000Z", elapsedMs: 8,
+    }),
+  });
+  let installerDispatchCount = 0;
+  let lockCount = 0;
+  const ready = {
+    providerReady: true, workbenchReady: true, browserReady: true, authReady: true,
+    modelReady: true, dedicatedBrowserReady: true, sqliteIntegrity: "ok",
+    sourceProvenanceReady: true, packageProvenanceReady: true, rollbackReady: true,
+    schemaReady: true, maintenanceLockPresent: false,
+    activeTurns: 0, activeMissions: 0, activeRecoveries: 0, staleLeases: 0,
+    orphanAttempts: 0, activeAttempts: 0, validLeases: 0, outbox: 0,
+    currentUnknown: 0, currentAmbiguous: 0, visibleOwnedWindowCount: 0,
+  };
+  const result = await runWindowsInstallTransaction({
+    mode: "DRY_RUN",
+    operationIdentity: "process-audit-remediation-dry-run-r1",
+    expectedIdentity: { sourceCommit: "a".repeat(40), buildId: "b".repeat(64), bundleId: "c".repeat(64) },
+    expectedPayloadFiles: 1,
+    payloadRoot: "C:\\candidate",
+    installedRoot: "C:\\formal",
+    requiredRelativePaths: ["Codex Web GPT.exe"],
+    allowedInstalledExtras: [],
+    stoppableExecutablePaths: [roots[0]],
+    preservedCommandMarkers: markers,
+    requiredModulePaths: modules,
+    adapters: {
+      preflight: async () => {
+        const audit = await adapter({ phase: "preflight" });
+        assert.equal(audit.moduleAuditScope, "owned-processes-plus-exact-rename-round-trip");
+        return ready;
+      },
+      listProcesses: adapter,
+      acquireMaintenanceLock: async () => { lockCount += 1; },
+      runInstaller: async () => { installerDispatchCount += 1; },
+    },
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.history.at(-1).state, "DRY_RUN_READY");
+  assert.deepEqual(phases, ["preflight", "dry-run"]);
+  assert.equal(lockCount, 0);
+  assert.equal(installerDispatchCount, 0);
+});
+
+test("timeout fails closed with spawn identity and redacts partial output", async () => {
+  const evidence = [];
+  await assert.rejects(runBoundedWindowsProcessAudit({
+    ownedExecutableRoots: roots, preservedCommandMarkers: markers, requiredModulePaths: modules,
+    phase: "before-stop", onEvidence: item => evidence.push(item),
+    runCommand: async () => ({ stdout: "Bearer secret", stderr: "private", stdoutBytes: 13, stderrBytes: 7, status: 1, signal: null, timedOut: true, outputExceeded: false, processId: 44, processStartedAt: "2026-09-08T00:00:00.000Z", elapsedMs: 15001 }),
+  }), error => {
+    assert.equal(error.code, "ETIMEDOUT");
+    assert.deepEqual(error.details, { phase: "before-stop", timeoutMs: 15000, processId: 44, processStartedAt: "2026-09-08T00:00:00.000Z", elapsedMs: 15001, stdoutBytes: 13, stderrBytes: 7 });
+    assert.equal(JSON.stringify(error).includes("secret"), false);
+    return true;
+  });
+  assert.deepEqual(evidence, [{ type: "windows-process-audit", phase: "before-stop", result: "FAIL_CLOSED", code: "ETIMEDOUT", timeoutMs: 15000, processId: 44, elapsedMs: 15001 }]);
+});
+
+test("invalid or unsuccessful audit output fails closed without raw stderr", async () => {
+  for (const value of [
+    { stdout: "not-json", stderr: "Bearer secret", status: 0 },
+    { stdout: "{}", stderr: "private", status: 1 },
+  ]) {
+    await assert.rejects(runBoundedWindowsProcessAudit({
+      ownedExecutableRoots: roots, preservedCommandMarkers: markers, requiredModulePaths: modules,
+      runCommand: async () => ({ stdoutBytes: value.stdout.length, stderrBytes: value.stderr.length, signal: null, timedOut: false, outputExceeded: false, processId: 45, processStartedAt: "2026-09-08T00:00:00.000Z", elapsedMs: 10, ...value }),
+    }), error => {
+      assert.equal(JSON.stringify(error).includes("secret"), false);
+      assert.equal(JSON.stringify(error).includes("private"), false);
+      return true;
+    });
+  }
+});
+
+test("bounded command terminates a timed-out Windows parent and descendant without touching a guard", async () => {
+  if (process.platform !== "win32") return;
+  const guard = spawn(process.execPath, ["-e", "setInterval(()=>{},30000)"], { windowsHide: true, stdio: "ignore" });
+  await new Promise((resolve, reject) => { guard.once("spawn", resolve); guard.once("error", reject); });
+  try {
+    const parent = "const{spawn}=require('node:child_process');const c=spawn(process.execPath,['-e','setInterval(()=>{},30000)'],{stdio:'ignore'});process.stdout.write(String(c.pid));setInterval(()=>{},30000)";
+    const result = await runBoundedCommand(process.execPath, ["-e", parent], { timeoutMs: 1500 });
+    const childPid = Number(result.stdout);
+    assert.equal(result.timedOut, true);
+    assert.equal(Number.isInteger(result.processId), true);
+    assert.equal(Number.isInteger(childPid), true);
+    for (const pid of [result.processId, childPid]) assert.throws(() => process.kill(pid, 0));
+    assert.doesNotThrow(() => process.kill(guard.pid, 0));
+  } finally {
+    guard.kill();
+  }
+});
+
+test("real Windows audit stays bounded and sees formal and dedicated browser ownership", async () => {
+  if (process.platform !== "win32" || !process.env.ZHILUOPAN_REAL_PROCESS_AUDIT) return;
+  const value = await runBoundedWindowsProcessAudit({
+    powershellExecutable: "C:/Users/PC/.cache/codex-runtimes/codex-primary-runtime/dependencies/native/powershell/pwsh.exe",
+    ownedExecutableRoots: [
+      "C:/Users/PC/AppData/Local/Programs/codex-web-gpt-launcher",
+      "C:/Users/PC/.codex-chatgpt-web/versions/2.0.3-win32-x64",
+    ],
+    preservedCommandMarkers: ["C:/Users/PC/AppData/Local/ZhiluopanAI/ModelBrowserProfile"],
+    requiredModulePaths: [
+      "C:/Users/PC/AppData/Local/Programs/codex-web-gpt-launcher/Codex Web GPT.exe",
+      "C:/Users/PC/AppData/Local/Programs/codex-web-gpt-launcher/d3dcompiler_47.dll",
+    ],
+    timeoutMs: 15000,
+    phase: "real-read-only-probe",
+  });
+  assert.equal(value.processes.some(row => /codex-web-gpt-launcher/i.test(row.executablePath)), true);
+  assert.equal(value.processes.some(row => /ModelBrowserProfile/i.test(row.commandLine)), true);
+  assert.equal(value.stageTimings.totalMs < 15000, true);
+});

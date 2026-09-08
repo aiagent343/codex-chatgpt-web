@@ -1,0 +1,315 @@
+const { spawn } = require("node:child_process");
+
+const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+
+class WindowsProcessAuditError extends Error {
+  constructor(code, message, details = null) {
+    super(message);
+    this.name = "WindowsProcessAuditError";
+    this.code = code;
+    this.details = details;
+  }
+}
+
+function fail(code, message, details = null) {
+  throw new WindowsProcessAuditError(code, message, details);
+}
+
+function boundedInteger(value, fallback, { minimum, maximum, label }) {
+  const resolved = value === undefined ? fallback : value;
+  if (!Number.isInteger(resolved) || resolved < minimum || resolved > maximum) {
+    fail("invalid_process_audit_contract", `${label} must be an integer from ${minimum} through ${maximum}`);
+  }
+  return resolved;
+}
+
+function stringArray(value, label) {
+  if (!Array.isArray(value) || value.length === 0
+    || value.some(entry => typeof entry !== "string" || !entry.trim())) {
+    fail("invalid_process_audit_contract", `${label} must contain non-empty strings`);
+  }
+  return Object.freeze(value.map(entry => entry.trim()));
+}
+
+function terminateProcessTree(child, spawnImpl = spawn, taskkillTimeoutMs = 5_000) {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+  if (process.platform !== "win32") {
+    child.kill("SIGKILL");
+    return Promise.resolve(true);
+  }
+  return new Promise(resolve => {
+    let settled = false;
+    let timer = null;
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      resolve(value);
+    };
+    let killer;
+    try {
+      killer = spawnImpl("taskkill.exe", ["/pid", String(child.pid), "/t", "/f"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+    } catch {
+      finish(false);
+      return;
+    }
+    killer.once("error", () => finish(false));
+    killer.once("close", status => finish(status === 0 || status === 128));
+    timer = setTimeout(() => {
+      try { killer.kill(); } catch {}
+      finish(false);
+    }, taskkillTimeoutMs);
+    timer.unref?.();
+  });
+}
+
+function runBoundedCommand(command, args, options = {}) {
+  if (typeof command !== "string" || !command.trim() || !Array.isArray(args)) {
+    fail("invalid_process_audit_contract", "command and args are required");
+  }
+  const timeoutMs = boundedInteger(options.timeoutMs, DEFAULT_TIMEOUT_MS, {
+    minimum: 1_000, maximum: 60_000, label: "timeoutMs",
+  });
+  const maxOutputBytes = boundedInteger(options.maxOutputBytes, DEFAULT_MAX_OUTPUT_BYTES, {
+    minimum: 1_024, maximum: 32 * 1024 * 1024, label: "maxOutputBytes",
+  });
+  const spawnImpl = options.spawnImpl ?? spawn;
+  return new Promise((resolve, reject) => {
+    const startedAt = new Date().toISOString();
+    const started = Date.now();
+    let child;
+    try {
+      child = spawnImpl(command, args, {
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: options.env ?? process.env,
+      });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    const processId = Number.isInteger(child.pid) && child.pid > 0 ? child.pid : null;
+    const stdout = [];
+    const stderr = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let timedOut = false;
+    let outputExceeded = false;
+    let settled = false;
+    const append = (target, chunk, kind) => {
+      const buffer = Buffer.from(chunk);
+      if (kind === "stdout") stdoutBytes += buffer.length;
+      else stderrBytes += buffer.length;
+      if (stdoutBytes + stderrBytes > maxOutputBytes) {
+        if (!outputExceeded) {
+          outputExceeded = true;
+          void terminateProcessTree(child, spawnImpl);
+        }
+        return;
+      }
+      target.push(buffer);
+    };
+    child.stdout?.on("data", chunk => append(stdout, chunk, "stdout"));
+    child.stderr?.on("data", chunk => append(stderr, chunk, "stderr"));
+    child.once("error", error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once("close", (status, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(Object.freeze({
+        stdout: Buffer.concat(stdout).toString("utf8"),
+        stderr: Buffer.concat(stderr).toString("utf8"),
+        stdoutBytes,
+        stderrBytes,
+        status,
+        signal,
+        timedOut,
+        outputExceeded,
+        processId,
+        processStartedAt: processId === null ? null : startedAt,
+        elapsedMs: Date.now() - started,
+      }));
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      void terminateProcessTree(child, spawnImpl);
+    }, timeoutMs);
+    timer.unref?.();
+  });
+}
+
+function processAuditPowerShellScript() {
+  return String.raw`
+$ErrorActionPreference='Stop'
+$contractJson=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Environment]::GetEnvironmentVariable('ZHILUOPAN_PROCESS_AUDIT_CONTRACT_B64')))
+$contract=ConvertFrom-Json -InputObject $contractJson
+$rootKeys=@($contract.ownedExecutableRoots|ForEach-Object{[IO.Path]::GetFullPath([string]$_).TrimEnd('\').ToLowerInvariant()})
+$markers=@($contract.preservedCommandMarkers|ForEach-Object{[string]$_})
+$requiredKeys=@{}
+foreach($requiredPath in @($contract.requiredModulePaths)){$requiredKeys[[IO.Path]::GetFullPath([string]$requiredPath).ToLowerInvariant()]=[string]$requiredPath}
+$total=[Diagnostics.Stopwatch]::StartNew()
+$stage=[Diagnostics.Stopwatch]::StartNew()
+$rows=@(Get-CimInstance Win32_Process)
+$stage.Stop();$cimMs=$stage.ElapsedMilliseconds
+$owned=@{}
+foreach($row in $rows){
+  $executable=if($row.ExecutablePath){[string]$row.ExecutablePath}else{''}
+  $command=if($row.CommandLine){[string]$row.CommandLine}else{''}
+  $exeKey=$executable.ToLowerInvariant()
+  $matchesRoot=$false
+  foreach($rootKey in $rootKeys){if($exeKey.StartsWith($rootKey,[StringComparison]::OrdinalIgnoreCase)){$matchesRoot=$true;break}}
+  $matchesMarker=$false
+  foreach($marker in $markers){if($command.IndexOf($marker,[StringComparison]::OrdinalIgnoreCase)-ge 0){$matchesMarker=$true;break}}
+  if($matchesRoot-or$matchesMarker){$owned[[int]$row.ProcessId]=$true}
+}
+$stage.Restart()
+$liveByPid=@{}
+$inspectionFailures=@()
+foreach($pidValue in @($owned.Keys)){
+  try{$liveByPid[[int]$pidValue]=Get-Process -Id ([int]$pidValue) -ErrorAction Stop}catch{$inspectionFailures+="process:$pidValue"}
+}
+$stage.Stop();$windowMs=$stage.ElapsedMilliseconds
+$stage.Restart()
+$modulesByPid=@{}
+foreach($pidValue in @($owned.Keys)){
+  $matches=@()
+  $live=$liveByPid[[int]$pidValue]
+  if($null-ne$live){
+    try{foreach($module in $live.Modules){$moduleFile=[string]$module.FileName;if(-not$moduleFile){continue};$key=[IO.Path]::GetFullPath($moduleFile).ToLowerInvariant();if($requiredKeys.ContainsKey($key)){$matches+=$moduleFile}}}catch{$inspectionFailures+="modules:$pidValue"}
+  }
+  $modulesByPid[[int]$pidValue]=@($matches)
+}
+$inspectionFailures=@($inspectionFailures|Sort-Object -Unique)
+if($inspectionFailures.Count-gt 0){throw 'Owned process inspection was incomplete'}
+$stage.Stop();$moduleMs=$stage.ElapsedMilliseconds
+$stage.Restart()
+$records=@(foreach($row in $rows){
+  if([int]$row.ProcessId-lt 1){continue}
+  $pidValue=[int]$row.ProcessId
+  $live=$liveByPid[$pidValue]
+  [pscustomobject]@{
+    pid=$pidValue
+    parentPid=[int]$row.ParentProcessId
+    createdAtMs=if($row.CreationDate){([DateTimeOffset]$row.CreationDate).ToUnixTimeMilliseconds()}else{0}
+    executablePath=if($row.ExecutablePath){[string]$row.ExecutablePath}else{''}
+    commandLine=if($row.CommandLine){[string]$row.CommandLine}else{''}
+    modules=if($modulesByPid.ContainsKey($pidValue)){@($modulesByPid[$pidValue])}else{@()}
+    mainWindowHandle=if($null-ne$live){[int64]$live.MainWindowHandle}else{0}
+  }
+})
+$stage.Stop();$serializationMs=$stage.ElapsedMilliseconds
+$total.Stop()
+[pscustomobject]@{
+  queryCompleted=$true
+  moduleAuditComplete=$true
+  moduleAuditScope='owned-processes-plus-exact-rename-round-trip'
+  stageTimings=[pscustomobject]@{cimMs=$cimMs;ownedWindowMs=$windowMs;ownedModuleMs=$moduleMs;serializationMs=$serializationMs;totalMs=$total.ElapsedMilliseconds}
+  processCount=$records.Count
+  ownedProcessCount=$owned.Count
+  processes=$records
+}|ConvertTo-Json -Compress -Depth 7
+`;
+}
+
+function validateAuditResult(value) {
+  if (!value || value.queryCompleted !== true || value.moduleAuditComplete !== true
+    || value.moduleAuditScope !== "owned-processes-plus-exact-rename-round-trip"
+    || !Array.isArray(value.processes) || !value.stageTimings
+    || !Number.isInteger(value.processCount) || value.processCount !== value.processes.length
+    || !Number.isInteger(value.ownedProcessCount) || value.ownedProcessCount < 1) {
+    fail("process_audit_incomplete", "Bounded Windows process audit returned incomplete evidence");
+  }
+  return value;
+}
+
+async function runBoundedWindowsProcessAudit(options = {}) {
+  const phase = typeof options.phase === "string" && options.phase.trim() ? options.phase.trim() : "process-audit";
+  const ownedExecutableRoots = stringArray(options.ownedExecutableRoots, "ownedExecutableRoots");
+  const preservedCommandMarkers = stringArray(options.preservedCommandMarkers, "preservedCommandMarkers");
+  const requiredModulePaths = stringArray(options.requiredModulePaths, "requiredModulePaths");
+  const timeoutMs = boundedInteger(options.timeoutMs, DEFAULT_TIMEOUT_MS, {
+    minimum: 1_000, maximum: 60_000, label: "timeoutMs",
+  });
+  const contract = { ownedExecutableRoots, preservedCommandMarkers, requiredModulePaths };
+  const env = {
+    ...(options.env ?? process.env),
+    ZHILUOPAN_PROCESS_AUDIT_CONTRACT_B64: Buffer.from(JSON.stringify(contract), "utf8").toString("base64"),
+  };
+  const script = processAuditPowerShellScript();
+  const encoded = Buffer.from(script, "utf16le").toString("base64");
+  const runner = options.runCommand ?? runBoundedCommand;
+  let result;
+  try {
+    result = await runner(options.powershellExecutable ?? "powershell.exe", [
+      "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded,
+    ], { timeoutMs, maxOutputBytes: options.maxOutputBytes, env });
+  } catch (error) {
+    options.onEvidence?.(Object.freeze({ type: "windows-process-audit", phase, result: "FAIL_CLOSED", code: typeof error?.code === "string" ? error.code : "UNKNOWN" }));
+    throw error;
+  }
+  if (result.timedOut) {
+    options.onEvidence?.(Object.freeze({ type: "windows-process-audit", phase, result: "FAIL_CLOSED", code: "ETIMEDOUT", timeoutMs, processId: result.processId, elapsedMs: result.elapsedMs }));
+    fail("ETIMEDOUT", "Bounded Windows process audit exceeded its deadline", {
+      phase, timeoutMs, processId: result.processId, processStartedAt: result.processStartedAt,
+      elapsedMs: result.elapsedMs, stdoutBytes: result.stdoutBytes, stderrBytes: result.stderrBytes,
+    });
+  }
+  if (result.outputExceeded) {
+    options.onEvidence?.(Object.freeze({ type: "windows-process-audit", phase, result: "FAIL_CLOSED", code: "ENOBUFS", processId: result.processId, elapsedMs: result.elapsedMs }));
+    fail("ENOBUFS", "Bounded Windows process audit exceeded its output limit", {
+      phase, processId: result.processId, elapsedMs: result.elapsedMs,
+    });
+  }
+  if (result.status !== 0) {
+    options.onEvidence?.(Object.freeze({ type: "windows-process-audit", phase, result: "FAIL_CLOSED", code: "PROCESS_AUDIT_EXIT", processId: result.processId, elapsedMs: result.elapsedMs }));
+    fail("PROCESS_AUDIT_EXIT", "Bounded Windows process audit exited unsuccessfully", {
+      phase, status: result.status, signal: result.signal, processId: result.processId, elapsedMs: result.elapsedMs,
+    });
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(result.stdout);
+  } catch {
+    fail("PROCESS_AUDIT_OUTPUT_INVALID", "Bounded Windows process audit returned invalid JSON", {
+      phase, processId: result.processId, stdoutBytes: result.stdoutBytes, stderrBytes: result.stderrBytes,
+    });
+  }
+  const value = validateAuditResult(parsed);
+  options.onEvidence?.(Object.freeze({
+    type: "windows-process-audit", phase, result: "PASS", code: null,
+    processId: result.processId, elapsedMs: result.elapsedMs,
+    processCount: value.processCount, ownedProcessCount: value.ownedProcessCount,
+    moduleAuditScope: value.moduleAuditScope,
+    stageTimings: Object.freeze({ ...value.stageTimings }),
+  }));
+  return value;
+}
+
+function createWindowsProcessAuditAdapter(options = {}) {
+  const defaults = Object.freeze({ ...options });
+  return async input => runBoundedWindowsProcessAudit({
+    ...defaults,
+    phase: typeof input?.phase === "string" && input.phase.trim()
+      ? input.phase.trim()
+      : defaults.phase,
+  });
+}
+
+module.exports = {
+  WindowsProcessAuditError,
+  createWindowsProcessAuditAdapter,
+  runBoundedCommand,
+  runBoundedWindowsProcessAudit,
+  processAuditPowerShellScript,
+  validateAuditResult,
+};
