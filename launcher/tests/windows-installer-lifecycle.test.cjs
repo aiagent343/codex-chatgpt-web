@@ -61,6 +61,121 @@ test("tracked installer waits for exact descendants after the root exits", async
   assert.equal(evidence.filter(value => value.type === "installer-settled").length, 1);
 });
 
+test("tracked installer captures exact root identity immediately after its only dispatch", async () => {
+  let clock = 0;
+  let captureCount = 0;
+  let auditCount = 0;
+  let spawnCount = 0;
+  const order = [];
+  const evidence = [];
+  const child = childProcess();
+  const result = await runTrackedWindowsInstaller({
+    installerPath: INSTALLER,
+    args: ["/S"],
+    timeoutMs: 100,
+    terminationTimeoutMs: 40,
+    pollMs: 10,
+    stableAbsentSamples: 2,
+    now: () => clock,
+    sleep: async delay => { clock += delay; },
+    spawnImpl: () => { spawnCount += 1; return child; },
+    captureRootIdentity: async input => {
+      captureCount += 1;
+      order.push(`capture:${input.phase}:${input.rootPid}`);
+      return {
+        queryCompleted: true,
+        auditScope: "installer-root-identity-only",
+        requestedPid: 40,
+        present: true,
+        process: row(40, 4, 100, INSTALLER),
+      };
+    },
+    auditProcesses: async () => {
+      auditCount += 1;
+      order.push(`audit:${auditCount}`);
+      if (auditCount === 1) {
+        child.emit("close", 0, null);
+        return { queryCompleted: true, processes: [
+          row(40, 4, 100, INSTALLER), row(41, 40, 101),
+        ] };
+      }
+      return { queryCompleted: true, processes: [] };
+    },
+    terminateIdentities: async () => { throw new Error("must not terminate"); },
+    onEvidence: value => evidence.push(value),
+  });
+  assert.equal(spawnCount, 1);
+  assert.equal(captureCount, 1);
+  assert.deepEqual(order.slice(0, 2), ["capture:installer-root-identity:40", "audit:1"]);
+  assert.equal(result.installerIdentity.pid, 40);
+  assert.equal(result.installerIdentity.createdAtMs, 100);
+  assert.deepEqual(result.trackedIdentities.map(value => value.pid), [40, 41]);
+  assert.equal(evidence.filter(value => value.type === "installer-dispatched").length, 1);
+  assert.equal(evidence.filter(value => value.type === "installer-root-identity-captured").length, 1);
+});
+
+test("root capture timeout fails closed after one dispatch and before broad lifecycle sampling", async () => {
+  let spawnCount = 0;
+  let auditCount = 0;
+  const child = childProcess();
+  await assert.rejects(runTrackedWindowsInstaller({
+    installerPath: INSTALLER,
+    args: ["/S"],
+    timeoutMs: 100,
+    terminationTimeoutMs: 40,
+    pollMs: 10,
+    spawnImpl: () => { spawnCount += 1; return child; },
+    captureRootIdentity: async () => {
+      const error = new Error("private");
+      error.code = "ETIMEDOUT";
+      error.details = { elapsedMs: 10_001, timeoutMs: 10_000 };
+      throw error;
+    },
+    auditProcesses: async () => { auditCount += 1; return { queryCompleted: true, processes: [] }; },
+    terminateIdentities: async () => ({ terminated: true }),
+  }), error => {
+    const safe = safeInstallerLifecycleError(error);
+    assert.equal(safe.code, "installer_process_audit_failed");
+    assert.equal(safe.details.dispatchCount, 1);
+    assert.equal(safe.details.auditPhase, "installer-root-identity");
+    assert.equal(safe.details.adapterCode, "ETIMEDOUT");
+    assert.equal(safe.details.adapterElapsedMs, 10_001);
+    assert.equal(safe.details.adapterTimeoutMs, 10_000);
+    assert.equal(JSON.stringify(safe).includes("private"), false);
+    return true;
+  });
+  assert.equal(spawnCount, 1);
+  assert.equal(auditCount, 0);
+});
+
+test("root capture rejects PID reuse or executable mismatch without a second dispatch", async () => {
+  let spawnCount = 0;
+  for (const process of [
+    row(41, 4, 100, INSTALLER),
+    row(40, 4, 100, "C:\\Windows\\other.exe"),
+  ]) {
+    const child = childProcess();
+    await assert.rejects(runTrackedWindowsInstaller({
+      installerPath: INSTALLER,
+      args: ["/S"],
+      timeoutMs: 100,
+      terminationTimeoutMs: 40,
+      pollMs: 10,
+      spawnImpl: () => { spawnCount += 1; return child; },
+      captureRootIdentity: async () => ({
+        queryCompleted: true,
+        auditScope: "installer-root-identity-only",
+        requestedPid: 40,
+        present: true,
+        process,
+      }),
+      auditProcesses: async () => ({ queryCompleted: true, processes: [] }),
+      terminateIdentities: async () => ({ terminated: true }),
+    }), error => error.code === "installer_identity_unproved" && error.details.dispatchCount === 1);
+  }
+  assert.equal(spawnCount, 2);
+});
+
 test("tracked installer remains bounded beyond four identity-only lifecycle samples", async () => {
   let clock = 0;
   let spawnCount = 0;

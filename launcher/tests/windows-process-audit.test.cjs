@@ -3,10 +3,13 @@ const { spawn } = require("node:child_process");
 const { test } = require("node:test");
 const {
   createWindowsInstallerLifecycleAuditAdapter,
+  createWindowsInstallerRootIdentityCaptureAdapter,
   createWindowsProcessAuditAdapter,
   processIdentityAuditPowerShellScript,
+  processRootIdentityAuditPowerShellScript,
   runBoundedCommand,
   runBoundedWindowsProcessIdentityAudit,
+  runBoundedWindowsProcessRootIdentityAudit,
   runBoundedWindowsProcessAudit,
   processAuditPowerShellScript,
   terminateExactProcessIdentities,
@@ -113,6 +116,16 @@ test("installer lifecycle audit script reads only process identity fields and ne
   assert.doesNotMatch(script, /ZHILUOPAN_PROCESS_AUDIT_CONTRACT_B64/);
 });
 
+test("installer root identity script targets one PID without broad process or module inspection", () => {
+  const script = processRootIdentityAuditPowerShellScript();
+  assert.match(script, /ZHILUOPAN_INSTALLER_ROOT_PID/);
+  assert.match(script, /-Filter "ProcessId = \$rootPid"/);
+  assert.match(script, /auditScope='installer-root-identity-only'/);
+  assert.doesNotMatch(script, /Get-Process/);
+  assert.doesNotMatch(script, /\.Modules/);
+  assert.doesNotMatch(script, /CommandLine/);
+});
+
 test("bounded installer lifecycle audit emits identity-only evidence", async () => {
   const evidence = [];
   const value = await runBoundedWindowsProcessIdentityAudit({
@@ -136,6 +149,121 @@ test("bounded installer lifecycle audit emits identity-only evidence", async () 
     processCount: 2, auditScope: "process-identity-only",
     stageTimings: identityAuditValue().stageTimings,
   }]);
+});
+
+test("measured 5.819 second PowerShell 5.1 identity audit fits the evidence-backed default deadline", async () => {
+  let receivedTimeout = null;
+  const evidence = [];
+  const value = await runBoundedWindowsProcessIdentityAudit({
+    phase: "frozen-ps51-5819ms-reproduction",
+    onEvidence: item => evidence.push(item),
+    runCommand: async (_command, _args, options) => {
+      receivedTimeout = options.timeoutMs;
+      return {
+        stdout: JSON.stringify(identityAuditValue()), stderr: "", stdoutBytes: 1, stderrBytes: 0,
+        status: 0, signal: null, timedOut: false, outputExceeded: false,
+        processId: 46, processStartedAt: "2026-09-08T00:00:00.000Z", elapsedMs: 5_819,
+      };
+    },
+  });
+  assert.equal(receivedTimeout, 15_000);
+  assert.equal(value.auditScope, "process-identity-only");
+  assert.equal(evidence[0].elapsedMs, 5_819);
+  assert.equal(evidence[0].stageTimings.totalMs, 3);
+});
+
+test("default identity deadline still fails closed at the measured hard bound", async () => {
+  const evidence = [];
+  await assert.rejects(runBoundedWindowsProcessIdentityAudit({
+    phase: "hung-ps51-audit",
+    onEvidence: item => evidence.push(item),
+    runCommand: async (_command, _args, options) => ({
+      stdout: "partial secret", stderr: "private", stdoutBytes: 14, stderrBytes: 7,
+      status: 1, signal: null, timedOut: true, outputExceeded: false,
+      processId: 46, processStartedAt: "2026-09-08T00:00:00.000Z",
+      elapsedMs: options.timeoutMs + 1,
+    }),
+  }), error => error.code === "ETIMEDOUT" && error.details.timeoutMs === 15_000
+    && error.details.elapsedMs === 15_001 && JSON.stringify(error).includes("secret") === false);
+  assert.equal(evidence[0].timeoutMs, 15_000);
+  assert.equal(evidence[0].code, "ETIMEDOUT");
+});
+
+test("installer root identity capture is PID-scoped, bounded, and emits stage timings", async () => {
+  const evidence = [];
+  let contract;
+  const adapter = createWindowsInstallerRootIdentityCaptureAdapter({
+    timeoutMs: 10_000,
+    onEvidence: item => evidence.push(item),
+    runCommand: async (_command, args, options) => {
+      contract = {
+        rootPid: options.env.ZHILUOPAN_INSTALLER_ROOT_PID,
+        script: Buffer.from(args.at(-1), "base64").toString("utf16le"),
+        timeoutMs: options.timeoutMs,
+      };
+      return {
+        stdout: JSON.stringify({
+          queryCompleted: true,
+          auditScope: "installer-root-identity-only",
+          requestedPid: 40,
+          present: true,
+          stageTimings: { cimMs: 220, serializationMs: 1, totalMs: 221 },
+          process: identityAuditValue().processes[0],
+        }),
+        stderr: "", stdoutBytes: 1, stderrBytes: 0, status: 0, signal: null,
+        timedOut: false, outputExceeded: false, processId: 47,
+        processStartedAt: "2026-09-08T00:00:00.000Z", elapsedMs: 3_200,
+      };
+    },
+  });
+  const value = await adapter({ phase: "installer-root-identity", rootPid: 40 });
+  assert.deepEqual(contract, {
+    rootPid: "40", script: processRootIdentityAuditPowerShellScript(), timeoutMs: 10_000,
+  });
+  assert.equal(value.process.createdAtMs, 100);
+  assert.deepEqual(evidence, [{
+    type: "windows-installer-root-identity-audit", phase: "installer-root-identity",
+    result: "PASS", code: null, rootPid: 40, present: true, processId: 47,
+    elapsedMs: 3_200, timeoutMs: 10_000,
+    stageTimings: { cimMs: 220, serializationMs: 1, totalMs: 221 },
+  }]);
+});
+
+test("installer root identity capture fails closed on timeout or mismatched PID", async () => {
+  await assert.rejects(runBoundedWindowsProcessRootIdentityAudit({
+    rootPid: 40,
+    runCommand: async () => ({
+      stdout: "partial secret", stderr: "private", stdoutBytes: 14, stderrBytes: 7,
+      status: 1, signal: null, timedOut: true, outputExceeded: false,
+      processId: 48, processStartedAt: "2026-09-08T00:00:00.000Z", elapsedMs: 10_001,
+    }),
+  }), error => error.code === "ETIMEDOUT" && error.details.timeoutMs === 10_000
+    && JSON.stringify(error).includes("secret") === false);
+  await assert.rejects(runBoundedWindowsProcessRootIdentityAudit({
+    rootPid: 40,
+    runCommand: async () => ({
+      stdout: JSON.stringify({
+        queryCompleted: true, auditScope: "installer-root-identity-only", requestedPid: 41,
+        present: true, stageTimings: { cimMs: 1, serializationMs: 1, totalMs: 2 },
+        process: identityAuditValue().processes[0],
+      }),
+      stderr: "", stdoutBytes: 1, stderrBytes: 0, status: 0, signal: null,
+      timedOut: false, outputExceeded: false, processId: 48,
+      processStartedAt: "2026-09-08T00:00:00.000Z", elapsedMs: 4,
+    }),
+  }), error => error.code === "process_identity_audit_incomplete");
+});
+
+test("identity audit rejects malformed per-stage timing evidence", async () => {
+  const malformed = identityAuditValue();
+  malformed.stageTimings = { cimMs: 4, serializationMs: 2, totalMs: 3 };
+  await assert.rejects(runBoundedWindowsProcessIdentityAudit({
+    runCommand: async () => ({
+      stdout: JSON.stringify(malformed), stderr: "", stdoutBytes: 1, stderrBytes: 0,
+      status: 0, signal: null, timedOut: false, outputExceeded: false,
+      processId: 49, processStartedAt: "2026-09-08T00:00:00.000Z", elapsedMs: 4,
+    }),
+  }), error => error.code === "process_identity_audit_incomplete");
 });
 
 test("installer lifecycle audit adapter preserves per-sample phases", async () => {

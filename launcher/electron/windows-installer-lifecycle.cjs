@@ -106,7 +106,7 @@ function safeInstallerLifecycleError(error) {
       rootIdentity: boundedIdentities(details.rootIdentity ? [details.rootIdentity] : [])[0] ?? null,
       trackedIdentities: boundedIdentities(details.trackedIdentities),
       liveIdentities: boundedIdentities(details.liveIdentities),
-      auditPhase: ["installer-running", "installer-timeout-settlement"].includes(details.auditPhase)
+      auditPhase: ["installer-root-identity", "installer-running", "installer-timeout-settlement"].includes(details.auditPhase)
         ? details.auditPhase : null,
       adapterCode: typeof details.adapterCode === "string"
         && /^[A-Z0-9_]{1,64}$/.test(details.adapterCode) ? details.adapterCode : null,
@@ -151,6 +151,8 @@ function updateTracked(context, rows) {
       if (context.tracked.has(key)) continue;
       if (record.pid === context.rootPid) {
         if (context.rootIdentity && context.rootIdentity.createdAtMs !== record.createdAtMs) continue;
+        if (typeof record.executableName !== "string"
+          || record.executableName.toLowerCase() !== context.installerName.toLowerCase()) continue;
         context.rootIdentity ??= safeIdentity(record);
         context.tracked.set(key, safeIdentity(record));
         changed = true;
@@ -166,6 +168,51 @@ function updateTracked(context, rows) {
   context.liveIdentities = [...context.tracked.values()]
     .filter(identity => byPid.get(identity.pid)?.createdAtMs === identity.createdAtMs)
     .map(safeIdentity);
+}
+
+async function captureRootIdentity(context, capture) {
+  let value;
+  try {
+    value = await capture(Object.freeze({
+      phase: "installer-root-identity",
+      readOnly: true,
+      rootPid: context.rootPid,
+    }));
+  } catch (error) {
+    const adapterCode = typeof error?.code === "string" && /^[A-Z0-9_]{1,64}$/.test(error.code)
+      ? error.code : "UNKNOWN";
+    const adapterElapsedMs = Number.isFinite(error?.details?.elapsedMs) && error.details.elapsedMs >= 0
+      ? error.details.elapsedMs : null;
+    const adapterTimeoutMs = Number.isInteger(error?.details?.timeoutMs) && error.details.timeoutMs >= 1
+      ? error.details.timeoutMs : null;
+    fail("installer_process_audit_failed", "Installer root identity audit adapter failed closed",
+      makeDetails(context, {
+        auditPhase: "installer-root-identity", adapterCode, adapterElapsedMs, adapterTimeoutMs,
+      }));
+  }
+  if (!value || value.queryCompleted !== true || value.auditScope !== "installer-root-identity-only"
+    || value.requestedPid !== context.rootPid || value.present !== true || !value.process) {
+    fail("installer_identity_unproved", "Installer root identity capture returned no exact identity",
+      makeDetails(context, { auditPhase: "installer-root-identity" }));
+  }
+  const rows = normalizeAudit({ queryCompleted: true, processes: [value.process] });
+  const root = rows[0];
+  if (root.pid !== context.rootPid || root.createdAtMs <= 0
+    || typeof root.executableName !== "string"
+    || root.executableName.toLowerCase() !== context.installerName.toLowerCase()) {
+    fail("installer_identity_unproved", "Installer root PID, creation time, and executable identity did not match",
+      makeDetails(context, { auditPhase: "installer-root-identity" }));
+  }
+  context.rootIdentity = safeIdentity(root);
+  context.tracked.set(identityKey(root), safeIdentity(root));
+  context.liveIdentities = [safeIdentity(root)];
+  emit(context.onEvidence, {
+    type: "installer-root-identity-captured",
+    pid: root.pid,
+    createdAtMs: root.createdAtMs,
+    executableName: root.executableName,
+    dispatchCount: 1,
+  });
 }
 
 async function auditTree(context, auditProcesses, phase) {
@@ -220,6 +267,7 @@ async function proveAbsentAfterTermination(context, auditProcesses, sleep, now) 
 
 async function runTrackedWindowsInstaller(options = {}) {
   if (typeof options.auditProcesses !== "function" || typeof options.terminateIdentities !== "function"
+    || (options.captureRootIdentity !== undefined && typeof options.captureRootIdentity !== "function")
     || (options.spawnImpl !== undefined && typeof options.spawnImpl !== "function")
     || (options.sleep !== undefined && typeof options.sleep !== "function")
     || (options.now !== undefined && typeof options.now !== "function")
@@ -297,6 +345,10 @@ async function runTrackedWindowsInstaller(options = {}) {
     context.exitCode = Number.isInteger(exitCode) ? exitCode : null;
     context.signal = typeof signal === "string" ? signal : null;
   });
+
+  if (options.captureRootIdentity) {
+    await captureRootIdentity(context, options.captureRootIdentity);
+  }
 
   const deadline = now() + timeoutMs;
   let stableAbsent = 0;

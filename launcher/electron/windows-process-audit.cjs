@@ -2,6 +2,8 @@ const { spawn } = require("node:child_process");
 const path = require("node:path");
 
 const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_IDENTITY_AUDIT_TIMEOUT_MS = 15_000;
+const DEFAULT_ROOT_IDENTITY_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 const MAX_PROCESS_ROWS = 16_384;
 const MAX_MODULES_PER_PROCESS = 512;
@@ -258,13 +260,62 @@ $total.Stop()
 `;
 }
 
+function processRootIdentityAuditPowerShellScript() {
+  return String.raw`
+$ErrorActionPreference='Stop'
+$rootPid=[int][Environment]::GetEnvironmentVariable('ZHILUOPAN_INSTALLER_ROOT_PID')
+if($rootPid-lt 1){throw 'Installer root PID was invalid'}
+$total=[Diagnostics.Stopwatch]::StartNew()
+$stage=[Diagnostics.Stopwatch]::StartNew()
+$rows=@(Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $rootPid" -Property ProcessId,ParentProcessId,CreationDate,ExecutablePath)
+$stage.Stop();$cimMs=$stage.ElapsedMilliseconds
+if($rows.Count-gt 1){throw 'Installer root PID query returned duplicate rows'}
+$stage.Restart()
+$record=$null
+if($rows.Count-eq 1){
+  $row=$rows[0]
+  $record=[pscustomobject]@{
+    pid=[int]$row.ProcessId
+    parentPid=[int]$row.ParentProcessId
+    createdAtMs=if($row.CreationDate){([DateTimeOffset]$row.CreationDate).ToUnixTimeMilliseconds()}else{0}
+    executablePath=if($row.ExecutablePath){[string]$row.ExecutablePath}else{''}
+  }
+}
+$stage.Stop();$serializationMs=$stage.ElapsedMilliseconds
+$total.Stop()
+[pscustomobject]@{
+  queryCompleted=$true
+  auditScope='installer-root-identity-only'
+  requestedPid=$rootPid
+  present=($null-ne$record)
+  stageTimings=[pscustomobject]@{cimMs=$cimMs;serializationMs=$serializationMs;totalMs=$total.ElapsedMilliseconds}
+  process=$record
+}|ConvertTo-Json -Compress -Depth 5
+`;
+}
+
+function validateIdentityStageTimings(value, label) {
+  if (!value || !Number.isFinite(value.cimMs) || value.cimMs < 0
+    || !Number.isFinite(value.serializationMs) || value.serializationMs < 0
+    || !Number.isFinite(value.totalMs) || value.totalMs < 0
+    || value.totalMs < value.cimMs || value.totalMs < value.serializationMs) {
+    fail("process_identity_audit_incomplete", `${label} returned invalid stage timing evidence`);
+  }
+  return Object.freeze({
+    cimMs: value.cimMs,
+    serializationMs: value.serializationMs,
+    totalMs: value.totalMs,
+  });
+}
+
 function validateProcessIdentityAuditResult(value) {
   if (!value || value.queryCompleted !== true || value.auditScope !== "process-identity-only"
     || !Array.isArray(value.processes) || !value.stageTimings
-    || !Number.isInteger(value.processCount) || value.processCount !== value.processes.length
-    || !Number.isFinite(value.stageTimings.totalMs) || value.stageTimings.totalMs < 0) {
+    || !Number.isInteger(value.processCount) || value.processCount !== value.processes.length) {
     fail("process_identity_audit_incomplete", "Installer lifecycle process identity audit returned incomplete evidence");
   }
+  const stageTimings = validateIdentityStageTimings(value.stageTimings,
+    "Installer lifecycle process identity audit");
   const pids = new Set();
   for (const [index, row] of value.processes.entries()) {
     if (!row || !Number.isInteger(row.pid) || row.pid < 1
@@ -275,14 +326,16 @@ function validateProcessIdentityAuditResult(value) {
     }
     pids.add(row.pid);
   }
-  return value;
+  return Object.freeze({ ...value, stageTimings, processes: Object.freeze(
+    value.processes.map(record => Object.freeze({ ...record }))
+  ) });
 }
 
 async function runBoundedWindowsProcessIdentityAudit(options = {}) {
   const phase = typeof options.phase === "string" && options.phase.trim()
     ? options.phase.trim() : "installer-lifecycle";
-  const timeoutMs = boundedInteger(options.timeoutMs, 5_000, {
-    minimum: 1_000, maximum: 15_000, label: "timeoutMs",
+  const timeoutMs = boundedInteger(options.timeoutMs, DEFAULT_IDENTITY_AUDIT_TIMEOUT_MS, {
+    minimum: 1_000, maximum: 60_000, label: "timeoutMs",
   });
   const runner = options.runCommand ?? runBoundedCommand;
   if (typeof runner !== "function") {
@@ -355,10 +408,114 @@ async function runBoundedWindowsProcessIdentityAudit(options = {}) {
   return value;
 }
 
+function validateProcessRootIdentityAuditResult(value, rootPid) {
+  if (!value || value.queryCompleted !== true || value.auditScope !== "installer-root-identity-only"
+    || value.requestedPid !== rootPid || typeof value.present !== "boolean" || !value.stageTimings) {
+    fail("process_identity_audit_incomplete", "Installer root identity audit returned incomplete evidence");
+  }
+  const stageTimings = validateIdentityStageTimings(value.stageTimings,
+    "Installer root identity audit");
+  if (value.present === false) {
+    if (value.process !== null) {
+      fail("process_identity_audit_incomplete", "Absent installer root identity included a process row");
+    }
+    return Object.freeze({ ...value, stageTimings, process: null });
+  }
+  const record = value.process;
+  if (!record || record.pid !== rootPid || !Number.isInteger(record.parentPid) || record.parentPid < 0
+    || !Number.isFinite(record.createdAtMs) || record.createdAtMs <= 0
+    || typeof record.executablePath !== "string") {
+    fail("process_identity_audit_incomplete", "Installer root identity row was invalid");
+  }
+  return Object.freeze({ ...value, stageTimings, process: Object.freeze({ ...record }) });
+}
+
+async function runBoundedWindowsProcessRootIdentityAudit(options = {}) {
+  const phase = typeof options.phase === "string" && options.phase.trim()
+    ? options.phase.trim() : "installer-root-identity";
+  const rootPid = boundedInteger(options.rootPid, undefined, {
+    minimum: 1, maximum: 0x7fffffff, label: "rootPid",
+  });
+  const timeoutMs = boundedInteger(options.timeoutMs, DEFAULT_ROOT_IDENTITY_TIMEOUT_MS, {
+    minimum: 1_000, maximum: 30_000, label: "timeoutMs",
+  });
+  const runner = options.runCommand ?? runBoundedCommand;
+  if (typeof runner !== "function") {
+    fail("invalid_process_audit_contract", "runCommand must be a function");
+  }
+  const script = processRootIdentityAuditPowerShellScript();
+  const encoded = Buffer.from(script, "utf16le").toString("base64");
+  const env = { ...(options.env ?? process.env), ZHILUOPAN_INSTALLER_ROOT_PID: String(rootPid) };
+  let result;
+  try {
+    result = await runner(options.powershellExecutable ?? "powershell.exe", [
+      "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded,
+    ], { timeoutMs, maxOutputBytes: options.maxOutputBytes, env });
+  } catch (error) {
+    options.onEvidence?.(Object.freeze({
+      type: "windows-installer-root-identity-audit", phase, result: "FAIL_CLOSED",
+      code: typeof error?.code === "string" ? error.code : "UNKNOWN",
+      rootPid, elapsedMs: Number.isFinite(error?.details?.elapsedMs) ? error.details.elapsedMs : null,
+      timeoutMs,
+    }));
+    throw error;
+  }
+  const failureDetails = {
+    phase, rootPid, timeoutMs,
+    processId: Number.isInteger(result?.processId) ? result.processId : null,
+    processStartedAt: typeof result?.processStartedAt === "string" ? result.processStartedAt : null,
+    elapsedMs: Number.isFinite(result?.elapsedMs) ? result.elapsedMs : null,
+    stdoutBytes: Number.isInteger(result?.stdoutBytes) ? result.stdoutBytes : null,
+    stderrBytes: Number.isInteger(result?.stderrBytes) ? result.stderrBytes : null,
+  };
+  if (result?.timedOut === true) {
+    options.onEvidence?.(Object.freeze({
+      type: "windows-installer-root-identity-audit", phase, result: "FAIL_CLOSED",
+      code: "ETIMEDOUT", rootPid, timeoutMs, processId: failureDetails.processId,
+      elapsedMs: failureDetails.elapsedMs,
+    }));
+    fail("ETIMEDOUT", "Installer root identity audit exceeded its deadline", failureDetails);
+  }
+  if (result?.outputExceeded === true) {
+    fail("ENOBUFS", "Installer root identity audit exceeded its output limit", failureDetails);
+  }
+  if (result?.status !== 0) {
+    fail("PROCESS_IDENTITY_AUDIT_EXIT", "Installer root identity audit exited unsuccessfully", {
+      ...failureDetails,
+      status: Number.isInteger(result?.status) ? result.status : null,
+      signal: typeof result?.signal === "string" ? result.signal : null,
+    });
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(result.stdout);
+  } catch {
+    fail("PROCESS_IDENTITY_AUDIT_OUTPUT_INVALID", "Installer root identity audit returned invalid JSON",
+      failureDetails);
+  }
+  const value = validateProcessRootIdentityAuditResult(parsed, rootPid);
+  options.onEvidence?.(Object.freeze({
+    type: "windows-installer-root-identity-audit", phase, result: "PASS", code: null,
+    rootPid, present: value.present, processId: failureDetails.processId,
+    elapsedMs: failureDetails.elapsedMs, timeoutMs, stageTimings: value.stageTimings,
+  }));
+  return value;
+}
+
 function createWindowsInstallerLifecycleAuditAdapter(options = {}) {
   const defaults = Object.freeze({ ...options });
   return async input => runBoundedWindowsProcessIdentityAudit({
     ...defaults,
+    phase: typeof input?.phase === "string" && input.phase.trim()
+      ? input.phase.trim() : defaults.phase,
+  });
+}
+
+function createWindowsInstallerRootIdentityCaptureAdapter(options = {}) {
+  const defaults = Object.freeze({ ...options });
+  return async input => runBoundedWindowsProcessRootIdentityAudit({
+    ...defaults,
+    rootPid: input?.rootPid,
     phase: typeof input?.phase === "string" && input.phase.trim()
       ? input.phase.trim() : defaults.phase,
   });
@@ -590,13 +747,17 @@ async function terminateExactProcessIdentities(identities, options = {}) {
 module.exports = {
   WindowsProcessAuditError,
   createWindowsInstallerLifecycleAuditAdapter,
+  createWindowsInstallerRootIdentityCaptureAdapter,
   createWindowsProcessAuditAdapter,
   processIdentityAuditPowerShellScript,
+  processRootIdentityAuditPowerShellScript,
   runBoundedCommand,
   runBoundedWindowsProcessIdentityAudit,
+  runBoundedWindowsProcessRootIdentityAudit,
   runBoundedWindowsProcessAudit,
   terminateExactProcessIdentities,
   processAuditPowerShellScript,
   validateAuditResult,
   validateProcessIdentityAuditResult,
+  validateProcessRootIdentityAuditResult,
 };
