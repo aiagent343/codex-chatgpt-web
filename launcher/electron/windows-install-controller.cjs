@@ -1,6 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { verifyInstalledPayload } = require("./install-integrity.cjs");
+const { safeInstallerLifecycleError } = require("./windows-installer-lifecycle.cjs");
 
 const ZERO_GATES = Object.freeze([
   "activeTurns",
@@ -370,6 +371,8 @@ function safeStoredModelCatalogWarmupDetails(value) {
 }
 
 function safeControllerErrorEvidence(error) {
+  const installerLifecycle = safeInstallerLifecycleError(error);
+  if (installerLifecycle.code !== "installer_adapter_error") return installerLifecycle;
   if (error instanceof WindowsInstallControllerError) {
     const processAuditDetails = error?.details;
     const boundedProcessAuditDetails = ["read_only_process_audit_failed", "read_only_process_audit_timeout"]
@@ -384,12 +387,26 @@ function safeControllerErrorEvidence(error) {
           && /^[A-Z0-9_]+$/.test(processAuditDetails.lastCode)
           ? processAuditDetails.lastCode : null,
       }) : null;
+    const rollbackDetails = error.code === "rollback_registry_restore_failed"
+      || error.code === "rollback_runtime_start_failed" ? Object.freeze({
+        phase: error.code === "rollback_registry_restore_failed"
+          ? "rollback-registry" : "rollback-runtime-start",
+        adapterCode: typeof processAuditDetails?.adapterCode === "string"
+          && /^[a-z0-9_]+$/.test(processAuditDetails.adapterCode)
+          ? processAuditDetails.adapterCode : null,
+        restored: typeof processAuditDetails?.restored === "boolean"
+          ? processAuditDetails.restored : null,
+        writeCount: Number.isInteger(processAuditDetails?.writeCount)
+          && processAuditDetails.writeCount >= 0 && processAuditDetails.writeCount <= 1
+          ? processAuditDetails.writeCount : null,
+      }) : null;
     return Object.freeze({
       name: "WindowsInstallControllerError",
       code: typeof error.code === "string" && /^[a-z0-9_]+$/.test(error.code)
         ? error.code : "install_controller_error",
       details: error.code === "model_catalog_warmup_failed"
-        ? safeStoredModelCatalogWarmupDetails(error.details) : boundedProcessAuditDetails,
+        ? safeStoredModelCatalogWarmupDetails(error.details)
+        : (rollbackDetails ?? boundedProcessAuditDetails),
     });
   }
   return Object.freeze({ name: "Error", code: "adapter_error", details: null });
@@ -473,6 +490,14 @@ function validateContract(input) {
   if (input.onReadOnlyProcessAuditEvidence !== undefined
     && typeof input.onReadOnlyProcessAuditEvidence !== "function") {
     fail("invalid_install_contract", "onReadOnlyProcessAuditEvidence must be a function");
+  }
+  const rollbackRegistryPair = [
+    input.adapters?.restoreRollbackRegistry,
+    input.adapters?.startRollbackRuntime,
+  ];
+  if (rollbackRegistryPair.filter(value => typeof value === "function").length === 1) {
+    fail("invalid_install_contract",
+      "adapters.restoreRollbackRegistry and adapters.startRollbackRuntime must be supplied together");
   }
   return Object.freeze({ ...input, expectedIdentity: Object.freeze({ ...expectedIdentity }) });
 }
@@ -644,7 +669,21 @@ async function runWindowsInstallTransaction(rawInput) {
     if (!installer || installer.exitCode !== 0) {
       fail("installer_failed", `Silent installer exited with ${installer?.exitCode ?? "unknown"}`);
     }
-    transition(history, "INSTALLER_SETTLED", { exitCode: installer.exitCode }, notify);
+    if (installer.lifecycleTracked !== true || installer.exactIdentityProved !== true
+      || installer.treeSettled !== true || installer.dispatchCount !== 1
+      || !Number.isInteger(installer.auditSamples) || installer.auditSamples < 2
+      || !Number.isInteger(installer.installerIdentity?.pid) || installer.installerIdentity.pid < 1
+      || !Number.isFinite(installer.installerIdentity?.createdAtMs)
+      || installer.installerIdentity.createdAtMs < 0) {
+      fail("installer_lifecycle_unproved",
+        "Silent installer exit was not bound to an exact, settled process tree");
+    }
+    transition(history, "INSTALLER_SETTLED", {
+      exitCode: installer.exitCode,
+      exactIdentityProved: true,
+      treeSettled: true,
+      auditSamples: installer.auditSamples,
+    }, notify);
 
     transition(history, "STAGING_MATERIALIZING", null, notify);
     const materialized = await adapters.materializeCandidate({
@@ -706,9 +745,10 @@ async function runWindowsInstallTransaction(rawInput) {
   } catch (error) {
     failure = error;
     if (installerStarted) {
+      const safeFailure = safeControllerErrorEvidence(error);
       transition(history, "ROLLBACK_REQUIRED", {
-        code: error?.code ?? "install_failed",
-        message: error instanceof Error ? error.message : String(error),
+        code: safeFailure.code,
+        details: safeFailure.details,
       }, notify);
       try {
         await adapters.stopNewRuntime();
@@ -720,6 +760,48 @@ async function runWindowsInstallTransaction(rawInput) {
       try {
         await adapters.rollback({ operationIdentity: input.operationIdentity });
         transition(history, "ROLLBACK_APPLIED", null, notify);
+        if (typeof adapters.restoreRollbackRegistry === "function") {
+          transition(history, "ROLLBACK_REGISTRY_RESTORING", null, notify);
+          let registry;
+          try {
+            registry = await adapters.restoreRollbackRegistry({
+              operationIdentity: input.operationIdentity,
+            });
+          } catch (registryError) {
+            fail("rollback_registry_restore_failed", "Rollback uninstall registry restoration failed closed", {
+              adapterCode: typeof registryError?.code === "string"
+                && /^[a-z0-9_]+$/.test(registryError.code) ? registryError.code : "registry_adapter_error",
+              restored: false,
+              writeCount: Number.isInteger(registryError?.details?.writeCount)
+                ? registryError.details.writeCount : null,
+            });
+          }
+          if (!registry || registry.restored !== true
+            || !Number.isInteger(registry.writeCount) || ![0, 1].includes(registry.writeCount)) {
+            fail("rollback_registry_restore_failed", "Rollback uninstall registry restoration was not proved", {
+              adapterCode: "registry_restore_unproved",
+              restored: registry?.restored === true,
+              writeCount: Number.isInteger(registry?.writeCount) ? registry.writeCount : null,
+            });
+          }
+          transition(history, "ROLLBACK_REGISTRY_RESTORED", {
+            restored: true,
+            writeCount: registry.writeCount,
+          }, notify);
+          transition(history, "ROLLBACK_RUNTIME_STARTING", null, notify);
+          try {
+            await adapters.startRollbackRuntime({
+              hidden: true,
+              operationIdentity: input.operationIdentity,
+            });
+          } catch (startError) {
+            fail("rollback_runtime_start_failed", "Rollback runtime could not be started", {
+              adapterCode: typeof startError?.code === "string"
+                && /^[a-z0-9_]+$/.test(startError.code) ? startError.code : "runtime_start_adapter_error",
+            });
+          }
+          transition(history, "ROLLBACK_RUNTIME_STARTED", null, notify);
+        }
         transition(history, "ROLLBACK_MODEL_CATALOG_WARMUP_REQUESTING", null, notify);
         const rollbackCatalogWarmup = await warmModelCatalog("rollback");
         transition(history, "ROLLBACK_MODEL_CATALOG_WARMUP_VERIFIED", rollbackCatalogWarmup, notify);
@@ -731,9 +813,10 @@ async function runWindowsInstallTransaction(rawInput) {
         transition(history, "ROLLBACK_FAILED", safeControllerErrorEvidence(rollbackError), notify);
       }
     } else if (runtimeDrainStarted) {
+      const safeFailure = safeControllerErrorEvidence(error);
       transition(history, "PREVIOUS_RUNTIME_RESTORE_REQUIRED", {
-        code: error?.code ?? "install_failed",
-        message: error instanceof Error ? error.message : String(error),
+        code: safeFailure.code,
+        details: safeFailure.details,
       }, notify);
       try {
         await adapters.restorePreviousRuntime({ hidden: true });

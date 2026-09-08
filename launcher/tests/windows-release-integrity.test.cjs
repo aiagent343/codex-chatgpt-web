@@ -1,5 +1,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 
 const {
   WindowsReleaseIntegrityError,
@@ -7,10 +11,35 @@ const {
   assertFormalInvariantUnchanged,
   assertFormalSnapshotHealthy,
   assertVerifiedFormalRecoveryEvidence,
+  ensureFormalUninstallRegistryBinding,
   parseUninstallRegistry,
   planWindowsFreshGate,
   safeWindowsReleaseIntegrityError,
 } = require("../electron/windows-release-integrity.cjs");
+
+function registryFixture() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zhiluopan-registry-recovery-"));
+  const executablePath = path.join(root, "Codex Web GPT.exe");
+  const uninstallerPath = path.join(root, "Uninstall Codex Web GPT.exe");
+  fs.writeFileSync(executablePath, "runtime");
+  fs.writeFileSync(uninstallerPath, "verified-uninstaller");
+  return {
+    root,
+    executablePath,
+    uninstallerPath,
+    uninstallerSha256: crypto.createHash("sha256").update("verified-uninstaller").digest("hex").toUpperCase(),
+  };
+}
+
+function expectedRegistry(files) {
+  return {
+    present: true,
+    displayName: "智罗盘AI",
+    displayIcon: `${files.executablePath},0`,
+    uninstallString: `"${files.uninstallerPath}" /currentuser`,
+    quietUninstallString: `"${files.uninstallerPath}" /currentuser /S`,
+  };
+}
 
 function formal(overrides = {}) {
   return {
@@ -276,5 +305,148 @@ test("release-integrity diagnostics redact raw errors, registry values, paths, a
   const serialized = JSON.stringify(safe);
   for (const secret of ["Bearer", "token=", "cookie=", "C:\\\\secret", "do not retain"]) {
     assert.doesNotMatch(serialized, new RegExp(secret.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i"));
+  }
+});
+
+test("missing rollback uninstall registry is written once and verified against exact restored bytes", async () => {
+  const files = registryFixture();
+  let registry = { present: false };
+  let writes = 0;
+  try {
+    const result = await ensureFormalUninstallRegistryBinding({
+      installRoot: files.root,
+      displayName: "智罗盘AI",
+      expectedUninstallerSha256: files.uninstallerSha256,
+      readRegistry: async () => registry,
+      writeRegistry: async expected => {
+        writes += 1;
+        registry = { present: true, ...expected };
+        return { written: true };
+      },
+    });
+    assert.deepEqual(result, {
+      restored: true,
+      writeCount: 1,
+      uninstallerSha256: files.uninstallerSha256,
+    });
+    assert.equal(writes, 1);
+    assert.deepEqual(registry, expectedRegistry(files));
+  } finally {
+    fs.rmSync(files.root, { recursive: true, force: true });
+  }
+});
+
+test("exact rollback uninstall registry is idempotent and performs no write", async () => {
+  const files = registryFixture();
+  let writes = 0;
+  try {
+    const result = await ensureFormalUninstallRegistryBinding({
+      installRoot: files.root,
+      displayName: "智罗盘AI",
+      expectedUninstallerSha256: files.uninstallerSha256,
+      readRegistry: async () => expectedRegistry(files),
+      writeRegistry: async () => { writes += 1; return { written: true }; },
+    });
+    assert.equal(result.restored, true);
+    assert.equal(result.writeCount, 0);
+    assert.equal(writes, 0);
+  } finally {
+    fs.rmSync(files.root, { recursive: true, force: true });
+  }
+});
+
+test("redirected rollback uninstall registry is rebound once", async () => {
+  const files = registryFixture();
+  let registry = { ...expectedRegistry(files), uninstallString: "C:\\capture\\uninstall.exe /S" };
+  let writes = 0;
+  try {
+    const result = await ensureFormalUninstallRegistryBinding({
+      installRoot: files.root,
+      displayName: "智罗盘AI",
+      expectedUninstallerSha256: files.uninstallerSha256,
+      readRegistry: async () => registry,
+      writeRegistry: async expected => {
+        writes += 1;
+        registry = { present: true, ...expected };
+        return { written: true };
+      },
+    });
+    assert.equal(result.writeCount, 1);
+    assert.equal(writes, 1);
+    assert.deepEqual(registry, expectedRegistry(files));
+  } finally {
+    fs.rmSync(files.root, { recursive: true, force: true });
+  }
+});
+
+test("rollback registry recovery rejects wrong uninstaller bytes and links before any write", async () => {
+  const files = registryFixture();
+  let writes = 0;
+  try {
+    await assert.rejects(ensureFormalUninstallRegistryBinding({
+      installRoot: files.root,
+      displayName: "智罗盘AI",
+      expectedUninstallerSha256: "A".repeat(64),
+      readRegistry: async () => ({ present: false }),
+      writeRegistry: async () => { writes += 1; return { written: true }; },
+    }), error => error.code === "formal_uninstaller_hash_mismatch");
+    assert.equal(writes, 0);
+
+    const linkedIo = {
+      ...fs,
+      lstatSync: value => value === files.uninstallerPath
+        ? { isDirectory: () => false, isFile: () => true, isSymbolicLink: () => true }
+        : fs.lstatSync(value),
+    };
+    await assert.rejects(ensureFormalUninstallRegistryBinding({
+      installRoot: files.root,
+      displayName: "智罗盘AI",
+      expectedUninstallerSha256: files.uninstallerSha256,
+      readRegistry: async () => ({ present: false }),
+      writeRegistry: async () => { writes += 1; return { written: true }; },
+      io: linkedIo,
+    }), error => error.code === "formal_registry_file_invalid");
+    assert.equal(writes, 0);
+  } finally {
+    fs.rmSync(files.root, { recursive: true, force: true });
+  }
+});
+
+test("rollback registry recovery rejects a relative path escape before reading or writing registry", async () => {
+  const files = registryFixture();
+  let registryCalls = 0;
+  try {
+    await assert.rejects(ensureFormalUninstallRegistryBinding({
+      installRoot: files.root,
+      displayName: "智罗盘AI",
+      uninstallerRelativePath: "..\\outside.exe",
+      expectedUninstallerSha256: files.uninstallerSha256,
+      readRegistry: async () => { registryCalls += 1; return { present: false }; },
+      writeRegistry: async () => { registryCalls += 1; return { written: true }; },
+    }), error => error.code === "formal_registry_path_escape");
+    assert.equal(registryCalls, 0);
+  } finally {
+    fs.rmSync(files.root, { recursive: true, force: true });
+  }
+});
+
+test("rollback registry write that does not persist exact values fails closed", async () => {
+  const files = registryFixture();
+  let reads = 0;
+  try {
+    await assert.rejects(ensureFormalUninstallRegistryBinding({
+      installRoot: files.root,
+      displayName: "智罗盘AI",
+      expectedUninstallerSha256: files.uninstallerSha256,
+      readRegistry: async () => {
+        reads += 1;
+        return { present: false };
+      },
+      writeRegistry: async () => ({ written: true }),
+    }), error => error.code === "formal_registry_binding_mismatch"
+      && error.details.writeCount === 1);
+    assert.equal(reads, 2);
+  } finally {
+    fs.rmSync(files.root, { recursive: true, force: true });
   }
 });

@@ -16,6 +16,9 @@ const {
   prepareActivationReservation,
   verifyPreparedActivationReservation,
 } = require("../electron/windows-install-preparation.cjs");
+const {
+  WindowsInstallerLifecycleError,
+} = require("../electron/windows-installer-lifecycle.cjs");
 
 const MAIN = "C:\\Program Files\\ZhiluopanAI\\Codex Web GPT.exe";
 const BUN = "C:\\Users\\PC\\.codex-chatgpt-web\\versions\\2.0.3-win32-x64\\runtime\\bun.exe";
@@ -144,7 +147,19 @@ function controllerFixture(overrides = {}) {
     stopProcesses: async pids => { calls.push(`stop:${pids.join(",")}`); },
     waitForProcessExit: async () => { calls.push("wait"); return []; },
     claimOperationIdentity: async () => { calls.push("claim"); return true; },
-    runInstaller: async () => { calls.push("installer"); copyPayload(files, { omit: "d3dcompiler_47.dll" }); return { exitCode: 0 }; },
+    runInstaller: async () => {
+      calls.push("installer");
+      copyPayload(files, { omit: "d3dcompiler_47.dll" });
+      return {
+        exitCode: 0,
+        lifecycleTracked: true,
+        exactIdentityProved: true,
+        treeSettled: true,
+        dispatchCount: 1,
+        auditSamples: 2,
+        installerIdentity: { pid: 30, createdAtMs: 300 },
+      };
+    },
     materializeCandidate: async () => { calls.push("materialize"); materializePayload(files); return { ok: true }; },
     activateCandidate: async () => { calls.push("activate"); activatePayload(files); return { ok: true }; },
     startRuntime: async () => { calls.push("start"); },
@@ -986,6 +1001,147 @@ test("rollback model catalog warm-up failure remains rollback_failed and never r
     assert.equal(value.calls.filter(call => call === "installer").length, 1);
     assert.equal(value.calls.filter(call => call === "rollback").length, 1);
     assert.equal(value.calls.filter(call => call === "verify-rollback").length, 0);
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("installer lifecycle timeout evidence survives settlement without secrets or a second dispatch", async () => {
+  const secret = "Bearer installer-private-output";
+  const value = controllerFixture({ adapters: {
+    runInstaller: async () => {
+      value.calls.push("installer");
+      throw new WindowsInstallerLifecycleError("installer_exit_timeout", secret, {
+        installerName: "setup.exe",
+        timeoutMs: 180_000,
+        terminationTimeoutMs: 30_000,
+        dispatchCount: 1,
+        auditSamples: 19,
+        stableAbsentSamples: 2,
+        terminationAttempted: true,
+        terminationCompleted: true,
+        rootIdentity: { pid: 40, parentPid: 4, createdAtMs: 100, executableName: "setup.exe" },
+        trackedIdentities: [
+          { pid: 40, parentPid: 4, createdAtMs: 100, executableName: "setup.exe" },
+          { pid: 41, parentPid: 40, createdAtMs: 101, executableName: "old-uninstaller.exe" },
+        ],
+        authorization: secret,
+      });
+    },
+  } });
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "installer_exit_timeout");
+      assert.equal(error.details.installerDispatchCount, 1);
+      assert.equal(error.details.originalFailure, "installer_exit_timeout");
+      assert.equal(error.details.originalDetails.terminationCompleted, true);
+      assert.deepEqual(error.details.originalDetails.trackedIdentities.map(row => row.pid), [40, 41]);
+      assert.equal(JSON.stringify(error.details).includes(secret), false);
+      return true;
+    });
+    assert.equal(value.calls.filter(call => call === "installer").length, 1);
+    assert.equal(value.calls.filter(call => call === "rollback").length, 1);
+    assert.equal(value.calls.filter(call => call === "warm:rollback").length, 1);
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("a zero exit without exact installer tree evidence fails closed and rolls back once", async () => {
+  const value = controllerFixture({ adapters: {
+    runInstaller: async () => {
+      value.calls.push("installer");
+      return { exitCode: 0 };
+    },
+  } });
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "installer_lifecycle_unproved");
+      assert.equal(error.details.installerDispatchCount, 1);
+      return true;
+    });
+    assert.equal(value.calls.filter(call => call === "installer").length, 1);
+    assert.equal(value.calls.filter(call => call === "rollback").length, 1);
+    assert.equal(value.calls.filter(call => call === "warm:rollback").length, 1);
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("explicit rollback restores registry before starting and warming the restored runtime", async () => {
+  const value = controllerFixture({ adapters: {
+    runInstaller: async () => { value.calls.push("installer"); return { exitCode: 9 }; },
+    restoreRollbackRegistry: async () => {
+      value.calls.push("restore-registry");
+      return { restored: true, writeCount: 1 };
+    },
+    startRollbackRuntime: async input => {
+      value.calls.push("start-rollback");
+      assert.equal(input.hidden, true);
+    },
+  } });
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "installer_failed");
+      assert.equal(error.details.installerDispatchCount, 1);
+      return true;
+    });
+    assert.ok(value.calls.indexOf("rollback") < value.calls.indexOf("restore-registry"));
+    assert.ok(value.calls.indexOf("restore-registry") < value.calls.indexOf("start-rollback"));
+    assert.ok(value.calls.indexOf("start-rollback") < value.calls.indexOf("warm:rollback"));
+    assert.equal(value.calls.filter(call => call === "installer").length, 1);
+    const states = [];
+    value.input.onStateChange = state => states.push(state.state);
+    assert.equal(value.calls.filter(call => call === "restore-registry").length, 1);
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("rollback registry restoration failure stays explicit and blocks runtime start", async () => {
+  const secret = "C:\\private\\registry-secret";
+  const value = controllerFixture({ adapters: {
+    runInstaller: async () => { value.calls.push("installer"); return { exitCode: 9 }; },
+    restoreRollbackRegistry: async () => {
+      value.calls.push("restore-registry");
+      const error = new Error(secret);
+      error.code = "formal_registry_write_failed";
+      error.details = { writeCount: 1, rawRegistry: secret };
+      throw error;
+    },
+    startRollbackRuntime: async () => { value.calls.push("start-rollback"); },
+  } });
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "rollback_failed");
+      assert.equal(error.details.settlementFailure, "rollback_registry_restore_failed");
+      assert.deepEqual(error.details.settlementDetails, {
+        phase: "rollback-registry",
+        adapterCode: "formal_registry_write_failed",
+        restored: false,
+        writeCount: 1,
+      });
+      assert.equal(JSON.stringify(error.details).includes(secret), false);
+      return true;
+    });
+    assert.equal(value.calls.includes("start-rollback"), false);
+    assert.equal(value.calls.includes("warm:rollback"), false);
+    assert.equal(value.calls.filter(call => call === "installer").length, 1);
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("rollback registry and runtime adapters must be supplied as an atomic pair", async () => {
+  const value = controllerFixture({ adapters: {
+    restoreRollbackRegistry: async () => ({ restored: true, writeCount: 0 }),
+  } });
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "invalid_install_contract");
+      return true;
+    });
+    assert.deepEqual(value.calls, []);
   } finally {
     fs.rmSync(value.files.root, { recursive: true, force: true });
   }

@@ -6,6 +6,7 @@ const {
   runBoundedCommand,
   runBoundedWindowsProcessAudit,
   processAuditPowerShellScript,
+  terminateExactProcessIdentities,
 } = require("../electron/windows-process-audit.cjs");
 const { runWindowsInstallTransaction } = require("../electron/windows-install-controller.cjs");
 
@@ -158,6 +159,61 @@ test("bounded command terminates a timed-out Windows parent and descendant witho
   } finally {
     guard.kill();
   }
+});
+
+test("exact installer tree termination verifies PID creation time before every kill", async () => {
+  const live = new Map([[40, 100], [41, 101], [42, 102]]);
+  const killed = [];
+  const auditProcesses = async () => ({
+    queryCompleted: true,
+    processes: [...live].map(([pid, createdAtMs]) => ({ pid, parentPid: pid - 1, createdAtMs })),
+  });
+  const result = await terminateExactProcessIdentities([
+    { pid: 42, createdAtMs: 102 },
+    { pid: 41, createdAtMs: 101 },
+    { pid: 40, createdAtMs: 100 },
+  ], {
+    auditProcesses,
+    runCommand: async (_command, args) => {
+      const pid = Number(args[1]);
+      killed.push(pid);
+      live.delete(pid);
+      return { status: 0, timedOut: false, outputExceeded: false };
+    },
+  });
+  assert.deepEqual(killed, [42, 41, 40]);
+  assert.deepEqual(result, {
+    terminated: true,
+    requestedCount: 3,
+    killCount: 3,
+    alreadyAbsentCount: 0,
+    remainingCount: 0,
+  });
+});
+
+test("exact installer tree termination never kills a reused PID", async () => {
+  let commandCount = 0;
+  const result = await terminateExactProcessIdentities([{ pid: 40, createdAtMs: 100 }], {
+    auditProcesses: async () => ({
+      queryCompleted: true,
+      processes: [{ pid: 40, parentPid: 4, createdAtMs: 999 }],
+    }),
+    runCommand: async () => { commandCount += 1; return { status: 0 }; },
+  });
+  assert.equal(result.killCount, 0);
+  assert.equal(result.alreadyAbsentCount, 1);
+  assert.equal(commandCount, 0);
+});
+
+test("exact installer tree termination fails when a killed identity remains live", async () => {
+  await assert.rejects(terminateExactProcessIdentities([{ pid: 40, createdAtMs: 100 }], {
+    auditProcesses: async () => ({
+      queryCompleted: true,
+      processes: [{ pid: 40, parentPid: 4, createdAtMs: 100 }],
+    }),
+    runCommand: async () => ({ status: 0, timedOut: false, outputExceeded: false }),
+  }), error => error.code === "process_tree_termination_failed"
+    && error.details.remaining[0].pid === 40);
 });
 
 test("real Windows audit stays bounded and sees formal and dedicated browser ownership", async () => {

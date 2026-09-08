@@ -239,6 +239,133 @@ function queryUninstallRegistry(displayName, runner = spawnSync) {
   return parseUninstallRegistry(result.stdout, displayName);
 }
 
+function validateFormalRegistryFile(installRoot, relativePath, label, io = fs) {
+  const root = path.resolve(installRoot);
+  const absolutePath = path.resolve(root, ...requiredString(relativePath, label).split(/[\\/]/));
+  const relative = path.relative(root, absolutePath);
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
+    fail("formal_registry_path_escape", `${label} must stay below the formal install root`, {
+      phase: "rollback-registry",
+    });
+  }
+  let rootStat;
+  let fileStat;
+  try {
+    rootStat = io.lstatSync(root);
+    fileStat = io.lstatSync(absolutePath);
+  } catch {
+    fail("formal_registry_file_missing", `${label} is missing`, { phase: "rollback-registry" });
+  }
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()
+    || !fileStat.isFile() || fileStat.isSymbolicLink()) {
+    fail("formal_registry_file_invalid", `${label} is not a regular owned file`, {
+      phase: "rollback-registry",
+    });
+  }
+  const realRoot = io.realpathSync(root);
+  const realFile = io.realpathSync(absolutePath);
+  const realRelative = path.relative(realRoot, realFile);
+  if (!realRelative || realRelative.startsWith("..") || path.isAbsolute(realRelative)) {
+    fail("formal_registry_path_escape", `${label} resolved outside the formal install root`, {
+      phase: "rollback-registry",
+    });
+  }
+  return absolutePath;
+}
+
+function exactRegistryBinding(value, expected) {
+  return value?.present === true
+    && value.displayName === expected.displayName
+    && value.displayIcon === expected.displayIcon
+    && value.uninstallString === expected.uninstallString
+    && value.quietUninstallString === expected.quietUninstallString;
+}
+
+async function ensureFormalUninstallRegistryBinding(options = {}) {
+  if (typeof options.readRegistry !== "function" || typeof options.writeRegistry !== "function") {
+    fail("invalid_release_integrity_contract", "Registry read and write callbacks are required", {
+      phase: "rollback-registry",
+    });
+  }
+  const installRoot = path.resolve(requiredString(options.installRoot, "installRoot"));
+  if (!path.win32.isAbsolute(installRoot)) {
+    fail("invalid_release_integrity_contract", "installRoot must be an absolute Windows path", {
+      phase: "rollback-registry",
+    });
+  }
+  const displayName = requiredString(options.displayName, "displayName");
+  const executablePath = validateFormalRegistryFile(installRoot,
+    options.executableRelativePath ?? "Codex Web GPT.exe", "executableRelativePath", options.io);
+  const uninstallerPath = validateFormalRegistryFile(installRoot,
+    options.uninstallerRelativePath ?? "Uninstall Codex Web GPT.exe", "uninstallerRelativePath", options.io);
+  const expectedUninstallerSha256 = requiredString(options.expectedUninstallerSha256,
+    "expectedUninstallerSha256").toUpperCase();
+  if (!/^[A-F0-9]{64}$/.test(expectedUninstallerSha256)) {
+    fail("invalid_release_integrity_contract", "expectedUninstallerSha256 must be SHA-256", {
+      phase: "rollback-registry",
+    });
+  }
+  const actualUninstallerSha256 = sha256File(uninstallerPath, options.io);
+  if (actualUninstallerSha256 !== expectedUninstallerSha256) {
+    fail("formal_uninstaller_hash_mismatch", "Formal uninstaller does not match rollback evidence", {
+      phase: "rollback-registry",
+    });
+  }
+  const expected = Object.freeze({
+    displayName,
+    displayIcon: `${executablePath},0`,
+    uninstallString: `"${uninstallerPath}" /currentuser`,
+    quietUninstallString: `"${uninstallerPath}" /currentuser /S`,
+  });
+  let current;
+  try {
+    current = await options.readRegistry();
+  } catch {
+    fail("formal_registry_read_failed", "Formal uninstall registry could not be read", {
+      phase: "rollback-registry",
+      writeCount: 0,
+    });
+  }
+  let writeCount = 0;
+  if (!exactRegistryBinding(current, expected)) {
+    let written;
+    try {
+      written = await options.writeRegistry(expected);
+      writeCount = 1;
+    } catch {
+      fail("formal_registry_write_failed", "Formal uninstall registry could not be restored", {
+        phase: "rollback-registry",
+        writeCount: 1,
+      });
+    }
+    if (!written || written.written !== true) {
+      fail("formal_registry_write_failed", "Formal uninstall registry write was not proved", {
+        phase: "rollback-registry",
+        writeCount: 1,
+      });
+    }
+    try {
+      current = await options.readRegistry();
+    } catch {
+      fail("formal_registry_read_failed", "Restored uninstall registry could not be verified", {
+        phase: "rollback-registry",
+        writeCount: 1,
+      });
+    }
+  }
+  if (!exactRegistryBinding(current, expected)) {
+    fail("formal_registry_binding_mismatch", "Formal uninstall registry is not bound to restored bytes", {
+      phase: "rollback-registry",
+      writeCount,
+    });
+  }
+  return Object.freeze({
+    restored: true,
+    writeCount,
+    uninstallerSha256: actualUninstallerSha256,
+  });
+}
+
 function queryFormalRootProcesses(installRoot, runner = spawnSync) {
   const env = { ...process.env, ZHILUOPAN_FORMAL_INSTALL_ROOT: installRoot };
   const script = [
@@ -477,6 +604,7 @@ module.exports = {
   assertFormalSnapshotHealthy,
   assertVerifiedFormalRecoveryEvidence,
   captureWindowsFormalInvariantSnapshot,
+  ensureFormalUninstallRegistryBinding,
   parseUninstallRegistry,
   planWindowsFreshGate,
   queryUninstallRegistry,

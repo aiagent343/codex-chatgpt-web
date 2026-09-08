@@ -305,11 +305,96 @@ function createWindowsProcessAuditAdapter(options = {}) {
   });
 }
 
+function normalizeExactIdentities(value) {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 128) {
+    fail("invalid_process_audit_contract", "Exact process identities must contain 1 through 128 rows");
+  }
+  const keys = new Set();
+  return Object.freeze(value.map((identity, index) => {
+    if (!identity || !Number.isInteger(identity.pid) || identity.pid < 1
+      || !Number.isFinite(identity.createdAtMs) || identity.createdAtMs < 0) {
+      fail("invalid_process_audit_contract", `Exact process identity ${index} is invalid`);
+    }
+    const key = `${identity.pid}:${identity.createdAtMs}`;
+    if (keys.has(key)) fail("invalid_process_audit_contract", "Exact process identities contain a duplicate");
+    keys.add(key);
+    return Object.freeze({ pid: identity.pid, createdAtMs: identity.createdAtMs });
+  }));
+}
+
+function exactIdentityLive(audit, identity) {
+  if (!audit || audit.queryCompleted !== true || !Array.isArray(audit.processes)) {
+    fail("process_audit_incomplete", "Exact process termination audit was incomplete");
+  }
+  const rows = audit.processes.filter(row => row?.pid === identity.pid);
+  if (rows.length > 1) fail("process_audit_incomplete", "Process audit contained a duplicate PID");
+  return rows.length === 1 && rows[0].createdAtMs === identity.createdAtMs;
+}
+
+async function terminateExactProcessIdentities(identities, options = {}) {
+  const exact = normalizeExactIdentities(identities);
+  if (typeof options.auditProcesses !== "function") {
+    fail("invalid_process_audit_contract", "auditProcesses is required for exact termination");
+  }
+  const runCommand = options.runCommand ?? runBoundedCommand;
+  if (typeof runCommand !== "function") {
+    fail("invalid_process_audit_contract", "runCommand must be a function");
+  }
+  const timeoutMs = boundedInteger(options.timeoutMs, 10_000, {
+    minimum: 1_000, maximum: 60_000, label: "timeoutMs",
+  });
+  let killCount = 0;
+  let alreadyAbsentCount = 0;
+  for (const identity of exact) {
+    const before = await options.auditProcesses(Object.freeze({
+      phase: "installer-tree-pre-terminate",
+      readOnly: true,
+      pid: identity.pid,
+      createdAtMs: identity.createdAtMs,
+    }));
+    if (!exactIdentityLive(before, identity)) {
+      alreadyAbsentCount += 1;
+      continue;
+    }
+    const result = await runCommand("taskkill.exe", ["/pid", String(identity.pid), "/t", "/f"], {
+      timeoutMs,
+      maxOutputBytes: 64 * 1024,
+    });
+    if (!result || result.timedOut === true || result.outputExceeded === true
+      || ![0, 128].includes(result.status)) {
+      fail("process_tree_termination_failed", "Exact installer process termination failed", {
+        pid: identity.pid,
+        createdAtMs: identity.createdAtMs,
+        status: Number.isInteger(result?.status) ? result.status : null,
+      });
+    }
+    killCount += 1;
+  }
+  const after = await options.auditProcesses(Object.freeze({
+    phase: "installer-tree-post-terminate",
+    readOnly: true,
+  }));
+  const remaining = exact.filter(identity => exactIdentityLive(after, identity));
+  if (remaining.length > 0) {
+    fail("process_tree_termination_failed", "Exact installer process identities remained after termination", {
+      remaining: remaining.map(identity => ({ pid: identity.pid, createdAtMs: identity.createdAtMs })),
+    });
+  }
+  return Object.freeze({
+    terminated: true,
+    requestedCount: exact.length,
+    killCount,
+    alreadyAbsentCount,
+    remainingCount: 0,
+  });
+}
+
 module.exports = {
   WindowsProcessAuditError,
   createWindowsProcessAuditAdapter,
   runBoundedCommand,
   runBoundedWindowsProcessAudit,
+  terminateExactProcessIdentities,
   processAuditPowerShellScript,
   validateAuditResult,
 };
