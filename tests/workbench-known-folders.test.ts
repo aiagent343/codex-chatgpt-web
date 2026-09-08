@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { spawn } from "node:child_process";
 import { join } from "node:path";
 import {
   KNOWN_FOLDER_POWERSHELL_COMMAND,
@@ -98,13 +99,72 @@ describe("Workbench Windows Known Folder resolver", () => {
     if (process.platform !== "win32") return;
     const result = await runBoundedWindowsCommand("powershell.exe",
       ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-        "[Console]::Out.WriteLine($PID); [Console]::Out.Flush(); Start-Sleep -Seconds 30"], 1_000);
+        "Start-Sleep -Seconds 30"], 1_000);
     expect(result.timedOut).toBe(true);
-    const pid = Number(/\d+/.exec(result.stdout)?.[0]);
+    const pid = result.processId;
     expect(Number.isInteger(pid)).toBe(true);
+    expect(Number.isNaN(Date.parse(result.processStartedAt ?? ""))).toBe(false);
+    expect(result.stdout).toBe("");
     let alive = true;
-    try { process.kill(pid, 0); } catch { alive = false; }
+    try { process.kill(pid!, 0); } catch { alive = false; }
     expect(alive).toBe(false);
+  });
+
+  test("a timed-out command preserves partial stdout without using it as process identity", async () => {
+    const result = await runBoundedWindowsCommand(process.execPath,
+      ["-e", "process.stdout.write('PARTIAL_READY'); setInterval(() => {}, 30_000)"], 2_000);
+    expect(result.timedOut).toBe(true);
+    expect(result.stdout).toBe("PARTIAL_READY");
+    expect(Number.isInteger(result.processId)).toBe(true);
+    let alive = true;
+    try { process.kill(result.processId!, 0); } catch { alive = false; }
+    expect(alive).toBe(false);
+  });
+
+  test("a normally exited command keeps spawn identity separate from untrusted stdout", async () => {
+    const result = await runBoundedWindowsCommand(process.execPath,
+      ["-e", "process.stdout.write('999999')"], 5_000);
+    expect(result.timedOut).toBe(false);
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe("999999");
+    expect(Number.isInteger(result.processId)).toBe(true);
+    expect(result.processId).not.toBe(999999);
+    expect(Number.isNaN(Date.parse(result.processStartedAt ?? ""))).toBe(false);
+  });
+
+  test("a spawn error rejects instead of inventing process identity evidence", async () => {
+    const missing = `zhiluopan-missing-command-${process.pid}-${Date.now()}.exe`;
+    await expect(runBoundedWindowsCommand(missing, [], 1_000)).rejects.toThrow();
+  });
+
+  test("timeout kills a real child tree while preserving an unrelated guard process", async () => {
+    if (process.platform !== "win32") return;
+    const guard = spawn(process.execPath, ["-e", "setInterval(() => {}, 30_000)"], {
+      windowsHide: true, stdio: "ignore",
+    });
+    await new Promise<void>((resolve, reject) => {
+      guard.once("spawn", resolve);
+      guard.once("error", reject);
+    });
+    try {
+      const parentScript = "const {spawn}=require('node:child_process');"
+        + "const child=spawn(process.execPath,['-e','setInterval(() => {}, 30000)'],{stdio:'ignore'});"
+        + "process.stdout.write(String(child.pid));setInterval(() => {},30000);";
+      const result = await runBoundedWindowsCommand(process.execPath, ["-e", parentScript], 3_000);
+      const descendantPid = Number(result.stdout.trim());
+      expect(result.timedOut).toBe(true);
+      expect(Number.isInteger(result.processId)).toBe(true);
+      expect(Number.isInteger(descendantPid)).toBe(true);
+      expect(result.processId).not.toBe(guard.pid);
+      for (const pid of [result.processId!, descendantPid]) {
+        let alive = true;
+        try { process.kill(pid, 0); } catch { alive = false; }
+        expect(alive).toBe(false);
+      }
+      expect(() => process.kill(guard.pid!, 0)).not.toThrow();
+    } finally {
+      guard.kill();
+    }
   });
 
   test("resolver failure is bounded by its asynchronous command contract", async () => {

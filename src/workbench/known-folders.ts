@@ -19,6 +19,10 @@ export interface BoundedCommandResult {
   status: number | null;
   signal: NodeJS.Signals | null;
   timedOut: boolean;
+  /** PID assigned by Node's successful spawn, independent of child stdout. */
+  processId?: number | null;
+  /** Local observation time paired with processId for diagnostics. */
+  processStartedAt?: string | null;
 }
 
 export interface KnownFolderResolverOptions {
@@ -85,6 +89,8 @@ async function terminateWindowsTree(child: ChildProcess): Promise<void> {
 export async function runBoundedWindowsCommand(command: string, args: string[], timeoutMs: number): Promise<BoundedCommandResult> {
   return await new Promise<BoundedCommandResult>((resolve, reject) => {
     const child = spawn(command, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const processId = Number.isInteger(child.pid) && child.pid! > 0 ? child.pid! : null;
+    const processStartedAt = processId === null ? null : new Date().toISOString();
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let timedOut = false;
@@ -99,7 +105,7 @@ export async function runBoundedWindowsCommand(command: string, args: string[], 
       resolve({
         stdout: new TextDecoder(encoding).decode(Buffer.concat(stdoutChunks)),
         stderr: new TextDecoder(encoding).decode(Buffer.concat(stderrChunks)),
-        status, signal, timedOut,
+        status, signal, timedOut, processId, processStartedAt,
       });
     };
     child.once("error", error => {
