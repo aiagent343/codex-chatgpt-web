@@ -39,12 +39,12 @@ function stringArray(value, label) {
   return Object.freeze(value.map(entry => entry.trim()));
 }
 
-function terminateProcessTree(child, spawnImpl = spawn, taskkillTimeoutMs = 5_000) {
-  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
-  if (process.platform !== "win32") {
-    child.kill("SIGKILL");
-    return Promise.resolve(true);
-  }
+function childExitObserved(child) {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+function waitForChildExit(child, timeoutMs) {
+  if (childExitObserved(child)) return Promise.resolve(true);
   return new Promise(resolve => {
     let settled = false;
     let timer = null;
@@ -52,7 +52,47 @@ function terminateProcessTree(child, spawnImpl = spawn, taskkillTimeoutMs = 5_00
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
-      if (child.exitCode === null && child.signalCode === null) child.kill();
+      child.removeListener?.("exit", onExit);
+      child.removeListener?.("close", onExit);
+      resolve(value);
+    };
+    const onExit = () => finish(true);
+    child.once("exit", onExit);
+    child.once("close", onExit);
+    timer = setTimeout(() => finish(childExitObserved(child)), timeoutMs);
+    timer.unref?.();
+  });
+}
+
+async function terminateProcessTree(child, spawnImpl = spawn, taskkillTimeoutMs = 5_000) {
+  const started = Date.now();
+  if (childExitObserved(child)) {
+    return Object.freeze({
+      attempted: false,
+      completed: true,
+      taskkillStatus: null,
+      childExitObserved: true,
+      elapsedMs: 0,
+    });
+  }
+  if (process.platform !== "win32") {
+    child.kill("SIGKILL");
+    const exited = await waitForChildExit(child, taskkillTimeoutMs);
+    return Object.freeze({
+      attempted: true,
+      completed: exited,
+      taskkillStatus: null,
+      childExitObserved: exited,
+      elapsedMs: Date.now() - started,
+    });
+  }
+  const taskkillStatus = await new Promise(resolve => {
+    let settled = false;
+    let timer = null;
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
       resolve(value);
     };
     let killer;
@@ -62,16 +102,28 @@ function terminateProcessTree(child, spawnImpl = spawn, taskkillTimeoutMs = 5_00
         stdio: "ignore",
       });
     } catch {
-      finish(false);
+      finish(null);
       return;
     }
-    killer.once("error", () => finish(false));
-    killer.once("close", status => finish(status === 0 || status === 128));
+    killer.once("error", () => finish(null));
+    killer.once("close", status => finish(Number.isInteger(status) ? status : null));
     timer = setTimeout(() => {
       try { killer.kill(); } catch {}
-      finish(false);
+      finish(null);
     }, taskkillTimeoutMs);
     timer.unref?.();
+  });
+  if (!childExitObserved(child)) {
+    try { child.kill(); } catch {}
+  }
+  const exited = await waitForChildExit(child, taskkillTimeoutMs);
+  const taskkillAccepted = taskkillStatus === 0 || taskkillStatus === 128;
+  return Object.freeze({
+    attempted: true,
+    completed: taskkillAccepted && exited,
+    taskkillStatus,
+    childExitObserved: exited,
+    elapsedMs: Date.now() - started,
   });
 }
 
@@ -86,6 +138,10 @@ function runBoundedCommand(command, args, options = {}) {
     minimum: 1_024, maximum: 32 * 1024 * 1024, label: "maxOutputBytes",
   });
   const spawnImpl = options.spawnImpl ?? spawn;
+  const terminateImpl = options.terminateProcessTree ?? terminateProcessTree;
+  if (typeof terminateImpl !== "function") {
+    fail("invalid_process_audit_contract", "terminateProcessTree must be a function");
+  }
   return new Promise((resolve, reject) => {
     const startedAt = new Date().toISOString();
     const started = Date.now();
@@ -108,6 +164,56 @@ function runBoundedCommand(command, args, options = {}) {
     let timedOut = false;
     let outputExceeded = false;
     let settled = false;
+    let forcedStop = null;
+    let closeStatus = null;
+    let closeSignal = null;
+    let terminationAttempted = false;
+    let terminationCompleted = false;
+    let terminationElapsedMs = null;
+    let childExitWasObserved = false;
+    let deadlineElapsedMs = null;
+    let timer = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(Object.freeze({
+        stdout: Buffer.concat(stdout).toString("utf8"),
+        stderr: Buffer.concat(stderr).toString("utf8"),
+        stdoutBytes,
+        stderrBytes,
+        status: closeStatus,
+        signal: closeSignal,
+        timedOut,
+        outputExceeded,
+        processId,
+        processStartedAt: processId === null ? null : startedAt,
+        elapsedMs: Date.now() - started,
+        deadlineElapsedMs,
+        terminationAttempted,
+        terminationCompleted,
+        terminationElapsedMs,
+        childExitObserved: childExitWasObserved,
+      }));
+    };
+    const forceStop = async reason => {
+      if (forcedStop) return;
+      forcedStop = reason;
+      terminationAttempted = true;
+      deadlineElapsedMs = Date.now() - started;
+      let termination;
+      try {
+        termination = await terminateImpl(child, spawnImpl);
+      } catch {
+        termination = null;
+      }
+      terminationCompleted = termination?.completed === true;
+      terminationElapsedMs = Number.isFinite(termination?.elapsedMs) ? termination.elapsedMs : null;
+      childExitWasObserved = termination?.childExitObserved === true || childExitObserved(child);
+      if (closeStatus === null && Number.isInteger(child.exitCode)) closeStatus = child.exitCode;
+      if (closeSignal === null && typeof child.signalCode === "string") closeSignal = child.signalCode;
+      finish();
+    };
     const append = (target, chunk, kind) => {
       const buffer = Buffer.from(chunk);
       if (kind === "stdout") stdoutBytes += buffer.length;
@@ -115,7 +221,7 @@ function runBoundedCommand(command, args, options = {}) {
       if (stdoutBytes + stderrBytes > maxOutputBytes) {
         if (!outputExceeded) {
           outputExceeded = true;
-          void terminateProcessTree(child, spawnImpl);
+          void forceStop("output-limit");
         }
         return;
       }
@@ -126,30 +232,21 @@ function runBoundedCommand(command, args, options = {}) {
     child.once("error", error => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       reject(error);
     });
     child.once("close", (status, signal) => {
       if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(Object.freeze({
-        stdout: Buffer.concat(stdout).toString("utf8"),
-        stderr: Buffer.concat(stderr).toString("utf8"),
-        stdoutBytes,
-        stderrBytes,
-        status,
-        signal,
-        timedOut,
-        outputExceeded,
-        processId,
-        processStartedAt: processId === null ? null : startedAt,
-        elapsedMs: Date.now() - started,
-      }));
+      closeStatus = Number.isInteger(status) ? status : null;
+      closeSignal = typeof signal === "string" ? signal : null;
+      childExitWasObserved = true;
+      if (!forcedStop) {
+        finish();
+      }
     });
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       timedOut = true;
-      void terminateProcessTree(child, spawnImpl);
+      void forceStop("timeout");
     }, timeoutMs);
     timer.unref?.();
   });
@@ -365,6 +462,12 @@ async function runBoundedWindowsProcessIdentityAudit(options = {}) {
     elapsedMs: Number.isFinite(result?.elapsedMs) ? result.elapsedMs : null,
     stdoutBytes: Number.isInteger(result?.stdoutBytes) ? result.stdoutBytes : null,
     stderrBytes: Number.isInteger(result?.stderrBytes) ? result.stderrBytes : null,
+    deadlineElapsedMs: Number.isFinite(result?.deadlineElapsedMs) ? result.deadlineElapsedMs : null,
+    terminationAttempted: result?.terminationAttempted === true,
+    terminationCompleted: result?.terminationCompleted === true,
+    terminationElapsedMs: Number.isFinite(result?.terminationElapsedMs)
+      ? result.terminationElapsedMs : null,
+    childExitObserved: result?.childExitObserved === true,
   };
   if (result?.timedOut === true) {
     options.onEvidence?.(Object.freeze({
@@ -467,6 +570,12 @@ async function runBoundedWindowsProcessRootIdentityAudit(options = {}) {
     elapsedMs: Number.isFinite(result?.elapsedMs) ? result.elapsedMs : null,
     stdoutBytes: Number.isInteger(result?.stdoutBytes) ? result.stdoutBytes : null,
     stderrBytes: Number.isInteger(result?.stderrBytes) ? result.stderrBytes : null,
+    deadlineElapsedMs: Number.isFinite(result?.deadlineElapsedMs) ? result.deadlineElapsedMs : null,
+    terminationAttempted: result?.terminationAttempted === true,
+    terminationCompleted: result?.terminationCompleted === true,
+    terminationElapsedMs: Number.isFinite(result?.terminationElapsedMs)
+      ? result.terminationElapsedMs : null,
+    childExitObserved: result?.childExitObserved === true,
   };
   if (result?.timedOut === true) {
     options.onEvidence?.(Object.freeze({
@@ -617,6 +726,12 @@ async function runBoundedWindowsProcessAudit(options = {}) {
     fail("ETIMEDOUT", "Bounded Windows process audit exceeded its deadline", {
       phase, timeoutMs, processId: result.processId, processStartedAt: result.processStartedAt,
       elapsedMs: result.elapsedMs, stdoutBytes: result.stdoutBytes, stderrBytes: result.stderrBytes,
+      deadlineElapsedMs: Number.isFinite(result.deadlineElapsedMs) ? result.deadlineElapsedMs : null,
+      terminationAttempted: result.terminationAttempted === true,
+      terminationCompleted: result.terminationCompleted === true,
+      terminationElapsedMs: Number.isFinite(result.terminationElapsedMs)
+        ? result.terminationElapsedMs : null,
+      childExitObserved: result.childExitObserved === true,
     });
   }
   if (result.outputExceeded) {

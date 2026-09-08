@@ -216,6 +216,8 @@ test("tracked installer remains bounded beyond four identity-only lifecycle samp
 
 test("lifecycle exposes bounded adapter timing when a process identity sample fails", async () => {
   const child = childProcess();
+  let auditCount = 0;
+  let terminateCount = 0;
   await assert.rejects(runTrackedWindowsInstaller({
     installerPath: INSTALLER,
     args: ["/S"],
@@ -223,13 +225,34 @@ test("lifecycle exposes bounded adapter timing when a process identity sample fa
     terminationTimeoutMs: 40,
     pollMs: 10,
     spawnImpl: () => child,
+    captureRootIdentity: async () => ({
+      queryCompleted: true,
+      auditScope: "installer-root-identity-only",
+      requestedPid: 40,
+      present: true,
+      process: row(40, 4, 100, INSTALLER),
+    }),
     auditProcesses: async () => {
-      const error = new Error("Bearer private-token");
-      error.code = "ETIMEDOUT";
-      error.details = { elapsedMs: 5_001, timeoutMs: 5_000 };
-      throw error;
+      auditCount += 1;
+      if (auditCount === 1) {
+        const error = new Error("Bearer private-token");
+        error.code = "ETIMEDOUT";
+        error.details = {
+          elapsedMs: 5_001,
+          timeoutMs: 5_000,
+          terminationAttempted: true,
+          terminationCompleted: true,
+          childExitObserved: true,
+        };
+        throw error;
+      }
+      return { queryCompleted: true, processes: [] };
     },
-    terminateIdentities: async () => ({ terminated: true }),
+    terminateIdentities: async identities => {
+      terminateCount += 1;
+      assert.deepEqual(identities.map(value => value.pid), [40]);
+      return { terminated: true };
+    },
   }), error => {
     assert.equal(error.code, "installer_process_audit_failed");
     const safe = safeInstallerLifecycleError(error);
@@ -237,9 +260,54 @@ test("lifecycle exposes bounded adapter timing when a process identity sample fa
     assert.equal(safe.details.adapterCode, "ETIMEDOUT");
     assert.equal(safe.details.adapterElapsedMs, 5_001);
     assert.equal(safe.details.adapterTimeoutMs, 5_000);
+    assert.equal(safe.details.adapterTerminationAttempted, true);
+    assert.equal(safe.details.adapterTerminationCompleted, true);
+    assert.equal(safe.details.adapterChildExitObserved, true);
+    assert.equal(safe.details.terminationAttempted, true);
+    assert.equal(safe.details.terminationCompleted, true);
     assert.equal(JSON.stringify(safe).includes("private-token"), false);
     return true;
   });
+  assert.equal(terminateCount, 1);
+  assert.equal(auditCount, 3);
+});
+
+test("repeated audit failure blocks rollback safety when installer absence cannot be proved", async () => {
+  const child = childProcess();
+  let terminateCount = 0;
+  await assert.rejects(runTrackedWindowsInstaller({
+    installerPath: INSTALLER,
+    args: ["/S"],
+    timeoutMs: 100,
+    terminationTimeoutMs: 40,
+    pollMs: 10,
+    spawnImpl: () => child,
+    captureRootIdentity: async () => ({
+      queryCompleted: true,
+      auditScope: "installer-root-identity-only",
+      requestedPid: 40,
+      present: true,
+      process: row(40, 4, 100, INSTALLER),
+    }),
+    auditProcesses: async () => {
+      const error = new Error("private");
+      error.code = "ETIMEDOUT";
+      error.details = { elapsedMs: 15_001, timeoutMs: 15_000 };
+      throw error;
+    },
+    terminateIdentities: async identities => {
+      terminateCount += 1;
+      assert.deepEqual(identities.map(value => value.pid), [40]);
+      return { terminated: true };
+    },
+  }), error => {
+    assert.equal(error.code, "installer_tree_termination_failed");
+    const safe = safeInstallerLifecycleError(error);
+    assert.equal(safe.details.terminationAttempted, true);
+    assert.equal(safe.details.terminationCompleted, false);
+    return true;
+  });
+  assert.equal(terminateCount, 1);
 });
 
 test("timeout terminates the exact tracked tree once and preserves bounded evidence", async () => {

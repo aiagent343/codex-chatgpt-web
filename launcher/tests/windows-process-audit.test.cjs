@@ -293,6 +293,8 @@ test("installer lifecycle audit timeout fails closed with bounded timing and no 
       stdout: "Bearer secret", stderr: "private", stdoutBytes: 13, stderrBytes: 7,
       status: 1, signal: null, timedOut: true, outputExceeded: false,
       processId: 48, processStartedAt: "2026-09-08T00:00:00.000Z", elapsedMs: 5_001,
+      deadlineElapsedMs: 5_000, terminationAttempted: true, terminationCompleted: true,
+      terminationElapsedMs: 37, childExitObserved: true,
     }),
   }), error => {
     assert.equal(error.code, "ETIMEDOUT");
@@ -300,6 +302,8 @@ test("installer lifecycle audit timeout fails closed with bounded timing and no 
       phase: "installer-lifecycle-sample-6", timeoutMs: 5_000,
       processId: 48, processStartedAt: "2026-09-08T00:00:00.000Z",
       elapsedMs: 5_001, stdoutBytes: 13, stderrBytes: 7,
+      deadlineElapsedMs: 5_000, terminationAttempted: true, terminationCompleted: true,
+      terminationElapsedMs: 37, childExitObserved: true,
     });
     assert.equal(JSON.stringify(error).includes("secret"), false);
     assert.equal(JSON.stringify(error).includes("private"), false);
@@ -394,10 +398,10 @@ test("timeout fails closed with spawn identity and redacts partial output", asyn
   await assert.rejects(runBoundedWindowsProcessAudit({
     ownedExecutableRoots: roots, preservedCommandMarkers: markers, requiredModulePaths: modules,
     phase: "before-stop", onEvidence: item => evidence.push(item),
-    runCommand: async () => ({ stdout: "Bearer secret", stderr: "private", stdoutBytes: 13, stderrBytes: 7, status: 1, signal: null, timedOut: true, outputExceeded: false, processId: 44, processStartedAt: "2026-09-08T00:00:00.000Z", elapsedMs: 15001 }),
+    runCommand: async () => ({ stdout: "Bearer secret", stderr: "private", stdoutBytes: 13, stderrBytes: 7, status: 1, signal: null, timedOut: true, outputExceeded: false, processId: 44, processStartedAt: "2026-09-08T00:00:00.000Z", elapsedMs: 15001, deadlineElapsedMs: 15000, terminationAttempted: true, terminationCompleted: true, terminationElapsedMs: 41, childExitObserved: true }),
   }), error => {
     assert.equal(error.code, "ETIMEDOUT");
-    assert.deepEqual(error.details, { phase: "before-stop", timeoutMs: 15000, processId: 44, processStartedAt: "2026-09-08T00:00:00.000Z", elapsedMs: 15001, stdoutBytes: 13, stderrBytes: 7 });
+    assert.deepEqual(error.details, { phase: "before-stop", timeoutMs: 15000, processId: 44, processStartedAt: "2026-09-08T00:00:00.000Z", elapsedMs: 15001, stdoutBytes: 13, stderrBytes: 7, deadlineElapsedMs: 15000, terminationAttempted: true, terminationCompleted: true, terminationElapsedMs: 41, childExitObserved: true });
     assert.equal(JSON.stringify(error).includes("secret"), false);
     return true;
   });
@@ -429,6 +433,12 @@ test("bounded command terminates a timed-out Windows parent and descendant witho
     const result = await runBoundedCommand(process.execPath, ["-e", parent], { timeoutMs: 1500 });
     const childPid = Number(result.stdout);
     assert.equal(result.timedOut, true);
+    assert.equal(result.terminationAttempted, true);
+    assert.equal(result.terminationCompleted, true);
+    assert.equal(result.childExitObserved, true);
+    assert.equal(Number.isFinite(result.deadlineElapsedMs), true);
+    assert.equal(Number.isFinite(result.terminationElapsedMs), true);
+    assert.equal(result.elapsedMs < 8_000, true);
     assert.equal(Number.isInteger(result.processId), true);
     assert.equal(Number.isInteger(childPid), true);
     for (const pid of [result.processId, childPid]) assert.throws(() => process.kill(pid, 0));

@@ -543,11 +543,14 @@ async function runWindowsInstallTransaction(rawInput) {
   let lockAcquired = false;
   let runtimeDrainStarted = false;
   let installerStarted = false;
+  let installerSettled = false;
   let installerDispatchCount = 0;
   let failure = null;
   let rollbackFailure = null;
   let previousRuntimeRestoreFailure = null;
   let lockReleaseFailure = null;
+  let unsafeInstallerSettlement = null;
+  let lockRetainedForSafety = false;
   let result = null;
   const catalogWarmupPhases = new Set();
   const warmModelCatalog = async phase => {
@@ -694,6 +697,7 @@ async function runWindowsInstallTransaction(rawInput) {
       fail("installer_lifecycle_unproved",
         "Silent installer exit was not bound to an exact, settled process tree");
     }
+    installerSettled = true;
     transition(history, "INSTALLER_SETTLED", {
       exitCode: installer.exitCode,
       exactIdentityProved: true,
@@ -773,18 +777,32 @@ async function runWindowsInstallTransaction(rawInput) {
     failure = error;
     if (installerStarted) {
       const safeFailure = safeControllerErrorEvidence(error);
-      transition(history, "ROLLBACK_REQUIRED", {
-        code: safeFailure.code,
-        details: safeFailure.details,
-      }, notify);
-      try {
-        await adapters.stopNewRuntime();
-        transition(history, "NEW_RUNTIME_STOPPED", null, notify);
-      } catch (stopError) {
-        rollbackFailure = stopError;
-        transition(history, "NEW_RUNTIME_STOP_FAILED", null, notify);
-      }
-      try {
+      const rollbackSafe = installerSettled || error?.details?.terminationCompleted === true;
+      if (!rollbackSafe) {
+        lockRetainedForSafety = true;
+        unsafeInstallerSettlement = new WindowsInstallControllerError(
+          "installer_tree_settlement_unproved",
+          "Rollback was blocked because the dispatched installer tree was not proved stopped",
+          Object.freeze({ installerDispatchCount, originalCode: safeFailure.code }),
+        );
+        transition(history, "ROLLBACK_BLOCKED_INSTALLER_TREE_UNSETTLED", {
+          code: safeFailure.code,
+          installerDispatchCount,
+          lockRetainedForSafety: true,
+        }, notify);
+      } else {
+        transition(history, "ROLLBACK_REQUIRED", {
+          code: safeFailure.code,
+          details: safeFailure.details,
+        }, notify);
+        try {
+          await adapters.stopNewRuntime();
+          transition(history, "NEW_RUNTIME_STOPPED", null, notify);
+        } catch (stopError) {
+          rollbackFailure = stopError;
+          transition(history, "NEW_RUNTIME_STOP_FAILED", null, notify);
+        }
+        try {
         await adapters.rollback({ operationIdentity: input.operationIdentity });
         transition(history, "ROLLBACK_APPLIED", null, notify);
         if (typeof adapters.restoreRollbackRegistry === "function") {
@@ -835,9 +853,10 @@ async function runWindowsInstallTransaction(rawInput) {
         const verified = await adapters.verifyRollback();
         if (!verified || verified.restored !== true) fail("rollback_verification_failed", "Rollback was not verified");
         transition(history, "ROLLBACK_VERIFIED", null, notify);
-      } catch (rollbackError) {
-        rollbackFailure ??= rollbackError;
-        transition(history, "ROLLBACK_FAILED", safeControllerErrorEvidence(rollbackError), notify);
+        } catch (rollbackError) {
+          rollbackFailure ??= rollbackError;
+          transition(history, "ROLLBACK_FAILED", safeControllerErrorEvidence(rollbackError), notify);
+        }
       }
     } else if (runtimeDrainStarted) {
       const safeFailure = safeControllerErrorEvidence(error);
@@ -863,7 +882,7 @@ async function runWindowsInstallTransaction(rawInput) {
       }
     }
   } finally {
-    if (lockAcquired) {
+    if (lockAcquired && !lockRetainedForSafety) {
       try {
         await adapters.releaseMaintenanceLock(input.operationIdentity);
         transition(history, "LOCK_RELEASED", null, notify);
@@ -871,19 +890,27 @@ async function runWindowsInstallTransaction(rawInput) {
         lockReleaseFailure = releaseError;
         transition(history, "LOCK_RELEASE_FAILED", null, notify);
       }
+    } else if (lockAcquired) {
+      transition(history, "LOCK_RETAINED_INSTALLER_TREE_UNSETTLED", {
+        installerDispatchCount,
+      }, notify);
     }
   }
 
-  if (failure || rollbackFailure || previousRuntimeRestoreFailure || lockReleaseFailure) {
+  if (failure || rollbackFailure || previousRuntimeRestoreFailure || lockReleaseFailure
+    || unsafeInstallerSettlement) {
     transition(history, "FAILED_CLOSED", null, notify);
-    const code = rollbackFailure
+    const code = unsafeInstallerSettlement
+      ? "installer_tree_settlement_unproved"
+      : rollbackFailure
       ? "rollback_failed"
       : previousRuntimeRestoreFailure
         ? "previous_runtime_restore_failed"
         : lockReleaseFailure
           ? "maintenance_lock_release_failed"
           : (failure?.code ?? "install_failed");
-    const settlementFailure = rollbackFailure ?? previousRuntimeRestoreFailure ?? lockReleaseFailure;
+    const settlementFailure = unsafeInstallerSettlement ?? rollbackFailure
+      ?? previousRuntimeRestoreFailure ?? lockReleaseFailure;
     const originalError = safeControllerErrorEvidence(failure);
     const settlementError = settlementFailure ? safeControllerErrorEvidence(settlementFailure) : null;
     const message = settlementFailure
@@ -897,6 +924,7 @@ async function runWindowsInstallTransaction(rawInput) {
       originalFailure: originalError.code,
       settlementFailure: settlementError?.code ?? null,
       settlementDetails: settlementError?.details ?? null,
+      lockRetainedForSafety,
     }));
   }
 

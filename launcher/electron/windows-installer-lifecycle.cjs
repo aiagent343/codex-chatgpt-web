@@ -114,6 +114,12 @@ function safeInstallerLifecycleError(error) {
         ? details.adapterElapsedMs : null,
       adapterTimeoutMs: Number.isInteger(details.adapterTimeoutMs) && details.adapterTimeoutMs >= 1
         ? details.adapterTimeoutMs : null,
+      adapterTerminationAttempted: typeof details.adapterTerminationAttempted === "boolean"
+        ? details.adapterTerminationAttempted : null,
+      adapterTerminationCompleted: typeof details.adapterTerminationCompleted === "boolean"
+        ? details.adapterTerminationCompleted : null,
+      adapterChildExitObserved: typeof details.adapterChildExitObserved === "boolean"
+        ? details.adapterChildExitObserved : null,
     }),
   });
 }
@@ -185,9 +191,13 @@ async function captureRootIdentity(context, capture) {
       ? error.details.elapsedMs : null;
     const adapterTimeoutMs = Number.isInteger(error?.details?.timeoutMs) && error.details.timeoutMs >= 1
       ? error.details.timeoutMs : null;
+    const adapterTerminationAttempted = error?.details?.terminationAttempted === true;
+    const adapterTerminationCompleted = error?.details?.terminationCompleted === true;
+    const adapterChildExitObserved = error?.details?.childExitObserved === true;
     fail("installer_process_audit_failed", "Installer root identity audit adapter failed closed",
       makeDetails(context, {
         auditPhase: "installer-root-identity", adapterCode, adapterElapsedMs, adapterTimeoutMs,
+        adapterTerminationAttempted, adapterTerminationCompleted, adapterChildExitObserved,
       }));
   }
   if (!value || value.queryCompleted !== true || value.auditScope !== "installer-root-identity-only"
@@ -230,8 +240,14 @@ async function auditTree(context, auditProcesses, phase) {
       ? error.details.elapsedMs : null;
     const adapterTimeoutMs = Number.isInteger(error?.details?.timeoutMs) && error.details.timeoutMs >= 1
       ? error.details.timeoutMs : null;
+    const adapterTerminationAttempted = error?.details?.terminationAttempted === true;
+    const adapterTerminationCompleted = error?.details?.terminationCompleted === true;
+    const adapterChildExitObserved = error?.details?.childExitObserved === true;
     fail("installer_process_audit_failed", "Installer process tree audit adapter failed closed",
-      makeDetails(context, { auditPhase: phase, adapterCode, adapterElapsedMs, adapterTimeoutMs }));
+      makeDetails(context, {
+        auditPhase: phase, adapterCode, adapterElapsedMs, adapterTimeoutMs,
+        adapterTerminationAttempted, adapterTerminationCompleted, adapterChildExitObserved,
+      }));
   }
   const rows = normalizeAudit(value);
   context.auditSamples += 1;
@@ -263,6 +279,50 @@ async function proveAbsentAfterTermination(context, auditProcesses, sleep, now) 
     await sleep(context.pollMs);
   }
   fail("installer_tree_termination_failed", "Installer process tree remained live after bounded termination", makeDetails(context));
+}
+
+function resettledLifecycleError(error, context) {
+  const details = error?.details ?? {};
+  const preserved = {};
+  for (const key of [
+    "auditPhase", "adapterCode", "adapterElapsedMs", "adapterTimeoutMs",
+    "adapterTerminationAttempted", "adapterTerminationCompleted", "adapterChildExitObserved",
+  ]) {
+    if (details[key] !== undefined) preserved[key] = details[key];
+  }
+  return new WindowsInstallerLifecycleError(
+    typeof error?.code === "string" ? error.code : "installer_process_audit_failed",
+    error instanceof WindowsInstallerLifecycleError
+      ? error.message : "Installer lifecycle failed after its process tree was safely settled",
+    makeDetails(context, preserved),
+  );
+}
+
+async function settleTrackedTreeAfterAuditFailure(context, options, sleep, now) {
+  if (!context.rootIdentity || context.terminationCompleted) return;
+  context.terminationAttempted = true;
+  const identities = context.liveIdentities.length > 0
+    ? [...context.liveIdentities]
+    : [context.rootIdentity];
+  let termination;
+  try {
+    termination = await options.terminateIdentities(Object.freeze(
+      identities.sort((left, right) => right.createdAtMs - left.createdAtMs)));
+  } catch {
+    fail("installer_tree_termination_failed",
+      "Installer process tree could not be settled after an audit failure", makeDetails(context));
+  }
+  if (!termination || termination.terminated !== true) {
+    fail("installer_tree_termination_failed",
+      "Installer process tree termination was not proved after an audit failure", makeDetails(context));
+  }
+  try {
+    await proveAbsentAfterTermination(context, options.auditProcesses, sleep, now);
+  } catch {
+    fail("installer_tree_termination_failed",
+      "Installer process tree absence could not be proved after an audit failure",
+      makeDetails(context));
+  }
 }
 
 async function runTrackedWindowsInstaller(options = {}) {
@@ -354,7 +414,12 @@ async function runTrackedWindowsInstaller(options = {}) {
   let stableAbsent = 0;
   const maxSamples = Math.ceil(timeoutMs / pollMs) + 2;
   for (let sample = 0; sample < maxSamples && now() <= deadline; sample += 1) {
-    await auditTree(context, options.auditProcesses, "installer-running");
+    try {
+      await auditTree(context, options.auditProcesses, "installer-running");
+    } catch (error) {
+      await settleTrackedTreeAfterAuditFailure(context, options, sleep, now);
+      throw resettledLifecycleError(error, context);
+    }
     if (!context.rootIdentity) {
       if (context.rootExited) {
         fail("installer_identity_unproved", "Installer exited before its exact identity was proved", makeDetails(context));

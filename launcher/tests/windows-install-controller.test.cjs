@@ -745,7 +745,12 @@ test("staged payload mismatch stops before activation and rolls back exactly onc
 
 test("an unproved rollback remains fail closed and is never described as restored", async () => {
   const value = controllerFixture({ adapters: {
-    runInstaller: async () => { value.calls.push("installer"); return { exitCode: 9 }; },
+    runInstaller: async () => {
+      value.calls.push("installer");
+      throw new WindowsInstallerLifecycleError("installer_failed", "settled failure", {
+        terminationCompleted: true,
+      });
+    },
     verifyRollback: async () => { value.calls.push("verify-rollback"); return { restored: false }; },
   } });
   try {
@@ -1095,7 +1100,7 @@ test("installer lifecycle timeout evidence survives settlement without secrets o
   }
 });
 
-test("a zero exit without exact installer tree evidence fails closed and rolls back once", async () => {
+test("a zero exit without exact installer tree evidence blocks rollback and retains the lock", async () => {
   const value = controllerFixture({ adapters: {
     runInstaller: async () => {
       value.calls.push("installer");
@@ -1104,13 +1109,19 @@ test("a zero exit without exact installer tree evidence fails closed and rolls b
   } });
   try {
     await assert.rejects(runWindowsInstallTransaction(value.input), error => {
-      assert.equal(error.code, "installer_lifecycle_unproved");
+      assert.equal(error.code, "installer_tree_settlement_unproved");
       assert.equal(error.details.installerDispatchCount, 1);
+      assert.equal(error.details.originalFailure, "installer_lifecycle_unproved");
+      assert.equal(error.details.lockRetainedForSafety, true);
+      assert.equal(error.details.history.some(record =>
+        record.state === "ROLLBACK_BLOCKED_INSTALLER_TREE_UNSETTLED"), true);
+      assert.equal(error.details.history.at(-2).state, "LOCK_RETAINED_INSTALLER_TREE_UNSETTLED");
       return true;
     });
     assert.equal(value.calls.filter(call => call === "installer").length, 1);
-    assert.equal(value.calls.filter(call => call === "rollback").length, 1);
-    assert.equal(value.calls.filter(call => call === "warm:rollback").length, 1);
+    assert.equal(value.calls.filter(call => call === "rollback").length, 0);
+    assert.equal(value.calls.filter(call => call === "warm:rollback").length, 0);
+    assert.equal(value.calls.filter(call => call === "unlock").length, 0);
   } finally {
     fs.rmSync(value.files.root, { recursive: true, force: true });
   }
@@ -1118,7 +1129,12 @@ test("a zero exit without exact installer tree evidence fails closed and rolls b
 
 test("explicit rollback restores registry before starting and warming the restored runtime", async () => {
   const value = controllerFixture({ adapters: {
-    runInstaller: async () => { value.calls.push("installer"); return { exitCode: 9 }; },
+    runInstaller: async () => {
+      value.calls.push("installer");
+      throw new WindowsInstallerLifecycleError("installer_failed", "settled failure", {
+        terminationCompleted: true,
+      });
+    },
     restoreRollbackRegistry: async () => {
       value.calls.push("restore-registry");
       return { restored: true, writeCount: 1 };
@@ -1149,7 +1165,12 @@ test("explicit rollback restores registry before starting and warming the restor
 test("rollback registry restoration failure stays explicit and blocks runtime start", async () => {
   const secret = "C:\\private\\registry-secret";
   const value = controllerFixture({ adapters: {
-    runInstaller: async () => { value.calls.push("installer"); return { exitCode: 9 }; },
+    runInstaller: async () => {
+      value.calls.push("installer");
+      throw new WindowsInstallerLifecycleError("installer_failed", "settled failure", {
+        terminationCompleted: true,
+      });
+    },
     restoreRollbackRegistry: async () => {
       value.calls.push("restore-registry");
       const error = new Error(secret);
