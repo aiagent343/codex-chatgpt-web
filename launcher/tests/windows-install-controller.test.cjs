@@ -6,6 +6,7 @@ const path = require("node:path");
 const test = require("node:test");
 const {
   createBoundedReadOnlyProcessAudit,
+  mappedModuleOwners,
   planOwnedProcesses,
   probeRenameRoundTrip,
   runWindowsInstallTransaction,
@@ -578,6 +579,28 @@ test("an incomplete module audit fails closed in dry-run", async () => {
   }
 });
 
+test("controller and mapped-module consumer reject non-array modules instead of calling array methods", async () => {
+  const malformed = processAudit({ afterStop: true });
+  malformed.processes[0].modules = {};
+  const value = controllerFixture({ input: { mode: "DRY_RUN" }, adapters: {
+    listProcesses: async () => malformed,
+  } });
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "process_audit_invalid");
+      return true;
+    });
+    assert.throws(() => mappedModuleOwners(malformed.processes, value.input.requiredModulePaths), error => {
+      assert.equal(error.code, "process_audit_invalid");
+      return true;
+    });
+    assert.equal(value.calls.includes("lock"), false);
+    assert.equal(value.calls.includes("installer"), false);
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
 test("rename probe proves and restores each required file", () => {
   const value = fileFixture();
   try {
@@ -915,6 +938,31 @@ test("controller settlement sanitizer exposes only already-sanitized model warm-
   assert.equal(JSON.stringify(safe).includes(secret), false);
   const unknown = safeControllerErrorEvidence(new Error(`secret ${secret}`));
   assert.deepEqual(unknown, { name: "Error", code: "adapter_error", details: null });
+});
+
+test("unknown candidate activation adapter failures retain a safe phase without leaking messages", async () => {
+  const value = controllerFixture({ adapters: {
+    activateCandidate: async () => { throw new Error("Bearer private-activation-secret"); },
+  } });
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "candidate_activation_adapter_error");
+      assert.equal(error.details.originalCode, "candidate_activation_adapter_error");
+      assert.equal(error.details.originalFailure, "candidate_activation_adapter_error");
+      assert.deepEqual(error.details.originalDetails, {
+        phase: "candidate-activation",
+        adapterCode: "UNKNOWN",
+      });
+      assert.equal(JSON.stringify(error).includes("private-activation-secret"), false);
+      return true;
+    });
+    assert.equal(value.calls.filter(call => call === "installer").length, 1);
+    assert.equal(value.calls.filter(call => call === "rollback").length, 1);
+    assert.equal(value.calls.filter(call => call === "verify-rollback").length, 1);
+    assert.equal(value.calls.at(-1), "unlock");
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
 });
 
 test("previous-runtime model catalog failure preserves bounded evidence without starting installer", async () => {

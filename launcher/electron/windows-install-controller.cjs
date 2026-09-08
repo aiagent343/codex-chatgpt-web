@@ -55,13 +55,18 @@ function normalizeProcessAudit(value) {
     }
     if (seen.has(record.pid)) fail("process_audit_invalid", `Duplicate process id ${record.pid}`);
     seen.add(record.pid);
+    if (!Array.isArray(record.modules) || record.modules.length > 512
+      || record.modules.some(modulePath => typeof modulePath !== "string" || !modulePath.trim()
+        || modulePath.length > 32_767 || !path.win32.isAbsolute(modulePath))) {
+      fail("process_audit_invalid", `Process audit row ${index} has an invalid module collection`);
+    }
     return Object.freeze({
       pid: record.pid,
       parentPid: record.parentPid,
       createdAtMs: record.createdAtMs,
       executablePath: typeof record.executablePath === "string" ? record.executablePath : "",
       commandLine: typeof record.commandLine === "string" ? record.commandLine : "",
-      modules: Object.freeze(Array.isArray(record.modules) ? record.modules.map(String) : []),
+      modules: Object.freeze([...record.modules]),
     });
   });
   return Object.freeze(processes);
@@ -210,17 +215,26 @@ function planOwnedProcesses({ processes: audit, stoppableExecutablePaths, preser
 }
 
 function mappedModuleOwners(processes, requiredModulePaths) {
+  if (!Array.isArray(processes)) {
+    fail("process_audit_invalid", "Mapped module audit requires validated process rows");
+  }
   const required = new Set(requiredModulePaths.map((value, index) =>
     windowsPathKey(value, `requiredModulePaths[${index}]`)));
-  return Object.freeze(processes.flatMap(process => process.modules.flatMap(modulePath => {
+  return Object.freeze(processes.flatMap((process, processIndex) => {
+    if (!process || !Array.isArray(process.modules)
+      || process.modules.some(modulePath => typeof modulePath !== "string")) {
+      fail("process_audit_invalid", `Process audit row ${processIndex} has an invalid module collection`);
+    }
+    return process.modules.flatMap(modulePath => {
     let key;
     try {
       key = windowsPathKey(modulePath, "mapped module path");
     } catch {
       return [];
     }
-    return required.has(key) ? [{ pid: process.pid, modulePath }] : [];
-  })));
+      return required.has(key) ? [{ pid: process.pid, modulePath }] : [];
+    });
+  }));
 }
 
 function probeRenameRoundTrip(filePaths, io = fs) {
@@ -400,13 +414,15 @@ function safeControllerErrorEvidence(error) {
           && processAuditDetails.writeCount >= 0 && processAuditDetails.writeCount <= 1
           ? processAuditDetails.writeCount : null,
       }) : null;
+    const activationAdapterDetails = error.code === "candidate_activation_adapter_error"
+      ? Object.freeze({ phase: "candidate-activation", adapterCode: "UNKNOWN" }) : null;
     return Object.freeze({
       name: "WindowsInstallControllerError",
       code: typeof error.code === "string" && /^[a-z0-9_]+$/.test(error.code)
         ? error.code : "install_controller_error",
       details: error.code === "model_catalog_warmup_failed"
         ? safeStoredModelCatalogWarmupDetails(error.details)
-        : (rollbackDetails ?? boundedProcessAuditDetails),
+        : (rollbackDetails ?? activationAdapterDetails ?? boundedProcessAuditDetails),
     });
   }
   return Object.freeze({ name: "Error", code: "adapter_error", details: null });
@@ -710,13 +726,24 @@ async function runWindowsInstallTransaction(rawInput) {
     transition(history, "STAGING_PAYLOAD_VERIFIED", stagedPayload, notify);
 
     transition(history, "STAGED_CANDIDATE_ACTIVATING", null, notify);
-    const activated = await adapters.activateCandidate({
-      operationIdentity: input.operationIdentity,
-      payloadRoot: input.payloadRoot,
-      installedRoot: input.installedRoot,
-      stagedRoot: input.stagedRoot,
-      expectedInstalledExtraSha256: input.expectedInstalledExtraSha256,
-    });
+    let activated;
+    try {
+      activated = await adapters.activateCandidate({
+        operationIdentity: input.operationIdentity,
+        payloadRoot: input.payloadRoot,
+        installedRoot: input.installedRoot,
+        stagedRoot: input.stagedRoot,
+        expectedInstalledExtraSha256: input.expectedInstalledExtraSha256,
+      });
+    } catch (error) {
+      if (typeof error?.code !== "string" || !/^[a-z0-9_]+$/.test(error.code)) {
+        fail("candidate_activation_adapter_error", "Candidate activation adapter failed closed", {
+          phase: "candidate-activation",
+          adapterCode: "UNKNOWN",
+        });
+      }
+      throw error;
+    }
     if (!activated || activated.ok !== true) {
       fail("candidate_activation_failed", "Staged candidate activation did not return a proved result");
     }

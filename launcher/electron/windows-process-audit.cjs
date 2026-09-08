@@ -1,7 +1,12 @@
 const { spawn } = require("node:child_process");
+const path = require("node:path");
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+const MAX_PROCESS_ROWS = 16_384;
+const MAX_MODULES_PER_PROCESS = 512;
+const MAX_WINDOWS_PATH_LENGTH = 32_767;
+const MAX_COMMAND_LINE_LENGTH = 131_072;
 
 class WindowsProcessAuditError extends Error {
   constructor(code, message, details = null) {
@@ -198,13 +203,15 @@ $records=@(foreach($row in $rows){
   if([int]$row.ProcessId-lt 1){continue}
   $pidValue=[int]$row.ProcessId
   $live=$liveByPid[$pidValue]
+  $recordModules=[object[]]@()
+  if($modulesByPid.ContainsKey($pidValue)){$recordModules=[object[]]@($modulesByPid[$pidValue])}
   [pscustomobject]@{
     pid=$pidValue
     parentPid=[int]$row.ParentProcessId
     createdAtMs=if($row.CreationDate){([DateTimeOffset]$row.CreationDate).ToUnixTimeMilliseconds()}else{0}
     executablePath=if($row.ExecutablePath){[string]$row.ExecutablePath}else{''}
     commandLine=if($row.CommandLine){[string]$row.CommandLine}else{''}
-    modules=if($modulesByPid.ContainsKey($pidValue)){@($modulesByPid[$pidValue])}else{@()}
+    modules=$recordModules
     mainWindowHandle=if($null-ne$live){[int64]$live.MainWindowHandle}else{0}
   }
 })
@@ -357,15 +364,70 @@ function createWindowsInstallerLifecycleAuditAdapter(options = {}) {
   });
 }
 
+function normalizePowerShellModuleCollection(value, rowIndex) {
+  let modules;
+  if (Array.isArray(value)) {
+    modules = value;
+  } else if (typeof value === "string") {
+    modules = [value];
+  } else if (value && typeof value === "object" && Object.keys(value).length === 0) {
+    modules = [];
+  } else {
+    fail("process_audit_incomplete", `Windows process audit row ${rowIndex} has no unambiguous module collection`);
+  }
+  if (modules.length > MAX_MODULES_PER_PROCESS) {
+    fail("process_audit_incomplete", `Windows process audit row ${rowIndex} exceeded the module bound`);
+  }
+  const normalized = modules.map((modulePath, moduleIndex) => {
+    if (typeof modulePath !== "string" || !modulePath.trim()
+      || modulePath.length > MAX_WINDOWS_PATH_LENGTH || !path.win32.isAbsolute(modulePath)) {
+      fail("process_audit_incomplete",
+        `Windows process audit row ${rowIndex} module ${moduleIndex} is invalid`);
+    }
+    return modulePath;
+  });
+  return Object.freeze(normalized);
+}
+
 function validateAuditResult(value) {
   if (!value || value.queryCompleted !== true || value.moduleAuditComplete !== true
     || value.moduleAuditScope !== "owned-processes-plus-exact-rename-round-trip"
     || !Array.isArray(value.processes) || !value.stageTimings
     || !Number.isInteger(value.processCount) || value.processCount !== value.processes.length
-    || !Number.isInteger(value.ownedProcessCount) || value.ownedProcessCount < 1) {
+    || value.processCount < 1 || value.processCount > MAX_PROCESS_ROWS
+    || !Number.isInteger(value.ownedProcessCount) || value.ownedProcessCount < 1
+    || value.ownedProcessCount > value.processCount) {
     fail("process_audit_incomplete", "Bounded Windows process audit returned incomplete evidence");
   }
-  return value;
+  const seen = new Set();
+  const processes = value.processes.map((record, index) => {
+    if (!record || !Number.isInteger(record.pid) || record.pid < 1
+      || !Number.isInteger(record.parentPid) || record.parentPid < 0
+      || !Number.isFinite(record.createdAtMs) || record.createdAtMs < 0
+      || typeof record.executablePath !== "string" || record.executablePath.length > MAX_WINDOWS_PATH_LENGTH
+      || typeof record.commandLine !== "string" || record.commandLine.length > MAX_COMMAND_LINE_LENGTH
+      || !Number.isSafeInteger(record.mainWindowHandle) || record.mainWindowHandle < 0) {
+      fail("process_audit_incomplete", `Windows process audit row ${index} is invalid`);
+    }
+    if (seen.has(record.pid)) {
+      fail("process_audit_incomplete", `Windows process audit contains duplicate process id ${record.pid}`);
+    }
+    seen.add(record.pid);
+    return Object.freeze({
+      pid: record.pid,
+      parentPid: record.parentPid,
+      createdAtMs: record.createdAtMs,
+      executablePath: record.executablePath,
+      commandLine: record.commandLine,
+      modules: normalizePowerShellModuleCollection(record.modules, index),
+      mainWindowHandle: record.mainWindowHandle,
+    });
+  });
+  return Object.freeze({
+    ...value,
+    stageTimings: Object.freeze({ ...value.stageTimings }),
+    processes: Object.freeze(processes),
+  });
 }
 
 async function runBoundedWindowsProcessAudit(options = {}) {

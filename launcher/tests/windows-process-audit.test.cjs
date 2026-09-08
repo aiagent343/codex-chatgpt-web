@@ -10,6 +10,7 @@ const {
   runBoundedWindowsProcessAudit,
   processAuditPowerShellScript,
   terminateExactProcessIdentities,
+  validateAuditResult,
 } = require("../electron/windows-process-audit.cjs");
 const { runWindowsInstallTransaction } = require("../electron/windows-install-controller.cjs");
 
@@ -45,7 +46,61 @@ test("PowerShell process audit limits module enumeration to owned processes and 
   assert.equal((script.match(/foreach\(\$pidValue in @\(\$owned\.Keys\)\)/g) ?? []).length, 2);
   assert.match(script, /owned-processes-plus-exact-rename-round-trip/);
   assert.equal((script.match(/\$live\.Modules/g) ?? []).length, 1);
+  assert.match(script, /\$recordModules=\[object\[\]\]@\(\)/);
+  assert.match(script, /\$recordModules=\[object\[\]\]@\(\$modulesByPid\[\$pidValue\]\)/);
+  assert.match(script, /modules=\$recordModules/);
+  assert.doesNotMatch(script, /modules=if\(/);
   for (const value of [...roots, ...markers, ...modules]) assert.equal(script.includes(value), false);
+});
+
+test("PowerShell 5.1 empty, singleton, and plural module shapes normalize to frozen arrays", async () => {
+  const legacy = auditValue();
+  legacy.processes = [
+    { ...legacy.processes[0], modules: {} },
+    { ...legacy.processes[1], modules: modules[0] },
+    { pid: 30, parentPid: 1, createdAtMs: 300, executablePath: roots[1], commandLine: "runtime", modules, mainWindowHandle: 0 },
+  ];
+  legacy.processCount = legacy.processes.length;
+  const value = await runBoundedWindowsProcessAudit({
+    ownedExecutableRoots: roots,
+    preservedCommandMarkers: markers,
+    requiredModulePaths: modules,
+    runCommand: async () => ({
+      stdout: JSON.stringify(legacy), stderr: "", stdoutBytes: 1, stderrBytes: 0,
+      status: 0, signal: null, timedOut: false, outputExceeded: false,
+      processId: 41, processStartedAt: "2026-09-09T00:00:00.000Z", elapsedMs: 8,
+    }),
+  });
+  assert.deepEqual(value.processes.map(process => process.modules), [[], [modules[0]], modules]);
+  assert.equal(Object.isFrozen(value), true);
+  assert.equal(Object.isFrozen(value.processes), true);
+  assert.equal(value.processes.every(process => Object.isFrozen(process) && Object.isFrozen(process.modules)), true);
+});
+
+test("module collection normalization rejects ambiguous, unsafe, and oversized process audit rows", () => {
+  const base = auditValue();
+  const invalidModules = [undefined, null, { 0: modules[0] }, [42], ["relative.dll"], Array(513).fill(modules[0])];
+  for (const moduleValue of invalidModules) {
+    const candidate = structuredClone(base);
+    if (moduleValue === undefined) delete candidate.processes[0].modules;
+    else candidate.processes[0].modules = moduleValue;
+    assert.throws(() => validateAuditResult(candidate), error => {
+      assert.equal(error.code, "process_audit_incomplete");
+      return true;
+    });
+  }
+  const duplicate = structuredClone(base);
+  duplicate.processes[1].pid = duplicate.processes[0].pid;
+  assert.throws(() => validateAuditResult(duplicate), error => error.code === "process_audit_incomplete");
+  const invalidIdentity = structuredClone(base);
+  invalidIdentity.processes[0].pid = 0;
+  assert.throws(() => validateAuditResult(invalidIdentity), error => error.code === "process_audit_incomplete");
+  const oversized = structuredClone(base);
+  oversized.processCount = 16_385;
+  oversized.processes = Array.from({ length: oversized.processCount }, (_, index) => ({
+    pid: index + 1, parentPid: 0, createdAtMs: index, executablePath: "", commandLine: "", modules: {}, mainWindowHandle: 0,
+  }));
+  assert.throws(() => validateAuditResult(oversized), error => error.code === "process_audit_incomplete");
 });
 
 test("installer lifecycle audit script reads only process identity fields and never enumerates modules", () => {
@@ -313,7 +368,7 @@ test("exact installer tree termination fails when a killed identity remains live
 test("real Windows audit stays bounded and sees formal and dedicated browser ownership", async () => {
   if (process.platform !== "win32" || !process.env.ZHILUOPAN_REAL_PROCESS_AUDIT) return;
   const value = await runBoundedWindowsProcessAudit({
-    powershellExecutable: "C:/Users/PC/.cache/codex-runtimes/codex-primary-runtime/dependencies/native/powershell/pwsh.exe",
+    powershellExecutable: process.env.ZHILUOPAN_REAL_PROCESS_AUDIT_POWERSHELL ?? "powershell.exe",
     ownedExecutableRoots: [
       "C:/Users/PC/AppData/Local/Programs/codex-web-gpt-launcher",
       "C:/Users/PC/.codex-chatgpt-web/versions/2.0.3-win32-x64",
@@ -328,5 +383,6 @@ test("real Windows audit stays bounded and sees formal and dedicated browser own
   });
   assert.equal(value.processes.some(row => /codex-web-gpt-launcher/i.test(row.executablePath)), true);
   assert.equal(value.processes.some(row => /ModelBrowserProfile/i.test(row.commandLine)), true);
+  assert.equal(value.processes.every(row => Array.isArray(row.modules) && Object.isFrozen(row.modules)), true);
   assert.equal(value.stageTimings.totalMs < 15000, true);
 });
