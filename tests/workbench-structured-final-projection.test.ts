@@ -84,6 +84,18 @@ function goal(): string {
   ].join("\n");
 }
 
+function delimitedGoal(): string {
+  return [
+    "当前任务必须恰好一次调用 shell_command 运行验证命令。",
+    "然后生成且只生成一份 PDF 文档，文件名为“智罗盘_PDF_R5_真实用户旅程.pdf”。",
+    "最终回答必须逐字等于下面 FINAL_EXACT 的完整 Markdown，不得添加或省略任何字符：",
+    "FINAL_EXACT_BEGIN",
+    EXPECTED,
+    "FINAL_EXACT_END",
+    "不得修改其他文件；最终 PDF 必须遵循 Workbench 的结构化 PDF 语义文档协议。",
+  ].join("\n");
+}
+
 function base() {
   const root = mkdtempSync(join(tmpdir(), "zlp-structured-final-projection-"));
   roots.push(root);
@@ -222,7 +234,7 @@ describe("structured FINAL_EXACT serialization projection", () => {
       artifacts, recovery);
     const conversation = manager.createConversation({ cwd: root, model: "chatgpt-web/high" });
 
-    await manager.submitTurn(conversation.id, goal());
+    await manager.submitTurn(conversation.id, delimitedGoal());
     const started = Date.now();
     while (manager.activeTurnCount() > 0) {
       if (Date.now() - started > 5_000) throw new Error("structured final manager timed out");

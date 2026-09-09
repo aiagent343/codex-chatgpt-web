@@ -1458,6 +1458,94 @@ Harness 与 Provider 分层。
     expect(contract.requirements.some(value => value.verificationMode === "MODEL_ASSISTED")).toBe(true);
   });
 
+  test("explicit FINAL_EXACT envelope preserves authoritative bytes and fails closed when malformed", () => {
+    const expected = ["# 精确结果", "", "中文 / ✓ / Ω", "末尾不得添加换行"].join("\r\n");
+    const contract = createAcceptanceContract({ missionId: randomUUID(), cwd: process.cwd(),
+      originalUserRequest: [
+        "最终回答必须逐字等于下面 FINAL_EXACT 的完整 Markdown。",
+        "FINAL_EXACT_BEGIN",
+        expected,
+        "FINAL_EXACT_END",
+      ].join("\r\n") });
+    const requirement = contract.requirements.find(value => value.type === "FINAL_EXACT")!;
+    expect(requirement.expected).toMatchObject({ content: expected,
+      expectedByteLength: Buffer.byteLength(expected),
+      expectedBytesSha256: createHash("sha256").update(expected).digest("hex") });
+    expect(Buffer.from(String(requirement.expected?.expectedBytesBase64), "base64").toString("utf8")).toBe(expected);
+
+    const withTrailingLineEnding = createAcceptanceContract({ missionId: randomUUID(), cwd: process.cwd(),
+      originalUserRequest: "FINAL_EXACT_BEGIN\nvalue\n\nFINAL_EXACT_END" });
+    expect(withTrailingLineEnding.requirements.find(value => value.type === "FINAL_EXACT")?.expected?.content)
+      .toBe("value\n");
+
+    for (const [goal, reason] of [
+      ["FINAL_EXACT_BEGIN\nvalue", "FINAL_EXACT_MARKER_CARDINALITY"],
+      ["FINAL_EXACT_END\nvalue\nFINAL_EXACT_BEGIN", "FINAL_EXACT_MARKER_ORDER"],
+      ["FINAL_EXACT_BEGIN\nFINAL_EXACT_END", "FINAL_EXACT_EMPTY"],
+      ["FINAL_EXACT_BEGIN\none\nFINAL_EXACT_BEGIN\ntwo\nFINAL_EXACT_END", "FINAL_EXACT_MARKER_CARDINALITY"],
+    ] as const) {
+      const malformed = createAcceptanceContract({ missionId: randomUUID(), cwd: process.cwd(),
+        originalUserRequest: goal });
+      const exact = malformed.requirements.find(value => value.type === "FINAL_EXACT")!;
+      expect(exact.expected).toMatchObject({ contractError: reason,
+        expectedBytesSource: "USER_REQUEST_LITERAL_BLOCK" });
+      expect(exact.expected?.expectedBytesBase64).toBeUndefined();
+    }
+
+    const item = fixture("placeholder");
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const malformed = createAcceptanceContract({ missionId: mission.id, cwd: item.root,
+      originalUserRequest: "FINAL_EXACT_BEGIN\nclaimed complete" });
+    malformed.requirements = malformed.requirements.filter(value => value.type !== "SEMANTIC_COMPLETENESS");
+    item.repository.setAcceptanceContract(mission.id, malformed, mission.fencingToken);
+    const rejected = item.verifier.verifyDeterministic(mission.id, item.root, "claimed complete");
+    expect(rejected.requirements.find(value => value.type === "FINAL_EXACT")?.status).toBe("FAIL");
+    expect(rejected.candidateClaimMismatchCount).toBe(1);
+  });
+
+  test("frozen R6 FINAL_EXACT envelope becomes the fourth deterministic acceptance gate", () => {
+    const expected = [
+      "# 智罗盘 PDF R6 真实用户旅程",
+      "Browser ChatGPT 作为模型 Provider，Codex Harness 作为唯一语义 Agent。",
+      "## 输入理解",
+      "- 项目：Compass Delta",
+      "- 模块数量：3",
+      "- 稳定目标：72 hours",
+      "## 验证表",
+      "| 项目 | 状态 | 证据 |",
+      "| --- | --- | --- |",
+      "| PDF 输入 | 通过 | P5_PDF_R6_INPUT_MARKER_593A117_DD93EFA8AE5B |",
+      "| 工具结果 | 通过 | PDF_TOOL_RESULT_593A117_R6_DD93EFA8AE5B |",
+      "| 重复操作 | 通过 | 0 |",
+      "## 持续能力",
+      "- 状态恢复",
+      "- 单一权威产物",
+      "- 下载哈希校验",
+      "稳定运行 ✓ / 中文 / Ω",
+      "<!-- PAGE_BREAK -->",
+      "## 第二页复核",
+      "PDF_PAGE_TWO_593A117_R6_DD93EFA8AE5B",
+    ].join("\n");
+    const prompt = [
+      "读取附件 PDF，完成一个严格、最小且无业务副作用的真实任务。你必须：",
+      "1. 恰好一次使用 shell_command，在当前隔离工作目录运行且只运行 bun test .\\journey-verification.test.ts。此命令需要明确审批；获得 Tool Result 成功后不得再调用任何工具。",
+      "2. 根据附件内容输出唯一一个两页 PDF Artifact，文件名必须恰好为“智罗盘_PDF_R6_真实用户旅程.pdf”，不得输出其他 Artifact 或文件。",
+      "3. PDF 第一页必须包含项目 Compass Delta、模块数量 3、稳定目标 72 hours、输入证据 P5_PDF_R6_INPUT_MARKER_593A117_DD93EFA8AE5B、工具证据 PDF_TOOL_RESULT_593A117_R6_DD93EFA8AE5B、重复操作 0、Browser ChatGPT 作为模型 Provider、Codex Harness 作为唯一语义 Agent。",
+      "4. 在下面 FINAL_EXACT 文本中的 <!-- PAGE_BREAK --> 处生成唯一显式分页；该标记不得作为可见正文渲染。第二页必须包含 PDF_PAGE_TWO_593A117_R6_DD93EFA8AE5B。PDF 必须恰好两页，包含可提取中文、Unicode、表格语义与嵌入字体/ToUnicode。",
+      "5. 所有工作完成后，最终回答必须逐字等于下面 FINAL_EXACT 的完整 Markdown：不得代码块、不得前后说明、不得增加或删除任何字符、空格、空行或换行；末尾不得添加换行。",
+      "",
+      "FINAL_EXACT_BEGIN",
+      expected,
+      "FINAL_EXACT_END",
+    ].join("\n");
+    const contract = createAcceptanceContract({ missionId: randomUUID(), cwd: process.cwd(),
+      originalUserRequest: prompt });
+    const exact = contract.requirements.find(value => value.type === "FINAL_EXACT")!;
+    expect(contract.requirements.map(value => value.type)).toContain("FINAL_EXACT");
+    expect(exact.expected).toMatchObject({ content: expected, expectedByteLength: 615,
+      expectedBytesSha256: "2acaedc4a1c445eea5b8c9032e87952b384e7acbfda5ddfe748dc469b8948985" });
+  });
+
   test("deterministic verifier blocks prose when the user required an exact final", () => {
     const item = fixture("placeholder"); const mission = item.repository.getMission(item.context.mission.id)!;
     const expected = '{"result":"PASS","count":7}';

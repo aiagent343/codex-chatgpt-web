@@ -154,6 +154,45 @@ function authoritativeBytes(content: string): Record<string, unknown> {
     expectedByteLength: bytes.byteLength, expectedBytesEncoding: "utf8", expectedBytesSource: "USER_REQUEST_LITERAL" };
 }
 
+type ExplicitFinalExactBlock =
+  | { status: "VALID"; content: string }
+  | { status: "MALFORMED"; reason: string };
+
+/**
+ * Preserve the literal bytes between an explicit FINAL_EXACT line envelope. The line ending
+ * immediately before the END marker is structural; an intentional trailing line ending is
+ * represented by one additional blank line before the marker.
+ */
+function explicitFinalExactBlock(goal: string): ExplicitFinalExactBlock | undefined {
+  const lines: Array<{ start: number; contentEnd: number; lineEnd: number; text: string }> = [];
+  let start = 0;
+  while (start <= goal.length) {
+    let contentEnd = start;
+    while (contentEnd < goal.length && goal[contentEnd] !== "\r" && goal[contentEnd] !== "\n") contentEnd += 1;
+    let lineEnd = contentEnd;
+    if (goal[lineEnd] === "\r") lineEnd += 1;
+    if (goal[lineEnd] === "\n") lineEnd += 1;
+    lines.push({ start, contentEnd, lineEnd, text: goal.slice(start, contentEnd) });
+    if (lineEnd >= goal.length) break;
+    start = lineEnd;
+  }
+  const begin = lines.filter(line => line.text.trim() === "FINAL_EXACT_BEGIN");
+  const end = lines.filter(line => line.text.trim() === "FINAL_EXACT_END");
+  if (!begin.length && !end.length) return undefined;
+  if (begin.length !== 1 || end.length !== 1) {
+    return { status: "MALFORMED", reason: "FINAL_EXACT_MARKER_CARDINALITY" };
+  }
+  if (begin[0]!.start >= end[0]!.start || begin[0]!.lineEnd === begin[0]!.contentEnd) {
+    return { status: "MALFORMED", reason: "FINAL_EXACT_MARKER_ORDER" };
+  }
+  const payloadStart = begin[0]!.lineEnd;
+  let payloadEnd = end[0]!.start;
+  if (goal.slice(payloadEnd - 2, payloadEnd) === "\r\n") payloadEnd -= 2;
+  else if (goal[payloadEnd - 1] === "\r" || goal[payloadEnd - 1] === "\n") payloadEnd -= 1;
+  if (payloadEnd <= payloadStart) return { status: "MALFORMED", reason: "FINAL_EXACT_EMPTY" };
+  return { status: "VALID", content: goal.slice(payloadStart, payloadEnd) };
+}
+
 /**
  * Read an exact-output requirement only when its authoritative byte envelope is intact.
  * Consumers must not fall back to the display string when a supplied byte envelope is malformed.
@@ -176,6 +215,9 @@ export function authoritativeExpectedBytes(requirement: AcceptanceRequirement): 
 }
 
 function exactFinalAnswer(goal: string): string | undefined {
+  const explicitBlock = explicitFinalExactBlock(goal);
+  if (explicitBlock?.status === "VALID") return explicitBlock.content;
+  if (explicitBlock) return undefined;
   const structured = exactStructuredDocumentFinal(goal);
   if (structured) return structured;
   const lines = goal.split(/\r?\n/);
@@ -370,11 +412,18 @@ export function createAcceptanceContract(input: {
   const artifactType = resolveArtifactRequestType(input.originalUserRequest);
   explicitFileRequirements(input.originalUserRequest, input.cwd, requirements, targets,
     input.knownFolder ?? resolveWindowsKnownFolder, artifactType);
-  const exactFinal = exactFinalAnswer(input.originalUserRequest);
+  const explicitFinalBlock = explicitFinalExactBlock(input.originalUserRequest);
+  const exactFinal = explicitFinalBlock?.status === "VALID"
+    ? explicitFinalBlock.content : exactFinalAnswer(input.originalUserRequest);
   if (exactFinal) addRequirement(requirements, {
     description: "Candidate final exactly matches the explicit output contract",
     type: "FINAL_EXACT", required: true, verificationMode: "DETERMINISTIC", polarity: "POSITIVE",
     expected: { content: exactFinal, ...authoritativeBytes(exactFinal) },
+  });
+  else if (explicitFinalBlock?.status === "MALFORMED") addRequirement(requirements, {
+    description: "Explicit FINAL_EXACT byte envelope is malformed and cannot be accepted",
+    type: "FINAL_EXACT", required: true, verificationMode: "DETERMINISTIC", polarity: "POSITIVE",
+    expected: { contractError: explicitFinalBlock.reason, expectedBytesSource: "USER_REQUEST_LITERAL_BLOCK" },
   });
   for (const marker of explicitFinalMarkers(input.originalUserRequest)) {
     addRequirement(requirements, {
