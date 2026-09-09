@@ -222,6 +222,7 @@ class BrowserHost {
     this.selectedTabId = "home";
     this.manualOperation = null;
     this.loginOperation = null;
+    this.destroyed = false;
     this.turnAdmissionReadiness = null;
     this.turnAdmissionReadyAt = 0;
     this.sessionRecoveryNavigationDelaysMs = BROWSER_SESSION_RECOVERY_NAVIGATION_DELAYS_MS;
@@ -251,16 +252,37 @@ class BrowserHost {
     };
     this.view = this.createHomeBrowserInstance();
     this.bindChatGptBackendRecovery();
-    void this.view.webContents.loadURL(IDLE_BROWSER_URL).catch((error) => {
-      const currentUrl = this.view.webContents.getURL();
-      if (initializationNavigationWasSuperseded(error, IDLE_BROWSER_URL, currentUrl)) {
-        this.logger.info("browser.initialization_superseded", { url: currentUrl });
-        return;
-      }
-      this.logger.error("browser.initialization_failed", { message: error instanceof Error ? error.message : String(error) });
-      this.setState({ status: "error", message: "Embedded browser failed to initialize" });
+    const initializationContents = this.view.webContents;
+    void initializationContents.loadURL(IDLE_BROWSER_URL).catch((error) => {
+      this.handleInitializationNavigationFailure(error, initializationContents);
     });
     this.writeDescriptor();
+  }
+
+  handleInitializationNavigationFailure(error, initializationContents) {
+    if (this.destroyed || !initializationContents || initializationContents.isDestroyed()) {
+      return "cancelled";
+    }
+    let currentUrl;
+    try {
+      currentUrl = initializationContents.getURL();
+    } catch (readError) {
+      if (this.destroyed || initializationContents.isDestroyed()) return "cancelled";
+      this.logger.error("browser.initialization_state_failed", {
+        message: readError instanceof Error ? readError.message : String(readError),
+      });
+      this.setState({ status: "error", message: "Embedded browser failed to initialize" });
+      return "failed";
+    }
+    if (initializationNavigationWasSuperseded(error, IDLE_BROWSER_URL, currentUrl)) {
+      this.logger.info("browser.initialization_superseded", { url: currentUrl });
+      return "superseded";
+    }
+    this.logger.error("browser.initialization_failed", {
+      message: error instanceof Error ? error.message : String(error),
+    });
+    this.setState({ status: "error", message: "Embedded browser failed to initialize" });
+    return "failed";
   }
 
   createHomeBrowserInstance() {
@@ -791,8 +813,10 @@ class BrowserHost {
     }
     this.syncViewVisibility();
     this.logger.info("browser.auth_surface_closed");
-    if (refreshMain && this.manualOperation === "ChatGPT login" && !this.view.webContents.isDestroyed()) {
-      void this.view.webContents.loadURL(TEMPORARY_CHAT_URL).catch((error) => {
+    const homeContents = this.view?.webContents;
+    if (refreshMain && !this.destroyed && this.manualOperation === "ChatGPT login"
+      && homeContents && !homeContents.isDestroyed()) {
+      void homeContents.loadURL(TEMPORARY_CHAT_URL).catch((error) => {
         this.logger.error("browser.auth_refresh_failed", {
           message: error instanceof Error ? error.message : String(error),
         });
@@ -2268,6 +2292,8 @@ class BrowserHost {
   }
 
   destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
     this.authReadinessAbortController?.abort();
     this.removeDescriptor();
     this.closeAuthView(this.authView, true);
@@ -2276,7 +2302,8 @@ class BrowserHost {
       if (!tab.view.webContents.isDestroyed()) tab.view.webContents.close();
     }
     this.turnTabs.clear();
-    if (this.view && !this.view.webContents.isDestroyed()) this.view.webContents.close();
+    const homeContents = this.view?.webContents;
+    if (homeContents && !homeContents.isDestroyed()) homeContents.close();
   }
 }
 

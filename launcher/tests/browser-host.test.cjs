@@ -42,6 +42,133 @@ test("only a proven replacement navigation suppresses initial ERR_ABORTED noise"
   ), false);
 });
 
+test("initial navigation rejection is cancelled after host destruction without touching the closed view", () => {
+  let getUrlCalls = 0;
+  let errors = 0;
+  let stateChanges = 0;
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    destroyed: true,
+    logger: { info() {}, error() { errors += 1; } },
+    setState() { stateChanges += 1; },
+  });
+  const result = BrowserHost.prototype.handleInitializationNavigationFailure.call(
+    fixture,
+    new Error("ERR_ABORTED"),
+    { isDestroyed: () => true, getURL: () => { getUrlCalls += 1; throw new Error("must not read"); } },
+  );
+  assert.equal(result, "cancelled");
+  assert.equal(getUrlCalls, 0);
+  assert.equal(errors, 0);
+  assert.equal(stateChanges, 0);
+});
+
+test("initial navigation uses its captured contents when the home view is replaced", () => {
+  let replacementReads = 0;
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    destroyed: false,
+    view: { webContents: { getURL: () => { replacementReads += 1; return "https://wrong.example"; } } },
+    logger: { info() {}, error() { assert.fail("destroyed captured navigation must not be an error"); } },
+    setState() { assert.fail("destroyed captured navigation must not change state"); },
+  });
+  const captured = { isDestroyed: () => true, getURL: () => assert.fail("destroyed contents must not be read") };
+  assert.equal(BrowserHost.prototype.handleInitializationNavigationFailure.call(fixture, new Error("ERR_ABORTED"), captured), "cancelled");
+  assert.equal(replacementReads, 0);
+});
+
+test("initial navigation preserves superseded and genuine failure semantics", () => {
+  const infos = [];
+  const errors = [];
+  const states = [];
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    destroyed: false,
+    logger: { info: (...args) => infos.push(args), error: (...args) => errors.push(args) },
+    setState: value => states.push(value),
+  });
+  const aborted = Object.assign(new Error("ERR_ABORTED (-3)"), { code: "ERR_ABORTED" });
+  assert.equal(BrowserHost.prototype.handleInitializationNavigationFailure.call(fixture, aborted, {
+    isDestroyed: () => false,
+    getURL: () => "https://chatgpt.com/?temporary-chat=true",
+  }), "superseded");
+  assert.equal(infos.length, 1);
+  assert.equal(errors.length, 0);
+  assert.equal(states.length, 0);
+
+  assert.equal(BrowserHost.prototype.handleInitializationNavigationFailure.call(fixture, new Error("net::ERR_FAILED"), {
+    isDestroyed: () => false,
+    getURL: () => "about:blank#codex-web-gpt-browser-host",
+  }), "failed");
+  assert.equal(errors.length, 1);
+  assert.deepEqual(states, [{ status: "error", message: "Embedded browser failed to initialize" }]);
+});
+
+test("initial navigation read race cancels only when destruction becomes observable", () => {
+  let destroyed = false;
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    destroyed: false,
+    logger: { info() {}, error() { assert.fail("destruction race must not be logged as initialization failure"); } },
+    setState() { assert.fail("destruction race must not change state"); },
+  });
+  const contents = {
+    isDestroyed: () => destroyed,
+    getURL: () => { destroyed = true; throw new Error("Object has been destroyed"); },
+  };
+  assert.equal(BrowserHost.prototype.handleInitializationNavigationFailure.call(fixture, new Error("ERR_ABORTED"), contents), "cancelled");
+});
+
+test("a pending initial navigation rejection settles after destroy without escaping its catch", async () => {
+  let rejectNavigation;
+  let destroyed = false;
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    destroyed: false,
+    authReadinessAbortController: null,
+    authView: null,
+    turnTabs: new Map(),
+    removeDescriptor() {},
+    closeAuthView() {},
+    logger: { info() {}, error() { assert.fail("destroyed initialization must not be logged as an error"); } },
+    setState() { assert.fail("destroyed initialization must not change state"); },
+    view: { webContents: {
+      isDestroyed: () => destroyed,
+      close: () => { destroyed = true; },
+      getURL: () => assert.fail("destroyed initialization must not read URL"),
+    } },
+  });
+  const navigation = new Promise((_resolve, reject) => { rejectNavigation = reject; });
+  const caught = navigation.catch(error => BrowserHost.prototype.handleInitializationNavigationFailure.call(
+    fixture,
+    error,
+    fixture.view.webContents,
+  ));
+  BrowserHost.prototype.destroy.call(fixture);
+  rejectNavigation(new Error("Object has been destroyed"));
+  assert.equal(await caught, "cancelled");
+});
+
+test("browser host destruction is idempotent and closes the home contents once", () => {
+  let aborts = 0;
+  let closes = 0;
+  let descriptorRemovals = 0;
+  let destroyed = false;
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    destroyed: false,
+    authReadinessAbortController: { abort() { aborts += 1; } },
+    authView: null,
+    turnTabs: new Map(),
+    removeDescriptor() { descriptorRemovals += 1; },
+    closeAuthView() {},
+    view: { webContents: {
+      isDestroyed: () => destroyed,
+      close: () => { closes += 1; destroyed = true; },
+    } },
+  });
+  BrowserHost.prototype.destroy.call(fixture);
+  BrowserHost.prototype.destroy.call(fixture);
+  assert.equal(fixture.destroyed, true);
+  assert.equal(aborts, 1);
+  assert.equal(descriptorRemovals, 1);
+  assert.equal(closes, 1);
+});
+
 test("only an explicit Cloudflare challenge on a ChatGPT backend response triggers recovery", () => {
   assert.equal(isChatGptCloudflareChallengeResponse({
     statusCode: 403,
