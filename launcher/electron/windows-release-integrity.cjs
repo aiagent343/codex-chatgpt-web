@@ -2,6 +2,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
+const { buildFileIndex } = require("./install-integrity.cjs");
 
 const ARCHIVE_ONLY_MODE = "archive_only";
 const ISOLATED_NSIS_MODE = "isolated_nsis";
@@ -177,6 +178,499 @@ function directoryEvidence(root, io = fs) {
   };
   walk(root, "");
   return Object.freeze({ exists: true, files, bytes, sha256: digest.digest("hex").toUpperCase() });
+}
+
+const ROLLBACK_READY_STATUS = "READY";
+const ROLLBACK_TRANSITION_STATUS = "CONSUMING";
+const ROLLBACK_CONSUMED_STATUS = "CONSUMED";
+const ROLLBACK_INVALID_STATUS = "INVALID";
+const ROLLBACK_PROGRAM_DIRECTORY = "codex-web-gpt-launcher";
+const ROLLBACK_MANAGED_DIRECTORY = "managed";
+const ROLLBACK_MANIFEST_NAME = "rollback-manifest.json";
+const ROLLBACK_TRANSITION_CLAIM = "rollback-transition.claim";
+
+function rollbackPath(root, name, io = fs) {
+  const resolvedRoot = path.resolve(requiredString(root, "rollbackRoot"));
+  const resolved = path.resolve(resolvedRoot, name);
+  const relative = path.relative(resolvedRoot, resolved);
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
+    fail("rollback_path_escape", "Rollback payload path escaped its owned root", {
+      phase: "rollback-preflight",
+      changedFields: Object.freeze([name]),
+      installerDispatchCount: 0,
+    });
+  }
+  let rootStat;
+  try {
+    rootStat = io.lstatSync(resolvedRoot);
+  } catch {
+    fail("rollback_root_missing", "Rollback root is missing", {
+      phase: "rollback-preflight",
+      changedFields: Object.freeze(["rollbackRoot"]),
+      installerDispatchCount: 0,
+    });
+  }
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+    fail("rollback_root_invalid", "Rollback root is not an owned directory", {
+      phase: "rollback-preflight",
+      changedFields: Object.freeze(["rollbackRoot"]),
+      installerDispatchCount: 0,
+    });
+  }
+  const realRoot = io.realpathSync(resolvedRoot);
+  if (io.existsSync(resolved)) {
+    const realResolved = io.realpathSync(resolved);
+    const realRelative = path.relative(realRoot, realResolved);
+    if (!realRelative || realRelative.startsWith("..") || path.isAbsolute(realRelative)) {
+      fail("rollback_path_escape", "Rollback payload resolved outside its owned root", {
+        phase: "rollback-preflight",
+        changedFields: Object.freeze([name]),
+        installerDispatchCount: 0,
+      });
+    }
+  }
+  return resolved;
+}
+
+function readRollbackManifest(rollbackRoot, io = fs) {
+  const manifestPath = rollbackPath(rollbackRoot, ROLLBACK_MANIFEST_NAME, io);
+  let stat;
+  let parsed;
+  try {
+    stat = io.lstatSync(manifestPath);
+    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("not a regular file");
+    parsed = JSON.parse(io.readFileSync(manifestPath, "utf8"));
+  } catch {
+    fail("rollback_manifest_invalid", "Rollback manifest is missing or invalid", {
+      phase: "rollback-preflight",
+      changedFields: Object.freeze(["rollbackManifest"]),
+      installerDispatchCount: 0,
+    });
+  }
+  if (!parsed || parsed.schemaVersion !== 1
+    || typeof parsed.rollbackIdentity !== "string" || !parsed.rollbackIdentity.trim()
+    || typeof parsed.status !== "string" || typeof parsed.consumed !== "boolean") {
+    fail("rollback_manifest_invalid", "Rollback manifest contract is incomplete", {
+      phase: "rollback-preflight",
+      changedFields: Object.freeze(["rollbackManifest"]),
+      installerDispatchCount: 0,
+    });
+  }
+  return Object.freeze({ manifestPath, manifest: parsed });
+}
+
+function assertRollbackDirectory(root, label, io = fs) {
+  let stat;
+  try {
+    stat = io.lstatSync(root);
+  } catch {
+    fail("rollback_payload_missing", `Rollback ${label} payload is missing`, {
+      phase: "rollback-preflight",
+      changedFields: Object.freeze([label]),
+      installerDispatchCount: 0,
+    });
+  }
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    fail("rollback_payload_invalid", `Rollback ${label} payload is not an owned directory`, {
+      phase: "rollback-preflight",
+      changedFields: Object.freeze([label]),
+      installerDispatchCount: 0,
+    });
+  }
+}
+
+function assertRollbackEvidenceMatches(actual, expected, label) {
+  if (!expected || !Number.isInteger(expected.files) || expected.files < 1
+    || !Number.isInteger(expected.bytes) || expected.bytes < 1
+    || typeof expected.sha256 !== "string" || !/^[A-F0-9]{64}$/i.test(expected.sha256)
+    || actual.exists !== true || actual.files !== expected.files || actual.bytes !== expected.bytes
+    || actual.sha256 !== expected.sha256.toUpperCase()) {
+    fail("rollback_payload_mismatch", `Rollback ${label} payload does not match its manifest`, {
+      phase: "rollback-preflight",
+      changedFields: Object.freeze([label]),
+      installerDispatchCount: 0,
+    });
+  }
+}
+
+function rollbackDirectoryEvidence(root, io = fs) {
+  if (io !== fs) {
+    // Test doubles still need the exact release-index algorithm, including reads
+    // through the supplied IO surface.
+    const rows = [];
+    const walk = (directory, relativeDirectory) => {
+      const entries = io.readdirSync(directory, { withFileTypes: true })
+        .sort((left, right) => left.name.localeCompare(right.name, "en-US"));
+      for (const entry of entries) {
+        const absolutePath = path.join(directory, entry.name);
+        const relativePath = relativeDirectory ? `${relativeDirectory}/${entry.name}` : entry.name;
+        const stat = io.lstatSync(absolutePath);
+        if (stat.isSymbolicLink()) {
+          fail("rollback_payload_invalid", "Rollback payload contains a symbolic link", {
+            phase: "rollback-preflight",
+            changedFields: Object.freeze([relativePath]),
+            installerDispatchCount: 0,
+          });
+        }
+        if (stat.isDirectory()) walk(absolutePath, relativePath);
+        else if (stat.isFile()) rows.push({
+          relativePath: relativePath.replace(/\\/g, "/"),
+          bytes: stat.size,
+          sha256: sha256File(absolutePath, io),
+        });
+        else {
+          fail("rollback_payload_invalid", "Rollback payload contains an unsupported entry", {
+            phase: "rollback-preflight",
+            changedFields: Object.freeze([relativePath]),
+            installerDispatchCount: 0,
+          });
+        }
+      }
+    };
+    walk(root, "");
+    rows.sort((left, right) => left.relativePath.localeCompare(right.relativePath, "en-US"));
+    return Object.freeze({
+      exists: true,
+      files: rows.length,
+      bytes: rows.reduce((sum, row) => sum + row.bytes, 0),
+      sha256: crypto.createHash("sha256").update(JSON.stringify(rows)).digest("hex").toUpperCase(),
+    });
+  }
+  const rows = buildFileIndex(root).map(({ relativePath, bytes, sha256 }) => ({
+    relativePath,
+    bytes,
+    sha256,
+  }));
+  return Object.freeze({
+    exists: true,
+    files: rows.length,
+    bytes: rows.reduce((sum, row) => sum + row.bytes, 0),
+    sha256: crypto.createHash("sha256").update(JSON.stringify(rows)).digest("hex").toUpperCase(),
+  });
+}
+
+function readPayloadProvenance(manifestPath, label, io = fs) {
+  let stat;
+  let parsed;
+  try {
+    stat = io.lstatSync(manifestPath);
+    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("not a regular file");
+    parsed = JSON.parse(io.readFileSync(manifestPath, "utf8"));
+  } catch {
+    fail("rollback_payload_manifest_invalid", `Rollback ${label} manifest is missing or invalid`, {
+      phase: "rollback-preflight",
+      changedFields: Object.freeze([`${label}Manifest`]),
+      installerDispatchCount: 0,
+    });
+  }
+  return Object.freeze({
+    sha256: sha256File(manifestPath, io),
+    sourceCommit: parsed?.sourceCommit,
+    buildId: parsed?.buildId,
+    bundleId: parsed?.bundleId,
+  });
+}
+
+function assertRollbackProvenance(manifest, provenance, label) {
+  const mismatch = provenance.sha256 !== String(manifest.manifestSha256 ?? "").toUpperCase()
+    || provenance.sourceCommit !== manifest.sourceCommit
+    || provenance.buildId !== manifest.buildId
+    || provenance.bundleId !== manifest.bundleId;
+  if (mismatch) {
+    fail("rollback_provenance_mismatch", `Rollback ${label} provenance is not bound to its manifest`, {
+      phase: "rollback-preflight",
+      changedFields: Object.freeze([`${label}Provenance`]),
+      installerDispatchCount: 0,
+    });
+  }
+}
+
+function validateRollbackBundle(options = {}) {
+  const io = options.io ?? fs;
+  const rollbackRoot = path.resolve(requiredString(options.rollbackRoot, "rollbackRoot"));
+  const { manifestPath, manifest } = readRollbackManifest(rollbackRoot, io);
+  const claimPath = rollbackPath(rollbackRoot, ROLLBACK_TRANSITION_CLAIM, io);
+  if (io.existsSync(claimPath) && options.allowTransitionClaim !== true) {
+    fail("rollback_state_not_ready", "Rollback bundle has an unsettled transition claim", {
+      phase: "rollback-preflight",
+      changedFields: Object.freeze(["rollbackTransitionClaim"]),
+      installerDispatchCount: 0,
+    });
+  }
+  const allowedStatuses = Array.isArray(options.allowedStatuses) && options.allowedStatuses.length > 0
+    ? options.allowedStatuses : [ROLLBACK_READY_STATUS];
+  const supportedStatuses = [ROLLBACK_READY_STATUS, ROLLBACK_TRANSITION_STATUS,
+    ROLLBACK_CONSUMED_STATUS, ROLLBACK_INVALID_STATUS];
+  const statusValid = supportedStatuses.includes(manifest.status) && allowedStatuses.includes(manifest.status);
+  const readyStateValid = [ROLLBACK_READY_STATUS, ROLLBACK_TRANSITION_STATUS].includes(manifest.status)
+    ? manifest.consumed === false : manifest.consumed === true;
+  if (!statusValid || !readyStateValid) {
+    fail("rollback_state_not_ready", "Rollback manifest is not in an allowed usable state", {
+      phase: "rollback-preflight",
+      changedFields: Object.freeze(["rollbackState"]),
+      installerDispatchCount: 0,
+    });
+  }
+  if (options.expectedIdentity && manifest.rollbackIdentity !== options.expectedIdentity) {
+    fail("rollback_identity_mismatch", "Rollback identity does not match the selected bundle", {
+      phase: "rollback-preflight",
+      changedFields: Object.freeze(["rollbackIdentity"]),
+      installerDispatchCount: 0,
+    });
+  }
+  if (path.basename(rollbackRoot).toLocaleLowerCase("en-US")
+    !== manifest.rollbackIdentity.toLocaleLowerCase("en-US")) {
+    fail("rollback_identity_mismatch", "Rollback directory and manifest identities differ", {
+      phase: "rollback-preflight",
+      changedFields: Object.freeze(["rollbackIdentity"]),
+      installerDispatchCount: 0,
+    });
+  }
+  const programRoot = rollbackPath(rollbackRoot, ROLLBACK_PROGRAM_DIRECTORY, io);
+  const managedRoot = rollbackPath(rollbackRoot, ROLLBACK_MANAGED_DIRECTORY, io);
+  assertRollbackDirectory(programRoot, "program", io);
+  assertRollbackDirectory(managedRoot, "managed", io);
+  const program = rollbackDirectoryEvidence(programRoot, io);
+  const managed = rollbackDirectoryEvidence(managedRoot, io);
+  assertRollbackEvidenceMatches(program, manifest.program, "program");
+  assertRollbackEvidenceMatches(managed, manifest.managed, "managed");
+  const programProvenance = readPayloadProvenance(
+    path.join(programRoot, "resources", "runtime", "manifest.json"), "program", io);
+  const managedProvenance = readPayloadProvenance(path.join(managedRoot, "manifest.json"), "managed", io);
+  assertRollbackProvenance(manifest, programProvenance, "program");
+  assertRollbackProvenance(manifest, managedProvenance, "managed");
+  const expected = options.expectedProvenance;
+  if (expected && ["sourceCommit", "buildId", "bundleId", "manifestSha256"]
+    .some(field => expected[field] !== undefined
+      && String(expected[field]).toUpperCase() !== String(manifest[field]).toUpperCase())) {
+    fail("rollback_provenance_mismatch", "Rollback provenance does not match the required formal release", {
+      phase: "rollback-preflight",
+      changedFields: Object.freeze(["expectedProvenance"]),
+      installerDispatchCount: 0,
+    });
+  }
+  if (manifest.exactCopyValidated !== true || manifest.hiddenLauncherSmokeRequired !== true
+    || manifest.hiddenLauncherSmokePassed !== true || manifest.falseSuccess !== 0) {
+    fail("rollback_evidence_incomplete", "Rollback release evidence is incomplete", {
+      phase: "rollback-preflight",
+      changedFields: Object.freeze(["rollbackEvidence"]),
+      installerDispatchCount: 0,
+    });
+  }
+  return Object.freeze({
+    ready: manifest.status === ROLLBACK_READY_STATUS && manifest.consumed === false,
+    manifestReady: true,
+    programReady: true,
+    managedReady: true,
+    payloadShaVerified: true,
+    stateReady: manifest.status === ROLLBACK_READY_STATUS && manifest.consumed === false,
+    rollbackRoot,
+    manifestPath,
+    rollbackIdentity: manifest.rollbackIdentity,
+    status: manifest.status,
+    consumed: manifest.consumed,
+    sourceCommit: manifest.sourceCommit,
+    buildId: manifest.buildId,
+    bundleId: manifest.bundleId,
+    manifestSha256: String(manifest.manifestSha256).toUpperCase(),
+    program,
+    managed,
+  });
+}
+
+function writeRollbackManifestAtomic(rollbackRoot, manifest, io = fs) {
+  const manifestPath = rollbackPath(rollbackRoot, ROLLBACK_MANIFEST_NAME, io);
+  const temporaryPath = `${manifestPath}.tmp-${process.pid}-${crypto.randomBytes(8).toString("hex")}`;
+  try {
+    io.writeFileSync(temporaryPath, `${JSON.stringify(manifest, null, 2)}\n`, { encoding: "utf8", flag: "wx" });
+    io.renameSync(temporaryPath, manifestPath);
+  } catch {
+    try { if (io.existsSync(temporaryPath)) io.rmSync(temporaryPath, { force: true }); } catch { /* best effort */ }
+    fail("rollback_manifest_transition_failed", "Rollback manifest transition was not committed atomically", {
+      phase: "rollback-transition",
+      changedFields: Object.freeze(["rollbackManifest"]),
+      installerDispatchCount: 0,
+    });
+  }
+  return manifestPath;
+}
+
+function readRollbackTransitionClaim(rollbackRoot, io = fs) {
+  const claimPath = rollbackPath(rollbackRoot, ROLLBACK_TRANSITION_CLAIM, io);
+  if (!io.existsSync(claimPath)) return Object.freeze({ claimPath, operationIdentity: null });
+  let stat;
+  let operationIdentity;
+  try {
+    stat = io.lstatSync(claimPath);
+    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("not a regular file");
+    operationIdentity = io.readFileSync(claimPath, "utf8").trim();
+  } catch {
+    fail("rollback_transition_claim_invalid", "Rollback transition claim is invalid", {
+      phase: "rollback-transition",
+      changedFields: Object.freeze(["rollbackTransitionClaim"]),
+      installerDispatchCount: 0,
+    });
+  }
+  if (!operationIdentity) {
+    fail("rollback_transition_claim_invalid", "Rollback transition claim has no identity", {
+      phase: "rollback-transition",
+      changedFields: Object.freeze(["rollbackTransitionClaim"]),
+      installerDispatchCount: 0,
+    });
+  }
+  return Object.freeze({ claimPath, operationIdentity });
+}
+
+function claimRollbackTransition(rollbackRoot, operationIdentity, io = fs) {
+  const claimPath = rollbackPath(rollbackRoot, ROLLBACK_TRANSITION_CLAIM, io);
+  let handle;
+  try {
+    handle = io.openSync(claimPath, "wx");
+    io.writeFileSync(handle, `${operationIdentity}\n`, "utf8");
+    io.closeSync(handle);
+    handle = null;
+    return Object.freeze({ claimPath, created: true });
+  } catch (error) {
+    if (handle !== undefined && handle !== null) {
+      try { io.closeSync(handle); } catch { /* best effort */ }
+    }
+    if (error?.code === "EEXIST") {
+      const existing = readRollbackTransitionClaim(rollbackRoot, io);
+      if (existing.operationIdentity === operationIdentity) {
+        return Object.freeze({ claimPath, created: false });
+      }
+    }
+    fail("rollback_transition_claim_conflict", "Rollback transition is already claimed", {
+      phase: "rollback-transition",
+      changedFields: Object.freeze(["rollbackTransitionClaim"]),
+      installerDispatchCount: 0,
+    });
+  }
+}
+
+function beginRollbackBundleTransition(options = {}) {
+  const io = options.io ?? fs;
+  const operationIdentity = requiredString(options.operationIdentity, "operationIdentity");
+  const rollbackRoot = path.resolve(requiredString(options.rollbackRoot, "rollbackRoot"));
+  const claim = claimRollbackTransition(rollbackRoot, operationIdentity, io);
+  try {
+    const current = readRollbackManifest(rollbackRoot, io).manifest;
+    if (current.lastOperationIdentity === operationIdentity
+      && [ROLLBACK_READY_STATUS, ROLLBACK_CONSUMED_STATUS].includes(current.status)) {
+      fail("rollback_transition_already_completed", "Rollback operation identity was already completed", {
+        phase: "rollback-transition",
+        changedFields: Object.freeze(["rollbackOperationIdentity"]),
+        installerDispatchCount: 0,
+      });
+    }
+    if (!claim.created && current.status === ROLLBACK_TRANSITION_STATUS
+      && current.activeOperationIdentity === operationIdentity && current.consumed === false) {
+      fail("rollback_transition_in_progress", "Rollback operation is already in progress and cannot be replayed", {
+        phase: "rollback-transition",
+        changedFields: Object.freeze(["rollbackOperationIdentity"]),
+        installerDispatchCount: 0,
+      });
+    }
+    const evidence = validateRollbackBundle({
+      ...options,
+      allowTransitionClaim: true,
+      allowedStatuses: [ROLLBACK_READY_STATUS],
+    });
+    const { manifest } = readRollbackManifest(evidence.rollbackRoot, io);
+    const next = {
+      ...manifest,
+      status: ROLLBACK_TRANSITION_STATUS,
+      consumed: false,
+      stateRevision: Number.isInteger(manifest.stateRevision) ? manifest.stateRevision + 1 : 1,
+      activeOperationIdentity: operationIdentity,
+    };
+    writeRollbackManifestAtomic(evidence.rollbackRoot, next, io);
+    return Object.freeze({ status: next.status, operationIdentity, stateRevision: next.stateRevision });
+  } catch (error) {
+    if (claim.created) {
+      try { io.rmSync(claim.claimPath, { force: true }); } catch { /* an unsettled claim remains fail closed */ }
+    }
+    throw error;
+  }
+}
+
+function completeRollbackBundleTransition(options = {}) {
+  const io = options.io ?? fs;
+  const rollbackRoot = path.resolve(requiredString(options.rollbackRoot, "rollbackRoot"));
+  const operationIdentity = requiredString(options.operationIdentity, "operationIdentity");
+  const claim = readRollbackTransitionClaim(rollbackRoot, io);
+  const { manifest } = readRollbackManifest(rollbackRoot, io);
+  if (claim.operationIdentity !== operationIdentity) {
+    fail("rollback_transition_identity_mismatch", "Rollback transition claim does not match the operation", {
+      phase: "rollback-transition",
+      changedFields: Object.freeze(["rollbackTransitionClaim"]),
+      installerDispatchCount: 0,
+    });
+  }
+  const reusable = options.reusable === true;
+  if (manifest.status === (reusable ? ROLLBACK_READY_STATUS : ROLLBACK_CONSUMED_STATUS)
+    && manifest.lastOperationIdentity === operationIdentity) {
+    if (reusable) {
+      validateRollbackBundle({ ...options, allowTransitionClaim: true,
+        allowedStatuses: [ROLLBACK_READY_STATUS] });
+    }
+    try { io.rmSync(claim.claimPath); } catch {
+      fail("rollback_manifest_transition_failed", "Settled rollback transition claim could not be released", {
+        phase: "rollback-transition",
+        changedFields: Object.freeze(["rollbackTransitionClaim"]),
+        installerDispatchCount: 0,
+      });
+    }
+    if (!reusable) return Object.freeze({ ready: false, status: manifest.status, consumed: true, operationIdentity });
+    const recovered = validateRollbackBundle({ ...options, allowedStatuses: [ROLLBACK_READY_STATUS] });
+    return Object.freeze({ ...recovered, operationIdentity });
+  }
+  if (manifest.status !== ROLLBACK_TRANSITION_STATUS
+    || manifest.activeOperationIdentity !== operationIdentity || manifest.consumed !== false) {
+    fail("rollback_transition_identity_mismatch", "Rollback transition identity is not current", {
+      phase: "rollback-transition",
+      changedFields: Object.freeze(["rollbackState"]),
+      installerDispatchCount: 0,
+    });
+  }
+  if (reusable) {
+    validateRollbackBundle({ ...options, allowTransitionClaim: true,
+      allowedStatuses: [ROLLBACK_TRANSITION_STATUS] });
+  }
+  const next = {
+    ...manifest,
+    status: reusable ? ROLLBACK_READY_STATUS : ROLLBACK_CONSUMED_STATUS,
+    consumed: !reusable,
+    stateRevision: Number.isInteger(manifest.stateRevision) ? manifest.stateRevision + 1 : 1,
+    activeOperationIdentity: null,
+    lastOperationIdentity: operationIdentity,
+  };
+  writeRollbackManifestAtomic(rollbackRoot, next, io);
+  try { io.rmSync(claim.claimPath); } catch {
+    fail("rollback_manifest_transition_failed", "Rollback transition claim could not be released", {
+      phase: "rollback-transition",
+      changedFields: Object.freeze(["rollbackTransitionClaim"]),
+      installerDispatchCount: 0,
+    });
+  }
+  if (!reusable) return Object.freeze({ ready: false, status: next.status, consumed: true, operationIdentity });
+  const completed = validateRollbackBundle({ ...options, allowedStatuses: [ROLLBACK_READY_STATUS] });
+  return Object.freeze({ ...completed, operationIdentity });
+}
+
+function invalidateRollbackBundle(options = {}) {
+  const io = options.io ?? fs;
+  const rollbackRoot = path.resolve(requiredString(options.rollbackRoot, "rollbackRoot"));
+  const { manifest } = readRollbackManifest(rollbackRoot, io);
+  const next = {
+    ...manifest,
+    status: ROLLBACK_INVALID_STATUS,
+    consumed: true,
+    stateRevision: Number.isInteger(manifest.stateRevision) ? manifest.stateRevision + 1 : 1,
+    activeOperationIdentity: null,
+  };
+  writeRollbackManifestAtomic(rollbackRoot, next, io);
+  return Object.freeze({ ready: false, status: next.status, consumed: true });
 }
 
 function normalizeRegistryValue(value) {
@@ -602,10 +1096,14 @@ module.exports = {
   assertFormalInvariantUnchanged,
   assertFormalSnapshotHealthy,
   assertVerifiedFormalRecoveryEvidence,
+  beginRollbackBundleTransition,
   captureWindowsFormalInvariantSnapshot,
+  completeRollbackBundleTransition,
   ensureFormalUninstallRegistryBinding,
+  invalidateRollbackBundle,
   parseUninstallRegistry,
   planWindowsFreshGate,
   queryUninstallRegistry,
   safeWindowsReleaseIntegrityError,
+  validateRollbackBundle,
 };

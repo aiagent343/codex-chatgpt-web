@@ -286,7 +286,10 @@ function assertReadiness(value, label, { lockExpected = false } = {}) {
     || value.browserReady !== true || value.authReady !== true || value.modelReady !== true
     || value.dedicatedBrowserReady !== true || value.sqliteIntegrity !== "ok"
     || value.sourceProvenanceReady !== true || value.packageProvenanceReady !== true
-    || value.rollbackReady !== true || value.schemaReady !== true
+    || value.rollbackReady !== true || value.rollbackManifestReady !== true
+    || value.rollbackProgramReady !== true || value.rollbackManagedReady !== true
+    || value.rollbackPayloadShaVerified !== true || value.rollbackStateReady !== true
+    || value.schemaReady !== true
     || value.maintenanceLockPresent !== lockExpected
     || (lockExpected && value.maintenanceLockOwned !== true)) {
     fail("install_readiness_failed", `${label} readiness gate failed`, value ?? null);
@@ -526,7 +529,7 @@ async function runWindowsInstallTransaction(rawInput) {
     "stopProcesses", "waitForProcessExit", "claimOperationIdentity", "runInstaller", "materializeCandidate",
     "activateCandidate", "startRuntime", "warmModelCatalog",
     "postflight", "restorePreviousRuntime", "verifyPreviousRuntime", "stopNewRuntime", "rollback",
-    "verifyRollback", "verifyPreparedActivation");
+    "verifyRollback", "verifyPreparedActivation", "beginRollbackTransition", "completeRollbackTransition");
   for (const name of requiredAdapters) {
     if (typeof adapters[name] !== "function") fail("invalid_install_contract", `adapters.${name} is required`);
   }
@@ -803,6 +806,16 @@ async function runWindowsInstallTransaction(rawInput) {
           transition(history, "NEW_RUNTIME_STOP_FAILED", null, notify);
         }
         try {
+        const rollbackTransition = await adapters.beginRollbackTransition({
+          operationIdentity: input.operationIdentity,
+        });
+        if (!rollbackTransition || rollbackTransition.status !== "CONSUMING"
+          || rollbackTransition.operationIdentity !== input.operationIdentity) {
+          fail("rollback_transition_not_started", "Rollback payload was not made non-ready before use");
+        }
+        transition(history, "ROLLBACK_TRANSITION_STARTED", {
+          operationIdentity: input.operationIdentity,
+        }, notify);
         await adapters.rollback({ operationIdentity: input.operationIdentity });
         transition(history, "ROLLBACK_APPLIED", null, notify);
         if (typeof adapters.restoreRollbackRegistry === "function") {
@@ -853,6 +866,18 @@ async function runWindowsInstallTransaction(rawInput) {
         const verified = await adapters.verifyRollback();
         if (!verified || verified.restored !== true) fail("rollback_verification_failed", "Rollback was not verified");
         transition(history, "ROLLBACK_VERIFIED", null, notify);
+        const completedTransition = await adapters.completeRollbackTransition({
+          operationIdentity: input.operationIdentity,
+          reusable: true,
+        });
+        if (!completedTransition || completedTransition.ready !== true
+          || completedTransition.status !== "READY"
+          || completedTransition.operationIdentity !== input.operationIdentity) {
+          fail("rollback_transition_not_completed", "Rollback payload was not revalidated before reuse");
+        }
+        transition(history, "ROLLBACK_TRANSITION_COMPLETED", {
+          operationIdentity: input.operationIdentity,
+        }, notify);
         } catch (rollbackError) {
           rollbackFailure ??= rollbackError;
           transition(history, "ROLLBACK_FAILED", safeControllerErrorEvidence(rollbackError), notify);

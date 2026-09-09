@@ -358,6 +358,8 @@ test("one awaited bounded adapter drives preflight and controller dry-run before
     providerReady: true, workbenchReady: true, browserReady: true, authReady: true,
     modelReady: true, dedicatedBrowserReady: true, sqliteIntegrity: "ok",
     sourceProvenanceReady: true, packageProvenanceReady: true, rollbackReady: true,
+    rollbackManifestReady: true, rollbackProgramReady: true, rollbackManagedReady: true,
+    rollbackPayloadShaVerified: true, rollbackStateReady: true,
     schemaReady: true, maintenanceLockPresent: false,
     activeTurns: 0, activeMissions: 0, activeRecoveries: 0, staleLeases: 0,
     orphanAttempts: 0, activeAttempts: 0, validLeases: 0, outbox: 0,

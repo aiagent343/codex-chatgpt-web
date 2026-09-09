@@ -11,11 +11,255 @@ const {
   assertFormalInvariantUnchanged,
   assertFormalSnapshotHealthy,
   assertVerifiedFormalRecoveryEvidence,
+  beginRollbackBundleTransition,
+  completeRollbackBundleTransition,
   ensureFormalUninstallRegistryBinding,
+  invalidateRollbackBundle,
   parseUninstallRegistry,
   planWindowsFreshGate,
   safeWindowsReleaseIntegrityError,
+  validateRollbackBundle,
 } = require("../electron/windows-release-integrity.cjs");
+
+function directoryIndex(root) {
+  const rows = [];
+  const walk = (directory, relativeDirectory) => {
+    const entries = fs.readdirSync(directory, { withFileTypes: true })
+      .sort((left, right) => left.name.localeCompare(right.name, "en-US"));
+    for (const entry of entries) {
+      const absolutePath = path.join(directory, entry.name);
+      const relativePath = relativeDirectory ? `${relativeDirectory}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(absolutePath, relativePath);
+      else {
+        const content = fs.readFileSync(absolutePath);
+        rows.push({
+          relativePath,
+          bytes: content.length,
+          sha256: crypto.createHash("sha256").update(content).digest("hex").toUpperCase(),
+        });
+      }
+    }
+  };
+  walk(root, "");
+  rows.sort((left, right) => left.relativePath.localeCompare(right.relativePath, "en-US"));
+  return {
+    exists: true,
+    files: rows.length,
+    bytes: rows.reduce((sum, row) => sum + row.bytes, 0),
+    sha256: crypto.createHash("sha256").update(JSON.stringify(rows)).digest("hex").toUpperCase(),
+  };
+}
+
+function rollbackFixture() {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "zhiluopan-rollback-integrity-"));
+  const rollbackIdentity = "rollback-r1";
+  const root = path.join(parent, rollbackIdentity);
+  const program = path.join(root, "codex-web-gpt-launcher");
+  const managed = path.join(root, "managed");
+  const provenance = {
+    sourceCommit: "a".repeat(40),
+    buildId: "b".repeat(64),
+    bundleId: "c".repeat(64),
+  };
+  const payloadManifest = `${JSON.stringify({ schemaVersion: 1, ...provenance }, null, 2)}\n`;
+  fs.mkdirSync(path.join(program, "resources", "runtime"), { recursive: true });
+  fs.mkdirSync(managed, { recursive: true });
+  fs.writeFileSync(path.join(program, "resources", "runtime", "manifest.json"), payloadManifest);
+  fs.writeFileSync(path.join(program, "Codex Web GPT.exe"), "formal-runtime");
+  fs.writeFileSync(path.join(managed, "manifest.json"), payloadManifest);
+  fs.writeFileSync(path.join(managed, "runtime.bin"), "managed-runtime");
+  const manifestSha256 = crypto.createHash("sha256").update(payloadManifest).digest("hex").toUpperCase();
+  const manifest = {
+    schemaVersion: 1,
+    status: "READY",
+    rollbackIdentity,
+    ...provenance,
+    manifestSha256,
+    program: directoryIndex(program),
+    managed: directoryIndex(managed),
+    exactCopyValidated: true,
+    hiddenLauncherSmokeRequired: true,
+    hiddenLauncherSmokePassed: true,
+    consumed: false,
+    falseSuccess: 0,
+  };
+  fs.writeFileSync(path.join(root, "rollback-manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+  return { parent, root, program, managed, manifest, provenance: { ...provenance, manifestSha256 } };
+}
+
+test("rollback READY requires manifest-bound program and managed bytes", () => {
+  const value = rollbackFixture();
+  try {
+    const evidence = validateRollbackBundle({
+      rollbackRoot: value.root,
+      expectedIdentity: value.manifest.rollbackIdentity,
+      expectedProvenance: value.provenance,
+    });
+    assert.equal(evidence.ready, true);
+    assert.equal(evidence.manifestReady, true);
+    assert.equal(evidence.programReady, true);
+    assert.equal(evidence.managedReady, true);
+    assert.equal(evidence.payloadShaVerified, true);
+    assert.equal(evidence.stateReady, true);
+  } finally {
+    fs.rmSync(value.parent, { recursive: true, force: true });
+  }
+});
+
+test("rollback READY rejects missing, partial, or lying program and managed payloads", () => {
+  for (const mutation of ["missing-program", "missing-managed", "changed-program", "changed-managed"]) {
+    const value = rollbackFixture();
+    try {
+      if (mutation === "missing-program") fs.rmSync(value.program, { recursive: true, force: true });
+      if (mutation === "missing-managed") fs.rmSync(value.managed, { recursive: true, force: true });
+      if (mutation === "changed-program") fs.writeFileSync(path.join(value.program, "partial.bin"), "partial");
+      if (mutation === "changed-managed") fs.writeFileSync(path.join(value.managed, "partial.bin"), "partial");
+      assert.throws(() => validateRollbackBundle({ rollbackRoot: value.root }), error =>
+        ["rollback_payload_missing", "rollback_payload_mismatch"].includes(error.code)
+        && error.details.installerDispatchCount === 0);
+    } finally {
+      fs.rmSync(value.parent, { recursive: true, force: true });
+    }
+  }
+});
+
+test("rollback lifecycle commits non-ready state before use and validates bytes before reuse", () => {
+  const value = rollbackFixture();
+  try {
+    const started = beginRollbackBundleTransition({
+      rollbackRoot: value.root,
+      operationIdentity: "restore-r1",
+    });
+    assert.equal(started.status, "CONSUMING");
+    assert.throws(() => validateRollbackBundle({ rollbackRoot: value.root }), error =>
+      error.code === "rollback_state_not_ready");
+    assert.throws(() => beginRollbackBundleTransition({
+      rollbackRoot: value.root,
+      operationIdentity: "restore-r1",
+    }), error => error.code === "rollback_transition_in_progress");
+    assert.throws(() => beginRollbackBundleTransition({
+      rollbackRoot: value.root,
+      operationIdentity: "restore-r2",
+    }), error => error.code === "rollback_transition_claim_conflict");
+    assert.throws(() => completeRollbackBundleTransition({
+      rollbackRoot: value.root,
+      operationIdentity: "wrong-operation",
+      reusable: true,
+    }), error => error.code === "rollback_transition_identity_mismatch");
+    const ready = completeRollbackBundleTransition({
+      rollbackRoot: value.root,
+      operationIdentity: "restore-r1",
+      reusable: true,
+    });
+    assert.equal(ready.ready, true);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(value.root, "rollback-manifest.json"))).status, "READY");
+  } finally {
+    fs.rmSync(value.parent, { recursive: true, force: true });
+  }
+});
+
+test("moved rollback payload cannot remain READY and consumed identities cannot replay", () => {
+  const value = rollbackFixture();
+  try {
+    beginRollbackBundleTransition({ rollbackRoot: value.root, operationIdentity: "consume-r1" });
+    const consumed = completeRollbackBundleTransition({
+      rollbackRoot: value.root,
+      operationIdentity: "consume-r1",
+      reusable: false,
+    });
+    assert.equal(consumed.status, "CONSUMED");
+    assert.equal(consumed.consumed, true);
+    assert.throws(() => validateRollbackBundle({ rollbackRoot: value.root }), error =>
+      error.code === "rollback_state_not_ready");
+    assert.throws(() => beginRollbackBundleTransition({
+      rollbackRoot: value.root,
+      operationIdentity: "consume-r1",
+    }), error => error.code === "rollback_transition_already_completed");
+  } finally {
+    fs.rmSync(value.parent, { recursive: true, force: true });
+  }
+});
+
+test("crash before atomic manifest rename preserves prior truthful READY state", () => {
+  const value = rollbackFixture();
+  const faultIo = Object.create(fs);
+  faultIo.renameSync = () => { const error = new Error("simulated crash"); error.code = "EIO"; throw error; };
+  try {
+    assert.throws(() => beginRollbackBundleTransition({
+      rollbackRoot: value.root,
+      operationIdentity: "crash-r1",
+      io: faultIo,
+    }), error => error.code === "rollback_manifest_transition_failed");
+    const manifest = JSON.parse(fs.readFileSync(path.join(value.root, "rollback-manifest.json"), "utf8"));
+    assert.equal(manifest.status, "READY");
+    assert.equal(validateRollbackBundle({ rollbackRoot: value.root }).ready, true);
+  } finally {
+    fs.rmSync(value.parent, { recursive: true, force: true });
+  }
+});
+
+test("crash after READY commit stays protected by the claim and completes idempotently", () => {
+  const value = rollbackFixture();
+  const faultIo = Object.create(fs);
+  faultIo.rmSync = target => {
+    if (String(target).endsWith("rollback-transition.claim")) {
+      const error = new Error("simulated claim-release crash");
+      error.code = "EIO";
+      throw error;
+    }
+    return fs.rmSync(target, { force: true });
+  };
+  try {
+    beginRollbackBundleTransition({ rollbackRoot: value.root, operationIdentity: "restore-r2" });
+    assert.throws(() => completeRollbackBundleTransition({
+      rollbackRoot: value.root,
+      operationIdentity: "restore-r2",
+      reusable: true,
+      io: faultIo,
+    }), error => error.code === "rollback_manifest_transition_failed");
+    assert.throws(() => validateRollbackBundle({ rollbackRoot: value.root }), error =>
+      error.code === "rollback_state_not_ready");
+    const recovered = completeRollbackBundleTransition({
+      rollbackRoot: value.root,
+      operationIdentity: "restore-r2",
+      reusable: true,
+    });
+    assert.equal(recovered.ready, true);
+    assert.equal(recovered.operationIdentity, "restore-r2");
+  } finally {
+    fs.rmSync(value.parent, { recursive: true, force: true });
+  }
+});
+
+test("reusable rollback completion rejects bytes changed during restoration", () => {
+  const value = rollbackFixture();
+  try {
+    beginRollbackBundleTransition({ rollbackRoot: value.root, operationIdentity: "restore-r3" });
+    fs.writeFileSync(path.join(value.managed, "unexpected.bin"), "changed");
+    assert.throws(() => completeRollbackBundleTransition({
+      rollbackRoot: value.root,
+      operationIdentity: "restore-r3",
+      reusable: true,
+    }), error => error.code === "rollback_payload_mismatch");
+    const manifest = JSON.parse(fs.readFileSync(path.join(value.root, "rollback-manifest.json"), "utf8"));
+    assert.equal(manifest.status, "CONSUMING");
+    assert.equal(fs.existsSync(path.join(value.root, "rollback-transition.claim")), true);
+  } finally {
+    fs.rmSync(value.parent, { recursive: true, force: true });
+  }
+});
+
+test("invalidated rollback never satisfies preflight readiness", () => {
+  const value = rollbackFixture();
+  try {
+    const invalid = invalidateRollbackBundle({ rollbackRoot: value.root });
+    assert.deepEqual(invalid, { ready: false, status: "INVALID", consumed: true });
+    assert.throws(() => validateRollbackBundle({ rollbackRoot: value.root }), error =>
+      error.code === "rollback_state_not_ready");
+  } finally {
+    fs.rmSync(value.parent, { recursive: true, force: true });
+  }
+});
 
 function registryFixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "zhiluopan-registry-recovery-"));

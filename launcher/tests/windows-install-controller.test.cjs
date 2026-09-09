@@ -40,6 +40,11 @@ function readiness(overrides = {}) {
     sourceProvenanceReady: true,
     packageProvenanceReady: true,
     rollbackReady: true,
+    rollbackManifestReady: true,
+    rollbackProgramReady: true,
+    rollbackManagedReady: true,
+    rollbackPayloadShaVerified: true,
+    rollbackStateReady: true,
     schemaReady: true,
     maintenanceLockPresent: false,
     activeTurns: 0,
@@ -178,8 +183,17 @@ function controllerFixture(overrides = {}) {
       return { restored: true, readiness: readiness({ maintenanceLockPresent: true, maintenanceLockOwned: true }) };
     },
     stopNewRuntime: async () => { calls.push("stop-new"); },
+    beginRollbackTransition: async () => ({
+      status: "CONSUMING",
+      operationIdentity: "tp14-controller-fixture-r1",
+    }),
     rollback: async () => { calls.push("rollback"); },
     verifyRollback: async () => { calls.push("verify-rollback"); return { restored: true }; },
+    completeRollbackTransition: async () => ({
+      ready: true,
+      status: "READY",
+      operationIdentity: "tp14-controller-fixture-r1",
+    }),
     ...overrides.adapters,
   };
   const input = {
@@ -538,6 +552,33 @@ test("current UNKNOWN blocks before lock or process enumeration", async () => {
     assert.deepEqual(value.calls, ["preflight:false"]);
   } finally {
     fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("incomplete rollback byte evidence blocks before maintenance or installer dispatch", async () => {
+  for (const field of [
+    "rollbackManifestReady",
+    "rollbackProgramReady",
+    "rollbackManagedReady",
+    "rollbackPayloadShaVerified",
+    "rollbackStateReady",
+  ]) {
+    const value = controllerFixture({ adapters: {
+      preflight: async () => {
+        value.calls.push("preflight:false");
+        return readiness({ [field]: false });
+      },
+    } });
+    try {
+      await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+        assert.equal(error.code, "install_readiness_failed");
+        assert.equal(error.details.installerDispatchCount, 0);
+        return true;
+      });
+      assert.deepEqual(value.calls, ["preflight:false"]);
+    } finally {
+      fs.rmSync(value.files.root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -1157,6 +1198,62 @@ test("explicit rollback restores registry before starting and warming the restor
     const states = [];
     value.input.onStateChange = state => states.push(state.state);
     assert.equal(value.calls.filter(call => call === "restore-registry").length, 1);
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("rollback bytes cannot be touched until their manifest is atomically non-ready", async () => {
+  const value = controllerFixture({ adapters: {
+    runInstaller: async () => {
+      value.calls.push("installer");
+      throw new WindowsInstallerLifecycleError("installer_failed", "settled failure", {
+        terminationCompleted: true,
+      });
+    },
+    beginRollbackTransition: async () => ({
+      status: "READY",
+      operationIdentity: value.input.operationIdentity,
+    }),
+  } });
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "rollback_failed");
+      assert.equal(error.details.settlementFailure, "rollback_transition_not_started");
+      assert.equal(error.details.installerDispatchCount, 1);
+      return true;
+    });
+    assert.equal(value.calls.includes("rollback"), false);
+    assert.equal(value.calls.includes("verify-rollback"), false);
+    assert.equal(value.calls.filter(call => call === "installer").length, 1);
+  } finally {
+    fs.rmSync(value.files.root, { recursive: true, force: true });
+  }
+});
+
+test("rollback remains fail closed when restored bytes are not revalidated as READY", async () => {
+  const value = controllerFixture({ adapters: {
+    runInstaller: async () => {
+      value.calls.push("installer");
+      throw new WindowsInstallerLifecycleError("installer_failed", "settled failure", {
+        terminationCompleted: true,
+      });
+    },
+    completeRollbackTransition: async () => ({
+      ready: false,
+      status: "CONSUMING",
+      operationIdentity: value.input.operationIdentity,
+    }),
+  } });
+  try {
+    await assert.rejects(runWindowsInstallTransaction(value.input), error => {
+      assert.equal(error.code, "rollback_failed");
+      assert.equal(error.details.settlementFailure, "rollback_transition_not_completed");
+      assert.equal(error.details.installerDispatchCount, 1);
+      return true;
+    });
+    assert.equal(value.calls.filter(call => call === "rollback").length, 1);
+    assert.equal(value.calls.filter(call => call === "verify-rollback").length, 1);
   } finally {
     fs.rmSync(value.files.root, { recursive: true, force: true });
   }
