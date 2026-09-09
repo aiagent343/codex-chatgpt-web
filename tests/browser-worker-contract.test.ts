@@ -640,6 +640,26 @@ test("effort selection verifies semantic identity and adaptively confirms slider
   expect(workerSource).not.toMatch(/getByRole\("button", \{\s*name: "(?:Instant|Medium|High|Extra High|Pro)"/);
 });
 
+test("R3 account-refresh hydration reacquires the effort control after diagnostic capture", () => {
+  const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
+  const locate = workerSource.indexOf("const locateCandidateControls = async () =>");
+  const initialReadiness = workerSource.indexOf(
+    'await selectorSupervisor.waitFor("model", locateCandidateControls, "WAITING_MODEL_CONTROL")',
+    locate,
+  );
+  const diagnostic = workerSource.indexOf('captureDiagnostic?.("effort-control-ready")', initialReadiness);
+  const reacquire = workerSource.indexOf("const candidateControls = await selectorSupervisor.waitFor(", diagnostic);
+  const classify = workerSource.indexOf("for (let index = 0; index < await candidateControls.count(); index += 1)", reacquire);
+
+  expect(locate).toBeGreaterThan(-1);
+  expect(initialReadiness).toBeGreaterThan(locate);
+  expect(diagnostic).toBeGreaterThan(initialReadiness);
+  expect(reacquire).toBeGreaterThan(diagnostic);
+  expect(classify).toBeGreaterThan(reacquire);
+  expect(workerSource.slice(diagnostic, classify)).toContain("refresh_account=true");
+  expect(workerSource.slice(diagnostic, classify)).toContain('"WAITING_MODEL_CONTROL"');
+});
+
 test("advanced model view follows the current semantic sibling menu item without fixed DOM nesting", () => {
   expect(isChatGptAdvancedViewToggleSignals(["高级", "显示高级选项"])).toBeTrue();
   expect(isChatGptAdvancedViewToggleSignals(["Advanced", "Show advanced options"])).toBeTrue();

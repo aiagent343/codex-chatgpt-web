@@ -126,6 +126,32 @@ test("temporary selector unavailability is retried within the bounded supervisor
   expect(now()).toBeGreaterThan(0);
 });
 
+test("R3 Temporary Chat account refresh is re-probed after a prior ready generation", async () => {
+  const { supervisor, now } = fakeClockSupervisor({ timeoutMs: 120, stallMs: 50 });
+  const generations = [
+    { value: "pre-refresh-control", token: "temporary-chat:ready:control=1" },
+    { value: undefined, token: "temporary-chat?refresh_account=true:loading:control=0" },
+    { value: undefined, token: "temporary-chat?refresh_account=true:composer:control=0" },
+    { value: "post-refresh-control", token: "temporary-chat?refresh_account=true:ready:control=1" },
+  ];
+  expect(await supervisor.waitFor("model", async () => ({
+    value: generations[0]!.value,
+    progressToken: generations[0]!.token,
+  }), "WAITING_MODEL_CONTROL")).toBe("pre-refresh-control");
+
+  let reads = 1;
+  const reacquired = await supervisor.waitFor("model", async () => {
+    const generation = generations[Math.min(reads++, generations.length - 1)]!;
+    return {
+      ...(generation.value ? { value: generation.value } : {}),
+      progressToken: generation.token,
+    };
+  }, "WAITING_MODEL_CONTROL");
+  expect(reacquired).toBe("post-refresh-control");
+  expect(reads).toBe(4);
+  expect(now()).toBeGreaterThan(0);
+});
+
 test("permanently unavailable model selector fails with a bounded structured timeout", async () => {
   const { supervisor } = fakeClockSupervisor({ timeoutMs: 100, stallMs: 15 });
   await expect(supervisor.waitFor("model", async () => ({ progressToken: "stable-composer" }), "WAITING_MODEL_CONTROL"))

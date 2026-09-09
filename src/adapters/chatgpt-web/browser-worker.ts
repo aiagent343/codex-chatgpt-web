@@ -1831,7 +1831,7 @@ export class ChatGptBrowserWorker {
       ),
     });
     selectorSupervisor.transition("WAITING_PAGE_READY");
-    const candidateControls = await selectorSupervisor.waitFor("model", async () => {
+    const locateCandidateControls = async () => {
       await throwIfChatGptSessionFailureAlert(page);
       await assertAuthenticatedChatGptWebPage(page);
       const composer = await this.activeComposer(page);
@@ -1849,10 +1849,23 @@ export class ChatGptBrowserWorker {
         ...(count > 0 ? { value: controls } : {}),
         progressToken: JSON.stringify({ url: page.url(), composer: true, count, firstSignals }),
       };
-    }, "WAITING_MODEL_CONTROL");
+    };
+    await selectorSupervisor.waitFor("model", locateCandidateControls, "WAITING_MODEL_CONTROL");
     await settleChatGptUi();
     await throwIfChatGptRateLimitDialog(page);
     await captureDiagnostic?.("effort-control-ready");
+
+    // A ChatGPT account refresh can rebuild the Temporary Chat document while the diagnostic
+    // snapshot is being captured. The readiness locator above is deliberately not treated as a
+    // lease across that asynchronous boundary: reacquire a composer-owned control from the live
+    // document, within the same bounded supervisor, before classifying or clicking anything.
+    // This keeps a transient `refresh_account=true` hydration window distinct from a durable
+    // provider capability gap and still fails closed if the control never returns.
+    const candidateControls = await selectorSupervisor.waitFor(
+      "model",
+      locateCandidateControls,
+      "WAITING_MODEL_CONTROL",
+    );
 
     const readSignals = async (locator: Locator): Promise<(string | null)[]> => Promise.all([
       locator.innerText().catch(() => null),
