@@ -2,7 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, realpathSync, readdirSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
-import { acceptanceTargetForRequirement, createAcceptanceContract, type AcceptanceRequirement, type MissionAcceptanceContract,
+import { acceptanceTargetForRequirement, authoritativeExpectedBytes, createAcceptanceContract,
+  type AcceptanceRequirement, type MissionAcceptanceContract,
   type VerificationEvidence, type VerificationGap, type VerificationRequirementResult,
   type VerificationResult, type VerificationStatus } from "./acceptance";
 import type { ArtifactRecord } from "../types";
@@ -504,21 +505,6 @@ function successfulReadbackOperation(operations: ReturnType<MissionRepository["l
   });
 }
 
-function expectedBytes(requirement: AcceptanceRequirement): Buffer | undefined {
-  const encoded = requirement.expected?.expectedBytesBase64;
-  if (typeof encoded === "string") {
-    const bytes = Buffer.from(encoded, "base64");
-    if (bytes.toString("base64") !== encoded) return undefined;
-    const expectedHash = requirement.expected?.expectedBytesSha256;
-    const expectedLength = requirement.expected?.expectedByteLength;
-    if (typeof expectedHash === "string" && sha256(bytes) !== expectedHash) return undefined;
-    if (typeof expectedLength === "number" && bytes.byteLength !== expectedLength) return undefined;
-    return bytes;
-  }
-  const content = requirement.expected?.content;
-  return content === undefined ? undefined : Buffer.from(String(content), "utf8");
-}
-
 export interface DeterministicVerification {
   contract: MissionAcceptanceContract;
   requirements: VerificationRequirementResult[];
@@ -584,7 +570,7 @@ function structuredArtifactSemanticAuthority(input: {
   if (exactFinal.length) {
     if (exactFinal.length !== 1) return undefined;
     const verifiedFinal = input.requirements.find(value => value.requirementId === exactFinal[0]!.requirementId);
-    const expected = expectedBytes(exactFinal[0]!);
+    const expected = authoritativeExpectedBytes(exactFinal[0]!);
     if (verifiedFinal?.status !== "PASS" || !expected || !Buffer.from(input.candidateFinal, "utf8").equals(expected)) {
       return undefined;
     }
@@ -689,7 +675,7 @@ export class MissionVerifier {
             unresolved.map(value => `${value.toolName}:${value.status}`).join(", ")));
         } else current = resultFor(requirement, "PASS", `${operations.length} durable operation(s) resolved`, operations.map(value => `operation:${value.id}`));
       } else if (requirement.type === "FINAL_EXACT") {
-        const expected = expectedBytes(requirement);
+        const expected = authoritativeExpectedBytes(requirement);
         const actual = Buffer.from(candidateFinal ?? "", "utf8");
         const exact = expected !== undefined && actual.equals(expected);
         const id = `candidate_final_exact:${requirement.requirementId}:${sha256(actual)}`;
@@ -716,7 +702,7 @@ export class MissionVerifier {
           }
         } else current = resultFor(requirement, "PASS", "Candidate final byte-exact output contract passed", [id]);
       } else if (requirement.type === "FINAL_CONTAINS") {
-        const expected = expectedBytes(requirement);
+        const expected = authoritativeExpectedBytes(requirement);
         const expectedLine = expected?.toString("utf8");
         const actual = candidateFinal ?? "";
         const exactLine = expectedLine !== undefined && actual.split(/\r?\n/).includes(expectedLine);
@@ -791,7 +777,7 @@ export class MissionVerifier {
         } else {
           const bytes = readFileSync(path);
           const actualHash = sha256(bytes);
-          const authoritative = expectedBytes(requirement);
+          const authoritative = authoritativeExpectedBytes(requirement);
           const exact = authoritative === undefined ? requirement.type !== "FILE_EXACT" : bytes.equals(authoritative);
           const kind = requirement.type === "FILE_EXACT" ? "FILE_CONTENT_EXACT" : "FILESYSTEM_EXISTS";
           const id = `${kind.toLowerCase()}:${requirement.requirementId}:${sha256(path)}:${actualHash}`;

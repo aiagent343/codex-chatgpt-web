@@ -38,6 +38,7 @@ import {
 import { classifyAdaptiveTask, ModelRouter, nextCorrectnessEscalation, routeAdaptiveMission,
   type AdaptiveModelRoutingDecision } from "./model-router";
 import { DurableWorkTurnCoordinator, type DurableWorkTurnContext } from "./runtime/durable-work-turn";
+import { projectStructuredFinalExactSerialization } from "./mission/structured-final-projection";
 
 const MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
 const MAX_PROMPT_CHARS = 64 * 1024;
@@ -1441,6 +1442,43 @@ export class ConversationManager {
                 authoritativeSha256: createHash("sha256").update(authoritativeBytes).digest("hex"),
                 authoritativeBytes: authoritativeBytes.byteLength,
               });
+            } else if (artifact.type !== "markdown" && preserveExactStructuredFinal) {
+              const projection = activeContract ? projectStructuredFinalExactSerialization({
+                contract: activeContract,
+                candidateFinal: assistantText,
+                artifact: completion.record,
+                operations: activeMissionId && this.missionRecovery
+                  ? this.missionRecovery.repository.listOperations(activeMissionId) : [],
+              }) : null;
+              if (projection) {
+                assistantText = projection.text;
+                this.logger.write("info", "artifact.structured_final_exact_projected", {
+                  conversationId: conversation.id,
+                  runId,
+                  artifactId: projection.artifactId,
+                  requirementId: projection.requirementId,
+                  rawCandidateSha256: projection.rawCandidateSha256,
+                  expectedSha256: projection.expectedSha256,
+                  semanticSourceSha256: projection.semanticSourceSha256,
+                });
+                if (activeMissionId && this.missionRecovery) {
+                  const owned = this.missionRecovery.ensureMissionLease(activeMissionId);
+                  if (!owned) throw new Error("Mission lease was lost before structured FINAL_EXACT projection");
+                  this.missionRecovery.repository.checkpoint({
+                    missionId: activeMissionId,
+                    stepId: owned.currentStepId ?? undefined,
+                    eventType: "VERIFY_RESULT",
+                    state: {
+                      missionEvent: "MISSION_STRUCTURED_FINAL_EXACT_SERIALIZATION_PROJECTED",
+                      artifactId: projection.artifactId,
+                      requirementId: projection.requirementId,
+                      rawCandidateSha256: projection.rawCandidateSha256,
+                      expectedSha256: projection.expectedSha256,
+                      semanticSourceSha256: projection.semanticSourceSha256,
+                    },
+                  }, owned.fencingToken);
+                }
+              }
             } else if (artifact.type !== "markdown" && !preserveExactStructuredFinal) {
               assistantText = completion.displayText || `产物已生成：${completion.record.filename}`;
             }

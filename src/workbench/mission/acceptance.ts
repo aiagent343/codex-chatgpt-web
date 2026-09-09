@@ -154,6 +154,27 @@ function authoritativeBytes(content: string): Record<string, unknown> {
     expectedByteLength: bytes.byteLength, expectedBytesEncoding: "utf8", expectedBytesSource: "USER_REQUEST_LITERAL" };
 }
 
+/**
+ * Read an exact-output requirement only when its authoritative byte envelope is intact.
+ * Consumers must not fall back to the display string when a supplied byte envelope is malformed.
+ */
+export function authoritativeExpectedBytes(requirement: AcceptanceRequirement): Buffer | undefined {
+  const encoded = requirement.expected?.expectedBytesBase64;
+  if (encoded !== undefined) {
+    if (typeof encoded !== "string") return undefined;
+    const bytes = Buffer.from(encoded, "base64");
+    if (bytes.toString("base64") !== encoded) return undefined;
+    const expectedHash = requirement.expected?.expectedBytesSha256;
+    const expectedLength = requirement.expected?.expectedByteLength;
+    if (typeof expectedHash !== "string" || typeof expectedLength !== "number"
+      || createHash("sha256").update(bytes).digest("hex") !== expectedHash
+      || bytes.byteLength !== expectedLength) return undefined;
+    return bytes;
+  }
+  const content = requirement.expected?.content;
+  return content === undefined ? undefined : Buffer.from(String(content), "utf8");
+}
+
 function exactFinalAnswer(goal: string): string | undefined {
   const structured = exactStructuredDocumentFinal(goal);
   if (structured) return structured;
