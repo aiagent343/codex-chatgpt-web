@@ -155,6 +155,8 @@ function authoritativeBytes(content: string): Record<string, unknown> {
 }
 
 function exactFinalAnswer(goal: string): string | undefined {
+  const structured = exactStructuredDocumentFinal(goal);
+  if (structured) return structured;
   const lines = goal.split(/\r?\n/);
   const directive = /(?:(?:最终|最后)(?:答案|回复|响应).*(?:只(?:能|需|要)?输出|仅输出|必须输出).*(?:一行|合法\s*json|严格|精确)|final\s+(?:answer|response).*(?:only|exact(?:ly)?|strict))/i;
   for (let index = 0; index < lines.length; index += 1) {
@@ -170,6 +172,23 @@ function exactFinalAnswer(goal: string): string | undefined {
     }
   }
   return undefined;
+}
+
+function exactStructuredDocumentFinal(goal: string): string | undefined {
+  const lines = goal.replace(/\r\n?/g, "\n").split("\n");
+  const directive = /(?:以下|如下).{0,24}(?:完整\s*)?Markdown\s*语义文档.{0,160}(?:最终|最后)(?:助手)?(?:回复|响应|答案).{0,80}(?:同一份|相同).{0,40}(?:完整\s*)?Markdown/iu;
+  const directiveIndex = lines.findIndex(line => directive.test(line));
+  if (directiveIndex < 0) return undefined;
+  const start = lines.findIndex((line, index) => index > directiveIndex && /^#\s+\S/u.test(line));
+  if (start < 0) return undefined;
+  let end = lines.length;
+  const trailingControl = /^(?:不得|禁止|不要|不能|不允许|do\s+not|must\s+not).*(?:修改其他文件|创建其他文件|额外工具|最终\s*(?:PDF|DOCX)|结构化\s*(?:PDF|DOCX)|structured\s+(?:PDF|DOCX)|protocol|协议)/iu;
+  for (let index = start + 1; index < lines.length; index += 1) {
+    if (trailingControl.test(lines[index]!.trim())) { end = index; break; }
+  }
+  while (end > start && !lines[end - 1]!.trim()) end -= 1;
+  const payload = lines.slice(start, end).join("\n");
+  return /^#\s+\S/u.test(payload) ? payload : undefined;
 }
 
 function explicitFinalMarkers(goal: string): string[] {

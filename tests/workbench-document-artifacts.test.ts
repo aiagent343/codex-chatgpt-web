@@ -106,6 +106,44 @@ describe("P5 DOCX/PDF output and preview", () => {
     }
   }, 120_000);
 
+  test("treats only standalone unfenced page-break protocol markers as structure", async () => {
+    const source = [
+      "# 分页协议",
+      "",
+      "第一页",
+      "",
+      "<!-- PAGE_BREAK -->",
+      "",
+      "## 第二页",
+      "第二页正文",
+      "",
+      "<!-- page-break -->",
+      "",
+      "## 第三页",
+      "第三页正文",
+    ].join("\n");
+    const spec = parseStructuredDocument(source);
+    expect(spec.blocks.filter(block => block.kind === "page-break")).toHaveLength(2);
+    const bytes = await generateStructuredDocumentBytes(spec, "pdf");
+    const validation = validateDocumentArtifactBytes({ bytes, filename: "page-breaks.pdf", type: "pdf",
+      expectedSpec: spec });
+    expect(validation.analysis.preview).toMatchObject({ pageCount: 3, explicitPageBreaks: 2 });
+    expect(validation.analysis.extractedText).not.toContain("PAGE_BREAK");
+
+    const examples = parseStructuredDocument([
+      "# 非结构示例",
+      "",
+      "内联示例 <!-- PAGE_BREAK --> 不是分页。",
+      "\\<!-- PAGE_BREAK -->",
+      "```text",
+      "<!-- PAGE_BREAK -->",
+      "```",
+    ].join("\n"));
+    expect(examples.blocks.filter(block => block.kind === "page-break")).toHaveLength(0);
+    expect(examples.blocks.filter(block => block.kind === "paragraph")
+      .map(block => block.kind === "paragraph" ? block.text : "").join("\n")).toContain("<!-- PAGE_BREAK -->");
+  }, 120_000);
+
   test("keeps long mixed-script text and narrow tables inside deterministic multi-page PDF geometry", async () => {
     const longToken = `LONG_UNBROKEN_${"A".repeat(180)}`;
     const rows = Array.from({ length: 44 }, (_, index) =>

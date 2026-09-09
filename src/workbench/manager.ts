@@ -1392,6 +1392,10 @@ export class ConversationManager {
           && typeof event.item.text === "string") {
           let assistantText = event.item.text;
           const activeMissionId = this.active?.runId === runId ? this.active.missionId : undefined;
+          const activeContract = activeMissionId && this.missionRecovery
+            ? this.missionRecovery.repository.getAcceptanceContract(activeMissionId) : null;
+          const preserveExactStructuredFinal = Boolean(activeContract?.requirements.some(requirement =>
+            requirement.required && requirement.type === "FINAL_EXACT"));
           const framedPlan = activeMissionId ? this.autonomousMode?.isFramedPlan(activeMissionId, assistantText) : false;
           if (!framedPlan && artifact && this.artifacts) {
             let exactSourceBinding: ExactMarkdownSourceBinding | null = null;
@@ -1437,7 +1441,7 @@ export class ConversationManager {
                 authoritativeSha256: createHash("sha256").update(authoritativeBytes).digest("hex"),
                 authoritativeBytes: authoritativeBytes.byteLength,
               });
-            } else if (artifact.type !== "markdown") {
+            } else if (artifact.type !== "markdown" && !preserveExactStructuredFinal) {
               assistantText = completion.displayText || `产物已生成：${completion.record.filename}`;
             }
             this.logger.write("info", "artifact.completed", {

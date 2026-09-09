@@ -8,7 +8,8 @@ import { acceptanceTargetForRequirement, createAcceptanceContract, type Acceptan
 import type { ArtifactRecord } from "../types";
 import type { MissionRepository } from "./repository";
 import { validateMarkdownArtifact } from "../../artifacts/semantic-document";
-import { validateDocumentArtifactBytes } from "../../artifacts/document-verifier";
+import { structuredDocumentSemanticSourceSha256, validateDocumentArtifactBytes } from "../../artifacts/document-verifier";
+import { parseStructuredDocument } from "../../artifacts/semantic-office-document";
 import { isOperationTerminal, type MissionOperationRecord } from "./types";
 import { resolveWindowsKnownFolder, type KnownFolderResolver } from "../known-folders";
 import {
@@ -578,10 +579,25 @@ function structuredArtifactSemanticAuthority(input: {
     || binding.filename !== artifact.filename || binding.generatorVersion !== artifact.generatorVersion
     || binding.documentSha256 !== artifact.sha256
     || artifact.lineage.structuredDocumentSourceSha256 !== binding.semanticSourceSha256) return undefined;
-  const label = artifact.type.toUpperCase();
-  const final = input.candidateFinal.trim();
-  if (final !== `${label} 文档已生成：${artifact.filename}`
-    && final !== `${label} 文档已复用权威登记：${artifact.filename}`) return undefined;
+  const exactFinal = input.contract.requirements.filter(requirement => requirement.required
+    && requirement.type === "FINAL_EXACT");
+  if (exactFinal.length) {
+    if (exactFinal.length !== 1) return undefined;
+    const verifiedFinal = input.requirements.find(value => value.requirementId === exactFinal[0]!.requirementId);
+    const expected = expectedBytes(exactFinal[0]!);
+    if (verifiedFinal?.status !== "PASS" || !expected || !Buffer.from(input.candidateFinal, "utf8").equals(expected)) {
+      return undefined;
+    }
+    try {
+      if (structuredDocumentSemanticSourceSha256(parseStructuredDocument(expected.toString("utf8")))
+        !== binding.semanticSourceSha256) return undefined;
+    } catch { return undefined; }
+  } else {
+    const label = artifact.type.toUpperCase();
+    const final = input.candidateFinal.trim();
+    if (final !== `${label} 文档已生成：${artifact.filename}`
+      && final !== `${label} 文档已复用权威登记：${artifact.filename}`) return undefined;
+  }
   return { artifactId: artifact.id, requirementId: requirement.requirementId,
     evidenceRefs: [...verified.evidenceRefs, ...operationVerified.evidenceRefs] };
 }

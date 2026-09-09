@@ -14,6 +14,32 @@ function normalizedEvidence(value: string): string {
   return value.replace(/\s+/gu, " ").trim();
 }
 
+function pdfPageTexts(extractedText: string): string[] {
+  return Array.from(extractedText.matchAll(/\[PDF page (\d+)\]\s*([\s\S]*?)(?=\n\[PDF page \d+\]|$)/gu))
+    .sort((left, right) => Number(left[1]) - Number(right[1]))
+    .map(match => normalizedEvidence(match[2] ?? ""));
+}
+
+function assertPdfExplicitPageBreakPlacement(spec: StructuredDocumentSpec, extractedText: string): void {
+  const pages = pdfPageTexts(extractedText);
+  const blocks = spec.blocks;
+  for (const [index, block] of blocks.entries()) {
+    if (block.kind !== "page-break") continue;
+    const before = [...blocks.slice(0, index)].reverse().find(value => value.kind !== "page-break");
+    const after = blocks.slice(index + 1).find(value => value.kind !== "page-break");
+    const beforeText = before?.kind === "table" ? before.rows.at(-1)?.at(-1) : before?.text;
+    const afterText = after?.kind === "table" ? after.rows[0]?.[0] : after?.text;
+    if (!beforeText || !afterText) throw new Error("PDF explicit page break must separate non-empty semantic content");
+    const beforeNeedle = normalizedEvidence(beforeText);
+    const afterNeedle = normalizedEvidence(afterText);
+    const beforePages = pages.flatMap((page, pageIndex) => page.includes(beforeNeedle) ? [pageIndex] : []);
+    const afterPages = pages.flatMap((page, pageIndex) => page.includes(afterNeedle) ? [pageIndex] : []);
+    if (beforePages.length !== 1 || afterPages.length !== 1 || afterPages[0]! <= beforePages[0]!) {
+      throw new Error("PDF explicit page break placement does not match the semantic document model");
+    }
+  }
+}
+
 function stable(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
   if (value && typeof value === "object") {
@@ -145,6 +171,9 @@ export function validateDocumentArtifactBytes(input: {
       || analysis.preview.pages.length !== analysis.preview.pageCount
       || analysis.preview.pages.some(page => page.textChars === 0))) {
       throw new Error("PDF page-level text projection does not match the semantic document model");
+    }
+    if (input.type === "pdf" && pageBreaks) {
+      assertPdfExplicitPageBreakPlacement(input.expectedSpec, analysis.extractedText);
     }
     if (input.type === "pdf") {
       const semanticSourceSha256 = structuredDocumentSemanticSourceSha256(input.expectedSpec);

@@ -298,6 +298,82 @@ PDF_PAGE_TWO_87A4C47_R1_21E4623AA832`;
     database.close();
   }, 120_000);
 
+  test("R4 manager preserves an explicit complete-Markdown final instead of replacing it with a delivery claim", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cww-manager-pdf-r4-final-"));
+    roots.push(root);
+    const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
+    const artifacts = new ArtifactService(database, join(root, "artifacts"));
+    const repository = new MissionRepository(database);
+    const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "pdf-r4-final-test" });
+    const semanticSource = [
+      "# 智罗盘 PDF R4 真实用户旅程",
+      "Browser ChatGPT 作为模型 Provider，Codex Harness 作为唯一语义 Agent。",
+      "## 输入理解",
+      "- 项目：Compass Delta",
+      "- 模块数量：3",
+      "- 稳定目标：72 hours",
+      "## 验证表",
+      "| 项目 | 状态 | 证据 |",
+      "| --- | --- | --- |",
+      "| 工具结果 | 通过 | PDF_TOOL_RESULT_R4 |",
+      "## 持续能力",
+      "- 状态恢复",
+      "- 单一权威产物",
+      "- 下载哈希校验",
+      "<!-- PAGE_BREAK -->",
+      "## 第二页复核",
+      "PDF_PAGE_TWO_R4",
+    ].join("\n");
+    const goal = [
+      "当前任务必须恰好一次调用 shell_command 运行 bun test .\\journey-verification.test.ts。",
+      "生成且只生成 PDF 文档“智罗盘_PDF_R4_真实用户旅程.pdf”。PDF 必须由以下完整 Markdown 语义文档生成；最终助手回复也必须返回同一份完整 Markdown 语义内容，不得只声称文件已生成，不得添加或省略语义内容：",
+      semanticSource,
+      "不得修改其他文件；最终 PDF 必须遵循 Workbench 的结构化 PDF 语义文档协议。",
+    ].join("\n");
+    let runnerCalls = 0;
+    const runner: CodexRunner = {
+      cliVersion: "0.146.1",
+      async runTurn(_options, emit) {
+        runnerCalls += 1;
+        if (runnerCalls !== 1) throw new Error("R4 exact final dispatched an unexpected verifier or repair turn");
+        await emit({ type: "thread.started", thread_id: "thread-pdf-r4-final" });
+        const mission = repository.latestMissionForConversation(owner.id)!;
+        const step = repository.listSteps(mission.id).find(value => value.id === mission.currentStepId)!;
+        const attempt = repository.listAttempts(mission.id).find(value => value.id === step.currentAttemptId)!;
+        let operation = repository.prepareOperation({ missionId: mission.id, stepId: step.id, attemptId: attempt.id,
+          operationKey: "pdf-r4-verification", toolName: "shell_command", safetyClass: "READ_ONLY",
+          operationInput: { command: "bun test .\\journey-verification.test.ts", workdir: root } }, mission.fencingToken);
+        operation = repository.transitionOperation(operation.id, "DISPATCHING", mission.fencingToken);
+        operation = repository.transitionOperation(operation.id, "DISPATCHED", mission.fencingToken);
+        repository.transitionOperation(operation.id, "COMPLETED", mission.fencingToken, { output: {
+          status: "completed", exitCode: 0, output: "PDF_TOOL_RESULT_R4",
+        } });
+        await emit({ type: "item.completed", item: { id: "pdf-r4-semantic-source", type: "agent_message",
+          text: semanticSource } });
+        await emit({ type: "turn.completed" });
+        return { exitCode: 0, threadId: "thread-pdf-r4-final", stderr: "", cancelled: false };
+      },
+    };
+    const manager = new ConversationManager(database, runner, new WorkbenchLogger(join(root, "workbench.log")),
+      artifacts, recovery);
+    const owner = manager.createConversation({ cwd: root });
+    await manager.submitTurn(owner.id, goal);
+    for (let index = 0; index < 12_000 && manager.activeTurnCount(); index += 1) await Bun.sleep(10);
+
+    const mission = repository.latestMissionForConversation(owner.id)!;
+    const ready = database.listArtifacts(owner.id).filter(value => value.status === "ready");
+    expect(runnerCalls).toBe(1);
+    expect(mission.status).toBe("COMPLETED");
+    expect(repository.listOperations(mission.id)).toHaveLength(1);
+    expect(ready).toHaveLength(1);
+    expect(ready[0]).toMatchObject({ filename: "智罗盘_PDF_R4_真实用户旅程.pdf",
+      generator: "structured-document", generatorVersion: "3",
+      preview: { pageCount: 2, explicitPageBreaks: 1 } });
+    expect(database.listMessages(owner.id).filter(value => value.eventType === "ASSISTANT")
+      .map(value => value.content)).toEqual([semanticSource]);
+    database.close();
+  }, 120_000);
+
   test("registers a deterministic PPTX from the nonce-bound assistant semantic envelope", async () => {
     const root = mkdtempSync(join(tmpdir(), "cww-manager-artifact-"));
     roots.push(root);

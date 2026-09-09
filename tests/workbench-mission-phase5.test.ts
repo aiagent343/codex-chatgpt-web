@@ -1205,6 +1205,62 @@ PDF_PAGE_TWO_87A4C47_R1_21E4623AA832`);
     expect(service.fileBytes(completed.record).byteLength).toBe(completed.record.sizeBytes!);
   }, 120_000);
 
+  test("R4 exact structured PDF binds explicit page placement and the complete final Markdown", async () => {
+    const semanticSource = [
+      "# 智罗盘 PDF R4 真实用户旅程",
+      "Browser ChatGPT 作为模型 Provider，Codex Harness 作为唯一语义 Agent。",
+      "## 输入理解",
+      "- 项目：Compass Delta",
+      "- 模块数量：3",
+      "- 稳定目标：72 hours",
+      "## 验证表",
+      "| 项目 | 状态 | 证据 |",
+      "| --- | --- | --- |",
+      "| PDF 输入 | 通过 | P5_PDF_R4_INPUT_MARKER_54D46F8_CF0AC2AC59DB |",
+      "| 工具结果 | 通过 | PDF_TOOL_RESULT_54D46F8_R4_CF0AC2AC59DB |",
+      "| 重复操作 | 通过 | 0 |",
+      "## 持续能力",
+      "- 状态恢复",
+      "- 单一权威产物",
+      "- 下载哈希校验",
+      "稳定运行 ✓ / 中文 / Ω",
+      "<!-- PAGE_BREAK -->",
+      "## 第二页复核",
+      "PDF_PAGE_TWO_54D46F8_R4_CF0AC2AC59DB",
+    ].join("\n");
+    const goal = [
+      "当前任务必须恰好一次调用 shell_command 运行 bun test .\\journey-verification.test.ts。",
+      "然后生成且只生成一份 PDF 文档，文件名为“智罗盘_PDF_R4_真实用户旅程.pdf”。PDF 必须由以下完整 Markdown 语义文档生成；最终助手回复也必须返回同一份完整 Markdown 语义内容，不得只声称文件已生成，不得添加或省略语义内容：",
+      semanticSource,
+      "不得修改其他文件；最终 PDF 必须遵循 Workbench 的结构化 PDF 语义文档协议。",
+    ].join("\n");
+    const item = fixture(goal);
+    const mission = item.repository.getMission(item.context.mission.id)!;
+    const exactFinal = item.repository.getAcceptanceContract(mission.id)!.requirements
+      .find(value => value.type === "FINAL_EXACT");
+    expect(exactFinal?.expected).toMatchObject({ content: semanticSource,
+      expectedByteLength: Buffer.byteLength(semanticSource) });
+    const service = new ArtifactService(item.database, join(item.root, "artifacts"));
+    const prepared = service.prepare(item.conversation.id, randomUUID(), "pdf");
+    service.bindMission(prepared, mission.id);
+    completedOperation(item, "bun test .\\journey-verification.test.ts", 0,
+      "PDF_TOOL_RESULT_54D46F8_R4_CF0AC2AC59DB");
+    const completed = await service.finishFromAssistant(prepared, semanticSource);
+    expect(completed.record.preview).toMatchObject({ pageCount: 2, explicitPageBreaks: 1 });
+
+    const rejected = item.verifier.verifyDeterministic(mission.id, item.root,
+      `PDF 文档已生成：${completed.record.filename}`);
+    expect(rejected.requirements.find(value => value.type === "FINAL_EXACT")?.status).toBe("FAIL");
+    expect(rejected.structuredArtifactSemanticAuthority).toBeUndefined();
+
+    const accepted = item.verifier.verifyDeterministic(mission.id, item.root, semanticSource);
+    expect(accepted.requirements.find(value => value.type === "FINAL_EXACT")?.status).toBe("PASS");
+    expect(accepted.structuredArtifactSemanticAuthority).toMatchObject({ artifactId: completed.record.id });
+    const outcome = item.completion.begin(mission.id, semanticSource, item.root);
+    expect(outcome.action).toBe("COMPLETE");
+    expect(item.repository.getMission(mission.id)?.status).toBe("COMPLETED");
+  }, 120_000);
+
   test("unbound or inaccurately described structured PDF still requires independent verification", async () => {
     const makePdf = async (bindMission: boolean, candidateFinal: string) => {
       const item = fixture("请生成结构化语义验收 PDF，并提供下载");

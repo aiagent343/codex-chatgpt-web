@@ -51,9 +51,34 @@ function tableSeparator(line: string): boolean {
   return cells.length > 0 && cells.every(cell => /^:?-{3,}:?$/.test(cell));
 }
 
+const PAGE_BREAK_MARKER = /^<!--\s*page(?:[\s_-]?break)\s*-->$/iu;
+
+function semanticPageBreakLines(lines: string[]): Set<number> {
+  const result = new Set<number>();
+  let fence: { character: "`" | "~"; length: number } | null = null;
+  for (const [index, line] of lines.entries()) {
+    const trimmed = line.trim();
+    const marker = /^(`{3,}|~{3,})/.exec(trimmed)?.[1];
+    if (fence) {
+      if (marker?.[0] === fence.character && marker.length >= fence.length
+        && marker === trimmed) fence = null;
+      continue;
+    }
+    if (marker) {
+      fence = { character: marker[0] as "`" | "~", length: marker.length };
+      continue;
+    }
+    // Only a standalone, unescaped protocol marker (or legacy form-feed line) is structural.
+    // Inline examples and fenced-code documentation remain ordinary document text.
+    if (PAGE_BREAK_MARKER.test(trimmed) || line === "\f") result.add(index);
+  }
+  return result;
+}
+
 export function parseStructuredDocument(markdown: string): StructuredDocumentSpec {
   const normalized = normalizedInput(markdown);
   const lines = normalized.split("\n");
+  const pageBreakLines = semanticPageBreakLines(lines);
   const h1 = lines.filter(line => /^#\s+\S/u.test(line));
   if (h1.length !== 1) throw new Error("Document semantic source must contain exactly one level-1 title");
   const title = h1[0]!.replace(/^#\s+/u, "").trim();
@@ -61,12 +86,12 @@ export function parseStructuredDocument(markdown: string): StructuredDocumentSpe
   let index = 0;
   while (index < lines.length) {
     const line = lines[index]!.trimEnd();
-    if (!line.trim()) { index += 1; continue; }
-    if (/^(?:<!--\s*pagebreak\s*-->|\f)$/iu.test(line.trim())) {
+    if (pageBreakLines.has(index)) {
       blocks.push({ kind: "page-break" });
       index += 1;
       continue;
     }
+    if (!line.trim()) { index += 1; continue; }
     const heading = /^(#{1,6})\s+(.+)$/u.exec(line);
     if (heading) {
       blocks.push({ kind: "heading", level: heading[1]!.length as 1 | 2 | 3 | 4 | 5 | 6,
@@ -93,7 +118,7 @@ export function parseStructuredDocument(markdown: string): StructuredDocumentSpe
     while (index < lines.length) {
       const next = lines[index]!;
       if (!next.trim() || /^(?:#{1,6})\s+\S/u.test(next)
-        || /^(?:<!--\s*pagebreak\s*-->|\f)$/iu.test(next.trim())
+        || pageBreakLines.has(index)
         || (next.trim().startsWith("|") && index + 1 < lines.length && tableSeparator(lines[index + 1]!))) break;
       paragraph.push(next.trim());
       index += 1;
