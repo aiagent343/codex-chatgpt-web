@@ -1,4 +1,5 @@
 import type { MissionOperationRecord } from "../mission/types";
+import { operationReportsFailure } from "../mission/tool-evidence";
 
 export type RepairDiagnosticClass =
   | "PATCH_FORMAT_ERROR"
@@ -160,7 +161,8 @@ export function classifyRepairFailure(operation: MissionOperationRecord): Repair
     errorClass = "PATCH_FORMAT_REJECTED";
   } else if ((numericExitCode(operation) ?? 0) !== 0) {
     errorClass = "TOOL_NONZERO_EXIT";
-  } else if (operation.status === "FAILED" || /\b(status|result)\W*(failed|error)\b/i.test(text)) {
+  } else if (operation.status === "FAILED" || operationReportsFailure(operation.output)
+    || /\b(status|result)\W*(failed|error)\b/i.test(text)) {
     errorClass = "TOOL_REPORTED_FAILURE";
   }
   if (!errorClass) return null;

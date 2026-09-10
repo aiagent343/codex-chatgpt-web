@@ -40,6 +40,7 @@ import { classifyAdaptiveTask, ModelRouter, nextCorrectnessEscalation, routeAdap
 import { DurableWorkTurnCoordinator, type DurableWorkTurnContext } from "./runtime/durable-work-turn";
 import { projectStructuredFinalExactSerialization } from "./mission/structured-final-projection";
 import { isStructuredDocumentArtifactType } from "../artifacts/semantic-office-document";
+import { effectiveToolResultStatus } from "./mission/tool-evidence";
 
 const MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
 const MAX_PROMPT_CHARS = 64 * 1024;
@@ -1212,17 +1213,18 @@ export class ConversationManager {
             if (message) this.publish(message);
           } else {
             const rawOutput = typeof event.item.aggregated_output === "string" ? event.item.aggregated_output : "";
+            const toolStatus = typeof event.item.status === "string" ? event.item.status : "completed";
+            const resultEvidence = {
+              output: rawOutput,
+              status: toolStatus,
+              exitCode: typeof event.item.exit_code === "number" ? event.item.exit_code : null,
+            };
+            const effectiveStatus = effectiveToolResultStatus(toolStatus, resultEvidence);
             if (this.active?.runId === runId && this.active.missionId) {
-              const toolStatus = typeof event.item.status === "string" ? event.item.status : "completed";
-              const toolOutput = {
-                output: rawOutput,
-                status: toolStatus,
-                exitCode: typeof event.item.exit_code === "number" ? event.item.exit_code : null,
-              };
               const completedOperation = event.transport === "app_server"
                 ? this.missionRecovery?.settleAppServerToolItem(this.active.missionId, durableItemId,
-                  toolStatus, toolOutput, undefined, command)
-                : this.missionRecovery?.completeTool(this.active.missionId, command, toolOutput,
+                  toolStatus, resultEvidence, undefined, command)
+                : this.missionRecovery?.completeTool(this.active.missionId, command, resultEvidence,
                   undefined, durableItemId);
               if (completedOperation) {
                 this.missionRecoveryController?.recordToolResult(this.active.missionId, completedOperation);
@@ -1255,7 +1257,7 @@ export class ConversationManager {
               name: "shell_command",
               command,
               output,
-              status: typeof event.item.status === "string" ? event.item.status : "completed",
+              status: effectiveStatus,
               exitCode: typeof event.item.exit_code === "number" ? event.item.exit_code : null,
             });
             const messages = this.database.listMessages(conversation.id);

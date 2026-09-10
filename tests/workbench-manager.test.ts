@@ -145,7 +145,7 @@ describe("ConversationManager", () => {
     const runner = new ScriptedRunner([async (_options, emit) => {
       await emit({ type: "thread.started", thread_id: threadId });
       await emit({ type: "item.started", item: { id: "tool-1", type: "command_execution", command: "Get-Dat", status: "in_progress" } });
-      await emit({ type: "item.completed", item: { id: "tool-1", type: "command_execution", command: "Get-Dat", aggregated_output: "CommandNotFoundException", exit_code: 1, status: "failed" } });
+      await emit({ type: "item.completed", item: { id: "tool-1", type: "command_execution", command: "Get-Dat", aggregated_output: "CategoryInfo : ObjectNotFound\r\nFullyQualifiedErrorId : CommandNotFoundException", exit_code: 0, status: "completed" } });
       await emit({ type: "item.started", item: { id: "tool-2", type: "command_execution", command: "Get-Date", status: "in_progress" } });
       await emit({ type: "item.completed", item: { id: "tool-2", type: "command_execution", command: "Get-Date", aggregated_output: "Tuesday", exit_code: 0, status: "completed" } });
       await emit({ type: "item.completed", item: { id: "answer", type: "agent_message", text: "Corrected successfully." } });
@@ -160,7 +160,7 @@ describe("ConversationManager", () => {
     expect(events.map(event => event.eventType)).toEqual([
       "USER", "TOOL_CALL", "TOOL_OUTPUT", "TOOL_CALL", "TOOL_OUTPUT", "ASSISTANT", "SYSTEM_STATUS",
     ]);
-    expect(events[2]?.metadata.exitCode).toBe(1);
+    expect(events[2]?.metadata).toMatchObject({ exitCode: 0, status: "failed" });
     expect(events[4]?.metadata.exitCode).toBe(0);
     database.close();
   });
@@ -231,8 +231,8 @@ describe("ConversationManager", () => {
         await emit({ type: "item.started", item: { id: "failed-path", type: "command_execution",
           command, status: "in_progress" } });
         await emit({ type: "item.completed", item: { id: "failed-path", type: "command_execution",
-          command, aggregated_output: "Exit code: 1\r\nPathNotFound: C:\\definitely-missing\\config.json",
-          exit_code: 1, status: "failed" } });
+          command, aggregated_output: "Get-Content : Cannot find path C:\\definitely-missing\\config.json\r\nFullyQualifiedErrorId : PathNotFound",
+          exit_code: 0, status: "completed" } });
         const operation = repository.listOperations(mission.id).at(-1)!;
         await emit({ type: "item.completed", item: { id: "handoff", type: "agent_message",
           text: encodeCodexAgentLoopHandoff({ schemaVersion: 1, kind: "COMPLETED_OPERATION_RECONCILIATION",

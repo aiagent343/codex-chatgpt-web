@@ -7,14 +7,18 @@ export interface BrowserMissionSnapshot {
     missionVersion?: number;
     attemptVersion?: number;
     operationVersion?: number;
+    leaseExpiresAt?: string | null;
+    threadLeaseExpiresAt?: string | null;
   };
 }
 
 export function missionRevision(mission: BrowserMissionSnapshot | null | undefined): number[];
 export function missionSnapshotIsNewer(candidate: BrowserMissionSnapshot | null | undefined,
   current: BrowserMissionSnapshot | null | undefined): boolean;
+export function missionActivityAt(mission: BrowserMissionSnapshot | null | undefined, now?: number):
+  "ACTIVE" | "STALE" | "STABLE" | undefined;
 export function missionVisibleFacts(mission: Record<string, any> | null | undefined,
-  approvals?: Array<Record<string, any>>): {
+  approvals?: Array<Record<string, any>>, now?: number): {
     scope: "CURRENT" | "RECENT";
     request: string;
     step: string;

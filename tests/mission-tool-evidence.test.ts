@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import {
+  effectiveToolResultStatus,
   missionOperationTrustedForVerification,
   operationOutputText,
   operationReportsFailure,
@@ -87,4 +88,17 @@ test("shell, nested output, and non-MCP file tool evidence retain existing seman
   expect(missionOperationTrustedForVerification(operation("shell_command", { status: "completed", exitCode: 1, output: "ok" }))).toBe(false);
   expect(missionOperationTrustedForVerification(operation("shell_command", { status: "completed", exitCode: 0, output: "FAILED" }))).toBe(false);
   expect(missionOperationTrustedForVerification(operation("apply_patch", { status: "completed", changes: ["result.md"] }))).toBe(true);
+});
+
+test("PowerShell non-terminating errors override nominal completed and exit zero only in visible Tool Result status", () => {
+  const output = { status: "completed", exitCode: 0, output: [
+    "$.Name: The term '$.Name' is not recognized as a name of a cmdlet.",
+    "CategoryInfo : ObjectNotFound: ($.Name:String) [], CommandNotFoundException",
+    "FileNotFoundError: [Errno 2] No such file or directory: ''",
+  ].join("\r\n") };
+  expect(operationReportsFailure(output)).toBe(true);
+  expect(effectiveToolResultStatus("completed", output)).toBe("failed");
+  expect(missionOperationTrustedForVerification(operation("shell_command", output))).toBe(false);
+  expect(effectiveToolResultStatus("completed", { status: "completed", exitCode: 0, output: "9 files" }))
+    .toBe("completed");
 });

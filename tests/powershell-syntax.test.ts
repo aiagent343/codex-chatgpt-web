@@ -132,6 +132,21 @@ test("real Windows parser accepts repeated bounded commands through explicit asy
   }
 });
 
+test("real Windows parser rejects the frozen missing automatic-variable shape before dispatch", async () => {
+  if (process.platform !== "win32") return;
+  const command = "Get-ChildItem -Filter *.xls | ForEach-Object { Write-Output \"=== $($.Name) ===\"; python -c \"print('x')\" \"$($.FullName)\" }";
+  let caught: unknown;
+  try {
+    await validatePowerShellToolSyntax(parsed(), [request("shell_command", command)], { platform: "win32" });
+  } catch (error) { caught = error; }
+  expect(caught).toBeInstanceOf(NativeToolRelayPreDispatchError);
+  expect(caught).toMatchObject({ errorId: "MissingAutomaticVariable", errorCount: 2,
+    commandSha256: createHash("sha256").update(command).digest("hex") });
+  await validatePowerShellToolSyntax(parsed(), [request("shell_command",
+    "Get-ChildItem -Filter *.xls | ForEach-Object { Write-Output \"=== $($_.Name) ===\"; python -c \"print('x')\" \"$($_.FullName)\" }")],
+  { platform: "win32" });
+});
+
 test("syntax errors expose only bounded parser facts and command hash", async () => {
   let caught: unknown;
   try {

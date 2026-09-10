@@ -29,9 +29,12 @@ describe("Workbench tool output projection", () => {
     const call = message("call", "TOOL_CALL", "run:item_0", '"C:\\Windows\\powershell.exe" -Command Get-Date', { name: "shell_command", status: "in_progress" });
     const success = message("out", "TOOL_OUTPUT", "run:item_0", "line 1\r\n中文 $() {}\r\n", { status: "completed", exitCode: 0 });
     const failed = message("err", "TOOL_OUTPUT", "run:item_0", "ParameterBindingException\r\nstack trace", { status: "failed", exitCode: 1 });
+    const semanticFailure = message("semantic", "TOOL_OUTPUT", "run:item_0", "CommandNotFoundException", { status: "failed", exitCode: 0 });
     expect(commandForDisplay(call.content)).toBe("Get-Date");
     expect(toolView(call, success)).toMatchObject({ status: "已完成", outputLabel: "输出（stdout）", full: success.content, exitCode: 0 });
     expect(toolView(call, failed)).toMatchObject({ status: "失败", outputLabel: "错误输出（stderr）", full: failed.content, exitCode: 1 });
+    expect(toolView(call, semanticFailure)).toMatchObject({ status: "失败", outputLabel: "错误输出（stderr）",
+      full: semanticFailure.content, exitCode: 0 });
   });
 
   test("previews long output while retaining the complete value for expand and copy", () => {

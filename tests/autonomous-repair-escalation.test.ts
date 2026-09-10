@@ -516,6 +516,22 @@ describe("Autonomous repair strategy escalation", () => {
     } finally { value.database.close(); }
   });
 
+  test("classifies the frozen exit-zero PowerShell automatic-variable Tool Result as failure evidence", () => {
+    const value = harness();
+    try {
+      const frozen = completeOperation(value, 1, { toolName: "shell_command", safetyClass: "READ_ONLY",
+        operationInput: { command: "Get-ChildItem -Filter *.xls | ForEach-Object { Write-Output \"$($.Name)\" }" },
+        output: { status: "completed", exitCode: 0, output: [
+          "$.Name: The term '$.Name' is not recognized as a name of a cmdlet.",
+          "CategoryInfo : ObjectNotFound: ($.Name:String) [], CommandNotFoundException",
+          "FullyQualifiedErrorId : CommandNotFoundException",
+        ].join("\r\n") } });
+      expect(classifyRepairFailure(frozen)).toMatchObject({ errorClass: "TOOL_REPORTED_FAILURE",
+        diagnosticClass: "TOOL_EXECUTION_ERROR",
+        diagnosticFingerprint: "POWERSHELL_MEMBER_ACCESS_WITHOUT_AUTOMATIC_VARIABLE" });
+    } finally { value.database.close(); }
+  });
+
   test("does not collapse unrelated syntax failures on different targets", () => {
     const value = harness();
     try {

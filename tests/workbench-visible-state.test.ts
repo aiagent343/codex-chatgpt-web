@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { missionSnapshotIsNewer, missionVisibleFacts } from "../src/workbench/web/mission-state.js";
+import { missionActivityAt, missionSnapshotIsNewer, missionVisibleFacts } from "../src/workbench/web/mission-state.js";
 import type { BrowserMissionSnapshot } from "../src/workbench/web/mission-state.js";
 
 function mission(overrides: Record<string, unknown> = {}): BrowserMissionSnapshot & Record<string, unknown> {
@@ -72,6 +72,16 @@ describe("Workbench durable visible Mission state", () => {
       expect(missionVisibleFacts(mission({ status, activity: "STABLE" }))?.scope).toBe("RECENT");
     }
     expect(missionVisibleFacts(mission({ status: "VERIFYING", activity: "ACTIVE" }))?.scope).toBe("CURRENT");
+  });
+
+  test("projects an expired durable lease as stale without waiting for a backend or SSE event", () => {
+    const now = Date.parse("2026-09-10T03:13:00.000Z");
+    const stale = mission({ details: { checkpointSequence: 9, missionVersion: 4, attemptVersion: 3,
+      operationVersion: 2, leaseExpiresAt: "2026-09-10T02:53:21.429Z",
+      threadLeaseExpiresAt: "2026-09-10T02:53:21.429Z" } });
+    expect(missionActivityAt(stale, now)).toBe("STALE");
+    expect(missionVisibleFacts(stale, [], now)?.scope).toBe("RECENT");
+    expect(missionActivityAt(stale, Date.parse("2026-09-10T02:52:00.000Z"))).toBe("ACTIVE");
   });
 
   test("refresh and reconnect reject duplicate or out-of-order snapshots", () => {

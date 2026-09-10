@@ -699,14 +699,16 @@ describe("Workbench HTTP server", () => {
     expect(html).toContain('id="mission-evidence"');
     expect(html).toContain('id="mission-visible-state"');
     expect(html).toContain('aria-label="SQLite 持久任务状态"');
-    expect(app).toContain("missionVisibleFacts(mission, state.approvals)");
+    expect(app).toContain("missionVisibleFacts(mission, state.approvals, now)");
     expect(app).toContain('byId("mission-tool-result").textContent');
     expect(app).toContain('byId("mission-verifier-result").textContent');
-    expect(app).toContain('mission.activity === "STALE"');
-    expect(app).toContain('mission.activity === "ACTIVE"');
+    expect(app).toContain('const stale = activity === "STALE"');
+    expect(app).toContain('const pauseable = activity === "ACTIVE"');
+    expect(app).toContain('durableStatus === "running" && missionActivityAt(state.mission) === "STALE"');
+    expect(app).toContain('stale ? "等待从持久检查点恢复"');
     expect(app).toContain("ids.currentUnknownOperationCount");
     expect(app).toContain("ids.verificationStatus");
-    expect(app).toContain('import { missionSnapshotIsNewer, missionVisibleFacts } from "./mission-state.js"');
+    expect(app).toContain('import { missionActivityAt, missionSnapshotIsNewer, missionVisibleFacts } from "./mission-state.js"');
     expect(app).toContain("if (!missionSnapshotIsNewer(mission, state.mission)) return;");
     expect(app).toContain("state.bootstrap.activeConversationId");
     const current = { missionId: "mission", activity: "ACTIVE" as const, verificationRound: 1,

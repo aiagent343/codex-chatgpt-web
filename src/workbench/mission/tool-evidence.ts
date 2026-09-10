@@ -101,6 +101,11 @@ export function operationReportsFailure(output: unknown): boolean {
   return false;
 }
 
+/** Project transport completion into user-visible Tool Result semantics without changing raw evidence. */
+export function effectiveToolResultStatus(status: string, output: unknown): string {
+  return operationReportsFailure(output) ? "failed" : status;
+}
+
 function isMcpToolOperation(operation: MissionOperationRecord): boolean {
   return operation.toolName === "mcp_tool_call" || operation.toolName.startsWith("mcp__");
 }

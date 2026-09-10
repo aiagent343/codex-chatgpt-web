@@ -18,7 +18,21 @@ export function missionSnapshotIsNewer(candidate, current) {
   return false;
 }
 
-export function missionVisibleFacts(mission, approvals = []) {
+function leaseExpired(value, now) {
+  if (typeof value !== "string" || !value.trim()) return false;
+  const expiresAt = Date.parse(value);
+  return Number.isFinite(expiresAt) && expiresAt <= now;
+}
+
+/** Re-project liveness from authoritative lease timestamps even when the backend or SSE stream is gone. */
+export function missionActivityAt(mission, now = Date.now()) {
+  if (!mission || mission.activity !== "ACTIVE") return mission?.activity;
+  const details = mission.details || {};
+  return leaseExpired(details.leaseExpiresAt, now) || leaseExpired(details.threadLeaseExpiresAt, now)
+    ? "STALE" : "ACTIVE";
+}
+
+export function missionVisibleFacts(mission, approvals = [], now = Date.now()) {
   if (!mission) return null;
   const pending = approvals.filter((approval) => approval.status === "REQUESTED").length;
   const unknown = approvals.filter((approval) => approval.responseState === "UNKNOWN").length;
@@ -28,7 +42,7 @@ export function missionVisibleFacts(mission, approvals = []) {
   const approvalState = pending ? `PENDING · ${pending}` : unknown ? `UNKNOWN · ${unknown}`
     : delivering ? `DELIVERING · ${delivering}` : resolved ? `RESOLVED · ${resolved}` : "NONE";
   return {
-    scope: mission.activity === "ACTIVE" ? "CURRENT" : "RECENT",
+    scope: missionActivityAt(mission, now) === "ACTIVE" ? "CURRENT" : "RECENT",
     request: mission.request || mission.title || "—",
     step: mission.currentStep
       ? `${mission.currentStep.ordinal}. ${mission.currentStep.title} · ${mission.currentStep.status}` : "—",

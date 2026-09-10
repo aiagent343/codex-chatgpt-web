@@ -44,7 +44,7 @@ export function previewToolOutput(output, maxLines = DEFAULT_PREVIEW_LINES, maxC
 export function toolView(call, output) {
   const exitCode = Number.isInteger(output?.metadata?.exitCode) ? output.metadata.exitCode : null;
   const rawStatus = String(output?.metadata?.status || call.metadata?.status || "running").toLowerCase();
-  const failed = exitCode !== null ? exitCode !== 0 : ["failed", "error"].includes(rawStatus);
+  const failed = ["failed", "error"].includes(rawStatus) || (exitCode !== null && exitCode !== 0);
   const complete = Boolean(output);
   const name = String(call.metadata?.name || "tool");
   const powershell = /(?:powershell|pwsh)(?:\.exe)?/i.test(call.content) || name === "shell_command";

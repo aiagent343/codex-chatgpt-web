@@ -1,5 +1,5 @@
 import { pairToolMessages, toolView } from "./tool-view.js";
-import { missionSnapshotIsNewer, missionVisibleFacts } from "./mission-state.js";
+import { missionActivityAt, missionSnapshotIsNewer, missionVisibleFacts } from "./mission-state.js";
 import { approvalSnapshotIsNewer } from "./approval-state.js";
 
 const csrf = document.querySelector('meta[name="workbench-csrf"]').content;
@@ -137,18 +137,20 @@ function renderMission() {
   const panel = byId("mission-control");
   panel.classList.toggle("hidden", !mission);
   if (!mission) return;
-  const stale = mission.activity === "STALE";
+  const now = Date.now();
+  const activity = missionActivityAt(mission, now);
+  const stale = activity === "STALE";
   const status = stale ? "等待恢复" : MISSION_LABELS[mission.status] || mission.status;
   const badge = byId("mission-status");
   badge.textContent = mission.pauseRequested && mission.status !== "PAUSED" ? "暂停等待安全边界" : status;
   badge.className = `mission-status ${mission.pauseRequested && mission.status !== "PAUSED" ? "pause-pending" : stale ? "stale" : mission.status.toLowerCase()}`;
   byId("mission-action").textContent = mission.pauseRequested && mission.status !== "PAUSED"
     ? "暂停请求已提交，等待当前操作到达安全检查点"
-    : mission.currentAction || status;
+    : stale ? "等待从持久检查点恢复" : mission.currentAction || status;
   const reason = mission.waitingReason || (mission.status === "FAILED" ? `${mission.failureReasonCode || "mission_failed"}：${mission.failureSummary || "任务未能完成"}` : "");
   byId("mission-reason").textContent = reason;
   byId("mission-reason").classList.toggle("hidden", !reason);
-  const visible = missionVisibleFacts(mission, state.approvals);
+  const visible = missionVisibleFacts(mission, state.approvals, now);
   byId("mission-scope").textContent = visible.scope === "CURRENT" ? "当前任务" : "最近任务";
   byId("mission-request").textContent = visible.request;
   byId("mission-step").textContent = visible.step;
@@ -165,7 +167,7 @@ function renderMission() {
   byId("mission-progress").textContent = progressAgo(mission.lastSemanticProgressAt);
   byId("mission-recoveries").textContent = String(mission.recoveryCount);
   byId("mission-verifications").textContent = String(mission.verificationRound);
-  const pauseable = mission.activity === "ACTIVE" && ["RUNNING", "RECOVERING", "VERIFYING", "REPAIRING"].includes(mission.status);
+  const pauseable = activity === "ACTIVE" && ["RUNNING", "RECOVERING", "VERIFYING", "REPAIRING"].includes(mission.status);
   byId("pause-mission").classList.toggle("hidden", !pauseable);
   byId("pause-mission").disabled = Boolean(mission.pauseRequested);
   byId("pause-mission").textContent = mission.pauseRequested ? "正在暂停…" : "暂停任务";
@@ -182,7 +184,7 @@ function renderMission() {
   const timeline = byId("mission-timeline");
   timeline.textContent = (mission.timeline || []).map((item) => MISSION_LABELS[item.status] || item.status).join(" → ");
   const ids = mission.details || {};
-  const leaseLabel = ids.leaseActive ? "有效" : "无有效租约";
+  const leaseLabel = stale || ids.leaseActive === false ? "无有效租约" : "有效";
   const operationLabel = ids.operationStatus
     ? `${ids.operationTool || "工具"} · ${ids.operationStatus}${ids.operationTrusted ? " · 可信" : ""}` : "无";
   byId("mission-evidence").innerHTML = [
@@ -545,11 +547,13 @@ function renderCurrent() {
   byId("model").value = current?.model || "chatgpt-web/medium";
   const selectedModel = state.bootstrap?.models.find((model) => model.slug === (current?.model || "chatgpt-web/medium"));
   byId("effort").value = selectedModel?.defaultEffort || current?.effort || "medium";
-  const status = current?.status || "idle";
+  const durableStatus = current?.status || "idle";
+  const status = durableStatus === "running" && missionActivityAt(state.mission) === "STALE"
+    ? "interrupted" : durableStatus;
   const pill = byId("conversation-status");
   pill.textContent = STATUS_LABELS[status] || status.replaceAll("_", " ");
   pill.className = `status-pill ${status}`;
-  const active = ["running", "stopping"].includes(status);
+  const active = ["running", "stopping"].includes(durableStatus);
   byId("stop-turn").classList.toggle("hidden", !active);
   byId("send-turn").disabled = active || !current || current.status === "read_only";
   byId("prompt").disabled = !current || current.status === "read_only";
