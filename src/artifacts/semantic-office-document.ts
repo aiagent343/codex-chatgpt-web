@@ -3,7 +3,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ArtifactType, DocumentBlock, StructuredDocumentSpec } from "./types";
+import type {
+  ArtifactType, DocumentBlock, DocumentListBlock, StructuredDocumentDecorations, StructuredDocumentSpec,
+} from "./types";
 
 export const MAX_STRUCTURED_DOCUMENT_BYTES = 512 * 1024;
 const ZIP_EPOCH = new Date("1980-01-01T00:00:00.000Z");
@@ -51,6 +53,55 @@ function tableSeparator(line: string): boolean {
   return cells.length > 0 && cells.every(cell => /^:?-{3,}:?$/.test(cell));
 }
 
+function semanticListItem(line: string): { ordered: boolean; start: number; text: string } | null {
+  const match = /^\s{0,3}([-+*]|(\d+)[.)])\s+(.+?)\s*$/u.exec(line);
+  if (!match) return null;
+  const ordered = match[2] !== undefined;
+  const start = ordered ? Number(match[2]) : 1;
+  if (!Number.isSafeInteger(start) || start < 1 || start > 1_000_000 || !match[3]!.trim()) {
+    throw new Error("Document list item is invalid or outside the bounded numbering range");
+  }
+  return { ordered, start, text: match[3]!.trim() };
+}
+
+function boundedDecoration(value: string, label: string): string {
+  const result = value.normalize("NFC");
+  if (!result || result.length > 256 || /[\u0000-\u001f\u007f]/u.test(result)) {
+    throw new Error(`DOCX ${label} directive is empty, too long, or contains control characters`);
+  }
+  return result;
+}
+
+function explicitDocxDecoration(request: string, kind: "header" | "footer"): string | undefined {
+  const chinese = kind === "header" ? "页眉" : "页脚";
+  const english = kind;
+  const requirementMention = new RegExp(`(?:DOCX\\s*)?${chinese}(?:必须|须|应当|需要)\\s*(?:包含|为|等于)|\\bDOCX\\s+${english}\\s+must\\s+(?:contain|equal|be)`, "iu");
+  const patterns = [
+    new RegExp(`(?:DOCX\\s*)?${chinese}(?:必须|须|应当|需要)\\s*(?:包含|为|等于)\\s*(?:“([^”\\r\\n]{1,256})”|"([^"\\r\\n]{1,256})"|([A-Za-z0-9][A-Za-z0-9_.:-]{0,255}))`, "giu"),
+    new RegExp(`\\bDOCX\\s+${english}\\s+must\\s+(?:contain|equal|be)\\s*(?:"([^"\\r\\n]{1,256})"|([A-Za-z0-9][A-Za-z0-9_.:-]{0,255}))`, "giu"),
+  ];
+  const values = patterns.flatMap(pattern => Array.from(request.matchAll(pattern), match =>
+    boundedDecoration(match.slice(1).find(value => value !== undefined)!, kind)));
+  const unique = [...new Set(values)];
+  if (unique.length > 1) throw new Error(`DOCX ${kind} directive is ambiguous`);
+  if (requirementMention.test(request) && unique.length !== 1) {
+    throw new Error(`DOCX ${kind} requirement is not expressed as one bounded literal`);
+  }
+  return unique[0];
+}
+
+/**
+ * Recover only explicit bounded DOCX header/footer literals from the durable user request.
+ * The Browser final remains the body semantic source and cannot invent these package parts.
+ */
+export function structuredDocumentDecorationsFromRequest(request: string,
+  type: "docx" | "pdf"): StructuredDocumentDecorations {
+  if (type === "pdf") return {};
+  const header = explicitDocxDecoration(request, "header");
+  const footer = explicitDocxDecoration(request, "footer");
+  return { ...(header ? { header } : {}), ...(footer ? { footer } : {}) };
+}
+
 const PAGE_BREAK_MARKER = /^<!--\s*page(?:[\s_-]?break)\s*-->$/iu;
 
 function semanticPageBreakLines(lines: string[]): Set<number> {
@@ -75,7 +126,8 @@ function semanticPageBreakLines(lines: string[]): Set<number> {
   return result;
 }
 
-export function parseStructuredDocument(markdown: string): StructuredDocumentSpec {
+export function parseStructuredDocument(markdown: string,
+  decorations: StructuredDocumentDecorations = {}): StructuredDocumentSpec {
   const normalized = normalizedInput(markdown);
   const lines = normalized.split("\n");
   const pageBreakLines = semanticPageBreakLines(lines);
@@ -113,12 +165,31 @@ export function parseStructuredDocument(markdown: string): StructuredDocumentSpe
       blocks.push({ kind: "table", rows });
       continue;
     }
+    const firstListItem = semanticListItem(line);
+    if (firstListItem) {
+      const list: DocumentListBlock = {
+        kind: "list",
+        ordered: firstListItem.ordered,
+        start: firstListItem.start,
+        items: [firstListItem.text],
+      };
+      index += 1;
+      while (index < lines.length) {
+        const next = semanticListItem(lines[index]!);
+        if (!next || next.ordered !== list.ordered) break;
+        list.items.push(next.text);
+        index += 1;
+      }
+      blocks.push(list);
+      continue;
+    }
     const paragraph = [line.trim()];
     index += 1;
     while (index < lines.length) {
       const next = lines[index]!;
       if (!next.trim() || /^(?:#{1,6})\s+\S/u.test(next)
         || pageBreakLines.has(index)
+        || semanticListItem(next)
         || (next.trim().startsWith("|") && index + 1 < lines.length && tableSeparator(lines[index + 1]!))) break;
       paragraph.push(next.trim());
       index += 1;
@@ -128,7 +199,9 @@ export function parseStructuredDocument(markdown: string): StructuredDocumentSpe
   if (blocks.length < 2 || blocks[0]?.kind !== "heading" || blocks[0].level !== 1) {
     throw new Error("Document semantic source must start with its level-1 title and contain body content");
   }
-  return { title, blocks };
+  const header = decorations.header ? boundedDecoration(decorations.header, "header") : undefined;
+  const footer = decorations.footer ? boundedDecoration(decorations.footer, "footer") : undefined;
+  return { title, blocks, ...(header ? { header } : {}), ...(footer ? { footer } : {}) };
 }
 
 function safeStem(title: string): string {
@@ -152,14 +225,20 @@ function wordRunText(value: string): string {
   return value.split("\n").map((line, index) => `${index ? "<w:br/>" : ""}<w:t xml:space="preserve">${xml(line)}</w:t>`).join("");
 }
 
-function wordParagraph(text: string, style?: string): string {
-  return `<w:p>${style ? `<w:pPr><w:pStyle w:val="${style}"/></w:pPr>` : ""}<w:r>${wordRunText(text)}</w:r></w:p>`;
+function wordParagraph(text: string, style?: string, numbering?: { id: number }): string {
+  const properties = `${style ? `<w:pStyle w:val="${style}"/>` : ""}`
+    + `${numbering ? `<w:numPr><w:ilvl w:val="0"/><w:numId w:val="${numbering.id}"/></w:numPr>` : ""}`;
+  return `<w:p>${properties ? `<w:pPr>${properties}</w:pPr>` : ""}<w:r>${wordRunText(text)}</w:r></w:p>`;
 }
 
-function wordBlock(block: DocumentBlock): string {
+function wordBlock(block: DocumentBlock, listNumberingId?: number): string {
   if (block.kind === "heading") return wordParagraph(block.text, block.level === 1 ? "Title" : `Heading${block.level}`);
   if (block.kind === "paragraph") return wordParagraph(block.text);
   if (block.kind === "page-break") return "<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>";
+  if (block.kind === "list") {
+    if (!listNumberingId) throw new Error("DOCX list block has no numbering identity");
+    return block.items.map(item => wordParagraph(item, undefined, { id: listNumberingId })).join("");
+  }
   const columnWidth = Math.floor(9000 / block.rows[0]!.length);
   return `<w:tbl><w:tblPr><w:tblW w:w="9000" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblBorders><w:top w:val="single" w:sz="4"/><w:left w:val="single" w:sz="4"/><w:bottom w:val="single" w:sz="4"/><w:right w:val="single" w:sz="4"/><w:insideH w:val="single" w:sz="4"/><w:insideV w:val="single" w:sz="4"/></w:tblBorders></w:tblPr><w:tblGrid>${block.rows[0]!.map(() => `<w:gridCol w:w="${columnWidth}"/>`).join("")}</w:tblGrid>${block.rows.map(row => `<w:tr>${row.map(cell => `<w:tc><w:tcPr><w:tcW w:w="${columnWidth}" w:type="dxa"/></w:tcPr><w:p><w:r>${wordRunText(cell)}</w:r></w:p></w:tc>`).join("")}</w:tr>`).join("")}</w:tbl>`;
 }
@@ -169,22 +248,38 @@ function deterministicZipEntry(value: string): [Uint8Array, ZipOptions] {
 }
 
 function docxBytes(spec: StructuredDocumentSpec): Uint8Array {
+  const listBlocks = spec.blocks.filter((block): block is DocumentListBlock => block.kind === "list");
+  const numberingIds = new Map<DocumentListBlock, number>();
+  listBlocks.forEach((block, index) => numberingIds.set(block, index + 1));
+  const hasNumbering = listBlocks.length > 0;
+  const hasHeader = Boolean(spec.header);
+  const hasFooter = Boolean(spec.footer);
   const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`;
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>${hasNumbering ? '<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>' : ""}${hasHeader ? '<Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>' : ""}${hasFooter ? '<Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>' : ""}</Types>`;
   const packageRelationships = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`;
   const documentRelationships = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`;
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>${hasNumbering ? '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>' : ""}${hasHeader ? '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>' : ""}${hasFooter ? '<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>' : ""}</Relationships>`;
   const styles = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:basedOn w:val="Normal"/><w:qFormat/><w:rPr><w:b/><w:sz w:val="36"/></w:rPr></w:style>${Array.from({ length: 5 }, (_, index) => { const level = index + 2; return `<w:style w:type="paragraph" w:styleId="Heading${level}"><w:name w:val="heading ${level}"/><w:basedOn w:val="Normal"/><w:qFormat/><w:rPr><w:b/><w:sz w:val="${32 - index * 2}"/></w:rPr></w:style>`; }).join("")}</w:styles>`;
+  const numbering = hasNumbering ? `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">${listBlocks.map((block, index) => { const id = index + 1; return `<w:abstractNum w:abstractNumId="${id}"><w:lvl w:ilvl="0"><w:start w:val="${block.start}"/><w:numFmt w:val="${block.ordered ? "decimal" : "bullet"}"/><w:lvlText w:val="${block.ordered ? "%1." : "•"}"/><w:lvlJc w:val="left"/><w:pPr><w:tabs><w:tab w:val="num" w:pos="720"/></w:tabs><w:ind w:left="720" w:hanging="360"/></w:pPr></w:lvl></w:abstractNum><w:num w:numId="${id}"><w:abstractNumId w:val="${id}"/></w:num>`; }).join("")}</w:numbering>` : null;
+  const header = hasHeader ? `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">${wordParagraph(spec.header!)}</w:hdr>` : null;
+  const footer = hasFooter ? `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">${wordParagraph(spec.footer!)}</w:ftr>` : null;
+  const body = spec.blocks.map(block => wordBlock(block, block.kind === "list" ? numberingIds.get(block) : undefined)).join("");
   const document = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${spec.blocks.map(wordBlock).join("")}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>`;
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>${body}<w:sectPr>${hasHeader ? '<w:headerReference w:type="default" r:id="rId3"/>' : ""}${hasFooter ? '<w:footerReference w:type="default" r:id="rId4"/>' : ""}<w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>`;
   const entries: Zippable = {
     "[Content_Types].xml": deterministicZipEntry(contentTypes),
     "_rels/.rels": deterministicZipEntry(packageRelationships),
     "word/document.xml": deterministicZipEntry(document),
     "word/_rels/document.xml.rels": deterministicZipEntry(documentRelationships),
     "word/styles.xml": deterministicZipEntry(styles),
+    ...(numbering ? { "word/numbering.xml": deterministicZipEntry(numbering) } : {}),
+    ...(header ? { "word/header1.xml": deterministicZipEntry(header) } : {}),
+    ...(footer ? { "word/footer1.xml": deterministicZipEntry(footer) } : {}),
   };
   return zipSync(entries, { level: 6, mtime: ZIP_EPOCH });
 }
@@ -408,6 +503,12 @@ async function pdfBytes(spec: StructuredDocumentSpec): Promise<Uint8Array> {
       drawPdfTextBlock(state, block.text, 11, 17, 0, 9);
       continue;
     }
+    if (block.kind === "list") {
+      // Preserve the established PDF rendering while exposing list semantics to DOCX.
+      drawPdfTextBlock(state, block.items.map((item, index) =>
+        `${block.ordered ? `${block.start + index}.` : "-"} ${item}`).join("\n"), 11, 17, 0, 9);
+      continue;
+    }
     ensurePdfSpace(state, 24);
     drawPdfTable(state, block.rows);
   }
@@ -427,13 +528,17 @@ async function pdfBytes(spec: StructuredDocumentSpec): Promise<Uint8Array> {
 
 export async function generateStructuredDocumentBytes(spec: StructuredDocumentSpec,
   type: "docx" | "pdf"): Promise<Uint8Array> {
+  if (type === "pdf" && (spec.header || spec.footer)) {
+    throw new Error("Structured PDF generation does not accept DOCX header/footer decorations");
+  }
   return type === "docx" ? docxBytes(spec) : pdfBytes(spec);
 }
 
 export function structuredDocumentPlainTexts(spec: StructuredDocumentSpec): string[] {
-  return spec.blocks.flatMap(block => block.kind === "page-break" ? []
+  return [spec.header, ...spec.blocks.flatMap(block => block.kind === "page-break" ? []
     : block.kind === "table" ? block.rows.flat()
-      : [block.text]);
+      : block.kind === "list" ? block.items
+        : [block.text]), spec.footer].filter((value): value is string => Boolean(value));
 }
 
 export function isStructuredDocumentArtifactType(type: ArtifactType): type is "docx" | "pdf" {

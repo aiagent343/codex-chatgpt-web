@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { strToU8, zipSync, type Zippable, type ZipOptions } from "fflate";
+import { strToU8, unzipSync, zipSync, type Zippable, type ZipOptions } from "fflate";
 import { validateDocumentArtifactBytes } from "../src/artifacts/document-verifier";
 import {
   generateStructuredDocumentBytes,
   parseStructuredDocument,
+  structuredDocumentDecorationsFromRequest,
   structuredDocumentPlainTexts,
 } from "../src/artifacts/semantic-office-document";
 import { analyzeSafeDocument, DOCX_MIME } from "../src/documents/safe-document";
@@ -55,24 +56,67 @@ const frozenR2BrowserFinal = `# 智罗盘 DOCX 稳定性真实验收
 DOCX_PAGE_TWO_D4058E9_1F7829CB`;
 
 describe("DOCX WordprocessingML line-break readback", () => {
-  test("recovers every line after repeated serializer w:br tokens", async () => {
+  test("recovers every item from native WordprocessingML numbering", async () => {
     const spec = parseStructuredDocument("# T\n\n- A\n- B\n- C");
     const bytes = await generateStructuredDocumentBytes(spec, "docx");
     const validation = validateDocumentArtifactBytes({ bytes, filename: "minimal.docx", type: "docx", expectedSpec: spec });
-    expect(validation.analysis.extractedText).toContain("- A\n- B\n- C");
+    expect(validation.analysis.extractedText).toContain("[DOCX unordered list item 2] A");
+    expect(validation.analysis.extractedText).toContain("[DOCX unordered list item 4] C");
+    expect(validation.analysis.preview).toMatchObject({ listCount: 1, listItemCount: 3,
+      orderedListCount: 0, unorderedListCount: 1 });
   });
 
-  test("recovers all 18 semantic blocks from the frozen R2 Browser final", async () => {
+  test("recovers all semantic blocks from the frozen R2 Browser final", async () => {
     expect(createHash("sha256").update(frozenR2BrowserFinal).digest("hex").toUpperCase())
       .toBe("7B78CD57F9299E925B6AA9DA164C201F5D1032158DC47CE28A660FA2957F5023");
     const spec = parseStructuredDocument(frozenR2BrowserFinal);
-    expect(structuredDocumentPlainTexts(spec)).toHaveLength(18);
+    expect(structuredDocumentPlainTexts(spec)).toHaveLength(20);
     const bytes = await generateStructuredDocumentBytes(spec, "docx");
     const validation = validateDocumentArtifactBytes({ bytes, filename: "r2.docx", type: "docx", expectedSpec: spec });
-    expect(validation.analysis.extractedText).toContain("- 持续执行\n- 状态恢复\n- 下载校验");
+    expect(validation.analysis.extractedText).toContain("[DOCX unordered list item 6] 持续执行");
+    expect(validation.analysis.extractedText).toContain("[DOCX unordered list item 8] 下载校验");
     expect(validation.analysis.extractedText).toContain("稳定运行 ✓ / 中文 / Ω");
     expect(validation.analysis.extractedText).toContain("DOCX_PAGE_TWO_D4058E9_1F7829CB");
-    expect(validation.analysis.preview).toMatchObject({ headingCount: 4, tableCount: 1, explicitPageBreaks: 1 });
+    expect(validation.analysis.preview).toMatchObject({ headingCount: 4, tableCount: 1, explicitPageBreaks: 1,
+      listCount: 1, listItemCount: 3, unorderedListCount: 1 });
+  });
+
+  test("binds explicit header, footer, and list semantics to native OOXML parts", async () => {
+    const request = "生成 DOCX。DOCX 页眉必须包含 DOCX_HEADER_TEST，页脚必须包含 DOCX_FOOTER_TEST。";
+    const decorations = structuredDocumentDecorationsFromRequest(request, "docx");
+    const spec = parseStructuredDocument("# 标题\n\n正文\n\n- 项目一\n- 项目二", decorations);
+    const bytes = await generateStructuredDocumentBytes(spec, "docx");
+    const archive = unzipSync(bytes);
+    const xml = (name: string) => new TextDecoder().decode(archive[name]);
+    expect(xml("word/document.xml")).toContain('<w:headerReference w:type="default" r:id="rId3"/>');
+    expect(xml("word/document.xml")).toContain('<w:footerReference w:type="default" r:id="rId4"/>');
+    expect(xml("word/header1.xml")).toContain("DOCX_HEADER_TEST");
+    expect(xml("word/footer1.xml")).toContain("DOCX_FOOTER_TEST");
+    expect(xml("word/numbering.xml")).toContain('<w:numFmt w:val="bullet"/>');
+    expect(xml("word/document.xml")).toContain("<w:numPr>");
+    const validation = validateDocumentArtifactBytes({ bytes, filename: "semantic.docx", type: "docx",
+      expectedSpec: spec, artifactId: "artifact-docx-native-semantics", generatorVersion: "3" });
+    expect(validation.analysis.preview).toMatchObject({ previewMode: "structured-document",
+      headerCount: 1, footerCount: 1, headerTexts: ["DOCX_HEADER_TEST"], footerTexts: ["DOCX_FOOTER_TEST"],
+      listCount: 1, listItemCount: 2, unorderedListCount: 1 });
+
+    const missingHeaderReference = zipSync({ ...archive,
+      "word/document.xml": deterministicEntry(xml("word/document.xml").replace(/<w:headerReference[^>]+\/>/u, "")),
+    }, { level: 6, mtime: ZIP_EPOCH });
+    expect(() => analyzeSafeDocument({ filename: "missing-reference.docx", mimeType: DOCX_MIME,
+      bytes: missingHeaderReference })).toThrow("header/footer references");
+    const missingNumberingRelationship = zipSync({ ...archive,
+      "word/_rels/document.xml.rels": deterministicEntry(xml("word/_rels/document.xml.rels")
+        .replace(/<Relationship[^>]+\/numbering"[^>]+\/>/u, "")),
+    }, { level: 6, mtime: ZIP_EPOCH });
+    expect(() => analyzeSafeDocument({ filename: "missing-numbering.docx", mimeType: DOCX_MIME,
+      bytes: missingNumberingRelationship })).toThrow("numbering relationship");
+    const changedHeader = zipSync({ ...archive,
+      "word/header1.xml": deterministicEntry(xml("word/header1.xml").replace("DOCX_HEADER_TEST", "WRONG_HEADER")),
+    }, { level: 6, mtime: ZIP_EPOCH });
+    expect(() => validateDocumentArtifactBytes({ bytes: changedHeader, filename: "changed-header.docx", type: "docx",
+      expectedSpec: spec, artifactId: "artifact-docx-native-semantics", generatorVersion: "3" }))
+      .toThrow(/semantic block|structural readback/);
   });
 
   test("keeps adjacent text, breaks, tabs, paired breaks, Unicode, and XML entities in order", () => {

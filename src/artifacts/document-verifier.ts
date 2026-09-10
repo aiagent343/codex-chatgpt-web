@@ -27,8 +27,10 @@ function assertPdfExplicitPageBreakPlacement(spec: StructuredDocumentSpec, extra
     if (block.kind !== "page-break") continue;
     const before = [...blocks.slice(0, index)].reverse().find(value => value.kind !== "page-break");
     const after = blocks.slice(index + 1).find(value => value.kind !== "page-break");
-    const beforeText = before?.kind === "table" ? before.rows.at(-1)?.at(-1) : before?.text;
-    const afterText = after?.kind === "table" ? after.rows[0]?.[0] : after?.text;
+    const beforeText = before?.kind === "table" ? before.rows.at(-1)?.at(-1)
+      : before?.kind === "list" ? before.items.at(-1) : before?.text;
+    const afterText = after?.kind === "table" ? after.rows[0]?.[0]
+      : after?.kind === "list" ? after.items[0] : after?.text;
     if (!beforeText || !afterText) throw new Error("PDF explicit page break must separate non-empty semantic content");
     const beforeNeedle = normalizedEvidence(beforeText);
     const afterNeedle = normalizedEvidence(afterText);
@@ -53,12 +55,44 @@ export function structuredDocumentSemanticSourceSha256(spec: StructuredDocumentS
   return createHash("sha256").update(stable(spec)).digest("hex");
 }
 
+export function structuredDocumentSemanticStructure(spec: StructuredDocumentSpec) {
+  const lists = spec.blocks.filter(block => block.kind === "list");
+  return {
+    explicitPageBreaks: spec.blocks.filter(block => block.kind === "page-break").length,
+    paragraphCount: spec.blocks.filter(block => block.kind === "paragraph").length,
+    headingCount: spec.blocks.filter(block => block.kind === "heading").length,
+    tableCount: spec.blocks.filter(block => block.kind === "table").length,
+    outline: spec.blocks.filter(block => block.kind === "heading")
+      .map(block => block.kind === "heading" ? block.text.slice(0, 200) : "").filter(Boolean).slice(0, 64),
+    tableCellCount: spec.blocks.reduce((count, block) => count + (block.kind === "table"
+      ? block.rows.reduce((cells, row) => cells + row.length, 0) : 0), 0),
+    listCount: lists.length,
+    listItemCount: lists.reduce((count, block) => count + (block.kind === "list" ? block.items.length : 0), 0),
+    orderedListCount: lists.filter(block => block.kind === "list" && block.ordered).length,
+    unorderedListCount: lists.filter(block => block.kind === "list" && !block.ordered).length,
+    headerCount: spec.header ? 1 : 0,
+    footerCount: spec.footer ? 1 : 0,
+    headerTexts: spec.header ? [spec.header] : [],
+    footerTexts: spec.footer ? [spec.footer] : [],
+  };
+}
+
+export function structuredDocumentSemanticStructureSha256(spec: StructuredDocumentSpec): string {
+  const semanticSourceSha256 = structuredDocumentSemanticSourceSha256(spec);
+  return createHash("sha256").update(stable({ semanticSourceSha256,
+    structure: structuredDocumentSemanticStructure(spec) })).digest("hex");
+}
+
 function byteDerivedPreview(preview: SafeDocumentPreview): Omit<SafeDocumentPreview,
   "previewMode" | "sourceFormat" | "explicitPageBreaks" | "paragraphCount" | "headingCount" | "tableCount"
-  | "tableCellCount" | "outline" | "structureBinding"> {
+  | "tableCellCount" | "listCount" | "listItemCount" | "orderedListCount" | "unorderedListCount"
+  | "headerCount" | "footerCount" | "headerTexts" | "footerTexts" | "outline" | "structureBinding"> {
   const { previewMode: _previewMode, sourceFormat: _sourceFormat,
     explicitPageBreaks: _pageBreaks, paragraphCount: _paragraphs, headingCount: _headings,
-    tableCount: _tables, tableCellCount: _tableCells, outline: _outline,
+    tableCount: _tables, tableCellCount: _tableCells, listCount: _lists, listItemCount: _listItems,
+    orderedListCount: _orderedLists, unorderedListCount: _unorderedLists,
+    headerCount: _headers, footerCount: _footers, headerTexts: _headerTexts, footerTexts: _footerTexts,
+    outline: _outline,
     structureBinding: _binding, ...result } = preview;
   return result;
 }
@@ -89,18 +123,36 @@ function validatedBoundPreview(input: {
     || input.expected.sourceFormat !== "semantic-document"
     || !Number.isSafeInteger(input.expected.tableCellCount)
     || input.expected.tableCellCount! < 0
-    || input.expected.tableCellCount! > (input.parsed.tableCellRectangleCount ?? 0))) {
+    || (input.parsed.kind === "pdf"
+      && input.expected.tableCellCount! > (input.parsed.tableCellRectangleCount ?? 0)))) {
     throw new Error("Document public semantic preview does not match its structured source binding");
+  }
+  if (structuredProjection && input.parsed.kind === "docx"
+    && (input.parsed.explicitPageBreaks !== input.expected.explicitPageBreaks
+      || input.parsed.headingCount !== input.expected.headingCount
+      || input.parsed.tableCount !== input.expected.tableCount
+      || (input.parsed.listCount ?? 0) !== (input.expected.listCount ?? 0)
+      || (input.parsed.listItemCount ?? 0) !== (input.expected.listItemCount ?? 0)
+      || (input.parsed.orderedListCount ?? 0) !== (input.expected.orderedListCount ?? 0)
+      || (input.parsed.unorderedListCount ?? 0) !== (input.expected.unorderedListCount ?? 0)
+      || (input.parsed.headerCount ?? 0) !== (input.expected.headerCount ?? 0)
+      || (input.parsed.footerCount ?? 0) !== (input.expected.footerCount ?? 0)
+      || stable(input.parsed.headerTexts ?? []) !== stable(input.expected.headerTexts ?? [])
+      || stable(input.parsed.footerTexts ?? []) !== stable(input.expected.footerTexts ?? []))) {
+    throw new Error("DOCX byte-derived semantics do not match their bound source projection");
   }
   if (!structuredProjection && (input.expected.previewMode === "structured-document"
     || input.expected.sourceFormat !== undefined || input.expected.tableCellCount !== undefined)) {
     throw new Error("Legacy document generator cannot claim the structured public preview contract");
   }
   const counts = [input.expected.explicitPageBreaks, input.expected.paragraphCount,
-    input.expected.headingCount, input.expected.tableCount];
+    input.expected.headingCount, input.expected.tableCount,
+    ...(structuredProjection ? [input.expected.listCount ?? 0, input.expected.listItemCount ?? 0,
+      input.expected.orderedListCount ?? 0, input.expected.unorderedListCount ?? 0,
+      input.expected.headerCount ?? 0, input.expected.footerCount ?? 0] : [])];
   if (counts.some(value => !Number.isSafeInteger(value) || value < 0)
-    || input.expected.pageCount === null
-    || input.expected.explicitPageBreaks + 1 > input.expected.pageCount) {
+    || (input.parsed.kind === "pdf" && (input.expected.pageCount === null
+      || input.expected.explicitPageBreaks + 1 > input.expected.pageCount))) {
     throw new Error("Document semantic structure counts are invalid");
   }
   const structureForHash = {
@@ -109,7 +161,17 @@ function validatedBoundPreview(input: {
     headingCount: input.expected.headingCount,
     tableCount: input.expected.tableCount,
     outline: input.expected.outline,
-    ...(structuredProjection ? { tableCellCount: input.expected.tableCellCount } : {}),
+    ...(structuredProjection ? {
+      tableCellCount: input.expected.tableCellCount,
+      listCount: input.expected.listCount ?? 0,
+      listItemCount: input.expected.listItemCount ?? 0,
+      orderedListCount: input.expected.orderedListCount ?? 0,
+      unorderedListCount: input.expected.unorderedListCount ?? 0,
+      headerCount: input.expected.headerCount ?? 0,
+      footerCount: input.expected.footerCount ?? 0,
+      headerTexts: input.expected.headerTexts ?? [],
+      footerTexts: input.expected.footerTexts ?? [],
+    } : {}),
   };
   const structureSha256 = createHash("sha256").update(stable({
     semanticSourceSha256: binding.semanticSourceSha256,
@@ -162,8 +224,20 @@ export function validateDocumentArtifactBytes(input: {
     const tables = input.expectedSpec.blocks.filter(block => block.kind === "table").length;
     const pageBreaks = input.expectedSpec.blocks.filter(block => block.kind === "page-break").length;
     const paragraphs = input.expectedSpec.blocks.filter(block => block.kind === "paragraph").length;
+    const lists = input.expectedSpec.blocks.filter(block => block.kind === "list");
+    const listItems = lists.reduce((count, block) => count + (block.kind === "list" ? block.items.length : 0), 0);
+    const orderedLists = lists.filter(block => block.kind === "list" && block.ordered).length;
+    const unorderedLists = lists.length - orderedLists;
     if (input.type === "docx" && (analysis.preview.headingCount !== headings
-      || analysis.preview.tableCount !== tables || analysis.preview.explicitPageBreaks !== pageBreaks)) {
+      || analysis.preview.tableCount !== tables || analysis.preview.explicitPageBreaks !== pageBreaks
+      || (analysis.preview.listCount ?? 0) !== lists.length
+      || (analysis.preview.listItemCount ?? 0) !== listItems
+      || (analysis.preview.orderedListCount ?? 0) !== orderedLists
+      || (analysis.preview.unorderedListCount ?? 0) !== unorderedLists
+      || (analysis.preview.headerCount ?? 0) !== (input.expectedSpec.header ? 1 : 0)
+      || (analysis.preview.footerCount ?? 0) !== (input.expectedSpec.footer ? 1 : 0)
+      || (input.expectedSpec.header && analysis.preview.headerTexts?.[0] !== input.expectedSpec.header)
+      || (input.expectedSpec.footer && analysis.preview.footerTexts?.[0] !== input.expectedSpec.footer))) {
       throw new Error("DOCX structural readback does not match the semantic document model");
     }
     if (input.type === "pdf" && (analysis.preview.pageCount === null
@@ -175,10 +249,9 @@ export function validateDocumentArtifactBytes(input: {
     if (input.type === "pdf" && pageBreaks) {
       assertPdfExplicitPageBreakPlacement(input.expectedSpec, analysis.extractedText);
     }
-    if (input.type === "pdf") {
+    if (input.type === "pdf" || input.generatorVersion === "3") {
       const semanticSourceSha256 = structuredDocumentSemanticSourceSha256(input.expectedSpec);
-      const structuredProjection = input.generatorVersion === "3";
-      const structure = {
+      const baseStructure = {
         explicitPageBreaks: pageBreaks,
         paragraphCount: paragraphs,
         headingCount: headings,
@@ -186,22 +259,24 @@ export function validateDocumentArtifactBytes(input: {
         outline: input.expectedSpec.blocks.filter(block => block.kind === "heading")
           .map(block => block.kind === "heading" ? block.text.slice(0, 200) : "").filter(Boolean).slice(0, 64),
       };
-      const structureForHash = structuredProjection ? { ...structure, tableCellCount: expectedTableCells }
-        : structure;
+      const structuredProjection = input.generatorVersion === "3";
+      const structuredStructure = structuredDocumentSemanticStructure(input.expectedSpec);
+      const structureForHash = structuredProjection ? { ...baseStructure, ...structuredStructure } : baseStructure;
       analysis = { ...analysis, preview: { ...analysis.preview,
         ...(structuredProjection ? {
           sourceFormat: "semantic-document" as const,
           previewMode: "structured-document" as const,
-          tableCellCount: expectedTableCells,
+          ...structuredStructure,
         } : {}),
-        ...structure,
+        ...baseStructure,
         ...(input.artifactId && input.generatorVersion ? { structureBinding: {
           schemaVersion: 1 as const,
           source: "structured-document-spec" as const,
           semanticSourceSha256,
-          semanticStructureSha256: createHash("sha256").update(stable({
-            semanticSourceSha256, structure: structureForHash,
-          })).digest("hex"),
+          semanticStructureSha256: structuredProjection
+            ? structuredDocumentSemanticStructureSha256(input.expectedSpec)
+            : createHash("sha256").update(stable({ semanticSourceSha256,
+              structure: structureForHash })).digest("hex"),
           documentSha256,
           filename: input.filename,
           artifactId: input.artifactId,
@@ -210,7 +285,6 @@ export function validateDocumentArtifactBytes(input: {
       } };
     }
   } else if (input.expectedPreview?.structureBinding) {
-    if (input.type !== "pdf") throw new Error("Semantic PDF preview binding was supplied for a non-PDF document");
     analysis = { ...analysis, preview: validatedBoundPreview({ parsed: analysis.preview,
       expected: input.expectedPreview, sha256: documentSha256, filename: input.filename,
       ...(input.artifactId ? { artifactId: input.artifactId } : {}),

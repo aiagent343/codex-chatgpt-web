@@ -10,7 +10,7 @@ import type { ArtifactRecord } from "../types";
 import type { MissionRepository } from "./repository";
 import { validateMarkdownArtifact } from "../../artifacts/semantic-document";
 import { structuredDocumentSemanticSourceSha256, validateDocumentArtifactBytes } from "../../artifacts/document-verifier";
-import { parseStructuredDocument } from "../../artifacts/semantic-office-document";
+import { parseStructuredDocument, structuredDocumentDecorationsFromRequest } from "../../artifacts/semantic-office-document";
 import { isOperationTerminal, type MissionOperationRecord } from "./types";
 import { resolveWindowsKnownFolder, type KnownFolderResolver } from "../known-folders";
 import {
@@ -535,7 +535,7 @@ function structuredArtifactSemanticAuthority(input: {
     || !operationOutputText(input.operations[0]!.output).trim()) return undefined;
   const requested = input.contract.requirements.filter(requirement => requirement.required
     && requirement.type === "ARTIFACT_READY"
-    && requirement.expected?.artifactType === "pdf"
+    && (requirement.expected?.artifactType === "pdf" || requirement.expected?.artifactType === "docx")
     && requirement.expected?.count === 1);
   if (requested.length !== 1) return undefined;
   const requirement = requested[0]!;
@@ -548,7 +548,7 @@ function structuredArtifactSemanticAuthority(input: {
     value.requirementId === operationResolution[0]!.requirementId);
   if (operationVerified?.status !== "PASS"
     || !operationVerified.evidenceRefs.includes(`operation:${input.operations[0]!.id}`)) return undefined;
-  const type = "pdf" as const;
+  const type = requirement.expected!.artifactType as "pdf" | "docx";
   const filename = typeof requirement.expected?.filename === "string" ? requirement.expected.filename : null;
   const ready = input.artifacts.filter(artifact => artifact.createdAt >= input.missionArtifactStart
     && artifact.type === type && (!filename || artifact.filename === filename)
@@ -575,7 +575,8 @@ function structuredArtifactSemanticAuthority(input: {
       return undefined;
     }
     try {
-      if (structuredDocumentSemanticSourceSha256(parseStructuredDocument(expected.toString("utf8")))
+      const decorations = structuredDocumentDecorationsFromRequest(input.contract.originalUserRequest, type);
+      if (structuredDocumentSemanticSourceSha256(parseStructuredDocument(expected.toString("utf8"), decorations))
         !== binding.semanticSourceSha256) return undefined;
     } catch { return undefined; }
   } else {

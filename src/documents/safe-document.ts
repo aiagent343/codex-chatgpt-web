@@ -31,6 +31,16 @@ export interface SafeDocumentPreview {
   paragraphCount: number;
   headingCount: number;
   tableCount: number;
+  /** Present when native OOXML numbering/list semantics are available. */
+  listCount?: number;
+  listItemCount?: number;
+  orderedListCount?: number;
+  unorderedListCount?: number;
+  /** Present when real WordprocessingML header/footer parts are referenced by the document section. */
+  headerCount?: number;
+  footerCount?: number;
+  headerTexts?: string[];
+  footerTexts?: string[];
   sourceLocatorCount: number;
   extractedTextChars: number;
   outline: string[];
@@ -136,6 +146,27 @@ function wordText(fragment: string): string {
   return parts.join("").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
+function xmlAttribute(fragment: string, name: string): string | null {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`\\b${escaped}=["']([^"']*)["']`, "iu").exec(fragment)?.[1] ?? null;
+}
+
+function wordNumberingFormats(numbering: string | null): Map<string, "ordered" | "unordered"> {
+  const abstractFormats = new Map<string, "ordered" | "unordered">();
+  if (!numbering) return abstractFormats;
+  for (const match of numbering.matchAll(/<w:abstractNum\b[^>]*w:abstractNumId=["']([^"']+)["'][^>]*>([\s\S]*?)<\/w:abstractNum>/giu)) {
+    const format = /<w:numFmt\b[^>]*w:val=["']([^"']+)["']/iu.exec(match[2]!)?.[1]?.toLowerCase();
+    if (format) abstractFormats.set(match[1]!, format === "bullet" ? "unordered" : "ordered");
+  }
+  const result = new Map<string, "ordered" | "unordered">();
+  for (const match of numbering.matchAll(/<w:num\b[^>]*w:numId=["']([^"']+)["'][^>]*>([\s\S]*?)<\/w:num>/giu)) {
+    const abstractId = /<w:abstractNumId\b[^>]*w:val=["']([^"']+)["']/iu.exec(match[2]!)?.[1];
+    const format = abstractId ? abstractFormats.get(abstractId) : undefined;
+    if (format) result.set(match[1]!, format);
+  }
+  return result;
+}
+
 function safeZipName(name: string): string {
   const normalized = name.normalize("NFC");
   const segments = normalized.split("/");
@@ -179,7 +210,8 @@ function analyzeDocx(bytes: Uint8Array): SafeDocumentAnalysis {
         }
         if (identity.endsWith(".rels")) relationshipNames.add(name);
         return name === "[Content_Types].xml" || name === "_rels/.rels" || name === "word/document.xml"
-          || name === "word/styles.xml" || identity.endsWith(".rels");
+          || name === "word/styles.xml" || name === "word/numbering.xml"
+          || /^word\/(?:header|footer)[1-9][0-9]*\.xml$/iu.test(name) || identity.endsWith(".rels");
       },
     }) as Record<string, Uint8Array>;
   } catch (error) {
@@ -211,12 +243,76 @@ function analyzeDocx(bytes: Uint8Array): SafeDocumentAnalysis {
     externalRelationshipsIgnored += xml.match(/TargetMode=["']External["']/giu)?.length ?? 0;
   }
 
+  const documentRelationshipsBytes = archive["word/_rels/document.xml.rels"];
+  const documentRelationships = documentRelationshipsBytes
+    ? decodeUtf8Xml(documentRelationshipsBytes, "DOCX document relationships") : "";
+  const referencedParts = { header: [] as Array<{ id: string; part: string }>,
+    footer: [] as Array<{ id: string; part: string }> };
+  const relationshipIds = new Set<string>();
+  let numberingRelationshipValid = false;
+  for (const relationship of documentRelationships.matchAll(/<Relationship\b[^>]*\/?\s*>/giu)) {
+    const id = xmlAttribute(relationship[0], "Id") ?? "";
+    const type = xmlAttribute(relationship[0], "Type") ?? "";
+    const target = xmlAttribute(relationship[0], "Target") ?? "";
+    const targetMode = xmlAttribute(relationship[0], "TargetMode") ?? "";
+    if (!id || relationshipIds.has(id)) fail("DOCX document relationship identity is missing or duplicated.",
+      "document_archive_ambiguous");
+    relationshipIds.add(id);
+    if (/\/numbering$/iu.test(type)) {
+      if (targetMode.toLowerCase() === "external" || target !== "numbering.xml" || !archive["word/numbering.xml"]
+        || numberingRelationshipValid) {
+        fail("DOCX numbering relationship is unsafe or ambiguous.", "document_archive_invalid");
+      }
+      numberingRelationshipValid = true;
+    }
+    const kind = /\/header$/iu.test(type) ? "header" : /\/footer$/iu.test(type) ? "footer" : null;
+    if (!kind) continue;
+    if (targetMode.toLowerCase() === "external" || !/^(?:header|footer)[1-9][0-9]*\.xml$/iu.test(target)
+      || !target.toLowerCase().startsWith(kind)) {
+      fail("DOCX header/footer relationship is unsafe or malformed.", "document_archive_invalid");
+    }
+    const part = `word/${target}`;
+    if (!archive[part]) fail("DOCX referenced header/footer part is missing.", "document_archive_invalid");
+    referencedParts[kind].push({ id, part });
+  }
+
+  const headerTexts: string[] = [];
+  const footerTexts: string[] = [];
+  for (const [kind, parts] of Object.entries(referencedParts) as Array<
+    ["header" | "footer", Array<{ id: string; part: string }>]
+  >) {
+    const seen = new Set<string>();
+    for (const entry of parts) {
+      const part = entry.part;
+      if (seen.has(part.toLowerCase())) fail("DOCX references a duplicate header/footer identity.", "document_archive_ambiguous");
+      seen.add(part.toLowerCase());
+      const xml = decodeUtf8Xml(archive[part]!, `DOCX ${kind} ${part}`);
+      if (!new RegExp(`<w:${kind === "header" ? "hdr" : "ftr"}\\b`, "iu").test(xml)
+        || /<w:(?:altChunk|object|control)\b/iu.test(xml)) {
+        fail("DOCX header/footer part is invalid or active.", "document_active_content");
+      }
+      const text = wordText(xml);
+      if (!text) fail("DOCX header/footer part contains no text.", "document_no_extractable_text");
+      (kind === "header" ? headerTexts : footerTexts).push(text);
+    }
+  }
+
   const document = decodeUtf8Xml(documentBytes, "DOCX main document");
   if (!/<w:document\b/iu.test(document) || !/<w:body\b/iu.test(document)) {
     fail("DOCX main part is not a WordprocessingML document.", "document_invalid_xml");
   }
   if (/<w:(?:altChunk|object|control)\b/iu.test(document)) {
     fail("DOCX contains an alternate, embedded, or active document part.", "document_active_content");
+  }
+  for (const kind of ["header", "footer"] as const) {
+    const referenceIds = Array.from(document.matchAll(
+      new RegExp(`<w:${kind}Reference\\b[^>]*r:id=["']([^"']+)["'][^>]*/?>`, "giu")), match => match[1]!);
+    const relationshipReferenceIds = referencedParts[kind].map(value => value.id);
+    if (referenceIds.length !== relationshipReferenceIds.length
+      || referenceIds.some(id => !relationshipReferenceIds.includes(id))
+      || relationshipReferenceIds.some(id => !referenceIds.includes(id))) {
+      fail("DOCX section header/footer references do not match package relationships.", "document_archive_invalid");
+    }
   }
 
   const tableRanges: Array<[number, number]> = [];
@@ -231,22 +327,51 @@ function analyzeDocx(bytes: Uint8Array): SafeDocumentAnalysis {
   let paragraphCount = 0;
   let headingCount = 0;
   let explicitPageBreaks = 0;
+  let listCount = 0;
+  let listItemCount = 0;
+  let orderedListCount = 0;
+  let unorderedListCount = 0;
+  let previousListIdentity: string | null = null;
+  const numberingBytes = archive["word/numbering.xml"];
+  const numbering = numberingBytes ? decodeUtf8Xml(numberingBytes, "DOCX numbering") : null;
+  const numberingFormats = wordNumberingFormats(numbering);
   const paragraphPattern = /<w:p\b[\s\S]*?<\/w:p>/giu;
   for (const match of document.matchAll(paragraphPattern)) {
     const offset = match.index ?? 0;
-    if (tableRanges.some(([start, end]) => offset >= start && offset < end)) continue;
+    if (tableRanges.some(([start, end]) => offset >= start && offset < end)) {
+      previousListIdentity = null;
+      continue;
+    }
     const text = wordText(match[0]);
     explicitPageBreaks += match[0].match(/<w:(?:lastRenderedPageBreak\b|br\b[^>]*w:type=["']page["'])/giu)?.length ?? 0;
     if (!text) continue;
     paragraphCount += 1;
     const style = /<w:pStyle\b[^>]*w:val=["']([^"']+)["']/iu.exec(match[0])?.[1] ?? "";
     const heading = /(?:heading|标题|title)/iu.test(style);
+    const numId = /<w:numId\b[^>]*w:val=["']([^"']+)["']/iu.exec(match[0])?.[1] ?? null;
+    const level = /<w:ilvl\b[^>]*w:val=["']([^"']+)["']/iu.exec(match[0])?.[1] ?? "0";
+    const listFormat = numId ? numberingFormats.get(numId) : undefined;
+    if (numId && (!numberingRelationshipValid || !listFormat)) {
+      fail("DOCX list paragraph has no bounded numbering relationship and definition.", "document_archive_invalid");
+    }
+    if (numId && listFormat) {
+      const identity = `${numId}:${level}:${listFormat}`;
+      if (identity !== previousListIdentity) {
+        listCount += 1;
+        if (listFormat === "ordered") orderedListCount += 1;
+        else unorderedListCount += 1;
+      }
+      previousListIdentity = identity;
+      listItemCount += 1;
+    } else previousListIdentity = null;
     if (heading) {
       headingCount += 1;
       if (outline.length < MAX_PREVIEW_OUTLINE_ITEMS) outline.push(text.slice(0, 200));
     }
-    located.push(`[DOCX ${heading ? "heading" : "paragraph"} ${paragraphCount}] ${text}`);
+    located.push(`[DOCX ${heading ? "heading" : listFormat ? `${listFormat} list item` : "paragraph"} ${paragraphCount}] ${text}`);
   }
+  for (const [index, text] of headerTexts.entries()) located.push(`[DOCX header ${index + 1}] ${text}`);
+  for (const [index, text] of footerTexts.entries()) located.push(`[DOCX footer ${index + 1}] ${text}`);
   let tableCellCount = 0;
   for (const table of tables) {
     let rowIndex = 0;
@@ -279,11 +404,18 @@ function analyzeDocx(bytes: Uint8Array): SafeDocumentAnalysis {
       paragraphCount,
       headingCount,
       tableCount: tables.length,
-      sourceLocatorCount: paragraphCount + tableCellCount,
+      sourceLocatorCount: paragraphCount + tableCellCount + headerTexts.length + footerTexts.length,
       extractedTextChars: extractedText.length,
       outline,
       pages: [],
       externalRelationshipsIgnored,
+      ...(listCount ? { listCount, listItemCount, orderedListCount, unorderedListCount } : {}),
+      ...(headerTexts.length || footerTexts.length ? {
+        headerCount: headerTexts.length,
+        footerCount: footerTexts.length,
+        headerTexts,
+        footerTexts,
+      } : {}),
     },
   };
 }

@@ -202,17 +202,16 @@ describe("P5 DOCX/PDF output and preview", () => {
       const completed = await item.service.finishFromAssistant(prepared, semanticDocument());
       const bytes = Buffer.from(item.service.fileBytes(completed.record));
       expect(completed.record).toMatchObject({ type, status: "ready", generator: "structured-document",
-        generatorVersion: type === "pdf" ? "3" : "2", verificationStatus: "passed", slideCount: null,
+        generatorVersion: "3", verificationStatus: "passed", slideCount: null,
         mimeType: type === "docx" ? DOCX_MIME : PDF_MIME,
         preview: { kind: type, externalRelationshipsIgnored: 0 } });
-      if (type === "pdf") {
-        expect(completed.record.preview).toMatchObject({ sourceFormat: "semantic-document",
-          previewMode: "structured-document", headingCount: 3, tableCount: 1, tableCellCount: 6,
-          explicitPageBreaks: 1, structureBinding: {
-            schemaVersion: 1, source: "structured-document-spec", artifactId: completed.record.id,
-            generatorVersion: "3", documentSha256: completed.record.sha256,
-          } });
-      }
+      expect(completed.record.preview).toMatchObject({ sourceFormat: "semantic-document",
+        previewMode: "structured-document", headingCount: 3, tableCount: 1, tableCellCount: 6,
+        listCount: 0, listItemCount: 0, headerCount: 0, footerCount: 0,
+        explicitPageBreaks: 1, structureBinding: {
+          schemaVersion: 1, source: "structured-document-spec", artifactId: completed.record.id,
+          generatorVersion: "3", documentSha256: completed.record.sha256,
+        } });
       expect(completed.record.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));
       expect(item.service.toPublic(completed.record)).not.toHaveProperty("absolutePath");
       records.push(completed.record);

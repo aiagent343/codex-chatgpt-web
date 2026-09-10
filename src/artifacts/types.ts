@@ -21,12 +21,28 @@ export interface DocumentPageBreakBlock {
   kind: "page-break";
 }
 
-export type DocumentBlock = DocumentHeadingBlock | DocumentParagraphBlock | DocumentTableBlock | DocumentPageBreakBlock;
+export interface DocumentListBlock {
+  kind: "list";
+  ordered: boolean;
+  start: number;
+  items: string[];
+}
+
+export type DocumentBlock = DocumentHeadingBlock | DocumentParagraphBlock | DocumentTableBlock
+  | DocumentPageBreakBlock | DocumentListBlock;
+
+export interface StructuredDocumentDecorations {
+  header?: string;
+  footer?: string;
+}
 
 /** One bounded semantic document model is the source for both DOCX and PDF materialization. */
 export interface StructuredDocumentSpec {
   title: string;
   blocks: DocumentBlock[];
+  /** DOCX-only, explicitly requested WordprocessingML header/footer content. */
+  header?: string;
+  footer?: string;
 }
 
 export interface PresentationSlideSpec {

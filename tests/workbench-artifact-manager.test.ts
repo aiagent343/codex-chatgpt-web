@@ -291,8 +291,9 @@ PDF_PAGE_TWO_87A4C47_R1_21E4623AA832`;
       sizeBytes: 41022, sha256: "0735b023917b124e175bf943a16e7cd6a2ba55bfbc0e8991b823994c105137a2",
       generator: "structured-document", generatorVersion: "3", verificationStatus: "passed",
       lineage: { artifactMissionId: mission.id }, preview: { sourceFormat: "semantic-document",
-        previewMode: "structured-document", pageCount: 2, paragraphCount: 5, headingCount: 5,
-        tableCount: 1, tableCellCount: 9, explicitPageBreaks: 1 } });
+        previewMode: "structured-document", pageCount: 2, paragraphCount: 4, headingCount: 5,
+        tableCount: 1, tableCellCount: 9, listCount: 1, listItemCount: 3,
+        unorderedListCount: 1, explicitPageBreaks: 1 } });
     expect(database.listMessages(owner.id).filter(value => value.eventType === "ASSISTANT")
       .map(value => value.content)).toEqual(["PDF 文档已生成：智罗盘_PDF_稳定性真实验收.pdf"]);
     database.close();

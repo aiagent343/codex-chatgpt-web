@@ -1172,8 +1172,8 @@ PDF_PAGE_TWO_87A4C47_R1_21E4623AA832`);
     expect(completed.record).toMatchObject({ filename: "智罗盘_PDF_稳定性真实验收.pdf",
       sizeBytes: 41022, sha256: "0735b023917b124e175bf943a16e7cd6a2ba55bfbc0e8991b823994c105137a2",
       preview: { sourceFormat: "semantic-document", previewMode: "structured-document",
-        pageCount: 2, paragraphCount: 5, headingCount: 5, tableCount: 1, tableCellCount: 9,
-        explicitPageBreaks: 1 } });
+        pageCount: 2, paragraphCount: 4, headingCount: 5, tableCount: 1, tableCellCount: 9,
+        listCount: 1, listItemCount: 3, unorderedListCount: 1, explicitPageBreaks: 1 } });
     const contract = item.repository.getAcceptanceContract(mission.id)!;
     contract.requirements = [
       requirement("REQ_OPERATION", "OPERATION_RESOLUTION"),

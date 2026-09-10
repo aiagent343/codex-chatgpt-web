@@ -11,6 +11,7 @@ import {
   generateStructuredDocumentBytes,
   isStructuredDocumentArtifactType,
   parseStructuredDocument,
+  structuredDocumentDecorationsFromRequest,
   structuredDocumentFilename,
 } from "../artifacts/semantic-office-document";
 import { parsePresentationMarkdown, presentationFilename } from "../artifacts/semantic-presentation";
@@ -568,6 +569,7 @@ export class ArtifactService {
     prepared: PreparedArtifact,
     assistantText: string,
     exactSourceBinding?: ExactMarkdownSourceBinding | null,
+    structuredDocumentRequest?: string | null,
   ): Promise<{ record: ArtifactRecord; displayText: string }> {
     let generatedPath: string | null = null;
     let verificationOwned = false;
@@ -578,7 +580,8 @@ export class ArtifactService {
         return this.finishMarkdownFromAssistant(prepared, assistantText, exactSourceBinding ?? null);
       }
       if (isStructuredDocumentArtifactType(prepared.type)) {
-        return await this.finishStructuredDocumentFromAssistant(prepared, assistantText);
+        return await this.finishStructuredDocumentFromAssistant(prepared, assistantText,
+          structuredDocumentRequest ?? null);
       }
       const extracted = extractPresentationEnvelope(assistantText, prepared.request.nonce);
       writeFileSync(prepared.specPath, `${extracted.markdown}\n`, { encoding: "utf8", mode: 0o600 });
@@ -619,11 +622,14 @@ export class ArtifactService {
   private async finishStructuredDocumentFromAssistant(
     prepared: PreparedArtifact,
     assistantText: string,
+    structuredDocumentRequest: string | null,
   ): Promise<{ record: ArtifactRecord; displayText: string }> {
     if (!isStructuredDocumentArtifactType(prepared.type)) throw new Error("Structured document type is invalid");
-    const spec = parseStructuredDocument(assistantText);
+    const decorations = structuredDocumentRequest
+      ? structuredDocumentDecorationsFromRequest(structuredDocumentRequest, prepared.type) : {};
+    const spec = parseStructuredDocument(assistantText, decorations);
     const filename = structuredDocumentFilename(spec.title, prepared.type);
-    const generatorVersion = prepared.type === "pdf" ? "3" : "2";
+    const generatorVersion = "3";
     const directory = assertArtifactPath(this.root, join(this.root, prepared.request.conversationId, prepared.artifactId));
     const absolutePath = assertArtifactPath(this.root, resolve(directory, filename));
     const temporaryPath = assertArtifactPath(this.root, resolve(directory, `.${filename}.${prepared.request.nonce}.tmp`));

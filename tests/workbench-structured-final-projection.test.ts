@@ -8,6 +8,7 @@ import { WorkbenchLogger } from "../src/workbench/logging";
 import { ConversationManager } from "../src/workbench/manager";
 import { PostToolRecoveryCoordinator } from "../src/workbench/mission/post-tool-recovery";
 import { MissionRepository } from "../src/workbench/mission/repository";
+import { MissionVerifier } from "../src/workbench/mission/verifier";
 import { projectStructuredFinalExactSerialization } from "../src/workbench/mission/structured-final-projection";
 import type { CodexJsonEvent, CodexRunner, RunTurnOptions } from "../src/workbench/types";
 import type { CodexParsedRequest } from "../src/types";
@@ -75,6 +76,49 @@ const BROWSER_SERIALIZED = [
   "PDF_PAGE_TWO_24E4712_R5_7C91F0E8A4B2",
 ].join("\n");
 
+const DOCX_EXPECTED = [
+  "# 智罗盘 DOCX 真实用户旅程",
+  "Browser ChatGPT 作为模型 Provider，Codex Harness 作为唯一语义 Agent。",
+  "## 执行摘要",
+  "这是一个隔离且无业务副作用的 DOCX 真实用户验收。",
+  "## 验证表",
+  "| 项目 | 状态 | 证据 |",
+  "| --- | --- | --- |",
+  "| Provider | 通过 | 浏览器 ChatGPT 只提供模型内容 |",
+  "| 工具结果 | 通过 | DOCX_TOOL_RESULT_EE1C8EF_EF547E0A2175 |",
+  "| 重复操作 | 通过 | 0 |",
+  "## 持续能力",
+  "- 持续执行",
+  "- 状态恢复",
+  "- 下载校验",
+  "稳定运行 ✓ / 中文 / Ω",
+  "<!-- PAGE_BREAK -->",
+  "## 第二页复核",
+  "DOCX_PAGE_TWO_EE1C8EF_EF547E0A2175",
+].join("\n");
+
+const DOCX_BROWSER_SERIALIZED = [
+  "# 智罗盘 DOCX 真实用户旅程  ",
+  "Browser ChatGPT 作为模型 Provider，Codex Harness 作为唯一语义 Agent。",
+  "", "## 执行摘要", "", "这是一个隔离且无业务副作用的 DOCX 真实用户验收。",
+  "", "## 验证表", "", "| 项目 | 状态 | 证据 |", "| --- | --- | --- |",
+  "| Provider | 通过 | 浏览器 ChatGPT 只提供模型内容 |",
+  "| 工具结果 | 通过 | DOCX_TOOL_RESULT_EE1C8EF_EF547E0A2175 |",
+  "| 重复操作 | 通过 | 0 |", "", "## 持续能力", "", "- 持续执行", "- 状态恢复",
+  "- 下载校验  ", "  稳定运行 ✓ / 中文 / Ω", "", "<!-- PAGE_BREAK -->", "",
+  "## 第二页复核", "", "DOCX_PAGE_TWO_EE1C8EF_EF547E0A2175",
+].join("\n");
+
+function docxGoal(): string {
+  return [
+    "当前任务必须恰好一次调用 shell_command 运行验证命令。",
+    "生成且只生成一份 DOCX 文档，文件名必须恰好为“智罗盘_DOCX_真实用户旅程.docx”。",
+    "DOCX 页眉必须包含 DOCX_HEADER_EE1C8EF_EF547E0A2175，页脚必须包含 DOCX_FOOTER_EE1C8EF_EF547E0A2175。",
+    "最终回答必须逐字等于下面 FINAL_EXACT 的完整 Markdown：",
+    "FINAL_EXACT_BEGIN", DOCX_EXPECTED, "FINAL_EXACT_END",
+  ].join("\n");
+}
+
 function goal(): string {
   return [
     "当前任务必须恰好一次调用 shell_command 运行验证命令。",
@@ -96,7 +140,7 @@ function delimitedGoal(): string {
   ].join("\n");
 }
 
-function base() {
+function base(customGoal = goal()) {
   const root = mkdtempSync(join(tmpdir(), "zlp-structured-final-projection-"));
   roots.push(root);
   const database = new WorkbenchDatabase(join(root, "workbench.sqlite"));
@@ -104,7 +148,7 @@ function base() {
   const conversation = database.createConversation({ cwd: root, model: "chatgpt-web/high", effort: "high" });
   const repository = new MissionRepository(database);
   const recovery = new PostToolRecoveryCoordinator(repository, { instanceId: "structured-final-projection", leaseMs: 60_000 });
-  const context = recovery.createTurnMission({ conversationId: conversation.id, title: "projection", goal: goal(),
+  const context = recovery.createTurnMission({ conversationId: conversation.id, title: "projection", goal: customGoal,
     cwd: root, threadId: "thread-projection" });
   const artifacts = new ArtifactService(database, join(root, "artifacts"));
   return { root, database, conversation, repository, recovery, context, artifacts };
@@ -125,6 +169,30 @@ function completeTrustedOperation(item: ReturnType<typeof base>) {
 }
 
 describe("structured FINAL_EXACT serialization projection", () => {
+  test("projects frozen DOCX whitespace drift only when native header, footer, and list semantics are bound", async () => {
+    const currentGoal = docxGoal();
+    const item = base(currentGoal);
+    const prepared = item.artifacts.prepare(item.conversation.id, "turn-docx-r7", "docx");
+    item.artifacts.bindMission(prepared, item.context.mission.id);
+    const completed = await item.artifacts.finishFromAssistant(prepared, DOCX_BROWSER_SERIALIZED, null, currentGoal);
+    const contract = item.repository.getAcceptanceContract(item.context.mission.id)!;
+    completeTrustedOperation(item);
+    const operations = item.repository.listOperations(item.context.mission.id);
+    const projection = projectStructuredFinalExactSerialization({ contract,
+      candidateFinal: DOCX_BROWSER_SERIALIZED, artifact: completed.record, operations });
+    expect(Buffer.byteLength(DOCX_EXPECTED)).toBe(591);
+    expect(projection).toMatchObject({ text: DOCX_EXPECTED, artifactId: completed.record.id });
+    expect(completed.record.preview).toMatchObject({ headerTexts: ["DOCX_HEADER_EE1C8EF_EF547E0A2175"],
+      footerTexts: ["DOCX_FOOTER_EE1C8EF_EF547E0A2175"], listCount: 1, listItemCount: 3,
+      structureBinding: { semanticSourceSha256: projection!.semanticSourceSha256 } });
+    expect(projectStructuredFinalExactSerialization({ contract, candidateFinal: DOCX_BROWSER_SERIALIZED,
+      artifact: { ...completed.record, preview: { ...completed.record.preview!, headerTexts: ["wrong"] } },
+      operations })).toBeNull();
+    const deterministic = new MissionVerifier(item.repository)
+      .verifyDeterministic(item.context.mission.id, item.root, DOCX_EXPECTED);
+    expect(deterministic.structuredArtifactSemanticAuthority).toMatchObject({ artifactId: completed.record.id });
+  }, 120_000);
+
   test("projects the frozen R5 Browser whitespace drift only through a verified structured Artifact binding", async () => {
     const item = base();
     const prepared = item.artifacts.prepare(item.conversation.id, "turn-r5", "pdf");

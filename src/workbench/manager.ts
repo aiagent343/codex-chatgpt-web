@@ -39,6 +39,7 @@ import { classifyAdaptiveTask, ModelRouter, nextCorrectnessEscalation, routeAdap
   type AdaptiveModelRoutingDecision } from "./model-router";
 import { DurableWorkTurnCoordinator, type DurableWorkTurnContext } from "./runtime/durable-work-turn";
 import { projectStructuredFinalExactSerialization } from "./mission/structured-final-projection";
+import { isStructuredDocumentArtifactType } from "../artifacts/semantic-office-document";
 
 const MODELS = new Set(CHATGPT_WEB_MODEL_ROUTES.map(route => route.slug));
 const MAX_PROMPT_CHARS = 64 * 1024;
@@ -1423,7 +1424,8 @@ export class ConversationManager {
                 }
               }
             }
-            const completion = await this.artifacts.finishFromAssistant(artifact, assistantText, exactSourceBinding);
+            const completion = await this.artifacts.finishFromAssistant(artifact, assistantText, exactSourceBinding,
+              isStructuredDocumentArtifactType(artifact.type) ? activeContract?.originalUserRequest ?? null : null);
             // An exact-source Markdown contract is already bound to one trusted file Operation and
             // a byte-verified managed Artifact. Browser-rendered Markdown is not byte-authoritative:
             // DOM extraction may add blank lines or drop a trailing newline. Project the final from
