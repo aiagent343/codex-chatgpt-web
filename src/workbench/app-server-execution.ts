@@ -1,0 +1,780 @@
+import { createHash, randomUUID } from "node:crypto";
+import { join } from "node:path";
+import type { MissionRepository } from "./mission/repository";
+import type {
+  AppServerApprovalBridge,
+  AppServerApprovalRequest,
+  ApprovalLineage,
+  ApprovalResponseEnvelope,
+} from "./mission/approval";
+import type { PostToolRecoveryCoordinator } from "./mission/post-tool-recovery";
+import { AppServerStdioTransport } from "./app-server-stdio";
+import {
+  artifactAwarePrompt,
+  isolatedCodexChildEnvironment,
+  resolveCodexExecutable,
+  PINNED_CODEX_SHA256,
+  SUPPORTED_CODEX_VERSION,
+} from "./codex-runner";
+import {
+  codexModelIdForChatGptWebRoute,
+  isChatGptWebCodexModelAlias,
+  isChatGptWebModelSlug,
+} from "../chatgpt-web-models";
+import type { CodexJsonEvent, CodexRunResult, CodexRunner, RunTurnOptions } from "./types";
+
+const RECEIVE_TIMEOUT_MS = 20 * 60_000;
+
+type RpcId = string | number;
+type JsonRecord = Record<string, unknown>;
+
+interface ActiveAppServerSession {
+  readonly executionId: string;
+  readonly options: RunTurnOptions;
+  readonly transport: AppServerStdioTransport;
+  readonly approvalRequests: Map<string, { id: RpcId; written: boolean }>;
+  readonly readOnlyCommandRequests: Map<string, {
+    id: RpcId;
+    requestHash: string;
+    missionId: string;
+    operationId: string;
+    itemId: string;
+    command: string;
+    threadId: string;
+    written: boolean;
+    deliveryUnknown: boolean;
+    resolved: boolean;
+  }>;
+  threadId: string | null;
+  turnId: string | null;
+}
+
+export interface ProcessAppServerCodexRunnerOptions {
+  executable?: string;
+  codexHome: string;
+  repository: MissionRepository;
+  postToolRecovery: PostToolRecoveryCoordinator;
+  env?: NodeJS.ProcessEnv;
+  expectedExecutableSha256?: string | null;
+  /** Deadline for initialize/thread/start/turn/start request-response setup. */
+  setupReceiveTimeoutMs?: number;
+  /** Inactivity deadline after the App Server turn has been accepted. */
+  receiveTimeoutMs?: number;
+  /** Test-only executable prefix (for example a Bun script path). Production leaves this empty. */
+  executableArgsPrefix?: readonly string[];
+}
+
+/**
+ * Single-authority Codex App Server runtime. It translates authoritative v2
+ * notifications into the existing Workbench event vocabulary while retaining
+ * the live stdio session for reverse-RPC Approval responses.
+ */
+export class ProcessAppServerCodexRunner implements CodexRunner {
+  readonly executable: string;
+  readonly codexHome: string;
+  readonly repository: MissionRepository;
+  readonly postToolRecovery: PostToolRecoveryCoordinator;
+  readonly env: NodeJS.ProcessEnv;
+  readonly expectedExecutableSha256: string | null;
+  readonly setupReceiveTimeoutMs: number;
+  readonly receiveTimeoutMs: number;
+  readonly executableArgsPrefix: readonly string[];
+  cliVersion: string | null = null;
+  cliExecutableSha256: string | null = null;
+  private versionPromise: Promise<string> | null = null;
+  private approvalBridge: AppServerApprovalBridge | null = null;
+  private active: ActiveAppServerSession | null = null;
+  private preparingTurn = false;
+  private catalogPreparation: Promise<void> | null = null;
+  private catalogPending = false;
+  // Retained on unconfirmed close; no new transport or semantic turn may replace it.
+  private catalogTransport: AppServerStdioTransport | null = null;
+
+  constructor(options: ProcessAppServerCodexRunnerOptions) {
+    this.env = options.env ?? process.env;
+    this.executable = options.executable ?? resolveCodexExecutable(this.env);
+    this.codexHome = options.codexHome;
+    this.repository = options.repository;
+    this.postToolRecovery = options.postToolRecovery;
+    this.expectedExecutableSha256 = options.expectedExecutableSha256 === undefined
+      ? PINNED_CODEX_SHA256 : options.expectedExecutableSha256;
+    this.receiveTimeoutMs = options.receiveTimeoutMs ?? RECEIVE_TIMEOUT_MS;
+    this.setupReceiveTimeoutMs = options.setupReceiveTimeoutMs ?? this.receiveTimeoutMs;
+    this.executableArgsPrefix = Object.freeze([...(options.executableArgsPrefix ?? [])]);
+  }
+
+  installApprovalBridge(bridge: AppServerApprovalBridge): void {
+    if (this.approvalBridge && this.approvalBridge !== bridge) {
+      throw new Error("App Server Approval bridge is already installed");
+    }
+    this.approvalBridge = bridge;
+  }
+
+  async verifyVersion(): Promise<string> {
+    if (this.versionPromise) return this.versionPromise;
+    this.versionPromise = (async () => {
+      if (this.expectedExecutableSha256) {
+        const digest = createHash("sha256").update(Buffer.from(await Bun.file(this.executable).arrayBuffer()))
+          .digest("hex").toUpperCase();
+        if (digest !== this.expectedExecutableSha256) {
+          throw new Error(`Workbench requires pinned Codex executable ${this.expectedExecutableSha256}; found ${digest}`);
+        }
+        this.cliExecutableSha256 = digest;
+      }
+      const child = Bun.spawn([this.executable, ...this.executableArgsPrefix, "--version"], {
+        stdout: "pipe", stderr: "pipe", windowsHide: true,
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+      ]);
+      if (exitCode !== 0) throw new Error(stderr.trim() || "Codex CLI version check failed");
+      const match = /codex-cli\s+(\d+\.\d+\.\d+)/i.exec(stdout.trim());
+      if (!match || match[1] !== SUPPORTED_CODEX_VERSION) {
+        throw new Error(`Workbench requires Codex CLI ${SUPPORTED_CODEX_VERSION}; found ${match?.[1] ?? "unknown"}`);
+      }
+      this.cliVersion = match[1];
+      return match[1];
+    })();
+    return this.versionPromise;
+  }
+
+  /** One metadata-only initialization on this execution authority, never a model turn.
+   * Provider health remains the admission authority; model/list is not readiness proof. */
+  prepareModelCatalog(): Promise<void> {
+    if (this.catalogPreparation) return this.catalogPreparation;
+    if (this.active || this.preparingTurn) return Promise.reject(new Error("App Server execution authority is busy"));
+    this.catalogPending = true; // Claim before the first await, including version verification.
+    this.catalogPreparation = this.initializeModelCatalog();
+    return this.catalogPreparation;
+  }
+
+  assertCatalogInitializationSettled(): void {
+    if (this.catalogPending) throw new Error("App Server model catalog initialization is still active or unconfirmed");
+  }
+
+  /** Observe the existing metadata operation only; never start or replay one to stop. */
+  async waitForCatalogInitializationSettlement(): Promise<void> {
+    try { await this.catalogPreparation; }
+    catch (error) {
+      // A request can fail after confirmed process exit/drain. Only an unsettled
+      // lifecycle prevents shutdown; preserve its original error and transport.
+      if (this.catalogPending) throw error;
+    }
+    this.assertCatalogInitializationSettled();
+  }
+
+  private async initializeModelCatalog(): Promise<void> {
+    try {
+      await this.verifyVersion();
+    } catch (error) {
+      this.catalogPending = false; // No metadata transport was created.
+      throw error;
+    }
+    const transport = new AppServerStdioTransport({
+      executable: this.executable,
+      args: [...this.executableArgsPrefix, "app-server"],
+      cwd: this.codexHome,
+      env: {
+        ...isolatedCodexChildEnvironment(this.env),
+        CODEX_HOME: this.codexHome,
+        CODEX_CHATGPT_WEB_CODEX_JOURNAL: join(this.codexHome, "integration-journal.json"),
+      },
+    });
+    this.catalogTransport = transport;
+    let failure: unknown;
+    const deadline = Date.now() + Math.min(this.setupReceiveTimeoutMs, 30_000);
+    const response = async (id: number): Promise<JsonRecord> => {
+      for (let count = 0; count < 128; count++) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new Error("App Server model catalog initialization timed out");
+        const message = asRecord(await transport.receive(remaining));
+        if (!message) throw new Error("Invalid App Server metadata response");
+        // Never answer reverse RPCs or delegate to the semantic/tool handler here.
+        if (typeof message.method === "string") {
+          if (message.id !== undefined) throw new Error("Unexpected App Server request during metadata initialization");
+          continue;
+        }
+        if (message.id !== id || message.error) {
+          throw new Error("App Server model catalog request failed", { cause: message });
+        }
+        const result = asRecord(message.result);
+        if (!result) throw new Error("App Server model catalog response omitted its result");
+        return result;
+      }
+      throw new Error("Too many App Server metadata notifications");
+    };
+    try {
+      transport.start();
+      await transport.send({ id: 1, method: "initialize", params: {
+        clientInfo: { name: "zhiluopan-workbench", title: "智罗盘AI", version: "2.0.3" },
+        capabilities: null,
+      } });
+      const initialized = await response(1);
+      if (typeof initialized.userAgent !== "string"
+        || !new RegExp(`(?:^|/)${SUPPORTED_CODEX_VERSION.replaceAll(".", "\\.")}(?:$|\\s)`).test(initialized.userAgent)) {
+        throw new Error("App Server metadata initialization did not prove the pinned Codex version");
+      }
+      await transport.send({ method: "initialized", params: {} });
+      // These are the pinned 0.146.1 parameters. Do not invent refreshCache support.
+      await transport.send({ id: 2, method: "model/list", params: { limit: 100, includeHidden: true } });
+      const models = await response(2);
+      if (!Array.isArray(models.data) || models.data.length === 0) throw new Error("App Server returned an empty model catalog");
+    } catch (error) {
+      failure = error;
+    }
+    try {
+      await transport.closeInputAndWaitForExit();
+      this.catalogTransport = null;
+      this.catalogPending = false;
+    } catch (closeError) {
+      // Retain both failures and the original transport, even after a late exit.
+      throw new AggregateError(failure ? [failure, closeError] : [closeError],
+        "App Server model catalog shutdown is unconfirmed; automatic replay is disabled");
+    }
+    if (failure) throw failure;
+  }
+
+  async sendApprovalResponse(message: ApprovalResponseEnvelope): Promise<void> {
+    const active = this.active;
+    if (!active || !active.transport.running) {
+      throw new Error("No live App Server Approval session is available");
+    }
+    const key = rpcIdKey(message.id);
+    const pending = active.approvalRequests.get(key);
+    if (!pending || pending.id !== message.id || pending.written) {
+      throw new Error("Approval response does not match one pending request on the live App Server session");
+    }
+    pending.written = true;
+    try {
+      await active.transport.send(message);
+    } catch (error) {
+      throw error;
+    }
+  }
+
+  async runTurn(
+    options: RunTurnOptions,
+    onEvent: (event: CodexJsonEvent) => void | Promise<void>,
+    signal: AbortSignal,
+  ): Promise<CodexRunResult> {
+    if (this.active || this.preparingTurn || this.catalogPending) {
+      throw new Error("App Server execution authority has an active turn or catalog initialization");
+    }
+    if (!options.missionId || !options.stepId || !options.attemptId) {
+      throw new Error("App Server execution requires durable Mission, Step, and Attempt lineage");
+    }
+    if (!this.approvalBridge) throw new Error("App Server Approval bridge is not installed");
+    this.preparingTurn = true;
+    try { await this.verifyVersion(); }
+    finally { this.preparingTurn = false; }
+
+    const executionId = randomUUID();
+    this.postToolRecovery.markAppServerExecution(options.missionId, options.attemptId, executionId);
+    const childEnvironment = isolatedCodexChildEnvironment(this.env);
+    const transport = new AppServerStdioTransport({
+      executable: this.executable,
+      args: [...this.executableArgsPrefix, "app-server"],
+      cwd: options.cwd,
+      env: {
+        ...childEnvironment,
+        CODEX_HOME: this.codexHome,
+        CODEX_CHATGPT_WEB_CODEX_JOURNAL: join(this.codexHome, "integration-journal.json"),
+      },
+      stopTimeoutMs: 2_000,
+    });
+    const active: ActiveAppServerSession = {
+      executionId,
+      options,
+      transport,
+      approvalRequests: new Map(),
+      readOnlyCommandRequests: new Map(),
+      threadId: options.threadId ?? null,
+      turnId: null,
+    };
+    this.active = active;
+    transport.start();
+    let cancelled = false;
+    let failed: Error | null = null;
+    let completed = false;
+    let turnTerminalObserved = false;
+    let nextId = 1;
+    const abort = () => {
+      cancelled = true;
+      if (active.threadId && active.turnId && transport.running) {
+        void transport.send({ id: 9_000_001, method: "turn/interrupt",
+          params: { threadId: active.threadId, turnId: active.turnId } }).catch(() => {});
+      }
+      void transport.stop();
+    };
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+
+    try {
+      const policy = approvalPolicy(this.env);
+      const initializeId = nextId++;
+      await transport.send({ id: initializeId, method: "initialize", params: {
+        clientInfo: { name: "zhiluopan-workbench", title: "智罗盘AI", version: "2.0.3" },
+        capabilities: typeof policy === "object" ? { experimentalApi: true } : null,
+      } });
+      const initialized = await this.receiveResponse(active, initializeId, onEvent,
+        this.setupReceiveTimeoutMs, "initialize");
+      const userAgent = asRecord(initialized.result)?.userAgent;
+      if (typeof userAgent !== "string" || !new RegExp(`(?:^|/)${SUPPORTED_CODEX_VERSION.replaceAll(".", "\\.")}(?:$|\\s)`).test(userAgent)) {
+        throw new Error("App Server initialize response does not prove the pinned Codex version");
+      }
+      await transport.send({ method: "initialized", params: {} });
+
+      const model = isChatGptWebModelSlug(options.model) && !isChatGptWebCodexModelAlias(options.model)
+        ? codexModelIdForChatGptWebRoute(options.model) : options.model;
+      const sandbox = sandboxMode(this.env);
+      const threadRequestId = nextId++;
+      if (options.threadId) {
+        await transport.send({ id: threadRequestId, method: "thread/resume", params: {
+          threadId: options.threadId, cwd: options.cwd, model, approvalPolicy: policy, sandbox,
+        } });
+      } else {
+        await transport.send({ id: threadRequestId, method: "thread/start", params: {
+          cwd: options.cwd, model, approvalPolicy: policy, sandbox, ephemeral: false,
+        } });
+      }
+      const threadResponse = await this.receiveResponse(active, threadRequestId, onEvent,
+        this.setupReceiveTimeoutMs, options.threadId ? "thread/resume" : "thread/start");
+      const thread = asRecord(asRecord(threadResponse.result)?.thread);
+      const threadId = typeof thread?.id === "string" ? thread.id : active.threadId;
+      if (!threadId) throw new Error("App Server thread response omitted thread identity");
+      active.threadId = threadId;
+      await onEvent({ type: "thread.started", thread_id: threadId, transport: "app_server" });
+
+      // The thread callback can pause the Mission and abort this session.
+      // Keep cancellation on the existing finally/settlement path before sending work.
+      if (cancelled) throw new Error("App Server turn was cancelled before turn/start");
+
+      const turnRequestId = nextId++;
+      await transport.send({ id: turnRequestId, method: "turn/start", params: {
+        threadId,
+        cwd: options.cwd,
+        model,
+        effort: options.effort,
+        approvalPolicy: policy,
+        sandboxPolicy: sandboxPolicy(sandbox),
+        input: [{ type: "text", text: artifactAwarePrompt(options), text_elements: [] }],
+      } });
+      await this.receiveResponse(active, turnRequestId, onEvent, this.setupReceiveTimeoutMs, "turn/start");
+
+      while (!completed && !cancelled) {
+        const message = await transport.receive(this.receiveTimeoutMs);
+        const outcome = await this.processMessage(active, message, onEvent);
+        if (outcome.turnCompleted) {
+          turnTerminalObserved = true;
+          completed = true;
+          failed = outcome.error;
+        }
+      }
+    } catch (error) {
+      if (!cancelled) failed = error instanceof Error ? error : new Error(String(error));
+    } finally {
+      signal.removeEventListener("abort", abort);
+      if (active.approvalRequests.size > 0) {
+        const settlementFailures: string[] = [];
+        const reason = cancelled ? "TURN_INTERRUPTED" : failed ? "TURN_FAILED"
+          : completed ? "TURN_COMPLETED_WITH_PENDING_REVERSE_REQUEST" : "APP_SERVER_SESSION_ENDED";
+        for (const [key, pending] of [...active.approvalRequests.entries()]) {
+          try {
+            if (!active.threadId) throw new Error("App Server Approval session ended without thread identity");
+            if (!turnTerminalObserved && active.transport.running && !pending.written) {
+              const cancellation = this.approvalBridge!.prepareSessionTerminationCancellation({
+                requestId: pending.id,
+                threadId: active.threadId,
+                conversationId: active.options.conversationId,
+                attemptId: active.options.attemptId!,
+                reason,
+              });
+              if (cancellation.responseState === "PENDING") {
+                try { await this.approvalBridge!.sendPending(cancellation.id, cancellation.conversationId); }
+                catch { /* sendPending durably records UNKNOWN; terminal settlement below closes it without replay */ }
+              }
+            }
+            this.approvalBridge!.settleSessionTerminated({
+              requestId: pending.id,
+              threadId: active.threadId,
+              conversationId: active.options.conversationId,
+              attemptId: active.options.attemptId!,
+              deliveryStarted: pending.written,
+              reason,
+            });
+            active.approvalRequests.delete(key);
+          } catch (error) {
+            settlementFailures.push(error instanceof Error ? error.message : String(error));
+          }
+        }
+        if (settlementFailures.length > 0) {
+          const settlementError = new Error(`App Server Approval termination settlement failed: ${settlementFailures.join("; ")}`);
+          failed = failed ? new Error(`${failed.message}; ${settlementError.message}`) : settlementError;
+        } else if (!cancelled && !failed) {
+          failed = new Error("App Server turn ended with an unresolved reverse request; it was abandoned without replay");
+        }
+      }
+      if (active.readOnlyCommandRequests.size > 0) {
+        const settlementFailures: string[] = [];
+        for (const [key, pending] of [...active.readOnlyCommandRequests.entries()]) {
+          try {
+            const operation = this.repository.getOperation(pending.operationId);
+            if (operation && !["COMPLETED", "FAILED", "UNKNOWN", "CANCELLED"].includes(operation.status)) {
+              this.postToolRecovery.settleAppServerToolItem(pending.missionId, pending.itemId,
+                pending.deliveryUnknown ? "unknown" : "failed", {
+                  status: pending.deliveryUnknown ? "unknown" : "failed",
+                  failure: pending.deliveryUnknown
+                    ? "READ_ONLY_APPROVAL_RESPONSE_DELIVERY_UNKNOWN"
+                    : "READ_ONLY_COMMAND_TERMINATED_WITHOUT_TOOL_RESULT",
+                  authoritativeToolResult: false,
+                }, { readOnlyApprovalResolved: pending.resolved, responseWritten: pending.written }, pending.command);
+              if (!cancelled && !failed) {
+                failed = new Error("App Server read-only command ended without an authoritative Tool Result");
+              }
+            }
+            active.readOnlyCommandRequests.delete(key);
+          } catch (error) {
+            settlementFailures.push(error instanceof Error ? error.message : String(error));
+          }
+        }
+        if (settlementFailures.length > 0) {
+          const settlementError = new Error(
+            `App Server read-only command termination settlement failed: ${settlementFailures.join("; ")}`);
+          failed = failed ? new Error(`${failed.message}; ${settlementError.message}`) : settlementError;
+        }
+      }
+      await transport.stop().catch(() => {});
+      if (this.active === active) this.active = null;
+    }
+
+    return {
+      exitCode: cancelled ? 0 : failed ? 1 : 0,
+      threadId: active.threadId,
+      stderr: failed ? `${failed.message}\n${transport.boundedStderr}`.trim() : transport.boundedStderr.trim(),
+      cancelled,
+    };
+  }
+
+  resolveApprovalLineage(request: AppServerApprovalRequest): ApprovalLineage | null {
+    const active = this.active;
+    if (!active || !active.options.missionId || !active.options.attemptId || !active.options.stepId) return null;
+    const isMcpElicitation = request.method === "mcpServer/elicitation/request";
+    const itemId = typeof request.params.itemId === "string" ? request.params.itemId : null;
+    const serverName = typeof request.params.serverName === "string" ? request.params.serverName : null;
+    if ((!isMcpElicitation && !itemId) || (isMcpElicitation && !serverName)) return null;
+    const operations = this.repository.listOperations(active.options.missionId);
+    const candidates = operations.filter(operation => {
+      if (operation.attemptId !== active.options.attemptId || operation.stepId !== active.options.stepId) return false;
+      const observed = asRecord(operation.observedEffect);
+      const expected = asRecord(operation.expectedEffect);
+      const input = asRecord(operation.input);
+      if (isMcpElicitation) {
+        return (observed?.mcpServerName === serverName && typeof observed.codexItemId === "string")
+          || input?.server === serverName || input?.serverName === serverName;
+      }
+      if (observed?.codexItemId === itemId || expected?.relayCallId === itemId) return true;
+      return typeof request.params.command === "string"
+        && input?.command === request.params.command;
+    });
+    if (candidates.length !== 1) return null;
+    return {
+      conversationId: active.options.conversationId,
+      missionId: active.options.missionId,
+      stepId: active.options.stepId,
+      attemptId: active.options.attemptId,
+      operationId: candidates[0]!.id,
+    };
+  }
+
+  private async receiveResponse(active: ActiveAppServerSession, id: RpcId,
+    onEvent: (event: CodexJsonEvent) => void | Promise<void>, timeoutMs: number,
+    phase: "initialize" | "thread/start" | "thread/resume" | "turn/start"): Promise<JsonRecord> {
+    for (;;) {
+      let message: unknown;
+      try {
+        message = await active.transport.receive(timeoutMs);
+      } catch (error) {
+        if (error instanceof Error && error.message === `App Server receive timed out after ${timeoutMs}ms`) {
+          throw new Error(`App Server ${phase} response timed out after ${timeoutMs}ms`);
+        }
+        throw error;
+      }
+      const record = requireRecord(message, "App Server message");
+      if (record.id === id && (Object.prototype.hasOwnProperty.call(record, "result")
+        || Object.prototype.hasOwnProperty.call(record, "error"))) {
+        if (record.error !== undefined) throw new Error(`App Server request failed: ${safeJson(record.error)}`);
+        return record;
+      }
+      await this.processMessage(active, record, onEvent);
+    }
+  }
+
+  private async processMessage(active: ActiveAppServerSession, message: unknown,
+    onEvent: (event: CodexJsonEvent) => void | Promise<void>): Promise<{ turnCompleted: boolean; error: Error | null }> {
+    const record = requireRecord(message, "App Server message");
+    if (typeof record.method !== "string") return { turnCompleted: false, error: null };
+    if (Object.prototype.hasOwnProperty.call(record, "id")) {
+      if (record.method !== "item/commandExecution/requestApproval"
+        && record.method !== "item/fileChange/requestApproval"
+        && record.method !== "item/permissions/requestApproval"
+        && record.method !== "mcpServer/elicitation/request") {
+        throw new Error(`Unsupported App Server reverse request: ${record.method}`);
+      }
+      const request = record as unknown as AppServerApprovalRequest;
+      if (record.method === "item/permissions/requestApproval"
+        && active.options.missionId && typeof request.params.itemId === "string") {
+        // Unlike commandExecution/fileChange, fixed Codex 0.146.1 sends the
+        // permissions reverse request before publishing a dynamicToolCall
+        // item/started notification. Bind the already-prepared relay call here
+        // so the Approval transaction sees the same exact item identity.
+        this.postToolRecovery.bindAppServerToolItem(active.options.missionId, request.params.itemId);
+      }
+      const failureLineage = this.resolveApprovalLineage(request);
+      if (record.method === "item/commandExecution/requestApproval") {
+        const key = rpcIdKey(request.id);
+        if (active.readOnlyCommandRequests.has(key)) {
+          throw new Error("App Server repeated a read-only command Approval request after its single response boundary");
+        }
+        let trusted: ReturnType<AppServerApprovalBridge["trustedReadOnlyCommand"]>;
+        try {
+          trusted = this.approvalBridge!.trustedReadOnlyCommand(request);
+        } catch (error) {
+          this.settleRejectedApprovalRequest(request, failureLineage);
+          throw error;
+        }
+        if (trusted) {
+          const pending = {
+            id: request.id,
+            requestHash: trusted.requestHash,
+            missionId: trusted.lineage.missionId,
+            operationId: trusted.lineage.operationId,
+            itemId: trusted.itemId,
+            command: trusted.command,
+            threadId: trusted.threadId,
+            written: false,
+            deliveryUnknown: false,
+            resolved: false,
+          };
+          active.readOnlyCommandRequests.set(key, pending);
+          try {
+            this.postToolRecovery.beginTrustedReadOnlyAppServerCommand(pending.missionId, pending.operationId);
+            pending.written = true;
+            await active.transport.send(trusted.envelope);
+            this.postToolRecovery.confirmTrustedReadOnlyAppServerCommand(pending.missionId, pending.operationId);
+          } catch (error) {
+            pending.deliveryUnknown = pending.written;
+            this.postToolRecovery.settleAppServerToolItem(pending.missionId, pending.itemId,
+              pending.deliveryUnknown ? "unknown" : "failed", {
+                status: pending.deliveryUnknown ? "unknown" : "failed",
+                failure: pending.deliveryUnknown
+                  ? "READ_ONLY_APPROVAL_RESPONSE_DELIVERY_UNKNOWN"
+                  : "READ_ONLY_APPROVAL_RESPONSE_REJECTED_BEFORE_SEND",
+                authoritativeToolResult: false,
+              }, { approvalResponseRejected: true, responseWritten: pending.written }, pending.command);
+            throw error;
+          }
+          return { turnCompleted: false, error: null };
+        }
+      }
+      let approval: ReturnType<AppServerApprovalBridge["observe"]>;
+      try {
+        approval = this.approvalBridge!.observe(request);
+      } catch (error) {
+        // A rejected MCP reverse request terminates the live App Server turn.
+        // If its exact durable operation is already bound, settle that
+        // operation before propagating the protocol error so it cannot remain
+        // indefinitely PREPARED/DISPATCHED without an authoritative tool completion.
+        this.settleRejectedApprovalRequest(request, failureLineage);
+        throw error;
+      }
+      if (!approval) throw new Error("App Server Approval request was not durably observed");
+      const key = rpcIdKey(request.id);
+      const prior = active.approvalRequests.get(key);
+      if (prior && prior.id !== request.id) throw new Error("App Server reused an Approval request identity");
+      active.approvalRequests.set(key, prior ?? { id: request.id, written: false });
+      return { turnCompleted: false, error: null };
+    }
+
+    if (record.method === "serverRequest/resolved") {
+      const params = asRecord(record.params);
+      if (params && (typeof params.requestId === "string" || typeof params.requestId === "number")) {
+        const key = rpcIdKey(params.requestId);
+        const readOnly = active.readOnlyCommandRequests.get(key);
+        if (readOnly) {
+          if (params.threadId !== readOnly.threadId || !readOnly.written || readOnly.resolved) {
+            throw new Error("Resolved read-only command request disagrees with its single live response boundary");
+          }
+          readOnly.resolved = true;
+          return { turnCompleted: false, error: null };
+        }
+        this.approvalBridge!.observe(record);
+        active.approvalRequests.delete(key);
+        return { turnCompleted: false, error: null };
+      }
+      this.approvalBridge!.observe(record);
+      return { turnCompleted: false, error: null };
+    }
+    const params = asRecord(record.params);
+    if (record.method === "thread/started") {
+      const thread = asRecord(params?.thread);
+      if (typeof thread?.id === "string") active.threadId = thread.id;
+      return { turnCompleted: false, error: null };
+    }
+    if (record.method === "turn/started") {
+      const turn = asRecord(params?.turn);
+      const threadId = typeof params?.threadId === "string" ? params.threadId : active.threadId;
+      if (typeof turn?.id !== "string" || !threadId) throw new Error("App Server turn/started omitted lineage");
+      active.turnId = turn.id;
+      await onEvent({ type: "turn.started", thread_id: threadId, turn_id: turn.id, transport: "app_server" });
+      return { turnCompleted: false, error: null };
+    }
+    if (record.method === "item/started" || record.method === "item/completed") {
+      const item = asRecord(params?.item);
+      if (!item) throw new Error(`${record.method} omitted item`);
+      const event = appServerItemEvent(record.method, item);
+      if (event) await onEvent(event);
+      if (record.method === "item/completed" && typeof item.id === "string") {
+        for (const [key, pending] of active.readOnlyCommandRequests) {
+          if (pending.itemId !== item.id) continue;
+          if (!pending.resolved) throw new Error("Read-only command completed before its reverse request was resolved");
+          const operation = this.repository.getOperation(pending.operationId);
+          if (!operation || !["COMPLETED", "FAILED", "UNKNOWN", "CANCELLED"].includes(operation.status)) {
+            throw new Error("Read-only command item completed without durable Tool Result settlement");
+          }
+          active.readOnlyCommandRequests.delete(key);
+        }
+      }
+      return { turnCompleted: false, error: null };
+    }
+    if (record.method === "turn/completed") {
+      const turn = asRecord(params?.turn);
+      const status = typeof turn?.status === "string" ? turn.status : "failed";
+      const errorValue = turn?.error;
+      if (status !== "completed") {
+        const error = new Error(`App Server turn did not complete safely (${status}): ${safeJson(errorValue)}`);
+        await onEvent({ type: "error", transport: "app_server", error: { message: error.message } });
+        return { turnCompleted: true, error };
+      }
+      await onEvent({ type: "turn.completed", thread_id: active.threadId ?? undefined,
+        turn_id: typeof turn?.id === "string" ? turn.id : active.turnId ?? undefined,
+        transport: "app_server" });
+      return { turnCompleted: true, error: null };
+    }
+    if (record.method === "error") {
+      const messageText = typeof params?.message === "string" ? params.message : safeJson(params);
+      await onEvent({ type: "error", transport: "app_server", error: { message: messageText } });
+    }
+    return { turnCompleted: false, error: null };
+  }
+
+  private settleRejectedApprovalRequest(request: AppServerApprovalRequest, lineage: ApprovalLineage | null): void {
+    if (!lineage) return;
+    const operation = this.repository.getOperation(lineage.operationId);
+    const observed = asRecord(operation?.observedEffect);
+    const codexItemId = typeof observed?.codexItemId === "string" ? observed.codexItemId : null;
+    if (!codexItemId || (request.method !== "mcpServer/elicitation/request"
+      && operation?.safetyClass !== "READ_ONLY")) return;
+    this.postToolRecovery.settleAppServerToolItem(lineage.missionId, codexItemId, "failed", {
+      status: "failed",
+      failure: request.method === "mcpServer/elicitation/request"
+        ? "MCP_APPROVAL_REQUEST_REJECTED" : "READ_ONLY_APPROVAL_REQUEST_REJECTED",
+      authoritativeToolResult: false,
+    }, {
+      ...(typeof observed?.mcpServerName === "string" ? { mcpServerName: observed.mcpServerName } : {}),
+      ...(typeof observed?.mcpToolName === "string" ? { mcpToolName: observed.mcpToolName } : {}),
+      approvalRequestRejected: true,
+    }, typeof request.params.command === "string" ? request.params.command : "");
+  }
+}
+
+function appServerItemEvent(method: "item/started" | "item/completed", item: JsonRecord): CodexJsonEvent | null {
+  const id = typeof item.id === "string" ? item.id : undefined;
+  const type = typeof item.type === "string" ? item.type : "";
+  const eventType = method === "item/started" ? "item.started" : "item.completed";
+  if (type === "agentMessage") {
+    return { type: eventType, transport: "app_server", item: { id, type: "agent_message",
+      text: typeof item.text === "string" ? item.text : "" } };
+  }
+  if (type === "commandExecution") {
+    return { type: eventType, transport: "app_server", item: { id, type: "command_execution",
+      command: typeof item.command === "string" ? item.command : "",
+      aggregated_output: typeof item.aggregatedOutput === "string" ? item.aggregatedOutput : "",
+      exit_code: typeof item.exitCode === "number" ? item.exitCode : null,
+      status: typeof item.status === "string" ? item.status : "unknown" } };
+  }
+  if (type === "fileChange") {
+    return { type: eventType, transport: "app_server", item: { id, type: "file_change",
+      status: typeof item.status === "string" ? item.status : "unknown", changes: item.changes } };
+  }
+  if (type === "mcpToolCall") {
+    return { type: eventType, transport: "app_server", item: { id, type: "mcp_tool_call",
+      server: typeof item.server === "string" ? item.server : "",
+      name: typeof item.tool === "string" ? item.tool : "",
+      arguments: item.arguments,
+      result: item.result ?? null,
+      error: item.error ?? null,
+      status: typeof item.status === "string" ? item.status : "unknown" } };
+  }
+  if (type === "dynamicToolCall" && item.tool === "request_permissions") {
+    return { type: eventType, transport: "app_server", item: { id, type: "dynamic_tool_call",
+      name: "request_permissions", arguments: item.arguments,
+      status: typeof item.status === "string" ? item.status : "unknown",
+      success: typeof item.success === "boolean" ? item.success : null,
+      content_items: item.contentItems ?? [] } };
+  }
+  return null;
+}
+
+type AppServerApprovalPolicy = "untrusted" | "on-request" | { granular: {
+  sandbox_approval: boolean;
+  rules: boolean;
+  skill_approval: boolean;
+  request_permissions: boolean;
+  mcp_elicitations: boolean;
+} };
+
+function approvalPolicy(env: NodeJS.ProcessEnv): AppServerApprovalPolicy {
+  const value = env.CODEX_WEB_GPT_WORKBENCH_APPROVAL_POLICY?.trim();
+  if (!value || value === "on-request") return "on-request";
+  if (value === "untrusted") return "untrusted";
+  if (value === "granular-permissions") return { granular: {
+    sandbox_approval: true,
+    rules: true,
+    skill_approval: false,
+    request_permissions: true,
+    mcp_elicitations: true,
+  } };
+  throw new Error("Workbench App Server Approval policy must be on-request, untrusted, or granular-permissions");
+}
+
+function sandboxMode(env: NodeJS.ProcessEnv): "read-only" | "workspace-write" {
+  const value = env.CODEX_WEB_GPT_WORKBENCH_SANDBOX?.trim();
+  if (!value || value === "workspace-write") return "workspace-write";
+  if (value === "read-only") return "read-only";
+  throw new Error("Workbench App Server execution permits only read-only or workspace-write sandbox policy");
+}
+
+function sandboxPolicy(mode: "read-only" | "workspace-write"): JsonRecord {
+  return mode === "read-only"
+    ? { type: "readOnly", networkAccess: false }
+    : { type: "workspaceWrite", writableRoots: [], networkAccess: false,
+      excludeTmpdirEnvVar: false, excludeSlashTmp: false };
+}
+
+function rpcIdKey(id: RpcId): string {
+  return `${typeof id}:${String(id)}`;
+}
+
+function requireRecord(value: unknown, label: string): JsonRecord {
+  const record = asRecord(value);
+  if (!record) throw new Error(`${label} is invalid`);
+  return record;
+}
+
+function asRecord(value: unknown): JsonRecord | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : null;
+}
+
+function safeJson(value: unknown): string {
+  try { return JSON.stringify(value)?.slice(0, 4_096) ?? "null"; } catch { return "[unserializable]"; }
+}
