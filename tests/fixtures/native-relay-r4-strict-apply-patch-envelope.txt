@@ -1,0 +1,18 @@
+[[[JDCLOUD_NATIVE_RELAY_V4_BEGIN:10de38cdc607ce5de97ee3461929cb95]]][[[DECISION_TOOL_CALL]]][[[CALLS_BEGIN]]][[[CALL_BEGIN]]][[[TOOL_BEGIN:10de38cdc607ce5de97ee3461929cb95]]]apply_patch[[[TOOL_END:10de38cdc607ce5de97ee3461929cb95]]][[[ARGUMENTS_BEGIN]]][[[OBJECT_BEGIN]]][[[FIELD_BEGIN:10de38cdc607ce5de97ee3461929cb95]]]input[[[FIELD_END:10de38cdc607ce5de97ee3461929cb95]]][[[STRING_RAW_BEGIN:10de38cdc607ce5de97ee3461929cb95]]]
+*** Begin Patch
+*** Add File: R0C_USABLE_RELEASE_ACCEPTANCE_2B4F1A1_R4.md
++# 智罗盘AI R0C 可用版验收
++
++## 交付
++本次任务只在隔离目录创建这一份 Markdown 产物。
++
++## 架构
++Codex Harness 是唯一语义 Agent；Browser ChatGPT 仅作为模型 Provider；SQLite 与 managed storage 保持权威。
++
++## 可靠性
++任务只执行一次文件变更；禁止重复派发和盲目重放未知副作用，FALSE_SUCCESS=0。
++
++## 测试与验收
++源文件、Artifact Ledger 与下载字节的 SHA-256 必须一致。
+*** End Patch
+[[[STRING_RAW_END:10de38cdc607ce5de97ee3461929cb95]]][[[OBJECT_END]]][[[ARGUMENTS_END]]][[[CALL_END]]][[[CALLS_END]]][[[JDCLOUD_NATIVE_RELAY_V4_END:10de38cdc607ce5de97ee3461929cb95]]]

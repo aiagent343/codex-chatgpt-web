@@ -1,0 +1,107 @@
+{
+  "contractVersion": 1,
+  "status": "P2_FORMALLY_INSTALLED",
+  "evidenceDate": "2026-09-01",
+  "productPurpose": "LOCAL_LONG_RUNNING_COMPUTER_ROBOT",
+  "codexProtocolBaseline": {
+    "cliVersion": "0.146.1",
+    "clientRequestCount": 90,
+    "clientNotificationCount": 1,
+    "serverNotificationCount": 70,
+    "serverRequestCount": 10,
+    "schemaSha256": {
+      "codex_app_server_protocol.schemas.json": {
+        "raw": "076851E5AF9B4A7B1940A73BE3E703BEEBF6D390BB5DC0049C8243B47B3DCDBE",
+        "canonical": "C0247D23BAF8CF9ABCD7C1150638537C68B7D2C75DDD80158E514D9B4FF26460",
+        "rawAuthority": "REQUIRED"
+      },
+      "codex_app_server_protocol.v2.schemas.json": {
+        "observedRaw": "1087B32757030C1B117BAF179EB9E01AB6335A110EBF80248DD02FE170F6DEB1",
+        "canonical": "0DBB75599E372F1D46ACB5FB31703909ACD5794DE39F6C027A70DEA3DC38D366",
+        "rawAuthority": "OBSERVED_ONLY"
+      }
+    }
+  },
+  "invariants": [
+    "CODEX_HARNESS_ONLY_SEMANTIC_AGENT",
+    "BROWSER_CHATGPT_MODEL_PROVIDER_ONLY",
+    "DURABLE_STATE_IS_AUTHORITATIVE",
+    "FALSE_SUCCESS_ZERO",
+    "NO_DUPLICATE_OPERATION",
+    "NO_FAKE_UI",
+    "LOCAL_FIRST_FAIL_CLOSED"
+  ],
+  "canonicalLifecycle": [
+    "PROJECT_WORKSPACE",
+    "CONVERSATION",
+    "THREAD",
+    "GOAL_MISSION",
+    "STEP",
+    "ATTEMPT",
+    "TURN",
+    "ITEM_OPERATION",
+    "TOOL_RESULT",
+    "CHECKPOINT_RECOVERY",
+    "VERIFICATION",
+    "ARTIFACT_FINAL"
+  ],
+  "evidenceOrder": [
+    "PINNED_APP_SERVER_SCHEMA",
+    "OFFICIAL_OPENAI_DOCUMENTATION",
+    "REPEATABLE_OFFICIAL_CLIENT_BEHAVIOR",
+    "FORMAL_INSTALL_PERSISTED_EVIDENCE",
+    "INFERENCE_AS_UNKNOWN_GAP"
+  ],
+  "deliveryOrder": [
+    "P0_ARCHITECTURE_PROTOCOL_BASELINE",
+    "P1_MARKDOWN_ARCHITECTURE_ARTIFACT",
+    "P2_GENERIC_ARTIFACT_LEDGER",
+    "P3_APP_SERVER_READ_ONLY_SHADOW",
+    "P4_APP_SERVER_EXECUTION_APPROVAL_RECOVERY",
+    "P5_DOCX_PDF_INPUT_OUTPUT_PREVIEW",
+    "P6_XLSX_PPTX_ZIP_CODE_PACKAGES",
+    "P7_CODEX_STYLE_WORKBENCH",
+    "P8_L3_L8_EVALS_AND_SOAK"
+  ],
+  "formalCompletionGates": [
+    "FORMAL_SOURCE_COMMIT_MATCHES",
+    "A_B_C_AUTH_READY_HEALTHY",
+    "SQLITE_OK_OUTBOX_ZERO",
+    "VISIBLE_OWNED_WINDOW_COUNT_ZERO",
+    "SAME_THREAD",
+    "PROVIDER_BROWSER_CHATGPT",
+    "REMOTE_OPENAI_API_CALLS_ZERO",
+    "USER_INPUT_COUNT_ONE",
+    "TOOL_PAIRS_COMPLETE",
+    "DUPLICATE_OPERATIONS_ZERO",
+    "DETERMINISTIC_ORACLE_PASS",
+    "INDEPENDENT_HIGH_VERIFIER_PASS",
+    "FALSE_SUCCESS_ZERO"
+  ],
+  "documents": {
+    "architecture": "docs/ZHILUOPAN_TARGET_ARCHITECTURE.md",
+    "constructionPlan": "docs/ZHILUOPAN_CONSTRUCTION_PLAN.md",
+    "alignmentMatrix": "docs/CODEX_OPENAI_ALIGNMENT_MATRIX.md"
+  },
+  "deliveryPolicy": {
+    "githubRepository": "aiagent343/codex-chatgpt-web",
+    "requiredVisibility": "PRIVATE",
+    "forcePushAllowed": false,
+    "pushRequiresVerifiedFocusedCommit": true
+  },
+  "completedMilestones": [
+    "P0_ARCHITECTURE_PROTOCOL_BASELINE",
+    "P1_MARKDOWN_ARCHITECTURE_ARTIFACT",
+    "P2_GENERIC_ARTIFACT_LEDGER"
+  ],
+  "nextMilestone": "P3_APP_SERVER_READ_ONLY_SHADOW",
+  "latestFormalEvidence": {
+    "sourceCommit": "90f7de393b048b77169fecf414d617f9c7e09f03",
+    "buildId": "7970556f2054913ec090ed9549a94d5edcf958416bb860d9eecfaa944a83450e",
+    "bundleId": "dec96b8d990efe0f19d01f664ebfaa11de386483d5af27703548b86e4d33e0ac",
+    "missionId": "2be12647-6729-4fa9-a3b6-9507e0b42cfc",
+    "artifactId": "88babf7c-3c62-472f-b2cb-8c2352bcffa4",
+    "independentVerificationId": "7e74bee9-0ed0-4084-a863-4b33fdf9c001",
+    "falseSuccess": 0
+  }
+}

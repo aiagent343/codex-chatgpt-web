@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="workbench-csrf" content="__WORKBENCH_CSRF__" />
+    <title>智罗盘AI</title>
+    <link rel="stylesheet" href="/assets/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <aside id="conversation-sidebar" class="sidebar">
+        <header class="brand-row">
+          <div class="brand-mark" aria-hidden="true">智</div>
+          <div>
+            <div class="brand-name">智罗盘AI</div>
+            <div class="brand-subtitle">LOCAL AI WORKSPACE</div>
+          </div>
+          <button id="sidebar-toggle" class="icon-button mobile-only" aria-label="关闭侧栏">×</button>
+        </header>
+
+        <button id="new-conversation" class="new-button">
+          <span aria-hidden="true">＋</span>
+          新建对话
+        </button>
+
+        <label class="search-box">
+          <span aria-hidden="true">⌕</span>
+          <input id="search" type="search" placeholder="搜索对话…" aria-label="搜索对话" autocomplete="off" />
+        </label>
+
+        <div class="list-heading">
+          <span id="list-label">最近</span>
+          <button id="archive-toggle" class="text-button">已归档</button>
+        </div>
+        <nav id="conversation-list" class="conversation-list" aria-label="对话列表"></nav>
+
+        <footer class="sidebar-footer">
+          <button id="import-history" class="footer-action">
+            <span aria-hidden="true">⇣</span>
+            导入 CLI 历史
+          </button>
+          <div class="runtime-status">
+            <span id="health-dot" class="status-dot"></span>
+            <div>
+              <div id="health-label">正在连接</div>
+              <div id="health-detail" class="muted">127.0.0.1</div>
+            </div>
+          </div>
+        </footer>
+      </aside>
+      <button id="sidebar-backdrop" class="sidebar-backdrop" aria-label="关闭对话导航" tabindex="-1"></button>
+
+      <main class="workspace">
+        <header class="topbar">
+          <button id="open-sidebar" class="icon-button mobile-only" aria-label="打开侧栏" aria-controls="conversation-sidebar" aria-expanded="false">☰</button>
+          <div class="title-block">
+            <div class="eyebrow">工作空间 <span aria-hidden="true">/</span> 对话</div>
+            <h1 id="conversation-title">新建对话</h1>
+          </div>
+          <div class="topbar-actions">
+            <span id="conversation-status" class="status-pill">空闲</span>
+            <details class="conversation-menu">
+              <summary aria-label="对话操作" title="对话操作">···</summary>
+              <div class="conversation-menu-items">
+                <button id="rename-conversation" class="icon-button" aria-label="重命名对话" title="重命名">重命名</button>
+                <button id="archive-conversation" class="icon-button" aria-label="归档对话" title="归档">归档 / 取消归档</button>
+                <button id="delete-conversation" class="icon-button danger" aria-label="删除对话" title="删除">删除对话</button>
+              </div>
+            </details>
+          </div>
+        </header>
+
+        <details id="session-settings" class="session-settings">
+          <summary>
+            <span class="settings-icon" aria-hidden="true">⌘</span>
+            <span class="settings-summary-copy"><strong>运行配置</strong><span id="session-context">选择工作目录与模型</span></span>
+            <span class="settings-disclosure">配置 <span aria-hidden="true">⌄</span></span>
+          </summary>
+          <section class="session-bar" aria-label="对话设置">
+            <label class="field cwd-field"><span>工作目录</span><input id="cwd" type="text" spellcheck="false" placeholder="F:\path\to\project" /></label>
+            <label class="field compact-field"><span>模型</span><select id="model"></select></label>
+            <label class="field compact-field"><span>推理强度</span><input id="effort" type="text" readonly aria-readonly="true" /></label>
+            <button id="save-settings" class="secondary-button">应用配置</button>
+          </section>
+        </details>
+
+        <div id="workspace-scroll" class="workspace-scroll" tabindex="0" aria-label="任务状态与对话记录">
+        <section id="maintenance-progress" class="maintenance-progress hidden" aria-live="polite">
+          <div class="maintenance-progress-main">
+            <span id="maintenance-status" class="maintenance-status">维护中</span>
+            <div class="maintenance-progress-copy">
+              <div class="maintenance-progress-heading">
+                <strong id="maintenance-title">系统维护进展</strong>
+                <span id="maintenance-updated" class="muted">刚刚</span>
+              </div>
+              <div id="maintenance-phase" class="maintenance-phase"></div>
+              <p id="maintenance-summary"></p>
+              <p id="maintenance-action" class="maintenance-action hidden"></p>
+              <p id="maintenance-blocker" class="maintenance-blocker hidden"></p>
+            </div>
+          </div>
+          <div class="maintenance-progress-side">
+            <div id="maintenance-build" class="maintenance-build muted"></div>
+            <details>
+              <summary>查看维护证据与历史</summary>
+              <ol id="maintenance-events" class="maintenance-events"></ol>
+            </details>
+          </div>
+        </section>
+
+        <section id="mission-control" class="mission-control mission-collapsed hidden" aria-live="polite">
+          <div class="mission-primary">
+            <span id="mission-status" class="mission-status">空闲</span>
+            <div>
+              <span id="mission-scope" class="mission-scope">当前任务</span>
+              <strong id="mission-action">等待任务</strong>
+            </div>
+          </div>
+          <div class="mission-actions">
+            <button id="pause-mission" class="secondary-button" type="button">暂停任务</button>
+            <button id="resume-mission" class="secondary-button hidden" type="button">继续</button>
+            <button id="mission-details-toggle" class="text-button" type="button" aria-label="展开任务详情" aria-expanded="false" aria-controls="mission-details">展开</button>
+          </div>
+          <section id="approval-panel" class="approval-panel hidden" aria-live="assertive">
+            <div class="approval-heading"><strong>授权请求</strong><span id="approval-summary"></span></div>
+            <div id="approval-list" class="approval-list"></div>
+          </section>
+          <div id="mission-details" class="mission-details hidden" tabindex="0" aria-label="任务详情，可滚动">
+          <div id="mission-reason" class="mission-reason hidden"></div>
+          <div class="mission-metrics">
+            <span>运行时间 <strong id="mission-elapsed">00:00:00</strong></span>
+            <span>最后进展 <strong id="mission-progress">—</strong></span>
+            <span>恢复 <strong id="mission-recoveries">0</strong></span>
+            <span>验收轮次 <strong id="mission-verifications">0</strong></span>
+          </div>
+          <div class="mission-current-tool"><span>当前工具</span><strong id="mission-tool-summary">暂无工具执行</strong></div>
+          <div id="mission-visible-state" class="mission-visible-state" aria-label="SQLite 持久任务状态">
+            <div class="mission-visible-request"><span>任务</span><strong id="mission-request">—</strong></div>
+            <div><span>步骤</span><strong id="mission-step">—</strong></div>
+            <div><span>Attempt</span><strong id="mission-attempt">—</strong></div>
+            <div><span>Codex Thread / Turn</span><strong id="mission-codex">—</strong></div>
+            <div><span>工具 / 安全级别</span><strong id="mission-tool">—</strong></div>
+            <div><span>Operation</span><strong id="mission-operation">NONE</strong></div>
+            <div><span>Approval</span><strong id="mission-approval">NONE</strong></div>
+            <div><span>Checkpoint</span><strong id="mission-checkpoint">0</strong></div>
+            <div><span>Tool Result</span><strong id="mission-tool-result">尚无 Tool Result</strong></div>
+            <div><span>Verifier</span><strong id="mission-verifier-result">尚无 Verifier 结果</strong></div>
+          </div>
+            <div class="acceptance-heading">
+              <strong>验收进度</strong>
+              <span id="acceptance-summary">0 / 0 条件已满足</span>
+            </div>
+            <div id="acceptance-list" class="acceptance-list"></div>
+            <div id="mission-timeline" class="mission-state-timeline"></div>
+            <div id="mission-evidence" class="mission-evidence" aria-label="任务持久状态证据"></div>
+            <dl id="mission-identifiers" class="mission-identifiers"></dl>
+          </div>
+        </section>
+
+        <section id="timeline" class="timeline" aria-live="polite">
+          <div id="empty-state" class="empty-state">
+            <div class="empty-glyph" aria-hidden="true">›_</div>
+            <div class="welcome-kicker">你的本地 AI 工作空间</div>
+            <h2>从一个想法，开始行动。</h2>
+            <p>选择项目目录，描述你想完成的事。<br />任务进展、工具记录与交付结果，在这里清晰呈现。</p>
+            <div class="suggestion-grid">
+              <button class="suggestion" data-prompt="分析此项目结构并总结其架构。使用 shell 工具检查文件，但不要修改任何内容。">分析当前项目</button>
+              <button class="suggestion" data-prompt="检查当前 git 状态和最近提交，然后在不修改文件的前提下总结仓库状态。">检查仓库状态</button>
+              <button class="suggestion" data-prompt="使用 shell 工具识别主要入口和测试命令，然后给我一份简洁的开发指南。">梳理程序入口</button>
+            </div>
+          </div>
+        </section>
+        </div>
+
+        <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+        <section class="composer-wrap">
+          <form id="composer" class="composer">
+            <input id="attachment-input" class="visually-hidden" type="file" multiple
+              accept=".txt,.md,.json,.yaml,.yml,.toml,.csv,.js,.jsx,.ts,.tsx,.mjs,.cjs,.py,.rs,.go,.java,.kt,.kts,.cs,.cpp,.c,.h,.hpp,.html,.css,.scss,.sql,.sh,.ps1,.bat,.cmd,.xml,.docx,.pdf">
+            <div id="composer-attachments" class="composer-attachments hidden" aria-live="polite"></div>
+            <textarea id="prompt" rows="1" maxlength="65536" aria-label="任务输入" placeholder="描述任务，或添加文件作为参考…"></textarea>
+            <p id="submission-notice" class="local-note hidden" role="status" aria-live="polite"></p>
+            <div class="composer-footer">
+              <div class="composer-tools">
+                <button id="add-attachment" class="attachment-button" type="button" aria-label="添加文件">＋ 文件</button>
+                <span class="composer-hint">Enter 发送 · Shift+Enter 换行</span>
+              </div>
+              <div class="composer-actions">
+                <button id="stop-turn" class="stop-button hidden" type="button">■ 停止</button>
+                <button id="send-turn" class="send-button" type="submit" aria-label="发送消息">↑</button>
+              </div>
+            </div>
+          </form>
+          <p class="local-note">本地 Agent 工具可以访问你的电脑；发送前请确认所选工作目录。</p>
+        </section>
+      </main>
+    </div>
+    <script type="module" src="/assets/app.js"></script>
+  </body>
+</html>
