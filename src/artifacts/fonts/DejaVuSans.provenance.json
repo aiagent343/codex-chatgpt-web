@@ -1,0 +1,11 @@
+{
+  "family": "DejaVu Sans",
+  "version": "2.37",
+  "filename": "DejaVuSans.ttf",
+  "sha256": "7da195a74c55bef988d0d48f9508bd5d849425c1770dba5d7bfc6ce9ed848954",
+  "source": "Existing Codex bundled Poppler runtime, Library/share/fonts/DejaVuSans.ttf; unmodified byte copy, not an installation or dependency upgrade",
+  "upstreamLicense": "https://raw.githubusercontent.com/dejavu-fonts/dejavu-fonts/version_2_37/LICENSE",
+  "licenseFile": "LICENSES/DejaVu-2.37.txt",
+  "purpose": "Last-resort PDF font fallback for source glyphs absent from the existing Noto subsets; preserve original Unicode text",
+  "verifiedCodePoints": ["U+209C", "U+2090", "U+2080", "U+2264"]
+}

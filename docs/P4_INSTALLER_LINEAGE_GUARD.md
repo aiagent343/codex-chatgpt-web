@@ -1,0 +1,9 @@
+# Installer lineage guard — source-only subgate
+
+The 2026-09-19 isolated full-controller attempt recorded PID reuse: historical owned parent 58472:1789833042004 was replaced by unrelated 58472:1789833124151, yet the old algorithm enrolled child 58948:1789833124234. The original failure and 109 OS snapshots remain in p4-previous-durable-9ba2cfb-339ecd0-20260919-r1 (checkpoint CDEF5C6D5540B55D9CD62450C637786B68ED6205E748546B203FAC80CC7CEFED).
+
+New descendants require a co-observed exact tracked parent instance. Previously proved descendants remain tracked after their parent exits. First-seen possible orphans, a child predating a reused current parent, and conflicting known identity evidence are quarantined for this dispatch; the lifecycle refuses automatic termination and safe-settlement receipts. It does not silently forget such processes or replay the dispatch.
+
+The old test that required killing a first-seen child after its parent exited encoded unsafe ownership inference. Its original failing run is preserved in p4-lineage-9ba2cfb-339ecd0-20260920-r1/old-expectations-r1; the replacement strengthens the expectation to zero termination and no settled receipt.
+
+This change does not prove full lifecycle recovery. terminateExactProcessIdentities still issues taskkill /T using PID after a separate audit: recursive scope and audit-to-action identity races remain release blockers. No live termination test, package, installer or formal restart is authorized by this source subgate. Replace and verify that adapter before any complete installer lifecycle exercise. Millisecond identity precision, non-atomic snapshots and processes never observed together are not promoted to universal ancestry guarantees. Product/Harness semantics and all UNKNOWN/history/security boundaries remain unchanged.

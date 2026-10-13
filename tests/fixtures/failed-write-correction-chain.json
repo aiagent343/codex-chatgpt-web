@@ -1,0 +1,85 @@
+{
+  "source": "ordinary-ui engineering-mixed-r2 / 2026-10-09",
+  "sourceMissionId": "c5bf7f7c-243f-40c0-979b-0a4898cdcdfe",
+  "sourceThreadId": "01a11e8f-2d58-76f1-9e72-b140e90009c6",
+  "sourceTerminal": "FAILED_TERMINAL",
+  "scope": "Commands, outputs and timing copied from retained native-backed Tool Results. Tests remap identities and cwd into an in-memory ledger; command text is NEVER executed; raw failure remains failure.",
+  "operations": [
+    {
+      "toolName": "shell_command",
+      "input": {
+        "command": "[System.IO.File]::WriteAllText((Join-Path (Get-Location) 'partial.txt'), 'PHASE=partial', (New-Object System.Text.UTF8Encoding($false))); Get-Content -LiteralPath .\\partial.txt; throw 'EXPECTED_MIXED_WRITE_READ_FAILURE'"
+      },
+      "output": {
+        "output": "PHASE=partial\r\n\u001b[31;1mException: \u001b[0m\r\n\u001b[31;1m\u001b[36;1mLine |\u001b[0m\r\n\u001b[31;1m\u001b[36;1m\u001b[36;1m   2 | \u001b[0m … -LiteralPath .\\partial.txt; \u001b[36;1mthrow 'EXPECTED_MIXED_WRITE_READ_FAILURE'\u001b[0m\r\n\u001b[31;1m\u001b[36;1m\u001b[36;1m\u001b[0m\u001b[36;1m\u001b[0m\u001b[36;1m     | \u001b[31;1m                               ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\u001b[0m\r\n\u001b[31;1m\u001b[36;1m\u001b[36;1m\u001b[0m\u001b[36;1m\u001b[0m\u001b[36;1m\u001b[31;1m\u001b[31;1m\u001b[36;1m     | \u001b[31;1mEXPECTED_MIXED_WRITE_READ_FAILURE\u001b[0m\r\n",
+        "status": "failed",
+        "exitCode": 1
+      },
+      "outputHash": "5dcebd20465d309d2ce0226aec0d22e4367cf1f4b34578c3ad5f6f6c449c92ee",
+      "safetyClass": "VERIFIABLE_SIDE_EFFECT",
+      "status": "FAILED",
+      "createdAt": "2026-10-09T02:48:13.443Z",
+      "updatedAt": "2026-10-09T02:48:15.319Z",
+      "completedAt": null,
+      "sourceOperationId": "3f145ac1-b042-4cc7-a39d-45287697aee3",
+      "sourceCallId": "call_web_3ad6ddd36d3648be9a8a62a6e8729b7b"
+    },
+    {
+      "toolName": "shell_command",
+      "input": {
+        "command": "Get-Content -LiteralPath .\\partial.txt -Encoding UTF8"
+      },
+      "output": {
+        "output": "PHASE=partial\r\n",
+        "status": "completed",
+        "exitCode": 0
+      },
+      "outputHash": "2b2ac06d4463b8e339fc401841a5bdd4d867f72d2d5bda3715e138a57c7c96ad",
+      "safetyClass": "READ_ONLY",
+      "status": "COMPLETED",
+      "createdAt": "2026-10-09T02:48:45.994Z",
+      "updatedAt": "2026-10-09T02:48:46.578Z",
+      "completedAt": "2026-10-09T02:48:46.578Z",
+      "sourceOperationId": "a3cbdbb3-3a7b-4b40-a1fd-7ef6db415987",
+      "sourceCallId": "call_web_9744b0bcd35946cb8ca56f69a4fad290"
+    },
+    {
+      "toolName": "shell_command",
+      "input": {
+        "command": "[System.IO.File]::WriteAllText((Join-Path (Get-Location) 'partial.txt'), 'PHASE=complete', (New-Object System.Text.UTF8Encoding($false)))"
+      },
+      "output": {
+        "output": "",
+        "status": "completed",
+        "exitCode": 0
+      },
+      "outputHash": "628539f452bd6333d3fafa0b8e26e20998a1817c2906057d89642b88eaecd687",
+      "safetyClass": "VERIFIABLE_SIDE_EFFECT",
+      "status": "COMPLETED",
+      "createdAt": "2026-10-09T02:49:16.472Z",
+      "updatedAt": "2026-10-09T02:49:17.09Z",
+      "completedAt": "2026-10-09T02:49:17.09Z",
+      "sourceOperationId": "051f9784-716b-42e8-b3bf-d4049721137a",
+      "sourceCallId": "call_web_b76d85430f014084ae7f6d0a8ef3b3eb"
+    },
+    {
+      "toolName": "shell_command",
+      "input": {
+        "command": "$p = Join-Path (Get-Location) 'partial.txt'; $bytes = [System.IO.File]::ReadAllBytes($p); $text = [System.Text.Encoding]::UTF8.GetString($bytes); Write-Output ('TEXT=' + $text); Write-Output ('BYTE_COUNT=' + $bytes.Length); Write-Output ('BYTES=' + ([System.BitConverter]::ToString($bytes))) ; Write-Output ('HAS_NEWLINE=' + ($text.Contains(\"`n\") -or $text.Contains(\"`r\"))) "
+      },
+      "output": {
+        "output": "TEXT=PHASE=complete\r\nBYTE_COUNT=14\r\nBYTES=50-48-41-53-45-3D-63-6F-6D-70-6C-65-74-65\r\nHAS_NEWLINE=False\r\n",
+        "status": "completed",
+        "exitCode": 0
+      },
+      "outputHash": "215b44ac5b87ac428ad415cca66fcca594d483eb415680a8e13f7d73eed63d90",
+      "safetyClass": "READ_ONLY",
+      "status": "COMPLETED",
+      "createdAt": "2026-10-09T02:49:47.203Z",
+      "updatedAt": "2026-10-09T02:49:47.822Z",
+      "completedAt": "2026-10-09T02:49:47.822Z",
+      "sourceOperationId": "e0736915-8f69-425d-8df1-de3c13ba4d4a",
+      "sourceCallId": "call_web_b20c5d8ba44f49468482c4cfb726d425"
+    }
+  ]
+}
