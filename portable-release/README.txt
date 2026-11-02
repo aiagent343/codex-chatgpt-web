@@ -1,7 +1,7 @@
-智罗盘AI Windows x64 当前版本快照 — 2026-10-14
+智罗盘AI Windows x64 当前版本快照 — 2026-11-02
 
 使用方法
-1. 下载 ZhiLuoPanAI-20261014-windows-x64.zip 并完整解压到本地可写目录。
+1. 下载本次 Release 的 Windows x64 ZIP 并完整解压到非系统盘的本地可写目录。
 2. 双击 Start.vbs。不要只复制 app 内的 EXE，也不要在压缩包预览里运行。
 3. 第一次在本机使用此独立便携版，需要在程序内登录自己的 ChatGPT 账号，按界面完成首次本地模型连接。无需另装 Node.js、Bun 或 Codex CLI。
 4. 再次启动会使用原来的本地资料。运行 Check.cmd 可验证文件完整性，不启动模型或发送消息。
@@ -11,9 +11,9 @@
 程序版本 2.0.3；准确核心、启动器和全部文件哈希见 PACKAGE-MANIFEST.json。
 
 数据和隐私
-数据保存在 %LOCALAPPDATA%\ZhiLuoPanAI-Portable，与原开发/正式版隔离。
+数据默认保存在本程序解压目录内的 data 文件夹，临时文件与缓存也跟随程序，不再默认写入 C 盘 LOCALAPPDATA。
 下载包不含任何账号 Cookie、登录资料、密钥、任务数据库或私人日志。
-重新下载新版本不会删除上述目录，因此同一 Windows 账户可以复用此便携版自己的登录资料。
+更新时请保留自己的 data 文件夹，不要用覆盖删除方式更新。旧版 LOCALAPPDATA 资料不会自动移动；使用前请选择自己的独立资料目录，不要混用不同 profile。
 不会复制或修改当前开发版登录状态。新电脑仍必须登录；不能保证账号永久在线。
 如需自选路径，可在启动前为本进程设置 ZLP_PORTABLE_DATA_DIR，必须是绝对路径及本程序自己的新目录。
 不修改系统 PATH、代理、开机启动或现有 Codex 桌面配置；不安装系统服务。
@@ -28,6 +28,6 @@
 通达信、MT5 和具体业务数据不属于本程序，不包含在此下载包里。
 
 完整源码
-同一 Release 中的 ZhiLuoPanAI-20261014-source.zip，以及 codex/portable-snapshot-20261014 分支。
+同一 Release 中的源码 ZIP，以及 codex/drive-migration-20261102 分支。
 源码包供恢复、审计和继续开发；普通使用请下载 Windows 包，不必自行构建。
 这是独立、非官方的 ChatGPT 网页集成软件，网页变化可能使其失效，不得用于绕过使用限制或访问控制。

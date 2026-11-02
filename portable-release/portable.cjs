@@ -4,8 +4,8 @@ const {spawn}=require('node:child_process');
 const ROOT=__dirname;
 function hash(file){return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');}
 function config(parent=process.env){
-  const base=parent.ZLP_PORTABLE_DATA_DIR || path.join(parent.LOCALAPPDATA || '', 'ZhiLuoPanAI-Portable');
-  if(!path.isAbsolute(base)) throw Error('LOCALAPPDATA or ZLP_PORTABLE_DATA_DIR must be absolute');
+  const base=parent.ZLP_PORTABLE_DATA_DIR || path.join(ROOT, 'data');
+  if(!path.isAbsolute(base)) throw Error('ZLP_PORTABLE_DATA_DIR must be absolute');
   const data=path.resolve(base),core=path.join(data,'core');
   const env={...parent};
   for(const key of Object.keys(env)) if(/^(CODEX_|CODEX_CHATGPT_WEB_|CODEX_WEB_GPT_)/.test(key))delete env[key];
@@ -19,6 +19,9 @@ function config(parent=process.env){
     CODEX_CHATGPT_WEB_BUN:path.join(ROOT,'app','resources','runtime','runtime','bun.exe'),
     CODEX_WEB_GPT_PROVIDER_PORT:'28841',CODEX_WEB_GPT_WORKBENCH_PORT:'28842',
     CODEX_WEB_GPT_DISABLE_AUTOSTART:'1',CODEX_WEB_GPT_DISABLE_RUNTIME_UPGRADE:'1',
+    TEMP:path.join(data,'temp'),TMP:path.join(data,'temp'),
+    BUN_INSTALL_CACHE_DIR:path.join(data,'cache','bun-install'),
+    BUN_RUNTIME_TRANSPILER_CACHE_PATH:path.join(data,'cache','bun-transpiler'),
   });
   return {data,core,env,executable:path.join(ROOT,'app','Codex Web GPT.exe')};
 }
@@ -37,6 +40,7 @@ function prepare(c,manifest){
   if(!fs.existsSync(marker))fs.writeFileSync(marker,JSON.stringify({application:'ZhiLuoPanAI-Portable',schemaVersion:1})+'\n',{flag:'wx'});
   const owner=JSON.parse(fs.readFileSync(marker,'utf8'));
   if(owner.application!=='ZhiLuoPanAI-Portable'||owner.schemaVersion!==1)throw Error('Portable data ownership mismatch');
+  for(const dir of [c.env.TEMP,c.env.BUN_INSTALL_CACHE_DIR,c.env.BUN_RUNTIME_TRANSPILER_CACHE_PATH])fs.mkdirSync(dir,{recursive:true});
   const from=path.join(ROOT,'tools','codex.exe'),to=c.env.CODEX_WEB_GPT_CODEX_BIN;
   fs.mkdirSync(path.dirname(to),{recursive:true});
   if(!fs.existsSync(to))fs.copyFileSync(from,to,fs.constants.COPYFILE_EXCL);
